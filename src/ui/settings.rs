@@ -77,6 +77,7 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
     }
     let accent = accent_color(settings);
     Theme::update(cx, |theme| {
+        let dark = theme.mode.is_dark();
         let c = &mut theme.colors;
         c.primary = accent;
         c.primary_hover = accent.opacity(0.9);
@@ -89,6 +90,13 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.primary_foreground = gpui::white();
         c.button_primary_foreground = gpui::white();
         c.ring = accent;
+        // Text fields and selects: gpui-component draws their 1 px outline in
+        // `input`, whose default almost vanishes on Mica. Win11-like contrast.
+        c.input = if dark {
+            gpui::hsla(0., 0., 1., 0.22)
+        } else {
+            gpui::hsla(0., 0., 0., 0.25)
+        };
     });
 }
 
