@@ -1,6 +1,6 @@
 # Third-party software
 
-Rift is licensed under PolyForm Noncommercial 1.0.0 (see `LICENSE`). It links
+Rift is licensed under PolyForm Strict 1.0.0 (see `LICENSE`). It links
 the crates below, each under its own license. No GPL or AGPL code is included.
 
 ## Direct dependencies

@@ -9,7 +9,7 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   <a href="https://github.com/MinecollYT/rift/releases"><img src="https://img.shields.io/github/v/release/MinecollYT/rift?label=release&color=7c3aed" alt="Latest release"></a>
   <a href="https://github.com/MinecollYT/rift/actions/workflows/ci.yml"><img src="https://github.com/MinecollYT/rift/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-7c3aed" alt="Windows 11 x64">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-7c3aed" alt="License: PolyForm Noncommercial 1.0.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="License: PolyForm Strict 1.0.0"></a>
 </p>
 
 <!--
@@ -186,8 +186,8 @@ Manager of each PC.
 <details>
 <summary><b>Can I use Rift at work?</b></summary>
 
-See [License](#license). Rift is free for personal and non-commercial use; use in a company needs a
-commercial license.
+See [License](#license). Rift is for private persons only. Use at work or in a company needs a
+separate written agreement with the author.
 
 </details>
 
@@ -207,7 +207,8 @@ Limits:
 ## Building from source
 
 You need Windows 11, the stable Rust toolchain (rustup picks it from `rust-toolchain.toml`) and the
-MSVC Build Tools with a Windows SDK.
+MSVC Build Tools with a Windows SDK. Building for your own personal use is fine. Distributing builds
+or modified versions is not allowed (see [License](#license)).
 
 ```
 cargo build --release
@@ -228,8 +229,9 @@ projects. The look is inspired by [Arke](https://github.com/Koimsurai/Arke) and 
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE): free for personal and non-commercial use. For commercial
-licensing, contact the author via [GitHub](https://github.com/MinecollYT).
+[PolyForm Strict 1.0.0](LICENSE): personal use only. You may not change or redistribute the code or
+the program. All other rights reserved. Commercial use is possible only by separate written agreement;
+contact the author via [GitHub](https://github.com/MinecollYT).
 
 ## AI Disclaimer
 
