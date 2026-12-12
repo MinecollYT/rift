@@ -160,6 +160,9 @@ const PUMP_MAX_YIELDS: u32 = 1000;
 struct SharedTerm {
     core: Mutex<TermCore>,
     ui_waiting: AtomicBool,
+    /// `TermCore::app_cursor` as of the last parsed output, so a key press
+    /// does not wait for the lock while output streams in.
+    app_cursor: AtomicBool,
 }
 
 impl SharedTerm {
@@ -167,6 +170,7 @@ impl SharedTerm {
         Arc::new(Self {
             core: Mutex::new(core),
             ui_waiting: AtomicBool::new(false),
+            app_cursor: AtomicBool::new(false),
         })
     }
 
@@ -229,35 +233,46 @@ fn spawn_pump(
 ) {
     let bell = term.get().bell_signal();
     runtime::get().spawn(async move {
-        while let Some(ev) = events.recv().await {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            match ev {
-                SessionEvent::Output(bytes) => {
-                    let replies = {
-                        let mut t = term.pump();
-                        if stop.load(Ordering::Acquire) {
+        // Deadline of a synchronized update whose end has not arrived yet.
+        let mut sync_deadline = None;
+        loop {
+            let output = tokio::select! {
+                ev = events.recv() => match ev {
+                    _ if stop.load(Ordering::Acquire) => break,
+                    Some(SessionEvent::Output(bytes)) => Some(bytes),
+                    Some(other) => {
+                        if ui.send(Msg::Event(other)).is_err() {
                             break;
                         }
-                        t.feed(&bytes);
-                        t.take_replies()
-                    };
-                    if !replies.is_empty() {
-                        session.write(replies);
+                        continue;
                     }
-                    // One pending redraw is enough, however much output arrives;
-                    // a bell always gets through so it is not missed.
-                    let wake = !dirty.swap(true, Ordering::AcqRel) || bell.load(Ordering::Acquire);
-                    if wake && ui.send(Msg::Redraw).is_err() {
-                        break;
-                    }
+                    None => break,
+                },
+                // Its end is overdue: draw what arrived (`None` = flush).
+                () = tokio::time::sleep_until(sync_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if sync_deadline.is_some() => None,
+            };
+            let replies = {
+                let mut t = term.pump();
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
-                other => {
-                    if ui.send(Msg::Event(other)).is_err() {
-                        break;
-                    }
+                match &output {
+                    Some(bytes) => t.feed(bytes),
+                    None => t.end_sync(),
                 }
+                sync_deadline = t.sync_deadline().map(tokio::time::Instant::from_std);
+                term.app_cursor.store(t.app_cursor(), Ordering::Relaxed);
+                t.take_replies()
+            };
+            if !replies.is_empty() {
+                session.write(replies);
+            }
+            // One pending redraw is enough, however much output arrives;
+            // a bell always gets through so it is not missed.
+            let wake = !dirty.swap(true, Ordering::AcqRel) || bell.load(Ordering::Acquire);
+            if wake && ui.send(Msg::Redraw).is_err() {
+                break;
             }
         }
     });
@@ -608,13 +623,14 @@ impl TerminalView {
         if !self.connected() || bytes.is_empty() {
             return;
         }
+        // Send before taking the terminal lock, which can wait for the pump.
+        self.session.write(bytes);
         {
             let mut t = self.term.ui();
             t.scroll_to_bottom();
             t.clear_selection();
         }
         self.blink_on = true;
-        self.session.write(bytes);
         cx.notify();
     }
 
@@ -685,7 +701,7 @@ impl TerminalView {
                 _ => {}
             }
         }
-        let app_cursor = self.term.ui().app_cursor();
+        let app_cursor = self.term.app_cursor.load(Ordering::Relaxed);
         if let Some(bytes) = keys::key_to_bytes(key, app_cursor) {
             self.send(bytes, cx);
             cx.stop_propagation();
@@ -814,7 +830,7 @@ impl TerminalView {
                     fit(bounds.size.width / cell_w, 2),
                     fit(bounds.size.height / line_h, 1),
                 );
-                let snapshot: Snapshot = {
+                let mut snapshot: Snapshot = {
                     let mut t = term.ui();
                     dirty.store(false, Ordering::Release);
                     if t.size() != size {
@@ -836,9 +852,9 @@ impl TerminalView {
                 }));
 
                 let mut lines = Vec::new();
-                for (r, row) in snapshot.rows.iter().enumerate() {
+                for (r, row) in snapshot.rows.iter_mut().enumerate() {
                     let y = bounds.origin.y + line_h * r as f32;
-                    for run in &row.runs {
+                    for run in &mut row.runs {
                         let color = hsla(run.fg);
                         let font = Font {
                             weight: if run.bold {
@@ -868,9 +884,12 @@ impl TerminalView {
                                 color: Some(color),
                             }),
                         };
-                        // force_width keeps every glyph on the cell grid.
+                        // force_width keeps every glyph on the cell grid. Each
+                        // run is shaped on its own (not merged per row): equal
+                        // pieces of different rows then share one cached shape.
+                        // The text is taken, the snapshot does not need it after.
                         let shaped = ts.shape_line(
-                            SharedString::from(run.text.clone()),
+                            SharedString::from(std::mem::take(&mut run.text)),
                             font_size,
                             &[text_run],
                             Some(cell_w),
@@ -1387,6 +1406,42 @@ impl FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not a regression test: how long the UI thread waits for the terminal
+    /// lock while output streams in (what a key press used to wait before
+    /// its bytes went out).
+    /// `cargo test --release -- --ignored --nocapture lock_wait_timing`
+    #[test]
+    #[ignore = "timing report, run by hand"]
+    fn lock_wait_timing() {
+        let term = SharedTerm::new(TermCore::new(200, 50, 10_000));
+        let done = Arc::new(AtomicBool::new(false));
+        let feeder = {
+            let (term, done) = (term.clone(), done.clone());
+            std::thread::spawn(move || {
+                let chunk = b"\x1b[1;32mhello\x1b[0m world 0123456789\r\n".repeat(1000);
+                while !done.load(Ordering::Relaxed) {
+                    term.pump().feed(&chunk[..32 * 1024]);
+                }
+            })
+        };
+        let mut waits = Vec::new();
+        for _ in 0..2000 {
+            std::thread::sleep(Duration::from_micros(500));
+            let t = Instant::now();
+            drop(term.ui());
+            waits.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        done.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        waits.sort_by(f64::total_cmp);
+        println!(
+            "TIMING ui lock wait under output: median {:.0} us, p95 {:.0} us, max {:.0} us",
+            waits[waits.len() / 2],
+            waits[waits.len() * 95 / 100],
+            waits[waits.len() - 1]
+        );
+    }
 
     fn key_down(keystroke: &'static str, prefer_character_input: bool) -> KeyDownEvent {
         KeyDownEvent {

@@ -82,6 +82,19 @@ impl TermCore {
         self.parser.advance(&mut self.term, bytes);
     }
 
+    /// When an open synchronized update (DEC mode 2026) must be drawn even
+    /// though its end never arrived. The parser holds such output back until
+    /// the end marker; without this deadline a program that dies mid-update
+    /// would freeze the screen.
+    pub fn sync_deadline(&self) -> Option<std::time::Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// Applies the output of an open synchronized update now.
+    pub fn end_sync(&mut self) {
+        self.parser.stop_sync(&mut self.term);
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(size(cols, rows));
     }
@@ -344,6 +357,22 @@ mod tests {
         t.feed(b"\x1b[c");
         assert!(t.take_replies().starts_with(b"\x1b[?"));
         assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn synchronized_update_is_held_until_its_end_or_deadline() {
+        let mut t = TermCore::new(80, 24, 1000);
+        assert_eq!(t.sync_deadline(), None);
+        t.feed(b"\x1b[?2026hframe");
+        assert_eq!(t.grid_text()[0], "", "held back during the update");
+        assert!(t.sync_deadline().is_some());
+        t.end_sync();
+        assert_eq!(t.grid_text()[0], "frame");
+        assert_eq!(t.sync_deadline(), None);
+
+        t.feed(b"\x1b[?2026h two\x1b[?2026l");
+        assert_eq!(t.grid_text()[0], "frame two");
+        assert_eq!(t.sync_deadline(), None);
     }
 
     #[test]
