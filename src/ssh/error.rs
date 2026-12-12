@@ -190,6 +190,7 @@ impl ConnectError {
             )
             .hint(t!("ssh.hint.host_not_found"))
             .detail(t!("ssh.detail.host_name"), host)
+            .detail(t!("ssh.detail.port"), port)
             .detail(t!("ssh.detail.error"), e),
             Failure::ResolveTimeout => Self::new(
                 ErrorKind::Timeout,
