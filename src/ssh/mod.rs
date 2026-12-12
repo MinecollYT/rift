@@ -1,6 +1,6 @@
 //! SSH support: host key verification shared with OpenSSH, sessions, auth.
 
-mod agent;
+pub mod agent;
 mod auth;
 // Not wired into the UI yet; consumed by the connection tasks.
 #[allow(dead_code)]

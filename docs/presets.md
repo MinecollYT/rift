@@ -67,3 +67,9 @@ OpenSSH (ssh.exe) is a CLI without its own terminal, so it has no terminal prese
 | cursor_blink | not set, no source | - |
 | bell | not set, no source | - |
 | keymap | Tmux (prefix `ctrl-b`) | https://man.openbsd.org/tmux.1 |
+
+## Rift as it is
+
+| setting | value | source |
+|---|---|---|
+| all settings | unchanged, Rift's own defaults (Windows Terminal keymap) | - |
