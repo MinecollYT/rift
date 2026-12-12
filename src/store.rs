@@ -19,10 +19,22 @@ pub enum LoadResult<T> {
     Ok(T),
     /// File does not exist; holds defaults.
     Missing(T),
-    /// File was unreadable or invalid. It was moved to `backup`, `value` holds defaults.
+    /// File content was invalid. It was moved to `backup`, `value` holds defaults.
     Corrupt {
         value: T,
         backup: PathBuf,
+        error: String,
+    },
+    /// File content was invalid and moving it away failed. The bad file is still at the
+    /// original path; callers must NOT save over it.
+    QuarantineFailed {
+        value: T,
+        error: String,
+    },
+    /// File could not be read (permission, lock, IO error). Nothing was moved; `value`
+    /// holds defaults. Callers must NOT save over the file.
+    Unreadable {
+        value: T,
         error: String,
     },
 }
@@ -31,7 +43,11 @@ impl<T> LoadResult<T> {
     /// The loaded value, or defaults when missing/corrupt.
     pub fn into_value(self) -> T {
         match self {
-            Self::Ok(v) | Self::Missing(v) | Self::Corrupt { value: v, .. } => v,
+            Self::Ok(v)
+            | Self::Missing(v)
+            | Self::Corrupt { value: v, .. }
+            | Self::QuarantineFailed { value: v, .. }
+            | Self::Unreadable { value: v, .. } => v,
         }
     }
 }
@@ -47,9 +63,9 @@ fn quarantine(path: &Path) -> io::Result<PathBuf> {
     let mut n = 0u32;
     loop {
         let suffix = if n == 0 {
-            format!("corrupt-{ts}")
+            format!("bad-{ts}")
         } else {
-            format!("corrupt-{ts}-{n}")
+            format!("bad-{ts}-{n}")
         };
         let backup = path.with_file_name(format!("{name}.{suffix}"));
         if !backup.exists() {
@@ -64,9 +80,16 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> LoadResult<T> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return LoadResult::Missing(T::default()),
-        Err(e) => return corrupt(path, e.to_string()),
+        Err(e) => {
+            return LoadResult::Unreadable {
+                value: T::default(),
+                error: e.to_string(),
+            };
+        }
     };
-    let parsed = match std::str::from_utf8(&bytes) {
+    // Notepad writes a BOM on hand edits.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let parsed = match std::str::from_utf8(bytes) {
         Ok(s) if s.trim().is_empty() => Err("file is empty".to_string()),
         Ok(s) => toml::from_str::<T>(s).map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
@@ -84,9 +107,8 @@ fn corrupt<T: Default>(path: &Path, error: String) -> LoadResult<T> {
             backup,
             error,
         },
-        Err(e) => LoadResult::Corrupt {
+        Err(e) => LoadResult::QuarantineFailed {
             value: T::default(),
-            backup: path.to_path_buf(),
             error: format!("{error}; backup failed: {e}"),
         },
     }
@@ -171,10 +193,33 @@ pub fn create_profile(dir: &Path, name: &str) -> io::Result<()> {
     if !validate_profile_name(name) {
         return Err(invalid_name(name));
     }
-    if profile_path(dir, name).exists() {
-        return Err(already_exists(name));
+    let text = toml::to_string_pretty(&Profile::default()).map_err(io::Error::other)?;
+    let path = profile_path(dir, name);
+    fs::create_dir_all(dir.join("profiles"))?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| map_exists(e, name))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+fn map_exists(e: io::Error, name: &str) -> io::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        already_exists(name)
+    } else {
+        e
     }
-    save(&profile_path(dir, name), &Profile::default())
+}
+
+/// Profile names compare case-insensitively on Windows (case-insensitive file system).
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// Rename a profile file. The caller updates `Config::active_profile` if needed.
@@ -186,10 +231,10 @@ pub fn rename_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
         return Err(invalid_name(to));
     }
     let dst = profile_path(dir, to);
-    if dst.exists() {
-        return Err(already_exists(to));
-    }
-    fs::rename(profile_path(dir, from), dst)
+    // hard_link fails if `dst` exists, so a racing create is never overwritten.
+    let src = profile_path(dir, from);
+    fs::hard_link(&src, &dst).map_err(|e| map_exists(e, to))?;
+    fs::remove_file(&src)
 }
 
 pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
@@ -200,10 +245,14 @@ pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
         return Err(invalid_name(to));
     }
     let dst = profile_path(dir, to);
-    if dst.exists() {
-        return Err(already_exists(to));
-    }
-    fs::copy(profile_path(dir, from), dst).map(|_| ())
+    let mut src = fs::File::open(profile_path(dir, from))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .map_err(|e| map_exists(e, to))?;
+    io::copy(&mut src, &mut out)?;
+    out.sync_all()
 }
 
 /// Delete a profile. Refuses the active profile and the last remaining one.
@@ -211,7 +260,7 @@ pub fn delete_profile(dir: &Path, name: &str, active: &str) -> io::Result<()> {
     if !validate_profile_name(name) {
         return Err(invalid_name(name));
     }
-    if name == active {
+    if same_name(name, active) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cannot delete the active profile",
@@ -405,6 +454,57 @@ mod tests {
     }
 
     #[test]
+    fn quarantine_name_and_collision() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, "x=").unwrap();
+        let LoadResult::Corrupt { backup: b1, .. } = load::<Config>(&p) else {
+            panic!("expected Corrupt");
+        };
+        assert!(
+            b1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.toml.bad-")
+        );
+        // Same second: the loop must bump the counter.
+        fs::write(&p, "y=").unwrap();
+        let LoadResult::Corrupt { backup: b2, .. } = load::<Config>(&p) else {
+            panic!("expected Corrupt");
+        };
+        assert_ne!(b1, b2);
+        assert_eq!(fs::read(&b1).unwrap(), b"x=");
+        assert_eq!(fs::read(&b2).unwrap(), b"y=");
+    }
+
+    #[test]
+    fn io_error_does_not_quarantine() {
+        let d = tempfile::tempdir().unwrap();
+        // A directory at the path: read fails with a non-NotFound error.
+        let p = d.path().join("config.toml");
+        fs::create_dir(&p).unwrap();
+        assert!(matches!(load::<Config>(&p), LoadResult::Unreadable { .. }));
+        assert!(p.is_dir());
+    }
+
+    #[test]
+    fn bom_is_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, b"\xEF\xBB\xBF[settings]\nfont_size = 15.0\n").unwrap();
+        assert!(matches!(load::<Config>(&p), LoadResult::Ok(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_active_is_case_insensitive() {
+        let d = tempfile::tempdir().unwrap();
+        create_profile(d.path(), "Work").unwrap();
+        create_profile(d.path(), "other").unwrap();
+        assert!(delete_profile(d.path(), "Work", "work").is_err());
+    }
+
+    #[test]
     fn empty_file_is_corrupt() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
@@ -455,6 +555,8 @@ mod tests {
         let r = load::<Profile>(&p).into_value();
         let el = t.elapsed();
         assert_eq!(r.connections.len(), 500);
-        assert!(el.as_millis() < 100, "took {el:?}");
+        // Strict budget only in release; debug builds are ~5x slower.
+        let limit = if cfg!(debug_assertions) { 100 } else { 20 };
+        assert!(el.as_millis() < limit, "took {el:?}");
     }
 }
