@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 
+use super::auth::{AgentOutcome, AuthFallback, Tried};
+use super::error::{ConnectError, ErrorKind};
 use super::known_hosts::{self, HostKeyStatus};
 use super::session::{ConnectOptions, SessionEvent, connect};
 use crate::credentials::Resolved;
@@ -370,11 +372,13 @@ struct Seen {
     host_key_prompts: Vec<HostKeyStatus>,
     blocked: Vec<HostKeyStatus>,
     password_prompts: usize,
+    /// `reason` of every password prompt.
+    fallbacks: Vec<Option<AuthFallback>>,
     passphrase_prompts: usize,
     username_prompts: usize,
     connected: bool,
     output: Vec<u8>,
-    closed: Option<String>,
+    closed: Option<ConnectError>,
 }
 
 impl Seen {
@@ -391,8 +395,9 @@ fn answer(ev: SessionEvent, script: &Script, seen: &mut Seen) -> bool {
             let _ = reply.send(script.trust_host);
         }
         SessionEvent::HostKeyBlocked { status, .. } => seen.blocked.push(status),
-        SessionEvent::NeedPassword { reply } => {
+        SessionEvent::NeedPassword { reply, reason } => {
             seen.password_prompts += 1;
+            seen.fallbacks.push(reason);
             let _ = reply.send(script.password.map(|p| Zeroizing::new(p.to_string())));
         }
         SessionEvent::NeedPassphrase { reply } => {
@@ -676,7 +681,7 @@ async fn cancelled_passphrase_closes() {
     pump(&mut rx, &Script::default(), &mut seen, |_| false).await;
     assert!(!seen.connected);
     assert_eq!(seen.passphrase_prompts, 1);
-    assert!(seen.closed.is_some());
+    assert_eq!(seen.closed.unwrap().kind, ErrorKind::AuthCancelled);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -730,6 +735,34 @@ async fn mismatch_never_reaches_auth() {
     assert_eq!(seen.password_prompts, 0);
     assert_eq!(srv.probe.auth_calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read(&env.known_hosts).unwrap(), before);
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::HostKeyChanged, "{reason:?}");
+    // known_hosts::add may write a header comment first.
+    let key_line = String::from_utf8_lossy(&before)
+        .lines()
+        .position(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|i| (i + 1).to_string())
+        .unwrap();
+    let details = reason.details_text();
+    assert!(
+        details.contains(&known_hosts::fingerprint(&srv.host_key)),
+        "{details}"
+    );
+    assert!(
+        details.contains(&known_hosts::fingerprint(&other)),
+        "{details}"
+    );
+    assert!(
+        details.contains(&env.known_hosts.display().to_string()),
+        "{details}"
+    );
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|(l, v)| *l == rust_i18n::t!("ssh.detail.lines") && *v == key_line),
+        "{details}"
+    );
 }
 
 fn ecdsa_key() -> PrivateKey {
@@ -818,9 +851,13 @@ async fn unreachable_host_closes_within_timeout() {
     let (_h, mut rx) = connect(conn(port), pw(), (80, 24), opts(&env)).await;
     let mut seen = Seen::default();
     pump(&mut rx, &password_script(), &mut seen, |_| false).await;
-    assert!(seen.closed.is_some());
     assert!(!seen.connected);
     assert!(started.elapsed() < Duration::from_secs(10));
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::Refused, "{reason:?}");
+    let details = reason.details_text();
+    assert!(details.contains("127.0.0.1 (IPv4)"), "{details}");
+    assert!(details.contains(&port.to_string()), "{details}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -841,8 +878,10 @@ async fn silent_server_times_out() {
     let (_h, mut rx) = connect(conn(port), pw(), (80, 24), o).await;
     let mut seen = Seen::default();
     pump(&mut rx, &password_script(), &mut seen, |_| false).await;
-    assert!(seen.closed.is_some());
     assert!(started.elapsed() < Duration::from_secs(5));
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::Timeout, "{reason:?}");
+    assert!(reason.details_text().contains("1 s"), "{reason:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -978,7 +1017,8 @@ async fn all_addresses_refused_closes_with_reason() {
     pump(&mut rx, &password_script(), &mut seen, |_| false).await;
     assert!(!seen.connected);
     let reason = seen.closed.unwrap();
-    assert!(reason.contains("localhost"), "{reason}");
+    assert_eq!(reason.kind, ErrorKind::Refused, "{reason:?}");
+    assert!(reason.report().contains("localhost"), "{reason:?}");
     assert!(started.elapsed() < opts(&env).connect_timeout + Duration::from_secs(1));
 }
 
@@ -1023,10 +1063,9 @@ async fn flood_before_shell_reply_closes() {
     pump(&mut rx, &password_script(), &mut seen, |_| false).await;
     assert!(!seen.connected, "{seen:?}");
     assert!(seen.output().is_empty());
-    assert_eq!(
-        seen.closed.as_deref(),
-        Some(rust_i18n::t!("ssh.closed.protocol_error").as_ref())
-    );
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::TooMuchEarlyOutput, "{reason:?}");
+    assert!(reason.details_text().contains("1 MiB"), "{reason:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1068,10 +1107,9 @@ async fn refused_pty_closes() {
     let mut seen = Seen::default();
     pump(&mut rx, &password_script(), &mut seen, |_| false).await;
     assert!(!seen.connected);
-    assert_eq!(
-        seen.closed.as_deref(),
-        Some(rust_i18n::t!("ssh.closed.shell_refused").as_ref())
-    );
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::ShellRefused, "{reason:?}");
+    assert!(reason.details_text().contains("pty-req"), "{reason:?}");
 }
 
 fn rsa_key() -> PrivateKey {
@@ -1498,5 +1536,413 @@ async fn connect_timing() {
         ms(a),
         ms(b),
         ms(worst)
+    );
+}
+
+// ---------------------------------------------------------------- fallback reason
+
+fn sha256(key: &PrivateKey) -> String {
+    key.public_key()
+        .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+        .to_string()
+}
+
+/// A refused key falls back to the password and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_key_prompt_carries_reason() {
+    let key = client_key();
+    let srv = start(Some(client_key().public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_ed25519", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(matches!(why.tried, Tried::KeyFile(_)), "{why:?}");
+    assert_eq!(why.key, Some(format!("ssh-ed25519 {}", sha256(&key))));
+    assert!(why.remaining.iter().any(|m| m == "password"), "{why:?}");
+    assert!(!why.partial_success);
+    assert_eq!(why.user, USER);
+    assert_eq!(why.host, format!("127.0.0.1:{}", srv.port));
+    let e = why.to_error();
+    assert_eq!(e.kind, ErrorKind::KeyRefused);
+    assert!(e.details_text().contains(&sha256(&key)));
+    assert!(e.hint.unwrap().contains("authorized_keys"));
+}
+
+/// An RSA refusal names the signature algorithm tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_rsa_key_names_hash() {
+    let key = rsa_key();
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_rsa", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(why.rsa_hash.is_some(), "{why:?}");
+    assert!(why.key.unwrap().starts_with("ssh-rsa SHA256:"));
+}
+
+/// Agent login without a usable agent key: the prompt says the agent is
+/// missing or has no matching key (whichever this machine has).
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_without_key_prompt_carries_reason() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let wanted = client_key().public_key().to_openssh().unwrap();
+    let login = Resolved {
+        owner: uuid::Uuid::new_v4(),
+        login: Login {
+            username: USER.into(),
+            auth: LoginAuth::Agent,
+            public_key: Some(wanted),
+        },
+    };
+    let (_h, mut rx) = connect(conn(srv.port), login, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(
+        matches!(
+            why.tried,
+            Tried::Agent(AgentOutcome::NotRunning | AgentOutcome::NoMatchingKey)
+        ),
+        "{why:?}"
+    );
+    assert_eq!(why.key, None);
+    let e = why.to_error();
+    assert_eq!(e.kind, ErrorKind::AgentUnavailable);
+    assert!(!e.report().contains("authorized_keys"));
+}
+
+/// No password left after the refusal: closes with the details.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_key_without_password_closes_with_details() {
+    let key = client_key();
+    let srv = serve(vec![ed_host()], TestServer::default(), |cfg| {
+        cfg.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+    })
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_ed25519", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert_eq!(seen.password_prompts, 0);
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::KeyRefused, "{reason:?}");
+    let closed = reason.report();
+    assert!(closed.contains(&sha256(&key)), "{closed}");
+    assert!(closed.contains("publickey"), "{closed}");
+    assert!(closed.contains("authorized_keys"), "{closed}");
+    assert!(!closed.contains("PRIVATE KEY"), "{closed}");
+}
+
+// ---------------------------------------------------------------- failure details
+
+/// Runs a session to `c` with `login` and `script` until it closes.
+async fn closed_with(c: Connection, login: Resolved, env: &Env, script: &Script) -> ConnectError {
+    let (_h, mut rx) = connect(c, login, (80, 24), opts(env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, script, &mut seen, |_| false).await;
+    assert!(!seen.connected, "{seen:?}");
+    seen.closed.expect("closed")
+}
+
+/// A port that answers with `reply` and then closes (not an SSH server).
+async fn fake_service(reply: &'static [u8]) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s.write_all(reply).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_host_name_is_host_not_found() {
+    let env = env(22, None);
+    let mut c = conn(22);
+    c.host = "nonexistent.invalid".into();
+    let reason = closed_with(c, pw(), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::HostNotFound, "{reason:?}");
+    assert!(reason.headline.contains("nonexistent.invalid"));
+    assert!(reason.hint.is_some());
+    assert!(reason.details_text().contains("nonexistent.invalid"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_port_is_not_ssh() {
+    let port = fake_service(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+    let env = env(port, None);
+    let reason = closed_with(conn(port), pw(), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::NotSsh, "{reason:?}");
+    assert!(
+        reason.details_text().contains("HTTP/1.1 400 Bad Request"),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh1_server_is_a_protocol_mismatch() {
+    let port = fake_service(b"SSH-1.5-OldServer\r\n").await;
+    let env = env(port, None);
+    let reason = closed_with(conn(port), pw(), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::NotSsh, "{reason:?}");
+    assert_eq!(reason.headline, rust_i18n::t!("ssh.err.ssh1"));
+    assert!(
+        reason.details_text().contains("SSH-1.5-OldServer"),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_common_kex_lists_both_sides() {
+    let srv = serve(vec![ed_host()], TestServer::default(), |cfg| {
+        cfg.preferred.kex = std::borrow::Cow::Borrowed(&[russh::kex::DH_G1_SHA1]);
+    })
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let reason = closed_with(conn(srv.port), pw(), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::NoCommonAlgorithm, "{reason:?}");
+    let details = reason.details_text();
+    assert!(details.contains("diffie-hellman-group1-sha1"), "{details}");
+    assert!(details.contains("curve25519-sha256"), "{details}");
+    assert!(details.contains("SSH-2.0-"), "{details}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_key_has_details() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, None);
+    std::fs::write(
+        &env.known_hosts,
+        format!("@revoked * {}\n", srv.host_key.to_openssh().unwrap()),
+    )
+    .unwrap();
+    let reason = closed_with(conn(srv.port), pw(), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::HostKeyRevoked, "{reason:?}");
+    let details = reason.details_text();
+    assert!(
+        details.contains(&known_hosts::fingerprint(&srv.host_key)),
+        "{details}"
+    );
+    assert!(
+        details.contains(&env.known_hosts.display().to_string()),
+        "{details}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_password_counts_attempts_and_hides_it() {
+    const SECRET: &str = "Hunter2-not-the-password";
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let script = Script {
+        password: Some(SECRET),
+        ..Default::default()
+    };
+    let reason = closed_with(conn(srv.port), pw(), &env, &script).await;
+    assert_eq!(reason.kind, ErrorKind::WrongPassword, "{reason:?}");
+    let report = reason.report();
+    assert!(!report.contains(SECRET), "{report}");
+    assert!(report.contains(USER), "{report}");
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|(l, v)| *l == rust_i18n::t!("ssh.detail.attempts") && v == "3"),
+        "{report}"
+    );
+}
+
+/// An encrypted key file for `key` with `pass`, as identity of `USER`.
+fn encrypted_file(env: &Env, key: &PrivateKey, pass: &str) -> Identity {
+    let path = env._dir.path().join("id_enc_details");
+    let enc = key.encrypt(&mut rand::rng(), pass).unwrap();
+    std::fs::write(&path, enc.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    Identity {
+        login: key_login(KeySource::File { path }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_passphrase_hides_it() {
+    const SECRET: &str = "Wr0ng-Passphrase-xyz";
+    let key = client_key();
+    let srv = start(Some(key.public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = encrypted_file(&env, &key, "right-one");
+    let script = Script {
+        passphrase: Some(SECRET),
+        ..Default::default()
+    };
+    let reason = closed_with(conn(srv.port), with(&id), &env, &script).await;
+    assert_eq!(reason.kind, ErrorKind::WrongPassphrase, "{reason:?}");
+    let report = reason.report();
+    assert!(!report.contains(SECRET), "{report}");
+    assert!(!report.contains("right-one"), "{report}");
+    assert!(!report.contains("PRIVATE KEY"), "{report}");
+    assert!(report.contains("id_enc_details"), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_key_file_names_the_path() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let path = env._dir.path().join("no_such_key");
+    let id = Identity {
+        login: key_login(KeySource::File { path: path.clone() }),
+        ..Default::default()
+    };
+    let reason = closed_with(conn(srv.port), with(&id), &env, &password_script()).await;
+    assert_eq!(reason.kind, ErrorKind::KeyFile, "{reason:?}");
+    assert_eq!(reason.headline, rust_i18n::t!("ssh.err.key_not_found"));
+    assert!(reason.details_text().contains("no_such_key"), "{reason:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ppk_and_public_keys_get_a_format_hint() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let cases = [
+        (
+            "id.ppk",
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nComment: x\nPublic-Lines: 2\nAAAA\nAAAA\nPrivate-Lines: 1\nBBBB-secret-material\nPrivate-MAC: 00\n".to_string(),
+            "PuTTY",
+            "ssh.hint.key_ppk",
+        ),
+        (
+            "id.pub",
+            client_key().public_key().to_openssh().unwrap(),
+            "public key",
+            "ssh.hint.key_public",
+        ),
+    ];
+    for (name, text, format, hint) in cases {
+        let path = env._dir.path().join(name);
+        std::fs::write(&path, &text).unwrap();
+        let id = Identity {
+            login: key_login(KeySource::File { path }),
+            ..Default::default()
+        };
+        let reason = closed_with(conn(srv.port), with(&id), &env, &password_script()).await;
+        assert_eq!(reason.kind, ErrorKind::KeyFile, "{reason:?}");
+        assert!(reason.details_text().contains(format), "{reason:?}");
+        assert_eq!(reason.hint.as_deref(), Some(rust_i18n::t!(hint).as_ref()));
+        assert!(!reason.report().contains("secret-material"), "{reason:?}");
+    }
+}
+
+/// Agent login against a key-only server, no usable agent key: closes
+/// with the agent reason instead of asking a useless password.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_without_key_on_key_only_server_closes() {
+    let srv = serve(vec![ed_host()], TestServer::default(), |cfg| {
+        cfg.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+    })
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let login = Resolved {
+        owner: uuid::Uuid::new_v4(),
+        login: Login {
+            username: USER.into(),
+            auth: LoginAuth::Agent,
+            public_key: Some(client_key().public_key().to_openssh().unwrap()),
+        },
+    };
+    let (_h, mut rx) = connect(conn(srv.port), login, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert_eq!(seen.password_prompts, 0);
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::AgentUnavailable, "{reason:?}");
+    assert!(reason.details_text().contains("publickey"), "{reason:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_timeout_names_the_request() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            silent_shell: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let mut o = opts(&env);
+    o.connect_timeout = Duration::from_secs(1);
+    let (_h, mut rx) = connect(conn(srv.port), pw(), (80, 24), o).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::ShellTimeout, "{reason:?}");
+    assert!(reason.details_text().contains("shell"), "{reason:?}");
+}
+
+/// The server ends the session normally: not a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_close_is_not_a_failure() {
+    let srv = start(None, true).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), pw(), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(seen.connected, "{seen:?}");
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::ClosedByServer, "{reason:?}");
+    assert!(!reason.is_failure());
+}
+
+/// The TCP connection dies mid-session: lost, with the session's duration.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_connection_is_lost() {
+    let srv = start(None, false).await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    let target = srv.port;
+    tokio::spawn(async move {
+        let (client, _) = l.accept().await.unwrap();
+        let server = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+        let (mut cr, mut cw) = client.into_split();
+        let (mut sr, mut sw) = server.into_split();
+        let relay = async {
+            tokio::join!(
+                tokio::io::copy(&mut cr, &mut sw),
+                tokio::io::copy(&mut sr, &mut cw)
+            )
+        };
+        tokio::select! {
+            _ = relay => {}
+            _ = kill_rx => {}
+        }
+        // Dropping both halves resets the connection.
+    });
+    let env = env(port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(port), pw(), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    kill_tx.send(()).unwrap();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::ConnectionLost, "{reason:?}");
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|(l, _)| *l == rust_i18n::t!("ssh.detail.connected_for")),
+        "{reason:?}"
     );
 }

@@ -37,7 +37,8 @@ use crate::credentials::Resolved;
 use crate::keymap::cmd;
 use crate::model::{Bell, Connection, CopyMode, CursorStyle, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
-use crate::ssh::{ConnectOptions, SessionEvent, SessionHandle, runtime};
+use crate::ssh::{ConnectError, ConnectOptions, SessionEvent, SessionHandle, runtime};
+use crate::ui::notice::{self, Tone};
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 72.0;
@@ -67,6 +68,13 @@ impl Target {
     }
 }
 
+/// Opens the connection editor for a connection (from a failure notice).
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = rift, no_json)]
+pub struct EditConnection {
+    pub id: uuid::Uuid,
+}
+
 /// Message from the pump on the SSH runtime to the view.
 enum Msg {
     /// New output was parsed; draw again.
@@ -77,7 +85,7 @@ enum Msg {
 enum Phase {
     Connecting,
     Connected,
-    Closed { reason: String },
+    Closed { reason: ConnectError },
 }
 
 /// A question the session waits for. Dropping it (tab closed, session
@@ -100,6 +108,8 @@ enum Prompt {
         input: Entity<InputState>,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         _enter: Subscription,
+        /// Why a key login fell back to the password.
+        fallback: Option<ConnectError>,
     },
 }
 
@@ -274,6 +284,8 @@ pub struct TerminalView {
     prompt: Option<Prompt>,
     /// Host key refused (changed or revoked): status and presented fingerprint.
     blocked: Option<(HostKeyStatus, String)>,
+    /// The technical details of the visible notice are expanded.
+    details_open: bool,
     /// Known when opened through `connect`; enables Reconnect.
     target: Option<Target>,
     /// User name typed into the prompt of a login without one.
@@ -328,6 +340,7 @@ impl TerminalView {
             phase: Phase::Connecting,
             prompt: None,
             blocked: None,
+            details_open: false,
             target: None,
             asked_user: None,
             title: title.into(),
@@ -481,8 +494,11 @@ impl TerminalView {
                 self.prompt = None;
                 self.blocked = Some((status, fingerprint));
             }
-            SessionEvent::NeedPassword { reply } => {
-                self.ask_secret(Ask::Password, reply, window, cx)
+            SessionEvent::NeedPassword { reply, reason } => {
+                self.ask_secret(Ask::Password, reply, window, cx);
+                if let Some(Prompt::Secret { fallback, .. }) = &mut self.prompt {
+                    *fallback = reason.map(|r| r.to_error());
+                }
             }
             SessionEvent::NeedPassphrase { reply } => {
                 self.ask_secret(Ask::Passphrase, reply, window, cx)
@@ -501,6 +517,7 @@ impl TerminalView {
             SessionEvent::Closed { reason } => {
                 self.prompt = None;
                 self.selecting = false;
+                self.details_open = false;
                 self.phase = Phase::Closed { reason };
             }
             // Output is fed into the terminal by the pump.
@@ -529,7 +546,9 @@ impl TerminalView {
             input,
             reply,
             _enter: enter,
+            fallback: None,
         });
+        self.details_open = false;
     }
 
     fn answer_secret(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,6 +566,20 @@ impl TerminalView {
         }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Flips the visible notice's technical details.
+    fn toggle_details(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&mut Window, &mut gpui::App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.details_open = !view.details_open;
+                cx.notify();
+            });
+        }
     }
 
     fn answer_host_key(&mut self, trust: bool, cx: &mut Context<Self>) {
@@ -577,6 +610,7 @@ impl TerminalView {
         self.phase = Phase::Connecting;
         self.prompt = None;
         self.blocked = None;
+        self.details_open = false;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1042,6 +1076,23 @@ impl TerminalView {
                             .child(t!("terminal.host_key.presented").to_string()),
                     )
                     .child(mono(presented.clone()))
+                    .when_some(
+                        match &self.phase {
+                            Phase::Closed { reason } if !reason.details.is_empty() => Some(reason),
+                            _ => None,
+                        },
+                        |d, reason| {
+                            d.child(notice::details(
+                                "host-key",
+                                reason.details_text(),
+                                reason.report(),
+                                self.details_open,
+                                self.look.font_family.clone(),
+                                self.toggle_details(cx),
+                                cx,
+                            ))
+                        },
+                    )
                     .child(
                         div().h_flex().justify_end().child(
                             Button::new("host-key-close")
@@ -1099,7 +1150,15 @@ impl TerminalView {
                         .into_any_element(),
                 ))
             }
-            (Some(Prompt::Secret { ask, input, .. }), _) => {
+            (
+                Some(Prompt::Secret {
+                    ask,
+                    input,
+                    fallback,
+                    ..
+                }),
+                _,
+            ) => {
                 let label = match ask {
                     Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
                     Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
@@ -1120,6 +1179,17 @@ impl TerminalView {
                 Some(centered(
                     card()
                         .min_w(px(320.))
+                        .when_some(fallback.as_ref(), |d, why| {
+                            d.child(notice::notice(
+                                "fallback",
+                                why,
+                                Tone::Warning,
+                                self.details_open,
+                                self.look.font_family.clone(),
+                                self.toggle_details(cx),
+                                cx,
+                            ))
+                        })
                         .child(div().text_sm().child(label))
                         .child(Input::new(input))
                         .child(
@@ -1160,34 +1230,79 @@ impl TerminalView {
                     .child(t!("terminal.connecting", host = self.title).to_string())
                     .into_any_element(),
             )),
-            (None, Phase::Closed { reason }) => Some(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h_flex()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .bg(popover)
-                    .border_b_1()
-                    .border_color(border)
-                    .text_sm()
-                    .child(div().flex_1().min_w_0().child(reason.clone()))
-                    .when(self.target.is_some(), |d| {
-                        d.child(
-                            Button::new("reconnect")
-                                .primary()
-                                .small()
-                                .label(t!("terminal.reconnect").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.reconnect(window, cx)
-                                })),
+            (None, Phase::Closed { reason }) => {
+                let tone = if reason.is_failure() {
+                    Tone::Danger
+                } else {
+                    Tone::Info
+                };
+                let edit = self
+                    .target
+                    .as_ref()
+                    .filter(|_| reason.can_edit())
+                    .map(|t| t.conn.id);
+                Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h_flex()
+                        .items_start()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .bg(popover)
+                        .border_b_1()
+                        .border_color(if reason.is_failure() { danger } else { border })
+                        .child(
+                            notice::notice(
+                                "closed",
+                                reason,
+                                tone,
+                                self.details_open,
+                                self.look.font_family.clone(),
+                                self.toggle_details(cx),
+                                cx,
+                            )
+                            .flex_1(),
                         )
-                    })
-                    .into_any_element(),
-            ),
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .flex_none()
+                                .when_some(edit, |d, id| {
+                                    d.child(
+                                        Button::new("edit-connection")
+                                            .small()
+                                            .outline()
+                                            .label(t!("terminal.edit_connection").to_string())
+                                            .on_click(move |_: &ClickEvent, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(EditConnection { id }),
+                                                    cx,
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(self.target.is_some(), |d| {
+                                    d.child(
+                                        Button::new("reconnect")
+                                            .primary()
+                                            .small()
+                                            .label(t!("terminal.reconnect").to_string())
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    this.reconnect(window, cx)
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
+                        .into_any_element(),
+                )
+            }
             (None, Phase::Connected) => None,
         }
     }

@@ -200,6 +200,33 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
     })
 }
 
+/// 1-based numbers of the lines whose hosts field covers `host:port`
+/// (plain, `@revoked` and `@cert-authority` lines), for error details.
+pub fn lines_for(path: &Path, host: &str, port: u16) -> Vec<usize> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let name = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            let mut fields = line.split_whitespace();
+            let mut hosts = fields.next().unwrap_or("#");
+            if hosts.starts_with('@') {
+                hosts = fields.next().unwrap_or("#");
+            }
+            !hosts.starts_with('#') && hosts_match(hosts, &name)
+        })
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
 /// Key algorithms of the plain (unmarked) lines that cover `host:port`, in
 /// file order without duplicates. Empty if the file is missing or unreadable
 /// (`check` reports read errors).
