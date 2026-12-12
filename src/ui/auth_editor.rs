@@ -478,6 +478,8 @@ impl Render for AuthEditor {
                                     .child(
                                         Button::new("key-file")
                                             .small()
+                                            .outline()
+                                            .icon(Icon::new(RiftIcon::Folders))
                                             .label(l("identities.import_file"))
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
@@ -488,6 +490,8 @@ impl Render for AuthEditor {
                                     .child(
                                         Button::new("key-paste")
                                             .small()
+                                            .outline()
+                                            .icon(Icon::new(RiftIcon::ClipboardPaste))
                                             .label(l("auth.paste_key"))
                                             .selected(self.pasting)
                                             .on_click(cx.listener(
@@ -500,6 +504,8 @@ impl Render for AuthEditor {
                                     .child(
                                         Button::new("key-generate")
                                             .small()
+                                            .outline()
+                                            .icon(Icon::new(RiftIcon::Sparkles))
                                             .label(l("identities.generate"))
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, _, cx| this.generate(cx),
@@ -508,7 +514,7 @@ impl Render for AuthEditor {
                                     .child(
                                         Button::new("key-copy")
                                             .small()
-                                            .ghost()
+                                            .outline()
                                             .icon(IconName::Copy)
                                             .label(l("identities.copy_public"))
                                             .disabled(self.public_key.is_none())
