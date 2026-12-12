@@ -1,8 +1,11 @@
 //! Signed auto-update via GitHub Releases.
 //!
 //! Flow: `check` asks the GitHub API for the latest release, `download_and_install`
-//! downloads installer and `.sig`, verifies the SSH signature (namespace
-//! `rift-release`) and only then starts the installer. A failed check or
+//! downloads installer, manifest and `.sig`, verifies the SSH signature over the
+//! manifest (namespace `rift-release`), checks that the manifest names the
+//! release version and the installer's SHA-256, and only then starts the installer.
+//! The manifest (`rift-release <version> <sha256hex>\n`) binds the version to the
+//! signature, so an old genuine installer can not be passed off as a new release. A failed check or
 //! verification aborts without installing anything.
 //!
 //! The HTTP client is blocking (ureq); the async fns do not suspend and are meant
@@ -10,10 +13,12 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use russh::keys::ssh_key::{PublicKey, SshSig};
+use sha2::{Digest, Sha256};
 
 /// OpenSSH public key that signs releases. Placeholder until Task 13 fills in
 /// the real key; while it does not parse, `check` and `download_and_install`
@@ -26,12 +31,15 @@ const LATEST_URL: &str = "https://api.github.com/repos/MinecollYT/rift/releases/
 const MAX_INSTALLER_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Body read budget for the installer download (the 30 s phase timeouts do not cover it).
+const INSTALLER_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A newer release with everything needed to install it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub version: String,
     pub installer_url: String,
+    pub manifest_url: String,
     pub sig_url: String,
 }
 
@@ -55,13 +63,51 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Verifies the signed manifest `manifest` (signature `sig`) and that it
+/// belongs to `version` and to exactly the bytes in `installer`.
+pub fn verify_release(
+    installer: &[u8],
+    manifest: &str,
+    sig: &str,
+    pubkey: &str,
+    version: &str,
+) -> Result<()> {
+    verify(manifest.as_bytes(), sig, pubkey)?;
+    let expected = format!("rift-release {version} {}\n", sha256_hex(installer));
+    if manifest != expected {
+        bail!("manifest does not match version or installer");
+    }
+    Ok(())
+}
+
 fn pubkey_configured() -> bool {
     PublicKey::from_openssh(RELEASE_PUBKEY).is_ok()
 }
 
-fn agent() -> ureq::Agent {
+/// ring provider (aws-lc-rs needs NASM). The deprecation only notes the
+/// missing post-quantum key exchange, which is fine for GitHub downloads.
+#[allow(deprecated)]
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build()
+}
+
+fn agent(body_timeout: Duration) -> ureq::Agent {
+    // ureq (rustls-no-provider) never installs a crypto provider itself and
+    // panics without one, so pass ring explicitly.
     ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
+        .tls_config(tls_config())
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_recv_response(Some(TIMEOUT))
+        .timeout_recv_body(Some(body_timeout))
         .https_only(true)
         .build()
         .into()
@@ -76,22 +122,29 @@ fn parse_release(json: &str, current: &str) -> Result<Option<Release>> {
         return Ok(None);
     }
     let installer_name = format!("Rift-Setup-{tag}.exe");
-    let sig_name = format!("{installer_name}.sig");
+    let manifest_name = format!("{installer_name}.manifest");
+    let sig_name = format!("{manifest_name}.sig");
     let find = |name: &str| {
         v.assets
             .iter()
             .find(|a| a.name == name)
             .map(|a| a.browser_download_url.clone())
     };
-    let (Some(installer_url), Some(sig_url)) = (find(&installer_name), find(&sig_name)) else {
+    let (Some(installer_url), Some(manifest_url), Some(sig_url)) =
+        (find(&installer_name), find(&manifest_name), find(&sig_name))
+    else {
         return Ok(None);
     };
-    if !installer_url.starts_with("https://") || !sig_url.starts_with("https://") {
+    if ![&installer_url, &manifest_url, &sig_url]
+        .iter()
+        .all(|u| u.starts_with("https://"))
+    {
         bail!("release asset is not served over HTTPS");
     }
     Ok(Some(Release {
         version: tag,
         installer_url,
+        manifest_url,
         sig_url,
     }))
 }
@@ -102,7 +155,7 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
     }
-    let body = agent()
+    let body = agent(TIMEOUT)
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
@@ -116,8 +169,8 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
     parse_release(&body, current)
 }
 
-fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut resp = agent()
+fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
+    let mut resp = agent(body_timeout)
         .get(url)
         .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
         .call()
@@ -139,10 +192,17 @@ pub async fn download_and_install(rel: Release) -> Result<()> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
     }
-    let installer = download(&rel.installer_url, MAX_INSTALLER_BYTES)?;
-    let sig =
-        String::from_utf8(download(&rel.sig_url, 64 * 1024)?).context("signature is not text")?;
-    verify(&installer, &sig, RELEASE_PUBKEY)?;
+    let text = |url: &str| -> Result<String> {
+        String::from_utf8(download(url, 64 * 1024, TIMEOUT)?).context("not text")
+    };
+    let manifest = text(&rel.manifest_url)?;
+    let sig = text(&rel.sig_url)?;
+    let installer = download(
+        &rel.installer_url,
+        MAX_INSTALLER_BYTES,
+        INSTALLER_BODY_TIMEOUT,
+    )?;
+    verify_release(&installer, &manifest, &sig, RELEASE_PUBKEY, &rel.version)?;
     let path = write_installer(&rel.version, &installer)?;
     std::process::Command::new(&path)
         .arg("/SILENT")
@@ -156,10 +216,22 @@ fn write_installer(version: &str, bytes: &[u8]) -> Result<PathBuf> {
     if semver::Version::parse(version).is_err() {
         bail!("invalid version");
     }
-    let dir = std::env::temp_dir().join(format!("rift-update-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
+    // Random dir name, exclusive create, and read-back check against the
+    // verified bytes before the caller executes the file.
+    let dir = std::env::temp_dir().join(format!("rift-update-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
     let path = dir.join(format!("Rift-Setup-{version}.exe"));
-    std::fs::write(&path, bytes)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        f.write_all(bytes)?;
+    }
+    if sha256_hex(&std::fs::read(&path)?) != sha256_hex(bytes) {
+        bail!("installer changed on disk after verification");
+    }
     Ok(path)
 }
 
@@ -296,7 +368,8 @@ mod tests {
         format!(
             r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"assets":[
             {{"name":"Rift-Setup-1.2.0.exe","browser_download_url":"https://github.com/x/Rift-Setup-1.2.0.exe"}},
-            {{"name":"Rift-Setup-1.2.0.exe.sig","browser_download_url":"https://github.com/x/Rift-Setup-1.2.0.exe.sig"}}]}}"#
+            {{"name":"Rift-Setup-1.2.0.exe.manifest","browser_download_url":"https://github.com/x/Rift-Setup-1.2.0.exe.manifest"}},
+            {{"name":"Rift-Setup-1.2.0.exe.manifest.sig","browser_download_url":"https://github.com/x/Rift-Setup-1.2.0.exe.manifest.sig"}}]}}"#
         )
     }
 
@@ -307,7 +380,8 @@ mod tests {
             .unwrap();
         assert_eq!(r.version, "1.2.0");
         assert!(r.installer_url.ends_with("Rift-Setup-1.2.0.exe"));
-        assert!(r.sig_url.ends_with(".exe.sig"));
+        assert!(r.manifest_url.ends_with(".exe.manifest"));
+        assert!(r.sig_url.ends_with(".manifest.sig"));
     }
 
     #[test]
@@ -318,5 +392,47 @@ mod tests {
         );
         let no_assets = r#"{"tag_name":"v9.0.0","assets":[]}"#;
         assert_eq!(parse_release(no_assets, "1.0.0").unwrap(), None);
+    }
+
+    fn signed(k: &PrivateKey, version: &str, installer: &[u8]) -> (String, String) {
+        let m = format!("rift-release {version} {}\n", sha256_hex(installer));
+        let s = sign(k, NAMESPACE, m.as_bytes());
+        (m, s)
+    }
+
+    #[test]
+    fn release_manifest_ok() {
+        let (k, p) = keypair();
+        let (m, s) = signed(&k, "1.2.0", b"inst");
+        verify_release(b"inst", &m, &s, &p, "1.2.0").unwrap();
+    }
+
+    #[test]
+    fn old_installer_renamed_as_new_version_fails() {
+        let (k, p) = keypair();
+        let (m, s) = signed(&k, "0.1.0", b"old installer");
+        assert!(verify_release(b"old installer", &m, &s, &p, "9.9.9").is_err());
+    }
+
+    #[test]
+    fn manifest_with_other_installer_fails() {
+        let (k, p) = keypair();
+        let (m, s) = signed(&k, "1.2.0", b"inst");
+        assert!(verify_release(b"evil", &m, &s, &p, "1.2.0").is_err());
+    }
+
+    #[test]
+    fn agent_builds_without_panic() {
+        // Building the TLS config must work offline and carry the ring provider.
+        let _ = agent(TIMEOUT);
+        let tls = tls_config();
+        assert!(tls.unversioned_rustls_crypto_provider().is_some());
+    }
+
+    #[test]
+    fn write_installer_roundtrip() {
+        let p = write_installer("1.2.0", b"abc").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }
