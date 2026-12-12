@@ -20,6 +20,13 @@ use rust_i18n::t;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// Startup load result of config.toml, kept whole so the UI can show the
+/// corrupt/unreadable banner and refuse to save over an unreadable file.
+#[allow(dead_code)] // read by the settings UI in a later task
+struct ConfigLoad(store::LoadResult<model::Config>);
+
+impl gpui::Global for ConfigLoad {}
+
 /// Main window: title bar on top, connection sidebar on the left.
 struct RiftWindow;
 
@@ -57,9 +64,9 @@ fn main() {
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {
             // One small TOML read; a missing or broken file falls back to defaults.
-            let config = store::load::<model::Config>(&platform::config_dir().join("config.toml"))
-                .into_value();
-            i18n::init(i18n::code_for(config.settings.language));
+            let loaded = store::load::<model::Config>(&platform::config_dir().join("config.toml"));
+            i18n::init(i18n::code_for(loaded.value().settings.language));
+            cx.set_global(ConfigLoad(loaded));
             gpui_component::init(cx);
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.

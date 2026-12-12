@@ -150,8 +150,14 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
         let (Some(ty), Some(b64)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let Ok(stored) = PublicKey::from_openssh(&format!("{ty} {b64}")) else {
-            continue; // unparseable line: skipped, never a reason to trust
+        let parsed = PublicKey::from_openssh(&format!("{ty} {b64}"));
+        let Ok(stored) = parsed else {
+            // Unparseable key (e.g. ssh-dss): never trusted, but if it covers this
+            // host a different presented key must block, not fall to TOFU.
+            if marker == Marker::None && hosts_match(first, &name) {
+                listed.get_or_insert_with(|| format!("unparseable {ty} key"));
+            }
+            continue;
         };
         if marker == Marker::Revoked {
             if stored.key_data() == key.key_data() {
@@ -167,7 +173,12 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
         if marker == Marker::None && stored.key_data() == key.key_data() {
             known = true;
         }
-        listed.get_or_insert_with(|| fingerprint(&stored));
+        // A CA line has no host key of its own: label it so the dialog does not
+        // present the CA fingerprint as the host's old key.
+        listed.get_or_insert_with(|| match marker {
+            Marker::CertAuthority => format!("CA key {}", fingerprint(&stored)),
+            _ => fingerprint(&stored),
+        });
     }
     // A revoked line later in the file still wins, so Known is decided last.
     Ok(match (known, listed) {
@@ -299,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_markers_ignored() {
+    fn comments_and_non_matching_markers_ignored() {
         let (_d, p) = file(&format!(
             "# example.org {ED_B}\n\n@cert-authority *.example.org {ED_B}\n@revoked example.org {ED_B}\nexample.org {ED_A}\n"
         ));
@@ -307,6 +318,33 @@ mod tests {
             check(&p, "example.org", 22, &key(ED_A)).unwrap(),
             HostKeyStatus::Known
         );
+    }
+
+    #[test]
+    fn unparseable_key_type_for_host_still_mismatches() {
+        let st = status(
+            "example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n",
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert!(matches!(st, HostKeyStatus::Mismatch { .. }));
+    }
+
+    #[test]
+    fn cert_authority_mismatch_is_labelled() {
+        let st = status(
+            &format!("@cert-authority example.org {ED_B}\n"),
+            "example.org",
+            22,
+            ED_A,
+        );
+        match st {
+            HostKeyStatus::Mismatch { stored_fingerprint } => {
+                assert!(stored_fingerprint.starts_with("CA key "))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn status(content: &str, host: &str, port: u16, k: &str) -> HostKeyStatus {
