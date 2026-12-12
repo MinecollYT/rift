@@ -16,8 +16,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::form::field;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
 };
 use russh::keys::ssh_key::PublicKey;
 use rust_i18n::t;
@@ -329,20 +328,20 @@ impl Render for IdentitiesView {
                             summary.map(|s| div().text_xs().text_color(muted).truncate().child(s)),
                         ),
                 )
-                .child(
+                // Password identities have no public key to copy.
+                .children(login.public_key.is_some().then(|| {
                     Button::new(("copy-pub", ix))
                         .small()
                         .ghost()
                         .icon(IconName::Copy)
                         .tooltip(t!("identities.copy_public").to_string())
                         .accessibility_label(t!("identities.copy_public").to_string())
-                        .disabled(login.public_key.is_none())
                         .on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_public(id, cx)
                             }),
-                        ),
-                )
+                        )
+                }))
                 .child(
                     Button::new(("edit", ix))
                         .small()

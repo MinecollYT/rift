@@ -373,11 +373,13 @@ impl Render for AuthEditor {
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let l = |key: &str| t!(key).to_string();
         let kind = self.kind;
+        // The chosen method is a filled button, the others outlined.
         let tab = |id: &'static str, label: &str, icon: Icon, k: Kind| {
-            Button::new(id)
+            let b = Button::new(id)
                 .label(l(label))
                 .icon(icon)
-                .selected(kind == k)
+                .selected(kind == k);
+            if kind == k { b.primary() } else { b.outline() }
         };
         let mut form = div()
             .v_flex()
@@ -391,7 +393,6 @@ impl Render for AuthEditor {
             .child(
                 field().label(l("auth.method")).child(
                     ButtonGroup::new("auth-kind")
-                        .outline()
                         .small()
                         .child(tab(
                             "auth-password",
