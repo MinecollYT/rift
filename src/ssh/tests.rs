@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 
+use super::auth::{AgentOutcome, AuthFallback, Tried};
 use super::known_hosts::{self, HostKeyStatus};
 use super::session::{ConnectOptions, SessionEvent, connect};
 use crate::credentials::Resolved;
@@ -370,6 +371,8 @@ struct Seen {
     host_key_prompts: Vec<HostKeyStatus>,
     blocked: Vec<HostKeyStatus>,
     password_prompts: usize,
+    /// `reason` of every password prompt.
+    fallbacks: Vec<Option<AuthFallback>>,
     passphrase_prompts: usize,
     username_prompts: usize,
     connected: bool,
@@ -391,8 +394,9 @@ fn answer(ev: SessionEvent, script: &Script, seen: &mut Seen) -> bool {
             let _ = reply.send(script.trust_host);
         }
         SessionEvent::HostKeyBlocked { status, .. } => seen.blocked.push(status),
-        SessionEvent::NeedPassword { reply } => {
+        SessionEvent::NeedPassword { reply, reason } => {
             seen.password_prompts += 1;
+            seen.fallbacks.push(reason);
             let _ = reply.send(script.password.map(|p| Zeroizing::new(p.to_string())));
         }
         SessionEvent::NeedPassphrase { reply } => {
@@ -1499,4 +1503,105 @@ async fn connect_timing() {
         ms(b),
         ms(worst)
     );
+}
+
+// ---------------------------------------------------------------- fallback reason
+
+fn sha256(key: &PrivateKey) -> String {
+    key.public_key()
+        .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+        .to_string()
+}
+
+/// A refused key falls back to the password and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_key_prompt_carries_reason() {
+    let key = client_key();
+    let srv = start(Some(client_key().public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_ed25519", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(matches!(why.tried, Tried::KeyFile(_)), "{why:?}");
+    assert_eq!(why.key, Some(format!("ssh-ed25519 {}", sha256(&key))));
+    assert!(why.remaining.iter().any(|m| m == "password"), "{why:?}");
+    assert!(!why.partial_success);
+    assert_eq!(why.user, USER);
+    assert_eq!(why.host, format!("127.0.0.1:{}", srv.port));
+    assert!(why.details().contains(&sha256(&key)));
+    assert!(why.details().contains("authorized_keys"));
+}
+
+/// An RSA refusal names the signature algorithm tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_rsa_key_names_hash() {
+    let key = rsa_key();
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_rsa", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(why.rsa_hash.is_some(), "{why:?}");
+    assert!(why.key.unwrap().starts_with("ssh-rsa SHA256:"));
+}
+
+/// Agent login without a usable agent key: the prompt says the agent is
+/// missing or has no matching key (whichever this machine has).
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_without_key_prompt_carries_reason() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let wanted = client_key().public_key().to_openssh().unwrap();
+    let login = Resolved {
+        owner: uuid::Uuid::new_v4(),
+        login: Login {
+            username: USER.into(),
+            auth: LoginAuth::Agent,
+            public_key: Some(wanted),
+        },
+    };
+    let (_h, mut rx) = connect(conn(srv.port), login, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    let why = seen.fallbacks[0].clone().expect("reason");
+    assert!(
+        matches!(
+            why.tried,
+            Tried::Agent(AgentOutcome::NotRunning | AgentOutcome::NoMatchingKey)
+        ),
+        "{why:?}"
+    );
+    assert_eq!(why.key, None);
+    assert!(!why.details().contains("authorized_keys"));
+}
+
+/// No password left after the refusal: closes with the details.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_key_without_password_closes_with_details() {
+    let key = client_key();
+    let srv = serve(vec![ed_host()], TestServer::default(), |cfg| {
+        cfg.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+    })
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_ed25519", &key);
+    let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert_eq!(seen.password_prompts, 0);
+    let closed = seen.closed.expect("closed");
+    assert!(
+        closed.starts_with(&rust_i18n::t!("ssh.closed.auth_failed").to_string()),
+        "{closed}"
+    );
+    assert!(closed.contains(&sha256(&key)), "{closed}");
+    assert!(closed.contains("publickey"), "{closed}");
+    assert!(closed.contains("authorized_keys"), "{closed}");
+    assert!(!closed.contains("PRIVATE KEY"), "{closed}");
 }

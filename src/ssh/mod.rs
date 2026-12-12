@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod session;
 mod tcp;
 
+pub use auth::AuthFallback;
 #[allow(unused_imports)]
 // consumed by the terminal view (Task 8) and the main window (Task 10)
 pub use session::{ConnectOptions, SessionEvent, SessionHandle, connect};
