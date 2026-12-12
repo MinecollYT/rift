@@ -36,7 +36,7 @@ use crate::keymap::cmd;
 use crate::model::{Auth, Backdrop, Config, Connection, Identity, KeySource, Profile, Settings};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
-use crate::term::view::{Target, TerminalView};
+use crate::term::view::{EditConnection, Target, TerminalView};
 use crate::{i18n, platform, update};
 
 /// Why a file is shown in a banner.
@@ -1420,6 +1420,11 @@ impl Render for RiftApp {
             )
             .on_action(cx.listener(|this, _: &cmd::NewConnection, window, cx| {
                 this.new_connection(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &EditConnection, window, cx| {
+                if let Some(conn) = this.connection(a.id, cx) {
+                    this.open_editor(conn, false, None, Some(a.id), window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &cmd::OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)
