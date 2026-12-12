@@ -149,6 +149,14 @@ impl AuthEditor {
             .is_some_and(|(_, l)| secret_kinds(&l.auth).contains(&kind))
     }
 
+    /// Fills the user name unless something is typed already.
+    pub fn prefill_username(&mut self, user: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text(&self.username, cx).trim().is_empty() {
+            self.username
+                .update(cx, |s, cx| s.set_value(user, window, cx));
+        }
+    }
+
     fn text(&self, s: &Entity<InputState>, cx: &App) -> String {
         s.read(cx).value().to_string()
     }

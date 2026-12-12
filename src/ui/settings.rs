@@ -1013,7 +1013,11 @@ fn render_row(
         .h_flex()
         .w_full()
         .min_h(px(64.))
-        .gap_4()
+        // The control wraps below the text when the row gets too narrow.
+        .flex_wrap()
+        .items_center()
+        .gap_x_4()
+        .gap_y_2()
         .px_4()
         .py_2p5()
         .when(divider, |d| d.border_t_1().border_color(surf.divider))
@@ -1029,7 +1033,7 @@ fn render_row(
             div()
                 .v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(240.))
                 .gap_0p5()
                 .child(div().text_sm().child(label))
                 .when_some(row.description, |d, t| {

@@ -148,6 +148,9 @@ pub struct ConnectionEditor {
     /// Error from the login form, saving the profile or the Credential
     /// Manager, shown at the bottom of the form.
     secret_error: Option<String>,
+    /// Identity user names, to prefill the own login when switching away.
+    identity_users: Vec<(Uuid, String)>,
+    last_identity: Option<Uuid>,
     _credentials_changed: Subscription,
 }
 
@@ -269,10 +272,30 @@ impl ConnectionEditor {
             }
         }));
         let credentials = choice_select(choices, &conn.identity(), window, cx);
-        let _credentials_changed = cx.subscribe(
+        let identity_users: Vec<(Uuid, String)> = profile
+            .identities
+            .iter()
+            .map(|i| (i.id, i.login.username.clone()))
+            .collect();
+        let _credentials_changed = cx.subscribe_in(
             &credentials,
-            |_, _, _: &SelectEvent<Vec<Choice<Option<Uuid>>>>, cx| cx.notify(),
+            window,
+            |this, _, _: &SelectEvent<Vec<Choice<Option<Uuid>>>>, window, cx| {
+                let now = this.identity(cx);
+                // Identity -> own credentials: start with the identity's user.
+                if now.is_none()
+                    && let Some(prev) = this.last_identity
+                    && let Some((_, user)) = this.identity_users.iter().find(|(id, _)| *id == prev)
+                {
+                    let user = user.clone();
+                    this.auth
+                        .update(cx, |a, cx| a.prefill_username(&user, window, cx));
+                }
+                this.last_identity = now;
+                cx.notify();
+            },
         );
+        let last_identity = conn.identity();
         let (own, stored) = match &conn.credentials {
             Credentials::Own(login) => (login.clone(), secrets_of),
             Credentials::Identity { .. } => (Login::default(), None),
@@ -315,6 +338,8 @@ impl ConnectionEditor {
             keepalive,
             errors: Vec::new(),
             secret_error: None,
+            identity_users,
+            last_identity,
             _credentials_changed,
         }
     }

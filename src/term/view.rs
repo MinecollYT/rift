@@ -1139,7 +1139,7 @@ impl TerminalView {
                                 .child(
                                     Button::new("secret-ok")
                                         .primary()
-                                        .label(t!("terminal.log_in").to_string())
+                                        .label(t!("terminal.continue").to_string())
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {
                                                 this.answer_secret(true, window, cx)

@@ -269,8 +269,16 @@ pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<Vec<(Uu
     if !validate_profile_name(to) {
         return Err(invalid_name(to));
     }
+    // Reading converts a version 1 file like `load` does; the split-off
+    // identities have no secrets yet, so their source is the original's.
     let mut profile = read_profile(dir, from)?;
-    let owners = profile.renew_ids();
+    let split = std::mem::take(&mut profile.migrated_secrets);
+    let mut owners = profile.renew_ids();
+    for (old, _) in &mut owners {
+        if let Some((orig, _)) = split.iter().find(|(_, copy)| copy == old) {
+            *old = *orig;
+        }
+    }
     let text = toml::to_string_pretty(&profile).map_err(io::Error::other)?;
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -486,6 +494,39 @@ mod tests {
 
     /// Secrets are keyed by connection/identity id: a copy that kept the ids
     /// would share (and on delete destroy) the original's secrets.
+    #[test]
+    fn duplicate_of_v1_profile_remaps_split_identities() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let shared = Uuid::new_v4();
+        let v1 = format!(
+            r#"version = 1
+[[identities]]
+id = "{shared}"
+name = "k"
+[identities.kind]
+type = "imported"
+[[connections]]
+host = "a"
+user = "root"
+identity = "{shared}"
+[[connections]]
+host = "b"
+user = "admin"
+identity = "{shared}"
+"#
+        );
+        fs::create_dir_all(dir.join("profiles")).unwrap();
+        fs::write(profile_path(dir, "old"), v1).unwrap();
+        let owners = duplicate_profile(dir, "old", "new").unwrap();
+        let copy = load::<Profile>(&profile_path(dir, "new")).into_value();
+        assert_eq!(copy.identities.len(), 2);
+        // Both identities copy from the original's id, which owns the secrets.
+        for ident in &copy.identities {
+            assert!(owners.contains(&(shared, ident.id)), "{owners:?}");
+        }
+    }
+
     #[test]
     fn duplicate_gets_new_ids() {
         let d = tempfile::tempdir().unwrap();

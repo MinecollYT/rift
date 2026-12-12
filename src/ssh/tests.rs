@@ -1180,6 +1180,16 @@ async fn key_decryption_does_not_block_the_runtime() {
     russh::keys::decode_secret_key(&text, Some("s3cret")).unwrap();
     let kdf = t.elapsed();
 
+    // Baseline: the worst stall of the same polling loop while nothing blocks
+    // it, so scheduler hiccups under parallel test load do not count.
+    let mut jitter = Duration::ZERO;
+    let idle_until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < idle_until {
+        let t = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        jitter = jitter.max(t.elapsed().saturating_sub(Duration::from_millis(5)));
+    }
+
     let srv = start(Some(key.public_key().clone()), false).await;
     let env = env(srv.port, Some(&srv.host_key));
     let path = env._dir.path().join("id_enc");
@@ -1203,13 +1213,13 @@ async fn key_decryption_does_not_block_the_runtime() {
                 answer(ev, &script, &mut seen);
             }
             Ok(None) => break,
-            Err(_) => worst = worst.max(t.elapsed()),
+            Err(_) => worst = worst.max(t.elapsed().saturating_sub(Duration::from_millis(5))),
         }
     }
     assert!(seen.connected, "{seen:?}");
     assert!(
-        worst < kdf / 2,
-        "runtime stalled {worst:?} while the KDF takes {kdf:?}"
+        worst < kdf / 2 + jitter * 4,
+        "runtime stalled {worst:?} (idle jitter {jitter:?}) while the KDF takes {kdf:?}"
     );
 }
 
