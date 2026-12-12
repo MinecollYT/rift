@@ -632,9 +632,9 @@ impl Render for WelcomeView {
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("welcome.subtitle").to_string()),
                     )
-                    .child(self.origin_section(cx))
                     .when(customize, |d| {
-                        d.child(self.look_section(cx))
+                        d.child(self.origin_section(cx))
+                            .child(self.look_section(cx))
                             .child(self.keys_section(cx))
                             .child(self.storage_section(cx))
                     })

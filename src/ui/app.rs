@@ -9,8 +9,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyView, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, Styled, Subscription, Window, canvas, div, px,
+    AnyView, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
+    Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{
@@ -19,14 +20,19 @@ use gpui_component::{
 use rust_i18n::t;
 use uuid::Uuid;
 
+use super::connection_editor::ConnectionEditor;
+use super::dialogs;
 use super::panes::{Axis, Direction};
-use super::sidebar::{SidebarEvent, SidebarView, display_name};
+use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
+use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::TabsView;
+use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
-use crate::model::{Config, Profile};
+use crate::model::{Config, Connection, Identity, IdentityKind, Profile, Settings};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
 use crate::term::view::{Target, TerminalView};
+use crate::{i18n, platform, update};
 
 /// Why a file is shown in a banner.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,11 +101,67 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or_default()
 }
 
+fn welcome_error(e: String, window: &mut Window, cx: &mut App) {
+    window.push_notification(t!("app.welcome_save_failed", error = e).to_string(), cx);
+}
+
 fn read_only_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         t!("app.read_only_error").to_string(),
     )
+}
+
+/// Stores `conn` in the profile: replaces the connection with the same id,
+/// or inserts it after `after` (appends if that is not found).
+pub fn upsert_connection(p: &mut Profile, conn: Connection, after: Option<Uuid>) {
+    if let Some(c) = p.connections.iter_mut().find(|c| c.id == conn.id) {
+        *c = conn;
+        return;
+    }
+    match after.and_then(|a| p.connections.iter().position(|c| c.id == a)) {
+        Some(ix) => p.connections.insert(ix + 1, conn),
+        None => p.connections.push(conn),
+    }
+}
+
+/// Replaces the identity list. Connections that use an identity that is no
+/// longer listed fall back to automatic (`identity = None`).
+pub fn replace_identities(p: &mut Profile, list: Vec<Identity>) {
+    for c in &mut p.connections {
+        if c.identity
+            .is_some_and(|id| !list.iter().any(|i| i.id == id))
+        {
+            c.identity = None;
+        }
+    }
+    p.identities = list;
+}
+
+/// Same key: same key file, or the same public key.
+fn same_key(a: &Identity, b: &Identity) -> bool {
+    let same_file = matches!(
+        (&a.kind, &b.kind),
+        (IdentityKind::File { path: x }, IdentityKind::File { path: y }) if x == y
+    );
+    let same_public = match (&a.public_key, &b.public_key) {
+        (Some(x), Some(y)) => x.trim() == y.trim(),
+        _ => false,
+    };
+    same_file || same_public
+}
+
+/// Appends the identities whose key is not in `existing` yet (also skips
+/// duplicates within `new`). Returns how many were added.
+pub fn merge_identities(existing: &mut Vec<Identity>, new: Vec<Identity>) -> usize {
+    let mut added = 0;
+    for ident in new {
+        if !existing.iter().any(|e| same_key(e, &ident)) {
+            existing.push(ident);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// Config and the active profile as loaded from disk, plus why a file is
@@ -112,6 +174,17 @@ pub struct Workspace {
     pub profile_name: String,
     pub profile: Profile,
     profile_issue: Option<Issue>,
+    /// Update install, shared by the update banner and Settings > Updates
+    /// so only one install runs at a time.
+    pub install: Option<Install>,
+}
+
+/// State of an update install (see [`request_install`]).
+#[derive(Clone)]
+pub enum Install {
+    /// Downloading and verifying; Rift exits once the installer runs.
+    Running,
+    Failed(String),
 }
 
 impl Workspace {
@@ -127,6 +200,7 @@ impl Workspace {
             config_issue,
             profile: Profile::default(),
             profile_issue: None,
+            install: None,
         };
         let name = ws.config.active_profile.clone();
         ws.load_profile(&name);
@@ -170,8 +244,71 @@ impl Workspace {
             .is_some_and(Issue::blocks_saving)
     }
 
-    fn config_writable(&self) -> bool {
+    pub fn config_writable(&self) -> bool {
         !self.config_issue.as_ref().is_some_and(Issue::blocks_saving)
+    }
+
+    /// Writes config.toml. Refused while it is read-only.
+    pub fn save_config(&self) -> io::Result<()> {
+        if !self.config_writable() {
+            return Err(read_only_error());
+        }
+        store::save(&self.dir.join("config.toml"), &self.config)
+    }
+
+    /// Applies `f` to the settings and saves config.toml. `None` if nothing
+    /// changed. The change stays in memory even if saving fails (the
+    /// settings page shows the error), like a setting that is not persisted.
+    pub fn edit_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Option<io::Result<()>> {
+        let before = self.config.settings.clone();
+        f(&mut self.config.settings);
+        (self.config.settings != before).then(|| self.save_config())
+    }
+
+    /// Renames profile `from`. Renaming the active one saves it first (so
+    /// it has a file) and makes `to` the active profile; that needs a
+    /// writable config.toml (it names the active profile). If saving
+    /// config.toml fails, the rename is undone on disk and in memory.
+    pub fn rename_profile(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let active = from == self.profile_name;
+        if !active {
+            return store::rename_profile(&self.dir, from, to);
+        }
+        if !self.config_writable() {
+            return Err(read_only_error());
+        }
+        self.save_profile()?;
+        store::rename_profile(&self.dir, from, to)?;
+        self.profile_name = to.to_string();
+        self.config.active_profile = to.to_string();
+        if let Err(e) = self.save_config() {
+            // If the undo fails too, memory keeps following the file (`to`).
+            match store::rename_profile(&self.dir, to, from) {
+                Ok(()) => {
+                    self.profile_name = from.to_string();
+                    self.config.active_profile = from.to_string();
+                }
+                Err(undo) => {
+                    eprintln!("could not undo profile rename {to:?} -> {from:?}: {undo}")
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Copies profile `from` to a new profile `to` (the active one is saved
+    /// first, so the copy is current).
+    pub fn duplicate_profile(&mut self, from: &str, to: &str) -> io::Result<()> {
+        if from == self.profile_name {
+            self.save_profile()?;
+        }
+        store::duplicate_profile(&self.dir, from, to)
+    }
+
+    /// Deletes a profile file; the active one is refused.
+    pub fn delete_profile(&mut self, name: &str) -> io::Result<()> {
+        store::delete_profile(&self.dir, name, &self.profile_name)
     }
 
     fn save_profile(&self) -> io::Result<()> {
@@ -281,11 +418,99 @@ impl Workspace {
     }
 }
 
+/// Live SSH sessions (connecting or connected) in all tabs.
+fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
+    tabs.read(cx)
+        .views()
+        .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
+        .filter(|t| t.read(cx).is_open())
+        .count()
+}
+
+/// Theme setting and accent, Mica tint to match, then Rift's translucency.
+pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App) {
+    settings::apply_theme(settings, Some(window), cx);
+    platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
+    crate::make_theme_translucent(cx);
+}
+
+/// Applies the look of `settings` (language, theme, accent) to the app.
+fn apply_look(settings: &Settings, window: &mut Window, cx: &mut App) {
+    i18n::init(i18n::code_for(settings.language));
+    apply_window_theme(settings, window, cx);
+    cx.refresh_windows();
+}
+
+/// Install button of the update banner and of Settings > Updates.
+/// Installing exits Rift, so open sessions get the "Close Rift?" prompt
+/// first. The state lives in [`Workspace::install`]; while an install runs,
+/// a second request does nothing.
+pub fn request_install(
+    workspace: &Entity<Workspace>,
+    rel: update::Release,
+    open_sessions: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ws = workspace.read(cx);
+    if matches!(ws.install, Some(Install::Running)) {
+        return;
+    }
+    if dialogs::should_confirm_close(&ws.config.settings, open_sessions) {
+        let workspace = workspace.clone();
+        dialogs::confirm_close(window, cx, open_sessions, move |_, cx| {
+            start_install(&workspace, rel.clone(), cx)
+        });
+    } else {
+        start_install(workspace, rel, cx);
+    }
+}
+
+fn start_install(workspace: &Entity<Workspace>, rel: update::Release, cx: &mut App) {
+    // Checked again here: the other entry point may have started one while
+    // the confirm dialog was open.
+    let started = workspace.update(cx, |ws, cx| {
+        if matches!(ws.install, Some(Install::Running)) {
+            return false;
+        }
+        ws.install = Some(Install::Running);
+        cx.notify();
+        true
+    });
+    if !started {
+        return;
+    }
+    let workspace = workspace.downgrade();
+    cx.spawn(async move |cx| {
+        // Exits the process once the verified installer runs.
+        let result = cx
+            .background_executor()
+            .spawn(async move { update::download_and_install(rel).await })
+            .await;
+        if let Err(e) = result {
+            workspace
+                .update(cx, |ws, cx| {
+                    ws.install = Some(Install::Failed(format!("{e:#}")));
+                    cx.notify();
+                })
+                .ok();
+        }
+    })
+    .detach();
+}
+
 /// Root view of the main window.
 pub struct RiftApp {
     workspace: Entity<Workspace>,
     sidebar: Entity<SidebarView>,
     tabs: Entity<TabsView>,
+    /// The settings tab, while it is open.
+    settings: Option<WeakEntity<SettingsView>>,
+    _settings_sub: Option<Subscription>,
+    /// Shown instead of the sidebar and tabs (first run, Settings > About).
+    welcome: Option<Entity<WelcomeView>>,
+    /// Release found by the startup check; the banner shows while it is set.
+    update: Option<update::Release>,
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
     _subs: Vec<Subscription>,
@@ -298,6 +523,8 @@ impl RiftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // No config.toml at all: first run, show the welcome page.
+        let first_run = matches!(config, LoadResult::Missing(_));
         let workspace = cx.new(|_| Workspace::new(dir, config));
         let sidebar = cx.new(|cx| SidebarView::new(workspace.clone(), window, cx));
         let tabs = cx.new(TabsView::new);
@@ -305,18 +532,35 @@ impl RiftApp {
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
         ];
-        Self {
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |app, cx| app.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        Self::check_for_update(cx);
+        let mut app = Self {
             workspace,
             sidebar,
             tabs,
+            settings: None,
+            _settings_sub: None,
+            welcome: None,
+            update: None,
             painted: Rc::new(Cell::new(false)),
             _subs: subs,
+        };
+        if first_run {
+            app.open_welcome(true, window, cx);
         }
+        app
     }
 
     /// Element that keyboard focus starts in.
-    pub fn initial_focus(&self, cx: &gpui::App) -> gpui::FocusHandle {
-        self.sidebar.read(cx).list_focus().clone()
+    pub fn initial_focus(&self, cx: &App) -> FocusHandle {
+        match &self.welcome {
+            Some(w) => w.focus_handle(cx),
+            None => self.sidebar.read(cx).list_focus().clone(),
+        }
     }
 
     fn on_sidebar(
@@ -336,19 +580,356 @@ impl RiftApp {
                     self.open(target, *split, window, cx);
                 }
             }
-            SidebarEvent::Edit(_) | SidebarEvent::NewConnection(_) => {
-                // TODO(Task 11): open the connection editor.
-                self.not_available(window, cx);
+            SidebarEvent::Edit(id) => {
+                if let Some(conn) = self.connection(*id, cx) {
+                    self.open_editor(conn, false, None, window, cx);
+                }
             }
+            SidebarEvent::Duplicate(id) => {
+                if let Some(conn) = self.connection(*id, cx) {
+                    let copy = duplicate_of(&conn, &t!("sidebar.copy_suffix"));
+                    self.open_editor(copy, true, Some(*id), window, cx);
+                }
+            }
+            SidebarEvent::NewConnection(folder) => self.new_connection(*folder, window, cx),
             SidebarEvent::ManageProfiles => {
-                // TODO(Task 11): open Settings > Profiles.
-                self.not_available(window, cx);
+                self.open_settings(Some(SettingsPage::Profiles), window, cx)
             }
         }
     }
 
-    fn not_available(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.push_notification(t!("app.not_available").to_string(), cx);
+    fn connection(&self, id: Uuid, cx: &App) -> Option<Connection> {
+        let ws = self.workspace.read(cx);
+        ws.profile.connections.iter().find(|c| c.id == id).cloned()
+    }
+
+    fn new_connection(
+        &mut self,
+        folder: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn =
+            ConnectionEditor::new_connection(&self.workspace.read(cx).config.settings, folder);
+        self.open_editor(conn, true, None, window, cx);
+    }
+
+    /// Connection editor dialog. Saving upserts by id (a new connection goes
+    /// right after `after`, if given) and selects it in the sidebar.
+    fn open_editor(
+        &mut self,
+        conn: Connection,
+        is_new: bool,
+        after: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.workspace.read(cx);
+        if !ws.profile_writable() {
+            // The sidebar disables its entries, but shortcuts still land here.
+            window.push_notification(read_only_error().to_string(), cx);
+            return;
+        }
+        let profile = ws.profile.clone();
+        let workspace = self.workspace.downgrade();
+        let sidebar = self.sidebar.downgrade();
+        ConnectionEditor::open(window, cx, conn, is_new, &profile, move |conn, _, cx| {
+            let id = conn.id;
+            let ws = workspace
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("window closed"))?;
+            ws.update(cx, |ws, cx| {
+                let r = ws.edit_profile(|p| upsert_connection(p, conn, after));
+                cx.notify();
+                r
+            })?;
+            sidebar.update(cx, |s, cx| s.select(id, cx)).ok();
+            Ok(())
+        });
+    }
+
+    /// Opens the settings tab (or switches to it if it is open; `page` then
+    /// does not change the page shown).
+    fn open_settings(
+        &mut self,
+        page: Option<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
+            let view: AnyView = view.into();
+            if self
+                .tabs
+                .update(cx, |tabs, cx| tabs.activate_view(&view, cx))
+            {
+                return;
+            }
+        }
+        let tabs = self.tabs.downgrade();
+        let workspace = self.workspace.clone();
+        let view = cx.new(|cx| {
+            let view = SettingsView::new(
+                workspace,
+                move |cx| tabs.upgrade().map_or(0, |t| open_sessions(&t, cx)),
+                window,
+                cx,
+            );
+            match page {
+                Some(p) => view.with_page(p),
+                None => view,
+            }
+        });
+        self._settings_sub = Some(cx.subscribe_in(&view, window, Self::on_settings));
+        self.settings = Some(view.downgrade());
+        self.tabs.update(cx, |tabs, cx| {
+            tabs.open_tab(t!("app.settings").to_string(), None, Some(view.into()), cx);
+        });
+    }
+
+    fn on_settings(
+        &mut self,
+        _: &Entity<SettingsView>,
+        ev: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SettingsEvent::Changed(s) => self.apply_settings(s, window, cx),
+            SettingsEvent::ShowWelcome => self.open_welcome(false, window, cx),
+        }
+    }
+
+    /// Re-applies changed settings: theme and accent, key bindings, and the
+    /// look of open terminals.
+    fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        apply_window_theme(s, window, cx);
+        crate::keymap::rebind(s, cx);
+        // The language may have changed.
+        if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
+            let view: AnyView = view.into();
+            self.tabs.update(cx, |tabs, cx| {
+                tabs.set_view_title(&view, t!("app.settings").to_string(), cx)
+            });
+        }
+        let terminals: Vec<Entity<TerminalView>> = self
+            .tabs
+            .read(cx)
+            .views()
+            .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
+            .collect();
+        for t in terminals {
+            t.update(cx, |t, cx| t.apply_settings(s, window, cx));
+        }
+    }
+
+    /// Shows the welcome page. On the first run, Skip still writes a default
+    /// config.toml so the page does not come back.
+    fn open_welcome(&mut self, first_run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.workspace.read(cx).config.settings.clone();
+        let this = cx.weak_entity();
+        let view = cx.new(|cx| {
+            WelcomeView::new(
+                base,
+                apply_look,
+                move |outcome, window, cx| {
+                    // Not while the welcome view is being updated: it is dropped.
+                    let this = this.clone();
+                    window.defer(cx, move |window, cx| {
+                        this.update(cx, |app, cx| {
+                            app.finish_welcome(outcome, first_run, window, cx)
+                        })
+                        .ok();
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        self.welcome = Some(view);
+        cx.notify();
+    }
+
+    fn finish_welcome(
+        &mut self,
+        outcome: WelcomeOutcome,
+        first_run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.welcome = None;
+        match outcome {
+            WelcomeOutcome::Skipped => {
+                if first_run && let Err(e) = self.workspace.read(cx).save_config() {
+                    welcome_error(e.to_string(), window, cx);
+                }
+            }
+            WelcomeOutcome::Finished(f) => {
+                let mut f = *f;
+                match f.config_dir.take() {
+                    // Copying the files can be slow (network folder): off the
+                    // UI thread, like Settings > Storage > Move.
+                    Some(dir) => {
+                        cx.spawn_in(window, async move |this, cx| {
+                            let moved = cx
+                                .background_executor()
+                                .spawn({
+                                    let dir = dir.clone();
+                                    async move { platform::set_config_dir(&dir) }
+                                })
+                                .await
+                                .map(|()| dir);
+                            this.update_in(cx, |app, window, cx| {
+                                app.apply_welcome(f, Some(moved), window, cx)
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
+                    None => self.apply_welcome(f, None, window, cx),
+                }
+            }
+        }
+        let focus = self.sidebar.read(cx).list_focus().clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Saves what the welcome page collected: into the new config folder if
+    /// `moved` is `Some(Ok(_))`, the current one otherwise.
+    fn apply_welcome(
+        &mut self,
+        f: Finished,
+        moved: Option<io::Result<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = f.settings.clone();
+        let errors = self.workspace.update(cx, |ws, cx| {
+            let mut errors = Vec::new();
+            match moved {
+                Some(Ok(dir)) => ws.dir = dir,
+                Some(Err(e)) => errors.push(e.to_string()),
+                None => {}
+            }
+            ws.config.settings = f.settings;
+            if let Err(e) = ws.save_config() {
+                errors.push(e.to_string());
+            }
+            if !f.identities.is_empty()
+                && let Err(e) =
+                    ws.edit_profile(|p| merge_identities(&mut p.identities, f.identities))
+            {
+                errors.push(e.to_string());
+            }
+            cx.notify();
+            errors
+        });
+        self.apply_settings(&settings, window, cx);
+        for e in errors {
+            welcome_error(e, window, cx);
+        }
+    }
+
+    /// Asks before closing the window while sessions are open.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let n = open_sessions(&self.tabs, cx);
+        if !dialogs::should_confirm_close(&self.workspace.read(cx).config.settings, n) {
+            return true;
+        }
+        dialogs::confirm_close(window, cx, n, |window, _| window.remove_window());
+        false
+    }
+
+    /// Looks for a newer release 5 s after start, off the startup path.
+    /// Respects `settings.check_updates`.
+    fn check_for_update(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            let Ok(config) =
+                this.update(cx, |app, cx| app.workspace.read(cx).dir.join("config.toml"))
+            else {
+                return;
+            };
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    if !update::updates_enabled(&config) {
+                        return None;
+                    }
+                    match update::check(env!("CARGO_PKG_VERSION")).await {
+                        Ok(found) => found,
+                        Err(e) => {
+                            eprintln!("update check skipped: {e:#}");
+                            None
+                        }
+                    }
+                })
+                .await;
+            if let Some(rel) = found {
+                this.update(cx, |app, cx| {
+                    app.update = Some(rel);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let rel = self.update.clone()?;
+        let install = self.workspace.read(cx).install.clone();
+        let theme = cx.theme();
+        let (bg, fg) = (theme.primary.opacity(0.15), theme.foreground);
+        let text = match &install {
+            None => t!("settings.updates.available", version = rel.version).to_string(),
+            Some(Install::Running) => t!("settings.updates.installing").to_string(),
+            Some(Install::Failed(e)) => t!("settings.updates.failed", error = e).to_string(),
+        };
+        Some(
+            div()
+                .id("update-banner")
+                .flex_none()
+                .h_flex()
+                .gap_2()
+                .mx_2()
+                .mb_1()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(bg)
+                .text_color(fg)
+                .text_sm()
+                .child(div().flex_1().min_w_0().child(text))
+                .when(install.is_none(), |d| {
+                    d.child(
+                        Button::new("update-install")
+                            .primary()
+                            .small()
+                            .label(t!("settings.updates.install").to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let n = open_sessions(&this.tabs, cx);
+                                request_install(&this.workspace, rel.clone(), n, window, cx)
+                            })),
+                    )
+                })
+                .when(!matches!(install, Some(Install::Running)), |d| {
+                    d.child(
+                        Button::new("update-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(t!("app.banner.dismiss").to_string())
+                            .accessibility_label(t!("app.banner.dismiss").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.update = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
     }
 
     /// Opens a session to `target` in a new tab, or next to the focused
@@ -494,7 +1075,17 @@ fn log_first_frame() {
 
 impl Render for RiftApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let painted = self.painted.clone();
+        let probe = first_frame_probe(self.painted.clone());
+        if let Some(welcome) = self.welcome.clone() {
+            // No window shortcuts while the welcome page is up.
+            return div()
+                .v_flex()
+                .size_full()
+                .child(TitleBar::new())
+                .child(div().flex_1().min_h_0().child(welcome))
+                .child(probe)
+                .into_any_element();
+        }
         let tabs = self.tabs.clone();
         // No background on the root so the Mica material shows through.
         div()
@@ -511,12 +1102,10 @@ impl Render for RiftApp {
                 cx.listener(|this, _: &cmd::FocusSearch, window, cx| this.focus_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &cmd::NewConnection, window, cx| {
-                // TODO(Task 11): open the connection editor.
-                this.not_available(window, cx)
+                this.new_connection(None, window, cx)
             }))
             .on_action(cx.listener(|this, _: &cmd::OpenSettings, window, cx| {
-                // TODO(Task 11): open the settings page.
-                this.not_available(window, cx)
+                this.open_settings(None, window, cx)
             }))
             .on_action(cx.listener(|this, _: &cmd::SplitRight, window, cx| {
                 this.split(Axis::Horizontal, window, cx)
@@ -587,6 +1176,7 @@ impl Render for RiftApp {
                 t.resize(Direction::Down, cx)
             }))
             .child(TitleBar::new())
+            .children(self.render_update_banner(cx))
             .children(self.render_banners(cx))
             .child(
                 div()
@@ -596,19 +1186,23 @@ impl Render for RiftApp {
                     .child(self.sidebar.clone())
                     .child(div().flex_1().min_w_0().h_full().child(self.tabs.clone())),
             )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, _, _| {
-                        if !painted.replace(true) {
-                            log_first_frame();
-                        }
-                    },
-                )
-                .absolute()
-                .size_0(),
-            )
+            .child(probe)
+            .into_any_element()
     }
+}
+
+/// Invisible element that logs the first painted frame.
+fn first_frame_probe(painted: Rc<Cell<bool>>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, _, _| {
+            if !painted.replace(true) {
+                log_first_frame();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Action listener that forwards to the tabs view.
@@ -749,6 +1343,152 @@ mod tests {
         store::save(&d.path().join("config.toml"), &cfg).unwrap();
         let ws = workspace(d.path());
         assert_eq!(ws.profile_name, "default");
+    }
+
+    fn ident(name: &str, kind: IdentityKind, key: Option<&str>) -> Identity {
+        Identity {
+            name: name.into(),
+            kind,
+            public_key: key.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_replaces_by_id_or_inserts_after() {
+        let mut p = Profile::default();
+        let (a, b) = (conn("a"), conn("b"));
+        upsert_connection(&mut p, a.clone(), None);
+        upsert_connection(&mut p, b.clone(), None);
+        // A retry of the same save replaces, never adds a second entry.
+        let mut a2 = a.clone();
+        a2.host = "new".into();
+        upsert_connection(&mut p, a2.clone(), None);
+        upsert_connection(&mut p, a2, None);
+        assert_eq!(p.connections.len(), 2);
+        assert_eq!(p.connections[0].host, "new");
+        // A duplicate goes right after its original.
+        let copy = duplicate_of(&a, " (copy)");
+        upsert_connection(&mut p, copy.clone(), Some(a.id));
+        let ids: Vec<Uuid> = p.connections.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [a.id, copy.id, b.id]);
+    }
+
+    #[test]
+    fn removing_an_identity_clears_its_connections() {
+        let mut p = Profile::default();
+        let (keep, gone) = (
+            ident("keep", IdentityKind::Agent, None),
+            ident("gone", IdentityKind::Imported, None),
+        );
+        p.identities = vec![keep.clone(), gone.clone()];
+        let (mut c1, mut c2, c3) = (conn("1"), conn("2"), conn("3"));
+        c1.identity = Some(keep.id);
+        c2.identity = Some(gone.id);
+        p.connections = vec![c1, c2, c3];
+        replace_identities(&mut p, vec![keep.clone()]);
+        assert_eq!(p.identities, std::slice::from_ref(&keep));
+        let refs: Vec<Option<Uuid>> = p.connections.iter().map(|c| c.identity).collect();
+        assert_eq!(refs, [Some(keep.id), None, None]);
+    }
+
+    #[test]
+    fn identity_delete_clears_refs_in_the_same_save() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        let id = ident("k", IdentityKind::Agent, None);
+        let mut c = conn("x");
+        c.identity = Some(id.id);
+        ws.edit_profile(|p| {
+            p.identities.push(id.clone());
+            p.connections.push(c);
+        })
+        .unwrap();
+        ws.edit_profile(|p| replace_identities(p, Vec::new()))
+            .unwrap();
+        let saved = store::load::<Profile>(&store::profile_path(d.path(), "default")).into_value();
+        assert!(saved.identities.is_empty());
+        assert_eq!(saved.connections[0].identity, None);
+    }
+
+    #[test]
+    fn merge_skips_known_keys() {
+        let path = |n: &str| IdentityKind::File {
+            path: PathBuf::from(n),
+        };
+        let mut list = vec![
+            ident("a", path("C:\\k\\id_a"), Some("ssh-ed25519 AAAA a")),
+            ident("agent", IdentityKind::Agent, Some("ssh-ed25519 BBBB")),
+        ];
+        let new = vec![
+            // Same file again.
+            ident("a again", path("C:\\k\\id_a"), None),
+            // Same public key as the agent entry (file of that key).
+            ident("b", path("C:\\k\\id_b"), Some("ssh-ed25519 BBBB ")),
+            // New, twice in the same batch.
+            ident("c", path("C:\\k\\id_c"), Some("ssh-ed25519 CCCC")),
+            ident("c agent", IdentityKind::Agent, Some("ssh-ed25519 CCCC")),
+            // Agent identity without a key is never a duplicate by key.
+            ident("plain agent", IdentityKind::Agent, None),
+        ];
+        assert_eq!(merge_identities(&mut list, new), 2);
+        let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["a", "agent", "c", "plain agent"]);
+    }
+
+    #[test]
+    fn rename_active_profile_follows_and_keeps_content() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        // The active profile has no file yet; renaming writes it first.
+        ws.profile.connections.push(conn("a"));
+        ws.rename_profile("default", "home").unwrap();
+        assert_eq!(ws.profile_name, "home");
+        assert!(!store::profile_path(d.path(), "default").exists());
+        let cfg = store::load::<Config>(&d.path().join("config.toml")).into_value();
+        assert_eq!(cfg.active_profile, "home");
+        let saved = store::load::<Profile>(&store::profile_path(d.path(), "home")).into_value();
+        assert_eq!(saved.connections.len(), 1);
+        ws.duplicate_profile("home", "copy").unwrap();
+        assert!(ws.delete_profile("home").is_err(), "active one is refused");
+        ws.delete_profile("copy").unwrap();
+        assert_eq!(ws.profile_names(), ["home"]);
+    }
+
+    #[test]
+    fn rename_active_profile_rolls_back_if_config_save_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        // A folder in place of config.toml: loading worked, saving fails.
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        assert!(ws.rename_profile("default", "home").is_err());
+        assert_eq!(ws.profile_name, "default");
+        assert_eq!(ws.config.active_profile, "default");
+        assert!(store::profile_path(d.path(), "default").exists());
+        assert!(!store::profile_path(d.path(), "home").exists());
+    }
+
+    #[test]
+    fn rename_active_profile_needs_writable_config() {
+        let d = tempfile::tempdir().unwrap();
+        // Unreadable config.toml (a folder): read-only for this session.
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        let mut ws = workspace(d.path());
+        assert!(!ws.config_writable());
+        assert!(ws.rename_profile("default", "home").is_err());
+        assert_eq!(ws.profile_name, "default");
+        assert!(!store::profile_path(d.path(), "home").exists());
+    }
+
+    #[test]
+    fn settings_edit_saves_only_on_change() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        assert!(ws.edit_settings(|_| {}).is_none());
+        assert!(!d.path().join("config.toml").exists());
+        ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        let cfg = store::load::<Config>(&d.path().join("config.toml")).into_value();
+        assert_eq!(cfg.settings.font_size, 17.0);
     }
 
     #[test]

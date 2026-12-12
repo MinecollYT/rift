@@ -1,23 +1,21 @@
-//! Modal dialogs: host key trust and block, password/passphrase prompt,
-//! generic text prompt, confirmation (close window with open sessions).
+//! Modal dialogs: generic text prompt, confirmation (close window with open
+//! sessions), and the stored-key wording shared with the terminal's host
+//! key prompts (those stay in the terminal pane, see `term::view`).
 //!
 //! All of them need a window whose root is `gpui_component::Root`.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{
-    App, AppContext as _, ClickEvent, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px,
-};
+use gpui::{App, AppContext as _, ClickEvent, Entity, ParentElement, Styled, Window, div, px};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Icon, IconName, StyledExt as _, WindowExt as _};
+use gpui_component::{ActiveTheme as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 use zeroize::Zeroizing;
 
 use crate::model::Settings;
-use crate::ssh::known_hosts::{HostKeyStatus, StoredKey};
+use crate::ssh::known_hosts::StoredKey;
 
 /// Label and value for what known_hosts holds on a mismatch.
 pub fn stored_key_text(stored: &StoredKey) -> (String, String) {
@@ -36,20 +34,6 @@ pub fn should_confirm_close(settings: &Settings, open_sessions: usize) -> bool {
     settings.confirm_close && open_sessions > 0
 }
 
-fn mono(text: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .font_family("Cascadia Mono")
-        .text_sm()
-        .child(text.into())
-}
-
-fn caption(text: String, cx: &App) -> impl IntoElement {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-}
-
 /// Calls `f` at most once, however often the wrapper runs.
 fn once<A: 'static>(
     f: impl Fn(A, &mut Window, &mut App) + 'static,
@@ -60,97 +44,6 @@ fn once<A: 'static>(
             f(a, window, cx)
         }
     }
-}
-
-/// Unknown host key: shows the fingerprint, Trust or Cancel. `on_answer`
-/// runs exactly once; Esc and closing count as Cancel.
-pub fn host_key_unknown(
-    window: &mut Window,
-    cx: &mut App,
-    host: &str,
-    fingerprint: &str,
-    on_answer: impl Fn(bool, &mut Window, &mut App) + 'static,
-) {
-    let answer = Rc::new(once(on_answer));
-    let body = t!("terminal.host_key.unknown_body", host = host).to_string();
-    let fingerprint = fingerprint.to_string();
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let (yes, no, closed) = (answer.clone(), answer.clone(), answer.clone());
-        alert
-            .icon(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
-            .title(t!("terminal.host_key.unknown_title").to_string())
-            .description(body.clone())
-            .width(px(520.))
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(caption(t!("terminal.host_key.fingerprint").to_string(), cx))
-                    .child(mono(fingerprint.clone())),
-            )
-            .ok_text(t!("terminal.host_key.trust").to_string())
-            .show_cancel(true)
-            .cancel_text(t!("common.cancel").to_string())
-            .on_ok(move |_: &ClickEvent, window, cx| {
-                yes(true, window, cx);
-                true
-            })
-            .on_cancel(move |_: &ClickEvent, window, cx| {
-                no(false, window, cx);
-                true
-            })
-            .on_close(move |_: &ClickEvent, window, cx| closed(false, window, cx))
-    });
-}
-
-/// Changed or revoked host key: red warning, stored and presented
-/// fingerprints, only Close. Nothing can be trusted from here.
-pub fn host_key_blocked(
-    window: &mut Window,
-    cx: &mut App,
-    host: &str,
-    status: &HostKeyStatus,
-    presented: &str,
-) {
-    let revoked = matches!(status, HostKeyStatus::Revoked { .. });
-    let (title, body) = if revoked {
-        (
-            t!("terminal.host_key.revoked_title").to_string(),
-            t!("terminal.host_key.revoked_body", host = host).to_string(),
-        )
-    } else {
-        (
-            t!("terminal.host_key.changed_title").to_string(),
-            t!("terminal.host_key.changed_body", host = host).to_string(),
-        )
-    };
-    let stored = match status {
-        HostKeyStatus::Mismatch { stored } => Some(stored_key_text(stored)),
-        _ => None,
-    };
-    let presented = presented.to_string();
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let danger = cx.theme().danger;
-        let mut details = div().v_flex().gap_1();
-        if let Some((label, value)) = &stored {
-            details = details
-                .child(caption(label.clone(), cx))
-                .child(mono(value.clone()));
-        }
-        details = details
-            .child(caption(t!("terminal.host_key.presented").to_string(), cx))
-            .child(mono(presented.clone()));
-        alert
-            .icon(Icon::new(IconName::TriangleAlert).text_color(danger))
-            .title(title.clone())
-            .description(body.clone())
-            .width(px(560.))
-            .border_color(danger)
-            .child(details)
-            .ok_text(t!("common.close").to_string())
-            .ok_variant(ButtonVariant::Danger)
-            .show_cancel(false)
-    });
 }
 
 /// Texts and options of a [`text_prompt`].
@@ -214,6 +107,8 @@ pub fn text_prompt(
         dialog
             .title(title.clone())
             .w(px(420.))
+            // The theme background is cleared for Mica.
+            .bg(cx.theme().popover)
             .child(
                 div()
                     .v_flex()
@@ -249,34 +144,6 @@ pub fn text_prompt(
     });
 }
 
-/// Server password (`passphrase = false`, `target` = "user@host") or key
-/// passphrase prompt. `None` = cancelled.
-pub fn password_prompt(
-    window: &mut Window,
-    cx: &mut App,
-    passphrase: bool,
-    target: &str,
-    on_answer: impl Fn(Option<Zeroizing<String>>, &mut Window, &mut App) + 'static,
-) {
-    let label = if passphrase {
-        t!("terminal.passphrase_prompt").to_string()
-    } else {
-        t!("terminal.password_prompt", target = target).to_string()
-    };
-    text_prompt(
-        window,
-        cx,
-        TextPrompt {
-            title: t!("dialog.login_title").to_string(),
-            label,
-            initial: String::new(),
-            masked: true,
-            ok_label: t!("terminal.log_in").to_string(),
-        },
-        on_answer,
-    );
-}
-
 /// Yes/no confirmation with a destructive OK button. `on_confirm` runs only on OK.
 pub fn confirm(
     window: &mut Window,
@@ -287,9 +154,10 @@ pub fn confirm(
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let on_confirm = Rc::new(on_confirm);
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    window.open_alert_dialog(cx, move |alert, _, cx| {
         let ok = on_confirm.clone();
         alert
+            .bg(cx.theme().popover)
             .title(title.clone())
             .description(body.clone())
             .ok_text(ok_label.clone())

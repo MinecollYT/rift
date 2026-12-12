@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{
     Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode, viewport_to_point,
 };
 use alacritty_terminal::vte::ansi::Processor;
+#[cfg(test)]
+use alacritty_terminal::{index::Line, term::cell::Flags};
 
 /// Collects replies the terminal wants to send back to the remote side
 /// (device attribute and cursor position queries, ...) and rings of the bell.
@@ -94,8 +95,9 @@ impl TermCore {
             .unwrap_or_default()
     }
 
-    /// Visible screen as text, one string per row, trailing blanks trimmed.
-    /// Wide characters appear once (their spacer cells are skipped).
+    /// Visible screen as text, one string per row, trailing blanks trimmed
+    /// (tests). Wide characters appear once (their spacer cells are skipped).
+    #[cfg(test)]
     pub fn grid_text(&self) -> Vec<String> {
         let grid = self.term.grid();
         (0..grid.screen_lines())

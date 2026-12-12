@@ -103,6 +103,13 @@ pub struct KeyPick {
     pub checked: bool,
 }
 
+/// Whether a discovered key starts ticked: only standard OpenSSH key names
+/// (`id_*`, e.g. `id_ed25519`). Other keys (e.g. release-signing keys) are
+/// listed unticked, so they do not become SSH identities by accident.
+pub fn preselect(key_name: &str) -> bool {
+    key_name.starts_with("id_")
+}
+
 /// Turns a discovered `.pub` file into a pick, reading only that `.pub`.
 /// `None` for an unreadable or invalid public key, or a `.pub` without its
 /// private sibling (it could not be used to log in).
@@ -113,11 +120,12 @@ pub fn pick_from_pub(pub_path: &Path) -> Option<KeyPick> {
     }
     let text = std::fs::read_to_string(pub_path).ok()?;
     let key = PublicKey::from_openssh(text.trim()).ok()?;
+    let name = private.file_name()?.to_string_lossy().into_owned();
     Some(KeyPick {
-        name: private.file_name()?.to_string_lossy().into_owned(),
+        checked: preselect(&name),
+        name,
         kind: IdentityKind::File { path: private },
         public_key: key.to_openssh().ok()?,
-        checked: true,
     })
 }
 
@@ -320,18 +328,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, public) = generate_ed25519("me");
         // Private file content is garbage: it must never be parsed.
-        std::fs::write(dir.path().join("id"), "not a key").unwrap();
-        std::fs::write(dir.path().join("id.pub"), &public).unwrap();
-        let pick = pick_from_pub(&dir.path().join("id.pub")).unwrap();
-        assert_eq!(pick.name, "id");
+        std::fs::write(dir.path().join("id_test"), "not a key").unwrap();
+        std::fs::write(dir.path().join("id_test.pub"), &public).unwrap();
+        let pick = pick_from_pub(&dir.path().join("id_test.pub")).unwrap();
+        assert_eq!(pick.name, "id_test");
         assert_eq!(pick.public_key, public);
         assert!(pick.checked);
         assert_eq!(
             pick.kind,
             IdentityKind::File {
-                path: dir.path().join("id")
+                path: dir.path().join("id_test")
             }
         );
+    }
+
+    #[test]
+    fn only_standard_key_names_are_preselected() {
+        assert!(preselect("id_ed25519"));
+        assert!(preselect("id_rsa"));
+        assert!(!preselect("rift-sign"));
+        assert!(!preselect("trivy-sign"));
+        assert!(!preselect("id"));
+        let dir = tempfile::tempdir().unwrap();
+        let (_, public) = generate_ed25519("me");
+        std::fs::write(dir.path().join("rift-sign"), "x").unwrap();
+        std::fs::write(dir.path().join("rift-sign.pub"), &public).unwrap();
+        let pick = pick_from_pub(&dir.path().join("rift-sign.pub")).unwrap();
+        assert!(!pick.checked, "listed, but not ticked");
     }
 
     #[test]

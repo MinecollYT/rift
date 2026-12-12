@@ -15,6 +15,8 @@ pub use windows::apply_backdrop;
 pub use windows::beep;
 #[cfg(windows)]
 pub use windows::process_age;
+#[cfg(windows)]
+pub use windows::set_dark_backdrop;
 
 /// A file with this name next to `rift.exe` switches on portable mode.
 pub const PORTABLE_MARKER: &str = "rift.portable";
@@ -23,7 +25,6 @@ pub const PORTABLE_MARKER: &str = "rift.portable";
 ///
 /// Order: `rift.portable` next to the exe -> exe folder; else the
 /// `HKCU\Software\Rift\ConfigDir` registry value; else `%APPDATA%\Rift`.
-#[allow(dead_code, reason = "consumed by the config store in a later task")]
 pub fn config_dir() -> PathBuf {
     resolve_config_dir(
         exe_dir().as_deref(),
@@ -38,7 +39,6 @@ pub fn config_dir() -> PathBuf {
 /// value and only then deletes the old files. On any failure before the
 /// registry write the new copies are removed again and the old folder stays
 /// as it was. Refused in portable mode, where the exe folder always wins.
-#[allow(dead_code, reason = "consumed by the settings page in a later task")]
 pub fn set_config_dir(new: &Path) -> io::Result<()> {
     if exe_dir().is_some_and(|d| is_portable(&d)) {
         return Err(io::Error::new(
@@ -58,7 +58,6 @@ pub fn set_config_dir(new: &Path) -> io::Result<()> {
 }
 
 /// `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH.
-#[allow(dead_code, reason = "consumed by the SSH layer in a later task")]
 pub fn known_hosts_path() -> PathBuf {
     sys::home_dir().join(".ssh").join("known_hosts")
 }

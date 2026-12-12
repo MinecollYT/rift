@@ -91,12 +91,6 @@ impl TabsView {
         }
     }
 
-    /// Focus target that receives the tab/pane shortcuts.
-    #[allow(dead_code, reason = "kept for dialogs that return focus (Task 11)")]
-    pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
-    }
-
     fn alloc_pane(&mut self) -> PaneId {
         let id = PaneId(self.next_pane);
         self.next_pane += 1;
@@ -201,6 +195,42 @@ impl TabsView {
     /// Closes the active tab.
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         self.close_tab(self.active, cx);
+    }
+
+    /// Views of all panes in all tabs.
+    pub fn views(&self) -> impl Iterator<Item = &AnyView> {
+        self.contents.values()
+    }
+
+    /// Activates the tab whose pane shows `view`. False if none does.
+    pub fn activate_view(&mut self, view: &AnyView, cx: &mut Context<Self>) -> bool {
+        let Some((ix, pane)) = self.tab_of_view(view) else {
+            return false;
+        };
+        self.tabs[ix].focused = pane;
+        self.activate(ix, cx);
+        true
+    }
+
+    /// Renames the tab whose pane shows `view` (e.g. after a language change).
+    pub fn set_view_title(&mut self, view: &AnyView, title: String, cx: &mut Context<Self>) {
+        if let Some((ix, _)) = self.tab_of_view(view)
+            && self.tabs[ix].title != title
+        {
+            self.tabs[ix].title = title;
+            cx.notify();
+        }
+    }
+
+    /// Index of the tab and the pane that show `view`.
+    fn tab_of_view(&self, view: &AnyView) -> Option<(usize, PaneId)> {
+        let pane = self
+            .contents
+            .iter()
+            .find(|(_, v)| v.entity_id() == view.entity_id())
+            .map(|(p, _)| *p)?;
+        let ix = self.tabs.iter().position(|t| t.root.contains(pane))?;
+        Some((ix, pane))
     }
 
     /// Whether any tab is open.
