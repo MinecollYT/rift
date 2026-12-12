@@ -1052,15 +1052,22 @@ fn ask_name(
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.to_string()));
     let on_ok = Rc::new(on_ok);
+    // Enter reaches both the input subscription and the dialog's OK action,
+    // so `done` makes sure on_ok runs once (else "profile exists" on create).
+    let done = Rc::new(Cell::new(false));
     // Returns whether the dialog should close.
     let submit = {
         let input = input.clone();
         let on_ok = on_ok.clone();
         Rc::new(move |window: &mut Window, cx: &mut App| {
+            if done.get() {
+                return true;
+            }
             let name = input.read(cx).value().trim().to_string();
             if name.is_empty() {
                 return false;
             }
+            done.set(true);
             on_ok(name, window, cx);
             true
         })
