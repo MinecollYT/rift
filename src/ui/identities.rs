@@ -12,12 +12,14 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+};
 use russh::keys::ssh_key::PublicKey;
 use rust_i18n::t;
 use zeroize::Zeroizing;
@@ -318,13 +320,9 @@ impl IdentitiesView {
 impl Render for IdentitiesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, danger, card) = (
-            theme.border,
-            theme.muted_foreground,
-            theme.danger,
-            theme.group_box,
-        );
-        let section = |title: String| div().font_semibold().text_sm().child(title);
+        let surf = super::style::surfaces(cx);
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let section = |title: String| super::style::section_title(title);
 
         let rows = self.identities.iter().enumerate().map(|(ix, identity)| {
             // Agent identities pick their key at connect time.
@@ -336,14 +334,27 @@ impl Render for IdentitiesView {
                     .unwrap_or_else(|| t!("identities.no_public_key").to_string())
                     .into()
             });
+            let icon = match identity.kind {
+                IdentityKind::Agent => Icon::new(IconName::Bot),
+                IdentityKind::File { .. } => Icon::new(IconName::File),
+                IdentityKind::Imported => Icon::new(super::icons::RiftIcon::KeyRound),
+            };
             div()
                 .id(("identity", ix))
                 .h_flex()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(border)
+                .min_h(px(64.))
+                .gap_4()
+                .px_4()
+                .py_2p5()
+                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(20.))
+                        .flex()
+                        .justify_center()
+                        .child(icon.text_color(muted)),
+                )
                 .child(
                     div()
                         .v_flex()
@@ -363,6 +374,8 @@ impl Render for IdentitiesView {
                 .child(
                     Button::new(("copy-pub", ix))
                         .small()
+                        .ghost()
+                        .icon(IconName::Copy)
                         .label(t!("identities.copy_public").to_string())
                         .disabled(identity.public_key.is_none())
                         .on_click(
@@ -374,38 +387,37 @@ impl Render for IdentitiesView {
                 .child(
                     Button::new(("delete", ix))
                         .small()
-                        .danger()
-                        .label(t!("common.delete").to_string())
+                        .ghost()
+                        .icon(IconName::Delete)
+                        .tooltip(t!("common.delete").to_string())
+                        .accessibility_label(t!("common.delete").to_string())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.ask_delete(ix, window, cx)
                         })),
                 )
         });
 
+        // Embedded in the settings page, which provides title and scrolling.
+        let card = || {
+            div()
+                .v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(surf.card_border)
+                .bg(surf.card)
+                .overflow_hidden()
+        };
         div()
             .id("identities")
             .v_flex()
-            .size_full()
-            .overflow_y_scroll()
-            .gap_4()
-            .p_4()
+            .w_full()
+            .gap_2()
             .child(
-                div()
-                    .text_lg()
-                    .font_semibold()
-                    .child(t!("identities.title").to_string()),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
+                card()
                     .when(self.identities.is_empty(), |d| {
                         d.child(
                             div()
-                                .p_3()
+                                .p_4()
                                 .text_sm()
                                 .text_color(muted)
                                 .child(t!("identities.empty").to_string()),
@@ -422,48 +434,61 @@ impl Render for IdentitiesView {
                 )
             })
             .child(section(t!("identities.add_title").to_string()))
-            .child(Input::new(&self.name).aria_label(t!("identities.name_placeholder").to_string()))
             .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_2()
+                card()
+                    .p_4()
+                    .gap_3()
                     .child(
-                        Button::new("generate")
-                            .primary()
-                            .label(t!("identities.generate").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.generate(window, cx)
-                            })),
+                        Input::new(&self.name)
+                            .aria_label(t!("identities.name_placeholder").to_string()),
                     )
                     .child(
-                        Button::new("import-file")
-                            .label(t!("identities.import_file").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.import_file(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("add-agent")
-                            .label(t!("identities.add_agent").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.add_agent(window, cx)
-                            })),
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("generate")
+                                    .primary()
+                                    .label(t!("identities.generate").to_string())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.generate(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("import-file")
+                                    .label(t!("identities.import_file").to_string())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.import_file(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-agent")
+                                    .label(t!("identities.add_agent").to_string())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.add_agent(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(section(t!("identities.paste_title").to_string()))
             .child(
-                Textarea::new(&self.paste)
-                    .aria_label(t!("identities.paste_placeholder").to_string()),
-            )
-            .child(
-                div().h_flex().child(
-                    Button::new("import-paste")
-                        .label(t!("identities.import_paste").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.import_paste(window, cx)
-                        })),
-                ),
+                card()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        Textarea::new(&self.paste)
+                            .aria_label(t!("identities.paste_placeholder").to_string()),
+                    )
+                    .child(
+                        div().h_flex().child(
+                            Button::new("import-paste")
+                                .label(t!("identities.import_paste").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.import_paste(window, cx)
+                                })),
+                        ),
+                    ),
             )
     }
 }

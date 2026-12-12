@@ -24,6 +24,7 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use super::app::Workspace;
+use super::icons::RiftIcon;
 use super::tabs::tag_color;
 use crate::keymap::cmd;
 use crate::model::{Connection, Folder, Profile, TagColor};
@@ -269,7 +270,9 @@ pub fn duplicate_of(conn: &Connection, suffix: &str) -> Connection {
 /// Width of the sidebar.
 const WIDTH: f32 = 260.;
 /// Height of one list row.
-const ROW_H: f32 = 40.;
+const ROW_H: f32 = 44.;
+/// Vertical gap between two entries (half above, half below each block).
+const ROW_GAP: f32 = 4.;
 /// Indent per folder level.
 const INDENT: f32 = 14.;
 
@@ -667,12 +670,22 @@ impl SidebarView {
         let this = cx.entity().downgrade();
         let workspace = self.workspace.downgrade();
         Button::new("profile-switcher")
-            .ghost()
+            .outline()
             .small()
             .w_full()
-            .label(current.clone())
-            .icon(IconName::ChevronsUpDown)
+            .h(px(super::style::BAR_CONTROL_H))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_flex()
+                    .gap_2()
+                    .child(Icon::new(RiftIcon::Users).small())
+                    .child(div().min_w_0().truncate().child(current.clone())),
+            )
+            .dropdown_caret(true)
             .tooltip(t!("sidebar.profile").to_string())
+            .accessibility_label(format!("{}: {current}", t!("sidebar.profile")))
             .dropdown_menu(move |menu, _, cx| {
                 // The folder is read when the menu opens, never at startup.
                 let names = workspace
@@ -721,18 +734,19 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let surf = super::style::surfaces(cx);
         let selected = self.selected == Some(row.id());
         let (sel_bg, hover_bg, muted, fg) = (
-            theme.sidebar_accent,
-            theme.sidebar_accent.opacity(0.5),
+            surf.selected,
+            surf.hover,
             theme.muted_foreground,
-            theme.sidebar_foreground,
+            theme.foreground,
         );
         let id = row.id();
         let this = cx.entity().downgrade();
         let base = div()
             .id(ElementId::Uuid(id))
-            .h(px(ROW_H))
+            .h(px(ROW_H - ROW_GAP))
             .w_full()
             .h_flex()
             .gap_1p5()
@@ -744,7 +758,7 @@ impl SidebarView {
                     d.bg(if focused_list {
                         sel_bg
                     } else {
-                        sel_bg.opacity(0.6)
+                        sel_bg.opacity(0.7)
                     })
                 } else {
                     d.hover(|s| s.bg(hover_bg))
@@ -801,7 +815,7 @@ impl SidebarView {
                             IconName::Folder
                         })
                         .small()
-                        .text_color(muted),
+                        .text_color(folder_color(cx)),
                     )
                     .child(
                         div()
@@ -822,25 +836,32 @@ impl SidebarView {
                 ..
             } => {
                 let row = row.clone();
-                base.pl(px(4. + *depth as f32 * INDENT + 18.))
+                base.pl(px(4. + *depth as f32 * INDENT + 16.))
+                    .gap_2()
                     .child(
-                        div()
+                        Icon::new(RiftIcon::Server)
+                            .size(px(18.))
                             .flex_none()
-                            .size(px(8.))
-                            .rounded_full()
-                            .when_some(*color, |d, c| d.bg(tag_color(c)))
-                            .when(color.is_none(), |d| d.border_1().border_color(muted)),
+                            .text_color(color.map_or(muted, tag_color)),
                     )
                     .child(
+                        // Name and address as one tight block.
                         div()
                             .flex_1()
                             .min_w_0()
                             .v_flex()
-                            .child(div().truncate().text_sm().child(name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(18.))
+                                    .child(name.clone()),
+                            )
                             .child(
                                 div()
                                     .truncate()
                                     .text_xs()
+                                    .line_height(px(15.))
                                     .text_color(muted)
                                     .child(detail.clone()),
                             ),
@@ -974,6 +995,15 @@ fn root_menu(menu: PopupMenu, this: &WeakEntity<SidebarView>, writable: bool) ->
     ))
 }
 
+/// Folder icons in a warm yellow, like Explorer.
+fn folder_color(cx: &App) -> gpui::Hsla {
+    if cx.theme().is_dark() {
+        gpui::rgb(0xe8b84a).into()
+    } else {
+        gpui::rgb(0xd29a1d).into()
+    }
+}
+
 /// The theme background is cleared for Mica, so dialogs need their own.
 fn dialog_bg(cx: &App) -> gpui::Hsla {
     cx.theme().popover
@@ -1038,13 +1068,57 @@ fn ask_name(
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, border, muted) = (theme.sidebar, theme.sidebar_border, theme.muted_foreground);
+        let muted = theme.muted_foreground;
         let ws = self.workspace.read(cx);
         let writable = ws.profile_writable();
         let empty_profile = ws.profile.connections.is_empty() && ws.profile.folders.is_empty();
         let count = self.rows.len();
         let this = cx.entity().downgrade();
-        let list = if count == 0 {
+        let list = if count == 0 && empty_profile && writable {
+            div()
+                .flex_1()
+                .v_flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .pt_10()
+                .text_center()
+                .child(
+                    div()
+                        .size(px(44.))
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(super::style::surfaces(cx).card)
+                        .child(Icon::new(RiftIcon::Server).size(px(22.)).text_color(muted)),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .text_sm()
+                        .font_semibold()
+                        .child(t!("sidebar.empty_title").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("sidebar.empty_body").to_string()),
+                )
+                .child(
+                    Button::new("sidebar-empty-new")
+                        .primary()
+                        .small()
+                        .mt_2()
+                        .icon(IconName::Plus)
+                        .label(t!("sidebar.new_connection").to_string())
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            window.dispatch_action(Box::new(cmd::NewConnection), cx)
+                        }),
+                )
+                .into_any_element()
+        } else if count == 0 {
             div()
                 .flex_1()
                 .p_3()
@@ -1052,10 +1126,8 @@ impl Render for SidebarView {
                 .text_color(muted)
                 .child(if !empty_profile {
                     t!("sidebar.no_matches").to_string()
-                } else if writable {
-                    t!("sidebar.empty").to_string()
                 } else {
-                    // The banner explains why there is nothing.
+                    // Read-only: the banner explains why there is nothing.
                     String::new()
                 })
                 .into_any_element()
@@ -1068,7 +1140,11 @@ impl Render for SidebarView {
                     range
                         .map(|ix| {
                             let row = this.rows[ix].clone();
-                            this.render_row(&row, writable, focused, cx)
+                            // Entries are blocks with a gap between them.
+                            div()
+                                .h(px(ROW_H))
+                                .py(px(ROW_GAP / 2.))
+                                .child(this.render_row(&row, writable, focused, cx))
                                 .into_any_element()
                         })
                         .collect()
@@ -1086,12 +1162,20 @@ impl Render for SidebarView {
             .h_full()
             .v_flex()
             .gap_1()
-            .pt_1()
-            .pb_2()
-            .bg(bg)
-            .border_r_1()
-            .border_color(border)
-            .child(div().px_2().child(self.render_profile_switcher(cx)))
+            .child(
+                // Same height as the tab bar; its bottom line continues the
+                // top edge of the content layer.
+                div()
+                    .flex_none()
+                    .h(px(super::style::BAR_H + 1.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(super::style::surfaces(cx).layer_border)
+                    .child(self.render_profile_switcher(cx)),
+            )
+            .child(div().h_1())
             .child(
                 div()
                     .px_2()
@@ -1150,13 +1234,17 @@ impl Render for SidebarView {
             )
             .child(
                 div()
+                    .flex_none()
+                    .h(px(super::style::BAR_H))
                     .px_2()
                     .h_flex()
+                    .items_center()
                     .gap_1()
                     .child(
                         Button::new("sidebar-new-connection")
                             .ghost()
                             .small()
+                            .h(px(super::style::BAR_CONTROL_H))
                             .icon(IconName::Plus)
                             .label(t!("sidebar.new_connection").to_string())
                             .disabled(!writable)
@@ -1169,6 +1257,7 @@ impl Render for SidebarView {
                         Button::new("sidebar-settings")
                             .ghost()
                             .small()
+                            .size(px(super::style::BAR_CONTROL_H))
                             .icon(IconName::Settings)
                             .tooltip(t!("app.settings").to_string())
                             .accessibility_label(t!("app.settings").to_string())

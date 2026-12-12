@@ -10,7 +10,7 @@ use gpui::{
     rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
@@ -43,8 +43,25 @@ fn path_id(path: &[bool]) -> u64 {
         .fold(1u64, |v, &b| v.wrapping_shl(1) | u64::from(b))
 }
 
+/// What a tab shows; picks its icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabKind {
+    Terminal,
+    Settings,
+}
+
+impl TabKind {
+    pub fn icon(self) -> Icon {
+        match self {
+            TabKind::Terminal => Icon::new(IconName::SquareTerminal),
+            TabKind::Settings => Icon::new(IconName::Settings),
+        }
+    }
+}
+
 pub struct Tab {
     pub title: String,
+    pub kind: TabKind,
     pub color: Option<TagColor>,
     pub root: PaneNode,
     pub focused: PaneId,
@@ -102,6 +119,7 @@ impl TabsView {
     pub fn open_tab(
         &mut self,
         title: impl Into<String>,
+        kind: TabKind,
         color: Option<TagColor>,
         content: Option<AnyView>,
         cx: &mut Context<Self>,
@@ -112,6 +130,7 @@ impl TabsView {
         }
         self.tabs.push(Tab {
             title: title.into(),
+            kind,
             color,
             root: PaneNode::Leaf(pane),
             focused: pane,
@@ -233,6 +252,13 @@ impl TabsView {
         Some((ix, pane))
     }
 
+    /// Title and kind of the active tab.
+    pub fn active_tab(&self) -> Option<(&str, TabKind)> {
+        self.tabs
+            .get(self.active)
+            .map(|t| (t.title.as_str(), t.kind))
+    }
+
     /// Whether any tab is open.
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
@@ -321,44 +347,46 @@ impl TabsView {
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (tab_active, tab_active_fg, tab_fg, hover) = (
-            theme.tab_active,
-            theme.tab_active_foreground,
-            theme.tab_foreground,
-            theme.secondary_hover,
-        );
+        let surf = super::style::surfaces(cx);
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
             div()
                 .id(("tab", ix))
                 .h_flex()
                 .flex_shrink(1.)
-                .min_w(px(72.))
+                .min_w(px(96.))
                 .max_w(px(220.))
-                .h(px(28.))
-                .gap_1p5()
-                .pl_2()
+                .h(px(super::style::BAR_CONTROL_H))
+                .gap_2()
+                .pl_2p5()
                 .pr_1()
                 .rounded_md()
+                .border_1()
                 .cursor_pointer()
                 .text_sm()
                 .map(|d| {
                     if active {
-                        d.bg(tab_active).text_color(tab_active_fg)
+                        d.bg(surf.card)
+                            .border_color(surf.layer_border)
+                            .text_color(fg)
                     } else {
-                        d.text_color(tab_fg).hover(|s| s.bg(hover))
+                        d.border_color(gpui::transparent_black())
+                            .text_color(muted)
+                            .hover(|s| s.bg(surf.hover).text_color(fg))
                     }
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
-                .when_some(tab.color, |d, c| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(tag_color(c)),
-                    )
-                })
+                .child(
+                    tab.kind
+                        .icon()
+                        .small()
+                        .flex_none()
+                        .map(|i| match tab.color {
+                            Some(c) => i.text_color(tag_color(c)),
+                            None => i,
+                        }),
+                )
                 .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
                 .child(
                     Button::new(("close-tab", ix))
@@ -366,6 +394,7 @@ impl TabsView {
                         .xsmall()
                         .icon(IconName::Close)
                         .tooltip(t!("tabs.close_tab").to_string())
+                        .accessibility_label(t!("tabs.close_tab").to_string())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.close_tab(ix, cx);
@@ -376,16 +405,19 @@ impl TabsView {
             .h_flex()
             .flex_none()
             .min_w_0()
-            .h(px(34.))
+            .h(px(super::style::BAR_H))
             .gap_1()
-            .px_1()
+            // The first tab starts flush with the content layer below.
+            .pr_1p5()
             .children(tabs)
             .child(
                 Button::new("new-tab")
                     .ghost()
                     .small()
+                    .size(px(super::style::BAR_CONTROL_H))
                     .icon(IconName::Plus)
                     .tooltip(t!("tabs.new_tab").to_string())
+                    .accessibility_label(t!("tabs.new_tab").to_string())
                     .on_click(|_: &ClickEvent, window, cx| {
                         window.dispatch_action(Box::new(cmd::NewTab), cx);
                     }),
@@ -401,10 +433,13 @@ impl TabsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PaneNode::Leaf(pane) => self.render_pane(*pane, *pane == focused, cx),
+            // A lone pane needs no focus ring.
+            PaneNode::Leaf(pane) => {
+                self.render_pane(*pane, !path.is_empty() && *pane == focused, cx)
+            }
             PaneNode::Split { axis, ratio, a, b } => {
                 let ratio = super::panes::clamp_ratio(*ratio);
-                let border = cx.theme().border;
+                let border = super::style::surfaces(cx).layer_border;
                 let first = self.render_node(a, focused, &[path, &[false]].concat(), cx);
                 let second = self.render_node(b, focused, &[path, &[true]].concat(), cx);
                 let axis = *axis;
@@ -475,7 +510,7 @@ impl TabsView {
     fn render_pane(&self, pane: PaneId, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let ring = if focused {
-            theme.primary
+            theme.primary.opacity(0.6)
         } else {
             gpui::transparent_black()
         };
@@ -509,16 +544,37 @@ impl Render for TabsView {
             let focus = self.active_focus();
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
+        let surf = super::style::surfaces(cx);
+        let terminal = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.kind == TabKind::Terminal);
         let body = match self.tabs.get(self.active) {
             Some(tab) => self.render_node(&tab.root, tab.focused, &[], cx),
             None => div()
                 .size_full()
-                .flex()
+                .v_flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(t!("tabs.no_tabs").to_string())
+                .gap_2()
+                .child(
+                    gpui::img(super::icons::LOGO_LARGE)
+                        .size(px(64.))
+                        .opacity(0.85)
+                        .mb_2(),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child(t!("tabs.no_tabs").to_string()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("tabs.no_tabs_hint").to_string()),
+                )
                 .into_any_element(),
         };
         div()
@@ -528,6 +584,19 @@ impl Render for TabsView {
             .key_context("Tabs")
             .track_focus(&self.focus)
             .child(self.render_tab_bar(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                // The content layer on top of Mica, rounded where it meets
+                // the sidebar.
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded_tl_lg()
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(surf.layer_border)
+                    .bg(if terminal { surf.terminal } else { surf.layer })
+                    .overflow_hidden()
+                    .child(body),
+            )
     }
 }

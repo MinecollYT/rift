@@ -46,6 +46,20 @@ names the copyright holders from the upstream repository's LICENSE,
 COPYRIGHT or AUTHORS file (or the Cargo authors) next to the license id,
 and the standard license text appears in the same file.
 
+## Bundled assets
+
+| Asset | Version | License | Source |
+|---|---|---|---|
+| Lucide icons in `assets/icons/` (all SVGs except `rift-logo*.svg`) | 1.43.0 | ISC | https://github.com/lucide-icons/lucide |
+
+The SVGs are copied unmodified from the Lucide set that gpui-kit-assets
+bundles and are compiled into `rift.exe`. ISC License, Copyright (c) 2026
+Lucide Icons and Contributors: Permission to use, copy, modify, and/or
+distribute this software for any purpose with or without fee is hereby
+granted, provided that the above copyright notice and this permission notice
+appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR
+DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE.
+
 ## Copied code
 
 None yet. Code taken from termy (MIT) or gpui-terminal (MIT/Apache-2.0) gets

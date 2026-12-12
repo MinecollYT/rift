@@ -45,12 +45,34 @@ fn init_components(cx: &mut App) {
 }
 
 /// gpui-component themes are opaque. Clear the window surface and title bar
-/// and let the sidebar tint the backdrop, so Mica shows through.
+/// so the Mica or Acrylic backdrop shows through (kept with `Solid`).
 /// Must run again after every theme change (light/dark switch).
-fn make_theme_translucent(cx: &mut App) {
+fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
     let theme = Theme::global_mut(cx);
+    if backdrop == model::Backdrop::Solid {
+        // A Windows 11 like neutral instead of the theme's pure black/white.
+        let bg: gpui::Hsla = if theme.mode.is_dark() {
+            gpui::rgb(0x202020).into()
+        } else {
+            gpui::rgb(0xf3f3f3).into()
+        };
+        theme.colors.background = bg;
+        theme.tokens.background = bg.into();
+        theme.colors.title_bar = bg;
+        theme.tokens.title_bar = bg.into();
+        return;
+    }
     let clear = gpui::transparent_black();
     let sidebar = theme.colors.sidebar.opacity(0.5);
+    // Menus, dialogs and popovers stay opaque so they read well over any
+    // backdrop; the gray of Windows 11 flyouts rather than near-black.
+    let popover: gpui::Hsla = if theme.mode.is_dark() {
+        gpui::rgb(0x2c2c2c).into()
+    } else {
+        gpui::rgb(0xf9f9f9).into()
+    };
+    theme.colors.popover = popover;
+    theme.tokens.popover = popover.into();
     theme.colors.background = clear;
     theme.tokens.background = clear.into();
     theme.colors.title_bar = clear;
@@ -72,7 +94,7 @@ fn main() {
         std::process::exit(code);
     }
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(ui::icons::Assets)
         .run(|cx: &mut App| {
             // One small TOML read; a missing or broken file falls back to defaults.
             let dir = platform::config_dir();
@@ -83,9 +105,14 @@ fn main() {
             // (gpui_component::init above): `bind` snapshots them as the base
             // that `keymap::rebind` restores; later ones are dropped on a rebind.
             keymap::bind(&loaded.value().settings, cx);
+            let backdrop = loaded.value().settings.backdrop;
             let options = WindowOptions {
-                // Mica from the first frame avoids an opaque flash at startup.
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                // The material from the first frame avoids an opaque flash
+                // at startup (Acrylic is switched on right after creation).
+                window_background: match backdrop {
+                    model::Backdrop::Solid => WindowBackgroundAppearance::Opaque,
+                    _ => WindowBackgroundAppearance::MicaBackdrop,
+                },
                 window_min_size: Some(size(px(640.), px(400.))),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some(t!("app.window_title").to_string().into()),
@@ -93,8 +120,8 @@ fn main() {
                 }),
                 ..TitleBar::window_options()
             };
-            cx.open_window(options, |window, cx| {
-                platform::apply_backdrop(window);
+            cx.open_window(options, move |window, cx| {
+                platform::apply_backdrop(window, backdrop);
                 // Theme setting (System follows Windows, which also tints
                 // Mica) and accent color.
                 ui::app::apply_window_theme(&loaded.value().settings, window, cx);

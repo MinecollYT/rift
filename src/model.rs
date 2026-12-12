@@ -28,6 +28,19 @@ pub enum Theme {
     Dark,
 }
 
+/// Window material behind the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backdrop {
+    /// Windows 11 Mica, tinted by the wallpaper.
+    #[default]
+    Mica,
+    /// Windows 11 Acrylic, blurs what is behind the window.
+    Acrylic,
+    /// Plain theme color, no transparency.
+    Solid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyMode {
@@ -172,6 +185,7 @@ mod overrides {
 pub struct Settings {
     pub language: Language,
     pub theme: Theme,
+    pub backdrop: Backdrop,
     pub font_family: String,
     pub font_size: f32,
     pub scrollback: usize,
@@ -200,6 +214,7 @@ impl Default for Settings {
         Self {
             language: Language::default(),
             theme: Theme::default(),
+            backdrop: Backdrop::default(),
             font_family: "Cascadia Mono".into(),
             font_size: 13.0,
             scrollback: 10_000,

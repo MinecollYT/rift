@@ -11,9 +11,10 @@ use std::time::Duration;
 use gpui::{
     AnyView, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, canvas, div, prelude::FluentBuilder as _, px,
+    Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::Input;
 use gpui_component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar, WindowExt,
 };
@@ -22,10 +23,11 @@ use uuid::Uuid;
 
 use super::connection_editor::ConnectionEditor;
 use super::dialogs;
+use super::icons;
 use super::panes::{Axis, Direction};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
-use super::tabs::TabsView;
+use super::tabs::{TabKind, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
 use crate::model::{Config, Connection, Identity, IdentityKind, Profile, Settings};
@@ -534,8 +536,9 @@ fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
 /// Theme setting and accent, Mica tint to match, then Rift's translucency.
 pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App) {
     settings::apply_theme(settings, Some(window), cx);
+    platform::apply_backdrop(window, settings.backdrop);
     platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
-    crate::make_theme_translucent(cx);
+    crate::make_theme_translucent(cx, settings.backdrop);
 }
 
 /// Applies the look of `settings` (language, theme, accent) to the app.
@@ -786,7 +789,13 @@ impl RiftApp {
         self._settings_sub = Some(cx.subscribe_in(&view, window, Self::on_settings));
         self.settings = Some(view.downgrade());
         self.tabs.update(cx, |tabs, cx| {
-            tabs.open_tab(t!("app.settings").to_string(), None, Some(view.into()), cx);
+            tabs.open_tab(
+                t!("app.settings").to_string(),
+                TabKind::Settings,
+                None,
+                Some(view.into()),
+                cx,
+            );
         });
     }
 
@@ -1041,7 +1050,7 @@ impl RiftApp {
             let pane = if split && !tabs.is_empty() {
                 tabs.split_focused(Axis::Horizontal, Some(view), cx)
             } else {
-                Some(tabs.open_tab(title, color, Some(view), cx))
+                Some(tabs.open_tab(title, TabKind::Terminal, color, Some(view), cx))
             };
             if let Some(pane) = pane {
                 tabs.set_pane_focus(pane, focus);
@@ -1094,6 +1103,68 @@ impl RiftApp {
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+    }
+
+    /// Custom title bar: logo, title of the active view, the settings
+    /// search while the settings tab is shown, window controls.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let active = if self.welcome.is_some() {
+            None
+        } else {
+            self.tabs
+                .read(cx)
+                .active_tab()
+                .map(|(title, kind)| (title.to_string(), kind))
+        };
+        let search = match &active {
+            Some((_, TabKind::Settings)) => self
+                .settings
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .map(|s| s.read(cx).search_input().clone()),
+            _ => None,
+        };
+        let title = div()
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .text_sm()
+            .child(img(icons::LOGO).flex_none().size(px(16.)).mr_1())
+            .map(|d| match active {
+                Some((title, kind)) => d
+                    .child(kind.icon().small().flex_none().text_color(muted))
+                    .child(div().min_w_0().truncate().text_color(fg).child(title)),
+                None => d.child(
+                    div()
+                        .text_color(fg)
+                        .child(t!("app.window_title").to_string()),
+                ),
+            });
+        TitleBar::new()
+            .border_b_0()
+            .child(title)
+            .when_some(search, |bar, search| {
+                bar.child(
+                    // Occludes the drag area so clicks reach the field.
+                    div()
+                        .id("title-search")
+                        .occlude()
+                        .flex_shrink(1.)
+                        .w(px(440.))
+                        .min_w(px(160.))
+                        .child(
+                            Input::new(&search).small().cleanable(true).prefix(
+                                gpui_component::Icon::new(IconName::Search)
+                                    .small()
+                                    .text_color(muted),
+                            ),
+                        ),
+                )
+            })
+            .child(div().flex_1())
     }
 
     fn render_banners(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1178,7 +1249,7 @@ impl Render for RiftApp {
             return div()
                 .v_flex()
                 .size_full()
-                .child(TitleBar::new())
+                .child(self.render_title_bar(cx))
                 .child(div().flex_1().min_h_0().child(welcome))
                 .child(probe)
                 .into_any_element();
@@ -1272,7 +1343,7 @@ impl Render for RiftApp {
             .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
                 t.resize(Direction::Down, cx)
             }))
-            .child(TitleBar::new())
+            .child(self.render_title_bar(cx))
             .children(self.render_update_banner(cx))
             .children(self.render_banners(cx))
             .child(

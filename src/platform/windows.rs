@@ -10,9 +10,45 @@ pub(super) const REGISTRY_KEY: &str = r"Software\Rift";
 /// Registry value holding a user-chosen config folder.
 pub(super) const CONFIG_DIR_VALUE: &str = "ConfigDir";
 
-/// Puts the Windows 11 Mica material behind the window.
-pub fn apply_backdrop(window: &mut Window) {
-    window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+/// Puts the chosen Windows 11 material behind the window (or none).
+pub fn apply_backdrop(window: &mut Window, backdrop: crate::model::Backdrop) {
+    use crate::model::Backdrop;
+    match backdrop {
+        Backdrop::Solid => {
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        }
+        Backdrop::Mica => {
+            window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+        }
+        Backdrop::Acrylic => {
+            // GPUI sets up the DWM frame for Mica; swap the material for
+            // Acrylic (DWMSBT_TRANSIENTWINDOW) on top of that.
+            window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+            set_dwm_backdrop_type(window, 3);
+        }
+    }
+}
+
+/// `DWMWA_SYSTEMBACKDROP_TYPE`: 2 = Mica, 3 = Acrylic, 4 = Mica Alt.
+fn set_dwm_backdrop_type(window: &Window, kind: i32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: valid HWND of our own window; the attribute is a DWORD read
+    // from a pointer that lives for the call.
+    unsafe {
+        DwmSetWindowAttribute(
+            h.hwnd.get() as _,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&kind as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 /// Light or dark Mica tint and title bar. GPUI only follows the Windows

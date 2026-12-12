@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -196,13 +196,15 @@ impl WelcomeView {
     }
 
     fn section(&self, title: String, body: impl IntoElement, cx: &Context<Self>) -> AnyElement {
+        let surf = super::style::surfaces(cx);
         div()
             .v_flex()
-            .gap_2()
-            .p_3()
+            .gap_3()
+            .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(surf.card_border)
+            .bg(surf.card)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(body)
             .into_any_element()
@@ -486,12 +488,23 @@ impl WelcomeView {
                 .v_flex()
                 .children(lines.into_iter().map(|l| div().child(format!("- {l}"))))
         };
+        let surf = super::style::surfaces(cx);
         div()
             .v_flex()
             .gap_1()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(surf.card_border)
+            .bg(surf.card)
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(t!("welcome.summary.title").to_string())
+            .child(
+                div()
+                    .text_color(cx.theme().foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("welcome.summary.title").to_string()),
+            )
             .child(body)
             .into_any_element()
     }
@@ -621,18 +634,33 @@ impl Render for WelcomeView {
                     .v_flex()
                     .gap_4()
                     .mx_auto()
-                    .max_w(px(640.))
-                    .p_6()
+                    .max_w(px(680.))
+                    .px_6()
+                    .pb_8()
+                    // Short page: sit a bit above the middle, like a dialog.
+                    .pt(px(if customize { 32. } else { 120. }))
                     .child(
                         div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child(t!("welcome.title").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("welcome.subtitle").to_string()),
+                            .h_flex()
+                            .gap_5()
+                            .pb_2()
+                            .child(img(super::icons::LOGO_LARGE).size(px(72.)).flex_none())
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_3xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(t!("welcome.title").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t!("welcome.subtitle").to_string()),
+                                    ),
+                            ),
                     )
                     .when(customize, |d| {
                         d.child(self.origin_section(cx))
