@@ -302,7 +302,11 @@ pub struct TerminalView {
     scroll_rest: Pixels,
     blink_on: bool,
     bell_flash: bool,
-    _blink: Option<Task<()>>,
+    /// Runs only while the cursor blinks (see `sync_blink`), so an idle,
+    /// unfocused or minimized window has no timer waking it.
+    blink: Option<Task<()>>,
+    /// Focus and window activation observers that start and stop `blink`.
+    _blink_watch: [Subscription; 3],
     _pump: Task<()>,
     /// Stops the current pump (set on reconnect, under the terminal lock).
     pump_stop: Arc<AtomicBool>,
@@ -331,7 +335,12 @@ impl TerminalView {
         let bell = term.get().bell_signal();
         let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
         let look = Look::from_settings(settings);
-        let blink = look.cursor_blink.then(|| Self::blink_task(window, cx));
+        let focus = cx.focus_handle();
+        let blink_watch = [
+            cx.on_focus(&focus, window, Self::sync_blink),
+            cx.on_blur(&focus, window, Self::sync_blink),
+            cx.observe_window_activation(window, Self::sync_blink),
+        ];
         Self {
             term,
             session,
@@ -344,7 +353,7 @@ impl TerminalView {
             target: None,
             asked_user: None,
             title: title.into(),
-            focus: cx.focus_handle(),
+            focus,
             font_size: look.font_size,
             look,
             geometry: Rc::new(Cell::new(None)),
@@ -353,7 +362,8 @@ impl TerminalView {
             scroll_rest: px(0.),
             blink_on: true,
             bell_flash: false,
-            _blink: blink,
+            blink: None,
+            _blink_watch: blink_watch,
             _pump: pump,
             pump_stop,
             #[cfg(debug_assertions)]
@@ -403,12 +413,9 @@ impl TerminalView {
         if look == self.look {
             return;
         }
-        if look.cursor_blink != self.look.cursor_blink {
-            self._blink = look.cursor_blink.then(|| Self::blink_task(window, cx));
-            self.blink_on = true;
-        }
         self.font_size = look.font_size;
         self.look = look;
+        self.sync_blink(window, cx);
         cx.notify();
     }
 
@@ -445,6 +452,24 @@ impl TerminalView {
         (task, stop)
     }
 
+    /// Starts the blink timer when the cursor should blink (blinking on, a
+    /// connected session, this view focused in the active window) and stops
+    /// it otherwise, leaving the cursor shown.
+    fn sync_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let want = self.look.cursor_blink
+            && matches!(self.phase, Phase::Connected)
+            && window.is_window_active()
+            && self.focus.is_focused(window);
+        if want == self.blink.is_some() {
+            return;
+        }
+        self.blink = want.then(|| Self::blink_task(window, cx));
+        if !self.blink_on {
+            self.blink_on = true;
+            cx.notify();
+        }
+    }
+
     fn blink_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -475,7 +500,10 @@ impl TerminalView {
                     self.ring(cx);
                 }
             }
-            Msg::Event(ev) => self.on_event(ev, window, cx),
+            Msg::Event(ev) => {
+                self.on_event(ev, window, cx);
+                self.sync_blink(window, cx);
+            }
         }
         cx.notify();
     }
@@ -611,6 +639,7 @@ impl TerminalView {
         self.prompt = None;
         self.blocked = None;
         self.details_open = false;
+        self.sync_blink(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
