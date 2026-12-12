@@ -42,6 +42,26 @@ pub async fn connect_all() -> Vec<Client> {
     found
 }
 
+/// Plain public keys (no certificates) of every reachable agent, deduplicated,
+/// with the agent's comment. For the welcome page, never on the startup path.
+#[allow(dead_code)] // used by the welcome page, wired up by Task 10
+pub async fn list_keys() -> Vec<(PublicKey, String)> {
+    let mut out: Vec<(PublicKey, String)> = Vec::new();
+    for mut client in connect_all().await {
+        let Ok(ids) = client.request_identities().await else {
+            continue;
+        };
+        for id in ids {
+            if let AgentIdentity::PublicKey { key, comment } = id
+                && !out.iter().any(|(k, _)| k.key_data() == key.key_data())
+            {
+                out.push((key, comment));
+            }
+        }
+    }
+    out
+}
+
 /// One agent identity to offer to the server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Candidate {

@@ -6,6 +6,8 @@ mod keymap;
 #[allow(dead_code)] // consumers arrive in later tasks
 mod keys;
 mod model;
+#[allow(dead_code)] // opened by the main window (Task 10)
+mod onboarding;
 mod platform;
 mod secrets;
 mod ssh;
