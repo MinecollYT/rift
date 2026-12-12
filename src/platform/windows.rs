@@ -15,6 +15,16 @@ pub fn apply_backdrop(window: &mut Window) {
     window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
 }
 
+/// Plays the default system sound (terminal bell).
+pub fn beep() {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
+    // SAFETY: no pointers involved; failure only means no sound.
+    unsafe {
+        MessageBeep(MB_OK);
+    }
+}
+
 /// Reads a string value from `HKCU\<key>`. Missing key or value is `None`.
 pub(super) fn read_registry_path(key: &str, value: &str) -> Option<PathBuf> {
     let s = windows_registry::CURRENT_USER

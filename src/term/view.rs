@@ -1,0 +1,1359 @@
+//! GPUI terminal view: draws one session's grid and turns keyboard, mouse
+//! and clipboard gestures into input for the remote shell.
+//!
+//! Written for Rift (no code copied from termy, gpui-terminal or Zed). The
+//! VT parser runs on the SSH runtime, off the UI thread: output is fed into
+//! the shared `TermCore` there and the view only gets a coalesced redraw
+//! request, so a flood of output never blocks the window.
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StrikethroughStyle, Styled,
+    Subscription, Task, TextAlign, UTF16Selection, UnderlineStyle, Window, canvas, div, fill,
+    point, prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::ContextMenuExt as _;
+use gpui_component::spinner::Spinner;
+use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use rust_i18n::t;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+use super::core::{SelectKind, TermCore};
+use super::input::{self as keys, ClipboardAction};
+use super::snapshot::{Palette, Rgb, Snapshot};
+use crate::keymap::cmd;
+use crate::model::{Bell, Connection, CopyMode, CursorStyle, Identity, Settings};
+use crate::ssh::known_hosts::{HostKeyStatus, StoredKey};
+use crate::ssh::{ConnectOptions, SessionEvent, SessionHandle, runtime};
+
+const MIN_FONT_SIZE: f32 = 6.0;
+const MAX_FONT_SIZE: f32 = 72.0;
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const BELL_FLASH: Duration = Duration::from_millis(150);
+/// Size until the first layout measured the real one.
+const INITIAL_SIZE: (u16, u16) = (80, 24);
+
+/// Everything needed to open (and reopen) a session.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub conn: Connection,
+    pub identity: Option<Identity>,
+    pub opts: ConnectOptions,
+}
+
+impl Target {
+    /// Starts a new session to this target on the shared SSH runtime.
+    pub fn start(&self, size: (u16, u16)) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
+        runtime::start(
+            self.conn.clone(),
+            self.identity.clone(),
+            size,
+            self.opts.clone(),
+        )
+    }
+}
+
+/// Debug builds only: `RIFT_DEV_CONNECT=host:port` makes new tabs connect
+/// there as user `dev` (e.g. the echo server example on 127.0.0.1:2222).
+/// `RIFT_DEV_KNOWN_HOSTS` points the host key check to another file.
+#[cfg(debug_assertions)]
+pub fn dev_target(settings: &Settings) -> Option<Target> {
+    let spec = std::env::var("RIFT_DEV_CONNECT").ok()?;
+    let (host, port) = spec.trim().rsplit_once(':')?;
+    let conn = Connection {
+        name: spec.trim().to_string(),
+        host: host.to_string(),
+        port: port.parse().ok()?,
+        user: "dev".into(),
+        ..Default::default()
+    };
+    let mut opts = ConnectOptions::from_settings(settings);
+    if let Ok(path) = std::env::var("RIFT_DEV_KNOWN_HOSTS") {
+        opts.known_hosts = path.into();
+    }
+    Some(Target {
+        conn,
+        identity: None,
+        opts,
+    })
+}
+
+#[cfg(not(debug_assertions))]
+pub fn dev_target(_: &Settings) -> Option<Target> {
+    None
+}
+
+/// Message from the pump on the SSH runtime to the view.
+enum Msg {
+    /// New output was parsed; draw again.
+    Redraw,
+    Event(SessionEvent),
+}
+
+enum Phase {
+    Connecting,
+    Connected,
+    Closed { reason: String },
+}
+
+/// A question the session waits for. Dropping it (tab closed, session
+/// ended) drops the reply sender, which the session reads as "no".
+enum Prompt {
+    HostKey {
+        fingerprint: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Secret {
+        passphrase: bool,
+        input: Entity<InputState>,
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        _enter: Subscription,
+    },
+}
+
+/// Terminal settings the view reads, copied from `Settings`.
+#[derive(Debug, Clone)]
+struct Look {
+    font_family: SharedString,
+    font_size: f32,
+    line_height: f32,
+    cursor: CursorStyle,
+    cursor_blink: bool,
+    bell: Bell,
+    copy_mode: CopyMode,
+}
+
+/// Grid geometry of the last frame, for mouse and IME positions.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    line_h: Pixels,
+    cols: usize,
+    rows: usize,
+    cursor: Option<(usize, usize)>,
+}
+
+impl Geometry {
+    /// Cell under `pos` (clamped to the grid) and whether it is the right half.
+    fn cell_at(&self, pos: Point<Pixels>) -> (usize, usize, bool) {
+        let x = ((pos.x - self.origin.x) / self.cell_w).max(0.0);
+        let y = ((pos.y - self.origin.y) / self.line_h).max(0.0);
+        let col = (x as usize).min(self.cols.saturating_sub(1));
+        let row = (y as usize).min(self.rows.saturating_sub(1));
+        (col, row, x.fract() >= 0.5)
+    }
+}
+
+/// The terminal state shared by the UI thread and the output pump. The pump
+/// steps back while the UI thread waits, so a flood of output cannot starve
+/// rendering or input (std mutexes are not fair).
+/// Upper bound for `SharedTerm::pump` yielding to the UI thread.
+const PUMP_MAX_YIELDS: u32 = 1000;
+
+struct SharedTerm {
+    core: Mutex<TermCore>,
+    ui_waiting: AtomicBool,
+}
+
+impl SharedTerm {
+    fn new(core: TermCore) -> Arc<Self> {
+        Arc::new(Self {
+            core: Mutex::new(core),
+            ui_waiting: AtomicBool::new(false),
+        })
+    }
+
+    fn get(&self) -> MutexGuard<'_, TermCore> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock for the UI thread: announces itself so the pump yields.
+    fn ui(&self) -> MutexGuard<'_, TermCore> {
+        self.ui_waiting.store(true, Ordering::Release);
+        let guard = self.get();
+        self.ui_waiting.store(false, Ordering::Release);
+        guard
+    }
+
+    /// Lock for the pump: lets a waiting UI thread go first.
+    ///
+    /// `ui_waiting` is only set while the UI thread blocks on the lock, which
+    /// lasts at most one chunk parse, so the spin is short. It is still bounded
+    /// so a runtime worker never spins indefinitely; after the bound the pump
+    /// just queues on the mutex like anyone else.
+    fn pump(&self) -> MutexGuard<'_, TermCore> {
+        for _ in 0..PUMP_MAX_YIELDS {
+            if !self.ui_waiting.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        self.get()
+    }
+}
+
+fn hsla(c: Rgb) -> Hsla {
+    gpui::rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
+}
+
+/// Feeds session output into the terminal on the SSH runtime and forwards
+/// everything else to the view. Ends when the view is gone or `stop` is set
+/// (checked under the terminal lock, so no output is fed after the view set it
+/// while holding that lock, e.g. on reconnect).
+fn spawn_pump(
+    mut events: mpsc::Receiver<SessionEvent>,
+    term: Arc<SharedTerm>,
+    session: SessionHandle,
+    dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    ui: mpsc::UnboundedSender<Msg>,
+) {
+    let bell = term.get().bell_signal();
+    runtime::get().spawn(async move {
+        while let Some(ev) = events.recv().await {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match ev {
+                SessionEvent::Output(bytes) => {
+                    let replies = {
+                        let mut t = term.pump();
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        t.feed(&bytes);
+                        t.take_replies()
+                    };
+                    if !replies.is_empty() {
+                        session.write(replies);
+                    }
+                    // One pending redraw is enough, however much output arrives;
+                    // a bell always gets through so it is not missed.
+                    let wake = !dirty.swap(true, Ordering::AcqRel) || bell.load(Ordering::Acquire);
+                    if wake && ui.send(Msg::Redraw).is_err() {
+                        break;
+                    }
+                }
+                other => {
+                    if ui.send(Msg::Event(other)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub struct TerminalView {
+    term: Arc<SharedTerm>,
+    session: SessionHandle,
+    /// Redraw requested by the pump and not yet drawn.
+    dirty: Arc<AtomicBool>,
+    /// Bell rung by the remote side (see `TermCore::bell_signal`).
+    bell: Arc<AtomicBool>,
+    phase: Phase,
+    prompt: Option<Prompt>,
+    /// Host key refused (changed or revoked): status and presented fingerprint.
+    blocked: Option<(HostKeyStatus, String)>,
+    /// Known when opened through `connect`; enables Reconnect.
+    target: Option<Target>,
+    title: String,
+    focus: FocusHandle,
+    look: Look,
+    font_size: f32,
+    geometry: Rc<Cell<Option<Geometry>>>,
+    /// Size last sent to the session.
+    sent_size: Rc<Cell<(u16, u16)>>,
+    selecting: bool,
+    /// Wheel movement not yet worth a whole line.
+    scroll_rest: Pixels,
+    blink_on: bool,
+    bell_flash: bool,
+    _blink: Option<Task<()>>,
+    _pump: Task<()>,
+    /// Stops the current pump (set on reconnect, under the terminal lock).
+    pump_stop: Arc<AtomicBool>,
+    #[cfg(debug_assertions)]
+    frames: Rc<Cell<FrameStats>>,
+}
+
+impl TerminalView {
+    /// View for a running session. `title` names the host in the
+    /// "connecting" state. Such a view has no `Target`, so its Closed banner
+    /// shows no Reconnect button; use `connect` for that.
+    pub fn new(
+        session: SessionHandle,
+        events: mpsc::Receiver<SessionEvent>,
+        title: impl Into<String>,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let term = SharedTerm::new(TermCore::new(
+            INITIAL_SIZE.0,
+            INITIAL_SIZE.1,
+            settings.scrollback,
+        ));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let bell = term.get().bell_signal();
+        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
+        let look = Look {
+            font_family: settings.font_family.clone().into(),
+            font_size: settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            line_height: settings.line_height.clamp(0.8, 3.0),
+            cursor: settings.cursor,
+            cursor_blink: settings.cursor_blink,
+            bell: settings.bell,
+            copy_mode: settings.copy_mode,
+        };
+        let blink = look.cursor_blink.then(|| Self::blink_task(window, cx));
+        Self {
+            term,
+            session,
+            dirty,
+            bell,
+            phase: Phase::Connecting,
+            prompt: None,
+            blocked: None,
+            target: None,
+            title: title.into(),
+            focus: cx.focus_handle(),
+            font_size: look.font_size,
+            look,
+            geometry: Rc::new(Cell::new(None)),
+            sent_size: Rc::new(Cell::new(INITIAL_SIZE)),
+            selecting: false,
+            scroll_rest: px(0.),
+            blink_on: true,
+            bell_flash: false,
+            _blink: blink,
+            _pump: pump,
+            pump_stop,
+            #[cfg(debug_assertions)]
+            frames: Rc::new(Cell::new(FrameStats::default())),
+        }
+    }
+
+    /// Opens a session to `target` and a view for it (with Reconnect).
+    pub fn connect(
+        target: Target,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (session, events) = target.start(INITIAL_SIZE);
+        let title = format!("{}:{}", target.conn.host, target.conn.port);
+        let mut view = Self::new(session, events, title, settings, window, cx);
+        view.target = Some(target);
+        view
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// Wires a session's events to this view; returns the UI side task and
+    /// the pump's stop flag.
+    fn attach(
+        term: &Arc<SharedTerm>,
+        session: &SessionHandle,
+        dirty: &Arc<AtomicBool>,
+        events: mpsc::Receiver<SessionEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Task<()>, Arc<AtomicBool>) {
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_pump(
+            events,
+            term.clone(),
+            session.clone(),
+            dirty.clone(),
+            stop.clone(),
+            ui_tx,
+        );
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(msg) = ui_rx.recv().await {
+                if this
+                    .update_in(cx, |view, window, cx| view.on_msg(msg, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (task, stop)
+    }
+
+    fn blink_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK_INTERVAL).await;
+                let alive = this.update_in(cx, |view, window, cx| {
+                    // Only a focused, connected terminal blinks.
+                    if view.focus.is_focused(window) && matches!(view.phase, Phase::Connected) {
+                        view.blink_on = !view.blink_on;
+                        cx.notify();
+                    } else if !view.blink_on {
+                        view.blink_on = true;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_msg(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
+        match msg {
+            // `dirty` is cleared when the next frame takes its snapshot, so
+            // at most one redraw is pending per frame however fast output comes.
+            Msg::Redraw => {
+                if self.bell.swap(false, Ordering::AcqRel) {
+                    self.ring(cx);
+                }
+            }
+            Msg::Event(ev) => self.on_event(ev, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn on_event(&mut self, ev: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            SessionEvent::HostKey {
+                fingerprint, reply, ..
+            } => {
+                self.prompt = Some(Prompt::HostKey { fingerprint, reply });
+            }
+            SessionEvent::HostKeyBlocked {
+                status,
+                fingerprint,
+            } => {
+                self.prompt = None;
+                self.blocked = Some((status, fingerprint));
+            }
+            SessionEvent::NeedPassword { reply } => self.ask_secret(false, reply, window, cx),
+            SessionEvent::NeedPassphrase { reply } => self.ask_secret(true, reply, window, cx),
+            SessionEvent::Connected => {
+                self.phase = Phase::Connected;
+                self.prompt = None;
+                // Take the keys back from the prompt, but never from another tab.
+                if self.focus.contains_focused(window, cx) {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            SessionEvent::Closed { reason } => {
+                self.prompt = None;
+                self.selecting = false;
+                self.phase = Phase::Closed { reason };
+            }
+            // Output is fed into the terminal by the pump.
+            SessionEvent::Output(_) => {}
+        }
+    }
+
+    fn ask_secret(
+        &mut self,
+        passphrase: bool,
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let enter = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.answer_secret(true, window, cx);
+            }
+        });
+        if self.focus.contains_focused(window, cx) {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        self.prompt = Some(Prompt::Secret {
+            passphrase,
+            input,
+            reply,
+            _enter: enter,
+        });
+    }
+
+    fn answer_secret(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Prompt::Secret { input, reply, .. }) = self.prompt.take() {
+            let value = ok.then(|| Zeroizing::new(input.read(cx).value().to_string()));
+            // Do not keep the typed secret in the input's buffer.
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+            let _ = reply.send(value);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn answer_host_key(&mut self, trust: bool, cx: &mut Context<Self>) {
+        if let Some(Prompt::HostKey { reply, .. }) = self.prompt.take() {
+            let _ = reply.send(trust);
+        }
+        cx.notify();
+    }
+
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        self.session.close();
+        // Stop the old pump under the lock: late output of the closed session
+        // must not reach the reused screen, nor its replies the old session.
+        let size = {
+            let t = self.term.ui();
+            self.pump_stop.store(true, Ordering::Release);
+            t.size()
+        };
+        let (session, events) = target.start(size);
+        self.sent_size.set(size);
+        let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
+        self._pump = pump;
+        self.pump_stop = stop;
+        self.session = session;
+        self.phase = Phase::Connecting;
+        self.prompt = None;
+        self.blocked = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn ring(&mut self, cx: &mut Context<Self>) {
+        match self.look.bell {
+            Bell::None => {}
+            Bell::Sound => crate::platform::beep(),
+            Bell::Visual => {
+                self.bell_flash = true;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(BELL_FLASH).await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.bell_flash = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn connected(&self) -> bool {
+        matches!(self.phase, Phase::Connected)
+    }
+
+    /// Sends input to the shell and jumps back to the live screen.
+    fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.connected() || bytes.is_empty() {
+            return;
+        }
+        {
+            let mut t = self.term.ui();
+            t.scroll_to_bottom();
+            t.clear_selection();
+        }
+        self.blink_on = true;
+        self.session.write(bytes);
+        cx.notify();
+    }
+
+    fn selection(&self) -> Option<String> {
+        self.term.ui().selection_text()
+    }
+
+    fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selection() {
+            self.copy_text(text, cx);
+            self.term.ui().clear_selection();
+            cx.notify();
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let bracketed = self.term.ui().bracketed_paste();
+        self.send(keys::paste_bytes(&text, bracketed), cx);
+    }
+
+    fn zoom(&mut self, size: Option<f32>, cx: &mut Context<Self>) {
+        self.font_size = size
+            .unwrap_or(self.look.font_size)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        cx.notify();
+    }
+
+    fn scroll_page(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.term.ui().scroll_page(up);
+        cx.notify();
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() {
+            return;
+        }
+        let key = &ev.keystroke;
+        let m = &key.modifiers;
+        // Typed text (also dead keys, AltGr and IME) arrives through the
+        // input handler; handling it here as well would send it twice.
+        if ev.prefer_character_input
+            || (key.key_char.is_some() && !m.control && !m.alt && !m.platform)
+        {
+            return;
+        }
+        if m.control && !m.alt && !m.shift && !m.platform {
+            match key.key.as_str() {
+                "c" => {
+                    if let ClipboardAction::Copy(text) =
+                        keys::ctrl_c(self.look.copy_mode, self.selection())
+                    {
+                        self.copy_text(text, cx);
+                        self.term.ui().clear_selection();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                // Windows Terminal style: plain Ctrl+V pastes too.
+                "v" if self.look.copy_mode == CopyMode::WindowsTerminal => {
+                    self.paste(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let app_cursor = self.term.ui().app_cursor();
+        if let Some(bytes) = keys::key_to_bytes(key, app_cursor) {
+            self.send(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let Some(g) = self.geometry.get() else {
+            return;
+        };
+        let (col, row, right) = g.cell_at(ev.position);
+        let kind = match ev.click_count {
+            0 | 1 => SelectKind::Cell,
+            2 => SelectKind::Word,
+            _ => SelectKind::Line,
+        };
+        self.term.ui().start_selection(col, row, right, kind);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn mouse_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some(g) = self.geometry.get() {
+            let (col, row, right) = g.cell_at(ev.position);
+            self.term.ui().update_selection(col, row, right);
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.selecting) {
+            return;
+        }
+        let selection = self.selection();
+        if selection.is_none() {
+            // A plain click: nothing selected.
+            self.term.ui().clear_selection();
+        }
+        if let ClipboardAction::Copy(text) = keys::on_select_end(self.look.copy_mode, selection) {
+            self.copy_text(text, cx);
+        }
+        cx.notify();
+    }
+
+    fn right_click(&mut self, cx: &mut Context<Self>) {
+        if keys::right_click(self.look.copy_mode, self.selection()) == ClipboardAction::Paste {
+            self.paste(cx);
+        }
+    }
+
+    fn scroll_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(g) = self.geometry.get() else {
+            return;
+        };
+        self.scroll_rest += ev.delta.pixel_delta(g.line_h).y;
+        let lines = (self.scroll_rest / g.line_h) as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_rest -= g.line_h * lines as f32;
+        let mut t = self.term.ui();
+        if t.alt_screen() {
+            // Full-screen apps have no scrollback: send arrow keys instead,
+            // like Windows Terminal does.
+            let seq: &[u8] = match (lines > 0, t.app_cursor()) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            drop(t);
+            if self.connected() {
+                self.session
+                    .write(seq.repeat(lines.unsigned_abs() as usize));
+            }
+        } else {
+            t.scroll(lines);
+            drop(t);
+            cx.notify();
+        }
+    }
+
+    /// The grid itself: measures cells, resizes the terminal and session,
+    /// takes a snapshot, then paints backgrounds, text and cursor.
+    fn grid(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let pal = Palette::campbell(theme.is_dark());
+        let cursor_color = theme.caret;
+        let flash_color = theme.foreground.opacity(0.08);
+        let term = self.term.clone();
+        let dirty = self.dirty.clone();
+        let session = self.session.clone();
+        let geometry = self.geometry.clone();
+        let sent = self.sent_size.clone();
+        let family = self.look.font_family.clone();
+        let font_size = px(self.font_size);
+        let line_height = self.look.line_height;
+        let style = self.look.cursor;
+        let cursor_on = !focused || !self.look.cursor_blink || self.blink_on;
+        let show_cursor = cursor_on && self.connected();
+        let block = show_cursor && focused && style == CursorStyle::Block;
+        let flash = self.bell_flash;
+        let view = cx.entity();
+        let weak = view.downgrade();
+        let focus = self.focus.clone();
+        #[cfg(debug_assertions)]
+        let frames = self.frames.clone();
+
+        canvas(
+            move |bounds, window, _| {
+                let started = Instant::now();
+                let ts = window.text_system().clone();
+                let base = gpui::font(family);
+                let font_id = ts.resolve_font(&base);
+                let cell_w = ts
+                    .advance(font_id, font_size, 'm')
+                    .map(|s| s.width)
+                    .unwrap_or(font_size * 0.6);
+                let line_h = (font_size * line_height).round();
+                let fit = |n: f32, min: u16| (n.floor().max(0.) as u16).max(min);
+                let size = (
+                    fit(bounds.size.width / cell_w, 2),
+                    fit(bounds.size.height / line_h, 1),
+                );
+                let snapshot: Snapshot = {
+                    let mut t = term.ui();
+                    dirty.store(false, Ordering::Release);
+                    if t.size() != size {
+                        t.resize(size.0, size.1);
+                    }
+                    t.snapshot(&pal, block)
+                };
+                if sent.get() != size {
+                    sent.set(size);
+                    session.resize(size.0, size.1);
+                }
+                geometry.set(Some(Geometry {
+                    origin: bounds.origin,
+                    cell_w,
+                    line_h,
+                    cols: usize::from(size.0),
+                    rows: usize::from(size.1),
+                    cursor: snapshot.cursor.map(|c| (c.col, c.row)),
+                }));
+
+                let mut lines = Vec::new();
+                for (r, row) in snapshot.rows.iter().enumerate() {
+                    let y = bounds.origin.y + line_h * r as f32;
+                    for run in &row.runs {
+                        let color = hsla(run.fg);
+                        let font = Font {
+                            weight: if run.bold {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            },
+                            style: if run.italic {
+                                FontStyle::Italic
+                            } else {
+                                FontStyle::Normal
+                            },
+                            ..base.clone()
+                        };
+                        let text_run = gpui::TextRun {
+                            len: run.text.len(),
+                            font,
+                            color,
+                            background_color: None,
+                            underline: run.underline.then_some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                                wavy: false,
+                            }),
+                            strikethrough: run.strike.then_some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                            }),
+                        };
+                        // force_width keeps every glyph on the cell grid.
+                        let shaped = ts.shape_line(
+                            SharedString::from(run.text.clone()),
+                            font_size,
+                            &[text_run],
+                            Some(cell_w),
+                        );
+                        let x = bounds.origin.x + cell_w * run.col as f32;
+                        lines.push((point(x, y), shaped));
+                    }
+                }
+                (snapshot, lines, cell_w, line_h, started)
+            },
+            move |bounds, (snapshot, lines, cell_w, line_h, started), window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                // Selection drags and releases may leave the terminal's bounds.
+                let drag = weak.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        let _ = drag.update(cx, |v, cx| v.mouse_drag(ev, cx));
+                    }
+                });
+                let up = weak.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = up.update(cx, |v, cx| v.mouse_up(cx));
+                    }
+                });
+
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    let origin = bounds.origin;
+                    let cell = |col: usize, row: usize, cells: usize, h: Pixels| {
+                        Bounds::new(
+                            point(
+                                origin.x + cell_w * col as f32,
+                                origin.y + line_h * row as f32,
+                            ),
+                            size(cell_w * cells as f32, h),
+                        )
+                    };
+                    for (r, row) in snapshot.rows.iter().enumerate() {
+                        for bg in &row.bgs {
+                            window.paint_quad(fill(
+                                cell(bg.col, r, bg.cells, line_h),
+                                hsla(bg.color),
+                            ));
+                        }
+                    }
+                    for (origin, line) in &lines {
+                        let _ = line.paint(*origin, line_h, TextAlign::Left, None, window, cx);
+                    }
+                    if show_cursor && let Some(c) = snapshot.cursor {
+                        let cells = if c.wide { 2 } else { 1 };
+                        let full = cell(c.col, c.row, cells, line_h);
+                        let thin = px(2.);
+                        if !focused {
+                            window.paint_quad(gpui::outline(
+                                full,
+                                cursor_color,
+                                gpui::BorderStyle::Solid,
+                            ));
+                        } else {
+                            match style {
+                                CursorStyle::Block => {} // drawn inverted by the snapshot
+                                CursorStyle::Bar => window.paint_quad(fill(
+                                    Bounds::new(full.origin, size(thin, line_h)),
+                                    cursor_color,
+                                )),
+                                CursorStyle::Underline => window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(full.origin.x, full.origin.y + line_h - thin),
+                                        size(full.size.width, thin),
+                                    ),
+                                    cursor_color,
+                                )),
+                            }
+                        }
+                    }
+                    if flash {
+                        window.paint_quad(fill(bounds, flash_color));
+                    }
+                });
+                #[cfg(debug_assertions)]
+                frames.set(frames.get().record(started.elapsed()));
+                #[cfg(not(debug_assertions))]
+                let _ = started;
+            },
+        )
+        .size_full()
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = cx.theme();
+        let (popover, border, muted, danger) = (
+            theme.popover,
+            theme.border,
+            theme.muted_foreground,
+            theme.danger,
+        );
+        let card = || {
+            div()
+                .v_flex()
+                .gap_3()
+                .p_4()
+                .max_w(px(520.))
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(popover)
+                .shadow_lg()
+        };
+        let centered = |child: gpui::AnyElement| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(child)
+                .into_any_element()
+        };
+        let mono = |text: String| {
+            div()
+                .font_family(self.look.font_family.clone())
+                .text_sm()
+                .child(text)
+        };
+
+        if let Some((status, presented)) = &self.blocked {
+            let revoked = matches!(status, HostKeyStatus::Revoked { .. });
+            let (title, body) = if revoked {
+                (
+                    t!("terminal.host_key.revoked_title"),
+                    t!("terminal.host_key.revoked_body", host = self.title),
+                )
+            } else {
+                (
+                    t!("terminal.host_key.changed_title"),
+                    t!("terminal.host_key.changed_body", host = self.title),
+                )
+            };
+            let stored = match status {
+                HostKeyStatus::Mismatch { stored } => Some(match stored {
+                    StoredKey::Plain(fp) => {
+                        (t!("terminal.host_key.stored").to_string(), fp.clone())
+                    }
+                    StoredKey::CertAuthority(fp) => {
+                        (t!("terminal.host_key.stored_ca").to_string(), fp.clone())
+                    }
+                    StoredKey::Unparseable(kind) => (
+                        t!("terminal.host_key.stored_unparseable").to_string(),
+                        kind.clone(),
+                    ),
+                }),
+                _ => None,
+            };
+            return Some(centered(
+                card()
+                    .border_color(danger)
+                    .child(
+                        div()
+                            .text_color(danger)
+                            .font_semibold()
+                            .child(title.to_string()),
+                    )
+                    .child(div().text_sm().child(body.to_string()))
+                    .when_some(stored, |d, (label, value)| {
+                        d.child(div().text_xs().text_color(muted).child(label))
+                            .child(mono(value))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("terminal.host_key.presented").to_string()),
+                    )
+                    .child(mono(presented.clone()))
+                    .child(
+                        div().h_flex().justify_end().child(
+                            Button::new("host-key-close")
+                                .danger()
+                                .label(t!("terminal.close").to_string())
+                                .on_click(|_: &ClickEvent, window, cx| {
+                                    window.dispatch_action(Box::new(cmd::ClosePane), cx)
+                                }),
+                        ),
+                    )
+                    .into_any_element(),
+            ));
+        }
+
+        match (&self.prompt, &self.phase) {
+            (Some(Prompt::HostKey { fingerprint, .. }), _) => {
+                Some(centered(
+                    card()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .child(t!("terminal.host_key.unknown_title").to_string()),
+                        )
+                        .child(div().text_sm().child(
+                            t!("terminal.host_key.unknown_body", host = self.title).to_string(),
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(t!("terminal.host_key.fingerprint").to_string()),
+                        )
+                        .child(mono(fingerprint.clone()))
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("host-key-cancel")
+                                        .label(t!("terminal.cancel").to_string())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.answer_host_key(false, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("host-key-trust")
+                                        .primary()
+                                        .label(t!("terminal.host_key.trust").to_string())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.answer_host_key(true, cx)
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                ))
+            }
+            (
+                Some(Prompt::Secret {
+                    passphrase, input, ..
+                }),
+                _,
+            ) => {
+                let label = if *passphrase {
+                    t!("terminal.passphrase_prompt").to_string()
+                } else {
+                    let target = match &self.target {
+                        Some(t) if !t.conn.user.is_empty() => {
+                            format!("{}@{}", t.conn.user, self.title)
+                        }
+                        _ => self.title.clone(),
+                    };
+                    t!("terminal.password_prompt", target = target).to_string()
+                };
+                Some(centered(
+                    card()
+                        .min_w(px(320.))
+                        .child(div().text_sm().child(label))
+                        .child(Input::new(input))
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("secret-cancel")
+                                        .label(t!("terminal.cancel").to_string())
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.answer_secret(false, window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("secret-ok")
+                                        .primary()
+                                        .label(t!("terminal.log_in").to_string())
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.answer_secret(true, window, cx)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .into_any_element(),
+                ))
+            }
+            (None, Phase::Connecting) => Some(centered(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(Spinner::new())
+                    .child(t!("terminal.connecting", host = self.title).to_string())
+                    .into_any_element(),
+            )),
+            (None, Phase::Closed { reason }) => Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h_flex()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .bg(popover)
+                    .border_b_1()
+                    .border_color(border)
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().child(reason.clone()))
+                    .when(self.target.is_some(), |d| {
+                        d.child(
+                            Button::new("reconnect")
+                                .primary()
+                                .small()
+                                .label(t!("terminal.reconnect").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.reconnect(window, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            (None, Phase::Connected) => None,
+        }
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        // Pending prompts drop with the view; the session must not outlive it.
+        self.pump_stop.store(true, Ordering::Release);
+        self.session.close();
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window);
+        let grid = self.grid(focused, cx);
+        let overlay = self.render_overlay(cx);
+        let base = div()
+            .id("terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .px_1()
+            .cursor_text()
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|this, _: &cmd::Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &cmd::Paste, _, cx| this.paste(cx)))
+            .on_action(
+                cx.listener(|this, _: &cmd::ZoomIn, _, cx| {
+                    this.zoom(Some(this.font_size + 1.0), cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &cmd::ZoomOut, _, cx| {
+                this.zoom(Some(this.font_size - 1.0), cx)
+            }))
+            .on_action(cx.listener(|this, _: &cmd::ZoomReset, _, cx| this.zoom(None, cx)))
+            .on_action(cx.listener(|this, _: &cmd::ScrollUpPage, _, cx| this.scroll_page(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)),
+            )
+            // cmd::Find stays unhandled: v1 has no search in the terminal.
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.right_click(cx)),
+            )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.scroll_wheel(ev, cx)))
+            .child(grid)
+            .children(overlay);
+        if self.look.copy_mode == CopyMode::WindowsTerminal {
+            let focus = self.focus.clone();
+            base.context_menu(move |menu, _, _| {
+                menu.action_context(focus.clone())
+                    .menu(t!("terminal.copy").to_string(), Box::new(cmd::Copy))
+                    .menu(t!("terminal.paste").to_string(), Box::new(cmd::Paste))
+            })
+            .into_any_element()
+        } else {
+            base.into_any_element()
+        }
+    }
+}
+
+/// Typed text from the platform (including IME commits and dead keys).
+/// Rift does not show IME composition inline; the IME window shows it.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.send(text.as_bytes().to_vec(), cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    /// Places the IME candidate window at the cursor.
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let g = self.geometry.get()?;
+        let (col, row) = g.cursor?;
+        Some(Bounds::new(
+            point(
+                g.origin.x + g.cell_w * col as f32,
+                g.origin.y + g.line_h * row as f32,
+            ),
+            size(g.cell_w, g.line_h),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// Debug builds: paint time of the grid, logged with `RIFT_FRAME_LOG=1`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameStats {
+    count: u64,
+    max: Duration,
+    last_paint: Option<Instant>,
+    max_gap: Duration,
+}
+
+#[cfg(debug_assertions)]
+impl FrameStats {
+    fn record(mut self, took: Duration) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("RIFT_FRAME_LOG").is_some()) {
+            return self;
+        }
+        let now = Instant::now();
+        // Gap between two paints while output streams = how long the UI
+        // thread was busy elsewhere (only meaningful under constant output).
+        let gap = self.last_paint.map(|t| now - t).unwrap_or_default();
+        self.last_paint = Some(now);
+        self.count += 1;
+        self.max = self.max.max(took);
+        if gap < Duration::from_secs(1) {
+            self.max_gap = self.max_gap.max(gap);
+        }
+        if took > Duration::from_millis(16) || self.count.is_multiple_of(120) {
+            eprintln!(
+                "frame {}: paint {:.1} ms (max {:.1} ms), gap {:.1} ms (max {:.1} ms)",
+                self.count,
+                took.as_secs_f64() * 1e3,
+                self.max.as_secs_f64() * 1e3,
+                gap.as_secs_f64() * 1e3,
+                self.max_gap.as_secs_f64() * 1e3,
+            );
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_maps_pixels_to_cells() {
+        let g = Geometry {
+            origin: point(px(10.), px(20.)),
+            cell_w: px(8.),
+            line_h: px(16.),
+            cols: 80,
+            rows: 24,
+            cursor: None,
+        };
+        assert_eq!(g.cell_at(point(px(10.), px(20.))), (0, 0, false));
+        assert_eq!(
+            g.cell_at(point(px(10. + 8. * 3. + 5.), px(20. + 16. * 2.))),
+            (3, 2, true)
+        );
+        // Outside the grid clamps to the nearest cell.
+        assert_eq!(g.cell_at(point(px(0.), px(0.))), (0, 0, false));
+        assert_eq!(g.cell_at(point(px(5000.), px(5000.))).0, 79);
+        assert_eq!(g.cell_at(point(px(5000.), px(5000.))).1, 23);
+    }
+}

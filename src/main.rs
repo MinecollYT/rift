@@ -126,6 +126,10 @@ fn main() {
                 let tabs = cx.new(ui::tabs::TabsView::new);
                 let focus = tabs.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
+                // Debug builds: open the dev connection right away.
+                if cfg!(debug_assertions) && std::env::var_os("RIFT_DEV_CONNECT").is_some() {
+                    tabs.update(cx, |tabs, cx| tabs.new_tab(window, cx));
+                }
                 let view = cx.new(|_| RiftWindow { tabs });
                 cx.new(|cx| Root::new(view, window, cx))
             })

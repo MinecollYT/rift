@@ -1,34 +1,54 @@
 //! Wraps `alacritty_terminal::Term` plus its VT parser.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode};
+use alacritty_terminal::term::{
+    Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode, viewport_to_point,
+};
 use alacritty_terminal::vte::ansi::Processor;
 
 /// Collects replies the terminal wants to send back to the remote side
-/// (device attribute and cursor position queries, ...).
+/// (device attribute and cursor position queries, ...) and rings of the bell.
 #[derive(Clone, Default)]
-struct Replies(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Replies {
+    out: Arc<Mutex<Vec<u8>>>,
+    bell: Arc<AtomicBool>,
+}
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(s) = event
-            && let Ok(mut buf) = self.0.lock()
-        {
-            buf.extend_from_slice(s.as_bytes());
+        match event {
+            Event::PtyWrite(s) => {
+                if let Ok(mut buf) = self.out.lock() {
+                    buf.extend_from_slice(s.as_bytes());
+                }
+            }
+            Event::Bell => self.bell.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
 }
 
+/// How a mouse selection grows: by cell, by word (double click) or by line
+/// (triple click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectKind {
+    Cell,
+    Word,
+    Line,
+}
+
 /// Terminal state for one session: grid, scrollback, modes and parser.
 pub struct TermCore {
-    term: Term<Replies>,
+    pub(super) term: Term<Replies>,
     parser: Processor,
     replies: Replies,
 }
@@ -68,7 +88,7 @@ impl TermCore {
     /// Takes the bytes the terminal wants to write back to the remote side.
     pub fn take_replies(&mut self) -> Vec<u8> {
         self.replies
-            .0
+            .out
             .lock()
             .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default()
@@ -98,6 +118,77 @@ impl TermCore {
     /// Selected text, `None` when nothing is selected.
     pub fn selection_text(&self) -> Option<String> {
         self.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    /// Set when the remote side rings the bell (BEL); the reader clears it.
+    /// Shared so the UI can check it without locking the terminal.
+    pub fn bell_signal(&self) -> Arc<AtomicBool> {
+        self.replies.bell.clone()
+    }
+
+    /// Grid size as (columns, rows).
+    pub fn size(&self) -> (u16, u16) {
+        let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        (clamp(self.term.columns()), clamp(self.term.screen_lines()))
+    }
+
+    /// Scrolls the view `lines` into the history (negative: back down).
+    pub fn scroll(&mut self, lines: i32) {
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Scrolls one screen up or down.
+    pub fn scroll_page(&mut self, up: bool) {
+        self.term
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+    }
+
+    /// Jumps back to the live screen (after typing).
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Lines the view is scrolled back into the history (0 = live screen).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// Full-screen apps (vim, htop, less) run on the alternate screen, which
+    /// has no scrollback.
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Grid point of a visible cell (`row` counted from the top of the view).
+    fn view_point(&self, col: usize, row: usize) -> Point {
+        let col = col.min(self.term.columns().saturating_sub(1));
+        let row = row.min(self.term.screen_lines().saturating_sub(1));
+        viewport_to_point(self.display_offset(), Point::new(row, Column(col)))
+    }
+
+    /// Starts a mouse selection at a visible cell. `right_half` is true when
+    /// the pointer is on the right half of the cell.
+    pub fn start_selection(&mut self, col: usize, row: usize, right_half: bool, kind: SelectKind) {
+        let ty = match kind {
+            SelectKind::Cell => SelectionType::Simple,
+            SelectKind::Word => SelectionType::Semantic,
+            SelectKind::Line => SelectionType::Lines,
+        };
+        let side = if right_half { Side::Right } else { Side::Left };
+        self.term.selection = Some(Selection::new(ty, self.view_point(col, row), side));
+    }
+
+    /// Extends the current selection to a visible cell.
+    pub fn update_selection(&mut self, col: usize, row: usize, right_half: bool) {
+        let point = self.view_point(col, row);
+        let side = if right_half { Side::Right } else { Side::Left };
+        if let Some(sel) = self.term.selection.as_mut() {
+            sel.update(point, side);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
     }
 
     /// DECCKM: arrow keys send SS3 instead of CSI sequences.

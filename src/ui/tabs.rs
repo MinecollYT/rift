@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, AnyView, ClickEvent, Context, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    AnyElement, AnyView, AppContext as _, ClickEvent, Context, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
+    rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
@@ -15,6 +16,7 @@ use rust_i18n::t;
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
 use crate::keymap::cmd;
 use crate::model::TagColor;
+use crate::term::view::TerminalView;
 
 /// Ratio change per resize shortcut press.
 const RESIZE_STEP: f32 = 0.05;
@@ -31,6 +33,10 @@ pub struct TabsView {
     active: usize,
     next_pane: u64,
     contents: HashMap<PaneId, AnyView>,
+    /// Focus target of a pane's view (terminal), moved to on pane switches.
+    pane_focus: HashMap<PaneId, FocusHandle>,
+    /// The active pane changed: move keyboard focus on the next render.
+    refocus: bool,
     focus: FocusHandle,
 }
 
@@ -57,6 +63,8 @@ impl TabsView {
             active: 0,
             next_pane: 1,
             contents: HashMap::new(),
+            pane_focus: HashMap::new(),
+            refocus: false,
             focus: cx.focus_handle(),
         }
     }
@@ -92,8 +100,44 @@ impl TabsView {
             focused: pane,
         });
         self.active = self.tabs.len() - 1;
+        self.refocus = true;
         cx.notify();
         pane
+    }
+
+    /// Opens a new tab. Debug builds connect it to `RIFT_DEV_CONNECT` (see
+    /// `term::view::dev_target`); otherwise the tab stays empty until the
+    /// connection list opens sessions (Task 10).
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = cx
+            .try_global::<crate::ConfigLoad>()
+            .map(|c| c.0.value().settings.clone())
+            .unwrap_or_default();
+        let Some(target) = crate::term::view::dev_target(&settings) else {
+            self.open_tab(t!("tabs.new_tab"), None, None, cx);
+            return;
+        };
+        let title = target.conn.name.clone();
+        let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
+        let focus = view.read(cx).focus_handle().clone();
+        let pane = self.open_tab(title, None, Some(view.into()), cx);
+        self.set_pane_focus(pane, focus);
+    }
+
+    /// Registers the focus target of `pane`'s view.
+    pub fn set_pane_focus(&mut self, pane: PaneId, focus: FocusHandle) {
+        self.pane_focus.insert(pane, focus);
+        self.refocus = true;
+    }
+
+    /// Focus target of the active tab's focused pane (the tab bar itself if
+    /// that pane has no view), so shortcuts and typing keep working.
+    fn active_focus(&self) -> FocusHandle {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| self.pane_focus.get(&tab.focused))
+            .unwrap_or(&self.focus)
+            .clone()
     }
 
     /// Splits the focused pane of the active tab and focuses the new pane.
@@ -110,6 +154,7 @@ impl TabsView {
         }
         tab.focused = new;
         self.next_pane += 1;
+        self.refocus = true;
         if let Some(view) = content {
             self.contents.insert(new, view);
         }
@@ -126,6 +171,7 @@ impl TabsView {
     pub fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
+            self.refocus = true;
             cx.notify();
         }
     }
@@ -138,10 +184,12 @@ impl TabsView {
         let tab = self.tabs.remove(ix);
         for pane in tab.root.leaves() {
             self.contents.remove(&pane);
+            self.pane_focus.remove(&pane);
         }
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.refocus = true;
         cx.notify();
     }
 
@@ -173,6 +221,8 @@ impl TabsView {
             }
         }
         self.contents.remove(&pane);
+        self.pane_focus.remove(&pane);
+        self.refocus = true;
         cx.notify();
     }
 
@@ -188,6 +238,7 @@ impl TabsView {
             && let Some(pane) = tab.root.neighbor(tab.focused, dir)
         {
             tab.focused = pane;
+            self.refocus = true;
             cx.notify();
         }
     }
@@ -207,10 +258,8 @@ impl TabsView {
             tab.focused = pane;
             cx.notify();
         }
-        // Keep shortcuts working unless a pane view already holds focus.
-        if !self.focus.contains_focused(window, cx) {
-            window.focus(&self.focus, cx);
-        }
+        // The pane's view (or the tab bar for an empty pane) takes the keys.
+        window.focus(&self.active_focus(), cx);
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -280,8 +329,8 @@ impl TabsView {
                     .small()
                     .icon(IconName::Plus)
                     .tooltip(t!("tabs.new_tab").to_string())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_tab(t!("tabs.new_tab"), None, None, cx);
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.new_tab(window, cx);
                     })),
             )
     }
@@ -350,7 +399,11 @@ impl TabsView {
 }
 
 impl Render for TabsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            let focus = self.active_focus();
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        }
         let body = match self.tabs.get(self.active) {
             Some(tab) => self.render_node(&tab.root, tab.focused, cx),
             None => div()
@@ -369,8 +422,8 @@ impl Render for TabsView {
             .min_w_0()
             .key_context("Tabs")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &cmd::NewTab, _, cx| {
-                this.open_tab(t!("tabs.new_tab"), None, None, cx);
+            .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| {
+                this.new_tab(window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &cmd::CloseTab, _, cx| this.close_tab(this.active, cx)),
