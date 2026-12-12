@@ -20,7 +20,7 @@ use crate::model::TagColor;
 /// Ratio change per resize shortcut press.
 const RESIZE_STEP: f32 = 0.05;
 /// Width of the grab area of a split divider.
-const DIVIDER_GRAB: f32 = 5.;
+const DIVIDER_GRAB: f32 = 6.;
 
 /// Payload of a divider drag: the split at `path` in tab `tab`.
 struct DividerDrag {
@@ -351,8 +351,10 @@ impl TabsView {
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
+            let group: gpui::SharedString = format!("tab-{ix}").into();
             div()
                 .id(("tab", ix))
+                .group(group.clone())
                 .h_flex()
                 .flex_shrink(1.)
                 .min_w(px(96.))
@@ -361,13 +363,13 @@ impl TabsView {
                 .gap_2()
                 .pl_2p5()
                 .pr_1()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .cursor_pointer()
                 .text_sm()
                 .map(|d| {
                     if active {
-                        d.bg(surf.card)
+                        d.bg(surf.selected)
                             .border_color(surf.layer_border)
                             .text_color(fg)
                     } else {
@@ -388,17 +390,26 @@ impl TabsView {
                         }),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(tab.title.clone()))
+                // Like Windows 11 tabs: the close button shows on the
+                // active tab and on hover; it stays keyboard reachable.
                 .child(
-                    Button::new(("close-tab", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip(t!("tabs.close_tab").to_string())
-                        .accessibility_label(t!("tabs.close_tab").to_string())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, cx);
-                        })),
+                    div()
+                        .flex_none()
+                        .when(!active, |d| {
+                            d.invisible().group_hover(group, |s| s.visible())
+                        })
+                        .child(
+                            Button::new(("close-tab", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip(t!("tabs.close_tab").to_string())
+                                .accessibility_label(t!("tabs.close_tab").to_string())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(ix, cx);
+                                })),
+                        ),
                 )
         });
         div()
@@ -434,9 +445,7 @@ impl TabsView {
     ) -> AnyElement {
         match node {
             // A lone pane needs no focus ring.
-            PaneNode::Leaf(pane) => {
-                self.render_pane(*pane, !path.is_empty() && *pane == focused, cx)
-            }
+            PaneNode::Leaf(pane) => self.render_pane(*pane, *pane == focused, !path.is_empty(), cx),
             PaneNode::Split { axis, ratio, a, b } => {
                 let ratio = super::panes::clamp_ratio(*ratio);
                 let border = super::style::surfaces(cx).layer_border;
@@ -491,7 +500,10 @@ impl TabsView {
                             .items_center()
                             .justify_center()
                             .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
-                            .child(line.bg(border)),
+                            // Shows only while hovered: the gap between the
+                            // pane cards is the divider.
+                            .child(line.bg(gpui::transparent_black()))
+                            .hover(move |s| s.bg(border)),
                     )
                     .child(second_box.child(second))
                     .into_any_element()
@@ -507,19 +519,36 @@ impl TabsView {
         }
     }
 
-    fn render_pane(&self, pane: PaneId, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A pane of a split tab is its own rounded card (the focused one with
+    /// an accent edge); a lone pane fills the content layer.
+    fn render_pane(
+        &self,
+        pane: PaneId,
+        focused: bool,
+        in_split: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
-        let ring = if focused {
-            theme.primary.opacity(0.6)
-        } else {
-            gpui::transparent_black()
-        };
-        let muted = theme.muted_foreground;
+        let surf = super::style::surfaces(cx);
+        let (accent, muted) = (theme.primary, theme.muted_foreground);
+        let terminal = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.kind == TabKind::Terminal);
         div()
             .id(("pane", pane.0))
             .size_full()
-            .border_1()
-            .border_color(ring)
+            .when(in_split, |d| {
+                d.rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if focused {
+                        accent.opacity(0.7)
+                    } else {
+                        surf.layer_border
+                    })
+                    .bg(if terminal { surf.terminal } else { surf.layer })
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.focus_pane(pane, window, cx)),
@@ -549,6 +578,10 @@ impl Render for TabsView {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.kind == TabKind::Terminal);
+        let split = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| !matches!(t.root, PaneNode::Leaf(_)));
         let body = match self.tabs.get(self.active) {
             Some(tab) => self.render_node(&tab.root, tab.focused, &[], cx),
             None => div()
@@ -590,12 +623,15 @@ impl Render for TabsView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .rounded_tl_lg()
-                    .border_t_1()
-                    .border_l_1()
-                    .border_color(surf.layer_border)
-                    .bg(if terminal { surf.terminal } else { surf.layer })
-                    .overflow_hidden()
+                    .mr_2()
+                    .mb_2()
+                    .when(!split, |d| {
+                        d.rounded_lg()
+                            .border_1()
+                            .border_color(surf.layer_border)
+                            .bg(if terminal { surf.terminal } else { surf.layer })
+                            .overflow_hidden()
+                    })
                     .child(body),
             )
     }
