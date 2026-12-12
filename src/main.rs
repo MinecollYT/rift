@@ -3,6 +3,8 @@
 
 mod model;
 mod i18n;
+#[allow(dead_code)] // consumers arrive in later tasks
+mod keys;
 mod platform;
 mod store;
 mod secrets;
