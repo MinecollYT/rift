@@ -2,11 +2,13 @@
 
 pub mod agent;
 mod auth;
+pub mod key_cache;
 // Not wired into the UI yet; consumed by the connection tasks.
 #[allow(dead_code)]
 pub mod known_hosts;
 pub mod runtime;
 pub mod session;
+mod tcp;
 
 #[allow(unused_imports)]
 // consumed by the terminal view (Task 8) and the main window (Task 10)

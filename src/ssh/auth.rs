@@ -14,8 +14,8 @@ use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use super::agent;
-use super::session::{SessionEvent, lost};
+use super::session::{ConnectOptions, SessionEvent, lost};
+use super::{agent, key_cache};
 use crate::model::{Connection, Identity, IdentityKind};
 use crate::secrets::{self, SecretKind};
 
@@ -27,11 +27,12 @@ pub(super) async fn authenticate<H: Handler>(
     h: &mut Handle<H>,
     conn: &Connection,
     identity: Option<&Identity>,
+    opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
     let user = conn.user.as_str();
     if let Some(id) = identity {
-        match identity_auth(h, user, id, events).await? {
+        match identity_auth(h, user, id, opts, events).await? {
             Some(AuthResult::Success) => return Ok(()),
             Some(AuthResult::Failure {
                 remaining_methods, ..
@@ -52,6 +53,7 @@ async fn identity_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
     id: &Identity,
+    opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<Option<AuthResult>, String> {
     let text = match &id.kind {
@@ -64,39 +66,95 @@ async fn identity_auth<H: Handler>(
             .map_err(|e| t!("ssh.closed.key_error", error = e).to_string())?
             .ok_or_else(|| t!("ssh.closed.key_missing").to_string())?,
     };
-    let key = load_key(&text, id, events).await?;
-    let hash = rsa_hash(h, key.algorithm().is_rsa()).await;
-    h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+    let key = load_key(&text, id, opts.remember_unlocked_keys, events).await?;
+    let is_rsa = key.algorithm().is_rsa();
+    let mut rsa = RsaHash::default();
+    let tried = rsa.first(is_rsa);
+    let r = h
+        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.clone(), tried))
         .await
-        .map(Some)
-        .map_err(|e| lost(&e))
+        .map_err(|e| lost(&e))?;
+    if is_rsa
+        && refused(&r)
+        && let Some(hash) = rsa.retry(h, tried).await
+    {
+        return h
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash))
+            .await
+            .map(Some)
+            .map_err(|e| lost(&e));
+    }
+    Ok(Some(r))
+}
+
+/// A plain refusal (not a partial success that wants a second factor).
+fn refused(r: &AuthResult) -> bool {
+    matches!(
+        r,
+        AuthResult::Failure {
+            partial_success: false,
+            ..
+        }
+    )
 }
 
 /// Parses the key, asking for the passphrase if it is encrypted. A stored
-/// passphrase (Credential Manager) is tried before asking.
+/// passphrase (Credential Manager) is tried before asking. With `remember`,
+/// an unlocked encrypted key is kept in `key_cache` for later connects;
+/// without it, any cached copy of this identity is dropped.
 async fn load_key(
     text: &str,
     id: &Identity,
+    remember: bool,
     events: &mpsc::Sender<SessionEvent>,
-) -> Result<PrivateKey, String> {
-    let text = Zeroizing::new(text.trim().replace("\r\n", "\n"));
-    match decode_secret_key(&text, None) {
-        Ok(k) => return Ok(k),
+) -> Result<Arc<PrivateKey>, String> {
+    let text = Arc::new(Zeroizing::new(text.trim().replace("\r\n", "\n")));
+    match decode(text.clone(), None).await {
+        Ok(k) => return Ok(Arc::new(k)),
         Err(KeyError::KeyIsEncrypted) => {}
         Err(e) => return Err(t!("ssh.closed.key_error", error = e).to_string()),
     }
+    if remember {
+        if let Some(k) = key_cache::get(id.id, &text) {
+            return Ok(k);
+        }
+    } else {
+        key_cache::forget(id.id);
+    }
+    let unlocked = |k: PrivateKey| {
+        let k = Arc::new(k);
+        if remember {
+            key_cache::put(id.id, &text, k.clone());
+        }
+        k
+    };
     if let Ok(Some(stored)) = secrets::get(id.id, SecretKind::Passphrase)
-        && let Ok(k) = decode_secret_key(&text, Some(&stored))
+        && let Ok(k) = decode(text.clone(), Some(stored)).await
     {
-        return Ok(k);
+        return Ok(unlocked(k));
     }
     for _ in 0..PROMPT_ATTEMPTS {
         let pass = ask(events, |reply| SessionEvent::NeedPassphrase { reply }).await?;
-        if let Ok(k) = decode_secret_key(&text, Some(&pass)) {
-            return Ok(k);
+        if let Ok(k) = decode(text.clone(), Some(pass)).await {
+            return Ok(unlocked(k));
         }
     }
     Err(t!("ssh.closed.wrong_passphrase").to_string())
+}
+
+/// `decode_secret_key` on the blocking pool: with a passphrase it runs the
+/// bcrypt KDF (137 ms at the default 16 rounds, 580 ms at 100), which would
+/// otherwise stall one of the two SSH workers and with it the output of
+/// other tabs. The passphrase is zeroized when the closure drops it.
+async fn decode(
+    text: Arc<Zeroizing<String>>,
+    pass: Option<Zeroizing<String>>,
+) -> Result<PrivateKey, KeyError> {
+    tokio::task::spawn_blocking(move || {
+        decode_secret_key(&text, pass.as_deref().map(String::as_str))
+    })
+    .await
+    .unwrap_or(Err(KeyError::CouldNotReadKey))
 }
 
 async fn agent_auth<H: Handler>(
@@ -109,22 +167,21 @@ async fn agent_auth<H: Handler>(
         .as_deref()
         .and_then(|k| PublicKey::from_openssh(k.trim()).ok());
     let mut last = None;
+    let mut rsa = RsaHash::default();
     for mut client in agent::connect_all().await {
         let Ok(available) = client.request_identities().await else {
             continue;
         };
         for candidate in agent::candidates(available, wanted.as_ref()) {
-            let hash = rsa_hash(h, candidate.is_rsa()).await;
-            let r = match candidate {
-                agent::Candidate::Key(key) => {
-                    h.authenticate_publickey_with(user, key, hash, &mut client)
-                        .await
-                }
-                agent::Candidate::Cert(cert) => {
-                    h.authenticate_certificate_with(user, *cert, hash, &mut client)
-                        .await
-                }
-            };
+            let is_rsa = candidate.is_rsa();
+            let tried = rsa.first(is_rsa);
+            let mut r = agent_try(h, user, candidate.clone(), tried, &mut client).await;
+            if is_rsa
+                && r.as_ref().is_ok_and(refused)
+                && let Some(hash) = rsa.retry(h, tried).await
+            {
+                r = agent_try(h, user, candidate, hash, &mut client).await;
+            }
             match r {
                 Ok(AuthResult::Success) => return Ok(Some(AuthResult::Success)),
                 Ok(failure) => last = Some(failure),
@@ -134,6 +191,26 @@ async fn agent_auth<H: Handler>(
         }
     }
     Ok(last)
+}
+
+/// One agent signature attempt. `Err`: the agent declined to sign.
+async fn agent_try<H: Handler>(
+    h: &mut Handle<H>,
+    user: &str,
+    candidate: agent::Candidate,
+    hash: Option<HashAlg>,
+    client: &mut agent::Client,
+) -> Result<AuthResult, ()> {
+    match candidate {
+        agent::Candidate::Key(key) => h
+            .authenticate_publickey_with(user, key, hash, client)
+            .await
+            .map_err(drop),
+        agent::Candidate::Cert(cert) => h
+            .authenticate_certificate_with(user, *cert, hash, client)
+            .await
+            .map_err(drop),
+    }
 }
 
 async fn password_auth<H: Handler>(
@@ -231,10 +308,42 @@ async fn ask(
     rx.await.ok().flatten().ok_or_else(cancelled)
 }
 
-/// SHA-2 signature hash for RSA keys as negotiated with the server.
-async fn rsa_hash<H: Handler>(h: &Handle<H>, is_rsa: bool) -> Option<HashAlg> {
-    if !is_rsa {
-        return None;
+/// RSA signature hash for one session. The first attempt uses
+/// rsa-sha2-512 right away (every OpenSSH since 7.2, 2016) instead of
+/// waiting for the server's EXT_INFO, which costs a round trip and up to 1 s
+/// on servers that never send it. Only after a refusal is the server's
+/// `server-sig-algs` asked, at most once per session; by then EXT_INFO has
+/// arrived if the server sends one at all.
+#[derive(Default)]
+struct RsaHash {
+    /// What the server supports, once asked (`None` inside: ssh-rsa/SHA-1).
+    server: Option<Option<HashAlg>>,
+}
+
+impl RsaHash {
+    /// Hash for the first attempt with a key.
+    fn first(&self, is_rsa: bool) -> Option<HashAlg> {
+        if !is_rsa {
+            return None;
+        }
+        self.server.unwrap_or(Some(HashAlg::Sha512))
     }
-    h.best_supported_rsa_hash().await.ok().flatten().flatten()
+
+    /// After `tried` was refused: the hash to retry with, if the server
+    /// prefers a different one.
+    async fn retry<H: Handler>(
+        &mut self,
+        h: &Handle<H>,
+        tried: Option<HashAlg>,
+    ) -> Option<Option<HashAlg>> {
+        let server = match self.server {
+            Some(s) => s,
+            None => {
+                let s = h.best_supported_rsa_hash().await.ok().flatten().flatten();
+                self.server = Some(s);
+                s
+            }
+        };
+        (server != tried).then_some(server)
+    }
 }

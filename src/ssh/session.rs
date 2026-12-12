@@ -14,12 +14,11 @@ use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
 use rust_i18n::t;
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use super::auth;
 use super::known_hosts::{self, HostKeyStatus};
+use super::{auth, tcp};
 use crate::model::{Connection, Identity, Settings};
 
 /// What the session reports to the UI.
@@ -67,6 +66,9 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     /// known_hosts file to check and extend.
     pub known_hosts: PathBuf,
+    /// Keep decrypted private keys in memory for later connects
+    /// (`Settings::remember_unlocked_keys`, see `key_cache`).
+    pub remember_unlocked_keys: bool,
 }
 
 impl ConnectOptions {
@@ -74,6 +76,7 @@ impl ConnectOptions {
         Self {
             connect_timeout: Duration::from_secs(u64::from(settings.connect_timeout_secs.max(1))),
             known_hosts: crate::platform::known_hosts_path(),
+            remember_unlocked_keys: settings.remember_unlocked_keys,
         }
     }
 }
@@ -161,12 +164,16 @@ async fn run(
             }
         }
     };
-    let (handle, mut channel, opened_size) = match established {
+    let (handle, mut channel, opened_size, early) = match established {
         Ok(v) => v,
         Err(reason) => return reason,
     };
 
     if events.send(SessionEvent::Connected).await.is_err() {
+        disconnect(&handle).await;
+        return t!("ssh.closed.by_user").to_string();
+    }
+    if !early.is_empty() && events.send(SessionEvent::Output(early)).await.is_err() {
         disconnect(&handle).await;
         return t!("ssh.closed.by_user").to_string();
     }
@@ -223,7 +230,29 @@ type Established = (
     Handle<ClientHandler>,
     russh::Channel<client::Msg>,
     (u16, u16),
+    // Shell output that arrived before the shell request was confirmed.
+    Vec<u8>,
 );
+
+/// Key exchange preference: hybrid post-quantum and curve25519 first, then
+/// ECDH, then finite-field DH from the cheapest acceptable group up (8192-bit
+/// group18 costs ~1 s). Only algorithms from OpenSSH's own default list; no
+/// SHA-1 groups. The two markers at the end must stay: `ext-info-c` asks for
+/// server-sig-algs, `kex-strict-c` is the Terrapin fix.
+pub(super) const KEX_ORDER: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::ECDH_SHA2_NISTP256,
+    russh::kex::ECDH_SHA2_NISTP384,
+    russh::kex::ECDH_SHA2_NISTP521,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_GEX_SHA256,
+    russh::kex::DH_G18_SHA512,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
 
 /// TCP connect, handshake with host key check, authentication, PTY + shell.
 async fn establish(
@@ -235,9 +264,7 @@ async fn establish(
 ) -> Result<Established, String> {
     let host = conn.host.trim();
     let stream =
-        match tokio::time::timeout(opts.connect_timeout, TcpStream::connect((host, conn.port)))
-            .await
-        {
+        match tokio::time::timeout(opts.connect_timeout, tcp::connect(host, conn.port)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(t!("ssh.closed.connect_failed", host = host, error = e).to_string());
@@ -250,6 +277,7 @@ async fn establish(
     let config = Arc::new(client::Config {
         preferred: russh::Preferred {
             key: known_hosts::host_key_order(&stored, &russh::Preferred::DEFAULT.key).into(),
+            kex: KEX_ORDER.into(),
             ..Default::default()
         },
         keepalive_interval: (conn.keepalive_secs > 0)
@@ -285,13 +313,16 @@ async fn establish(
         }
     };
 
-    if let Err(reason) = auth::authenticate(&mut handle, conn, identity, events).await {
+    if let Err(reason) = auth::authenticate(&mut handle, conn, identity, opts, events).await {
         disconnect(&handle).await;
         return Err(reason);
     }
 
-    let opened = async {
+    let opened = tokio::time::timeout(opts.connect_timeout, async {
         let mut ch = handle.channel_open_session().await.map_err(|e| lost(&e))?;
+        // pty-req and shell go out back to back (as OpenSSH does): one round
+        // trip less. Replies come in request order (RFC 4254 5.4), and any
+        // Failure closes the session, so the counting below is enough.
         ch.request_pty(
             true,
             "xterm-256color",
@@ -303,14 +334,16 @@ async fn establish(
         )
         .await
         .map_err(|e| lost(&e))?;
-        confirmed(&mut ch).await?;
         ch.request_shell(true).await.map_err(|e| lost(&e))?;
-        confirmed(&mut ch).await?;
-        Ok::<_, String>(ch)
-    }
-    .await;
+        let mut early = Vec::new();
+        confirmed(&mut ch, &mut early).await?;
+        confirmed(&mut ch, &mut early).await?;
+        Ok::<_, String>((ch, early))
+    })
+    .await
+    .unwrap_or_else(|_| Err(t!("ssh.closed.timeout", host = host).to_string()));
     match opened {
-        Ok(ch) => Ok((handle, ch, size)),
+        Ok((ch, early)) => Ok((handle, ch, size, early)),
         Err(reason) => {
             disconnect(&handle).await;
             Err(reason)
@@ -318,13 +351,27 @@ async fn establish(
     }
 }
 
+/// Cap for output buffered before the shell is confirmed. Legit output
+/// (motd, banner) is tiny; a hostile server must not exhaust memory here.
+const MAX_EARLY_OUTPUT: usize = 1024 * 1024;
+
 /// Waits for the server's answer to a channel request sent with want_reply.
-async fn confirmed(ch: &mut russh::Channel<client::Msg>) -> Result<(), String> {
+/// Shell output arriving meanwhile is appended to `early`, not dropped.
+async fn confirmed(
+    ch: &mut russh::Channel<client::Msg>,
+    early: &mut Vec<u8>,
+) -> Result<(), String> {
     loop {
         match ch.wait().await {
             Some(ChannelMsg::Success) => return Ok(()),
             Some(ChannelMsg::Failure) => return Err(t!("ssh.closed.shell_refused").to_string()),
             Some(ChannelMsg::Close) | None => return Err(t!("ssh.closed.remote").to_string()),
+            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                if early.len() + data.len() > MAX_EARLY_OUTPUT {
+                    return Err(t!("ssh.closed.protocol_error").to_string());
+                }
+                early.extend_from_slice(&data);
+            }
             Some(_) => {}
         }
     }
