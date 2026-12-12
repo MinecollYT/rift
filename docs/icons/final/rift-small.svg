@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Rift small</title>
+  <defs>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#4a63ff"/><stop offset="1" stop-color="#8a8cff"/></linearGradient>
+    <linearGradient id="b" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8344ff"/><stop offset="1" stop-color="#c75cf2"/></linearGradient>
+    <linearGradient id="c" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#a24dff"/><stop offset="1" stop-color="#d85cf0"/></linearGradient>
+    <clipPath id="u"><polygon points="0,0 256,0 256,112 0,112"/></clipPath>
+    <clipPath id="d"><polygon points="0,128 256,128 256,256 0,256"/></clipPath>
+  </defs>
+  <g transform="translate(128 128) scale(1.4) translate(-128 -128)">
+    <polygon clip-path="url(#u)" points="48,48 112,48 184,120 112,192 48,192 120,120" fill="url(#a)"/>
+    <polygon clip-path="url(#d)" transform="translate(16 0)" points="48,48 112,48 184,120 112,192 48,192 120,120" fill="url(#b)"/>
+    <rect x="160" y="176" width="48" height="32" fill="url(#c)"/>
+  </g>
+</svg>
