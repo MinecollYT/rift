@@ -13,21 +13,12 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 </p>
 
 <!--
-  Screenshots. Every image has a light and a dark variant, all taken at the
-  same window size (1280x800), fake example.com data only. Planned files in
-  docs/screenshots/ (until they exist, the references below point to the
-  current terminal.png and host-key.png):
-    hero.png / hero-dark.png              main window: folders with color tags, several tabs, a split pane
-    connections.png / connections-dark.png  connection editor next to the sidebar
-    identities.png / identities-dark.png    identities page: imported key, key file, agent
-    settings.png / settings-dark.png        settings page (appearance, terminal, keyboard)
-    welcome.png / welcome-dark.png          first-run welcome page
-    host-key.png / host-key-dark.png        unknown host key dialog with fingerprint
+  Screenshots: docs/screenshots/, 1280x800, light and dark variants, fake
+  example.com data from examples/demo_server.rs. hero-image.png uses the
+  "Image" window background with a generated gradient.
+  Animations: docs/animations/, 960 px wide GIFs recorded from the running app.
 -->
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png">
-  <img src="docs/screenshots/hero.png" alt="Rift with the connection list grouped in folders and a terminal tab showing colors and wide text">
-</picture>
+<img src="docs/screenshots/hero-image.png" alt="Rift with an image as window background: connection list in folders, two tabs, a split pane with fastfetch, a log and htop">
 
 <div align="center">
 
@@ -40,8 +31,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 <table align="center">
   <tr>
     <td align="center" width="25%"><h3>~290 ms</h3>cold start to first frame<br><sub>with 500 connections in 20 folders</sub></td>
+    <td align="center" width="25%"><h3>~435 ms</h3>key login at 50 ms latency<br><sub>OpenSSH for Windows: ~540 ms</sub></td>
     <td align="center" width="25%"><h3>0</h3>secrets in config files<br><sub>Windows Credential Manager only</sub></td>
-    <td align="center" width="25%"><h3>0</h3>"accept all" for host keys<br><sub>a changed key always blocks</sub></td>
     <td align="center" width="25%"><h3>0</h3>telemetry, accounts<br>or cloud<br><sub>only an update check, can be turned off</sub></td>
   </tr>
 </table>
@@ -59,45 +50,132 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 ## Features
 
+### Connections
+
+<img src="docs/animations/connect.gif" width="100%" alt="Double-click on web-01, the unknown host key dialog shows the fingerprint, Trust and connect, password prompt, then the shell prompt and fastfetch">
+
+- Sidebar with folders and subfolders, color tags (9 colors) and a search box that filters as you
+  type and keeps the folder path of each match.
+- Double-click or Enter opens a connection in a new tab, Shift+Enter opens it in a split next to the
+  current pane. "Open all" on a folder opens every connection in it as tabs.
+- Right-click menu: open, open in split, edit (F2), duplicate, delete (Del), new connection, new
+  folder, rename folder. Deleting a folder moves its content up one level, no connection is lost.
+- Connection fields: name, host, port, credentials, folder, color tag, note, startup command (runs
+  after login) and keepalive interval.
+- The tab opens in the same click and shows "Connecting to ..." until the shell is ready. A dropped
+  session shows the reason and a Reconnect button.
+
 <table>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Connection list in folders and a terminal tab"></picture><br><b>Connections and folders</b><br>Folders, color tags, notes, search, and "Open all" to open a whole folder as tabs.</td>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/host-key-dark.png"><img src="docs/screenshots/host-key.png" alt="Unknown host key dialog with the SHA-256 fingerprint"></picture><br><b>Host key checks</b><br>Shared <code>known_hosts</code> with OpenSSH. Unknown keys ask first, changed keys block.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections-dark.png"><img src="docs/screenshots/connections.png" alt="Connection editor with host, port, own credentials and key login"></picture><br><b>Connection editor</b><br>Use a saved identity or own credentials just for this connection.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/host-key-dark.png"><img src="docs/screenshots/host-key.png" alt="Unknown host key dialog with the SHA-256 fingerprint"></picture><br><b>Host key check</b><br>Unknown keys ask first, changed or revoked keys block.</td>
   </tr>
 </table>
 
-- **Connections**: add, edit, duplicate, delete, folders, search. Fields: name, host, port, user,
-  identity, folder, color tag, note, startup command, keepalive.
-- **Profiles**: separate sets of folders, identities and connections (`profiles\<name>.toml`),
-  switchable from the sidebar, for example work and home.
-- **Identities**: keys imported into Windows Credential Manager (import a file or paste, or generate
-  ed25519, optional passphrase), key files (only the path is stored), and SSH agents (Windows OpenSSH
-  agent, Pageant). Copy the public key with one click.
-- **Terminal**: tabs and split panes, 256 colors and truecolor, scrollback, search, zoom, wide and
-  non-ASCII text (umlauts, CJK, emoji), full-screen programs like vim and htop. A reconnect button
-  appears when a session drops.
-- **Copy and paste**: Windows Terminal style by default (select, then Ctrl+Shift+C; Ctrl+C without a
-  selection sends SIGINT; right-click menu), switchable to PuTTY style (select copies, right-click
-  pastes).
-- **Keyboard**: every shortcut can be changed, starting from a preset. Conflicts are shown. What each
-  preset sets and where the values come from: [docs/presets.md](docs/presets.md).
-- **Settings**: language, theme, accent color, terminal font, size, line height, cursor, scrollback,
-  bell, defaults for new connections, timeouts, close confirmation, update check, config folder.
-- **English and German**, following the system language or set by hand.
-- **Welcome page** on first start: pick the tool you come from, the look, existing keys and where the
-  config lives. Everything is preselected, Enter accepts.
+### Identities
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/identities-dark.png"><img src="docs/screenshots/identities.png" alt="Identities page with a key file identity, an SSH agent identity and a saved password identity"></picture>
+
+- An identity is a reusable login: a user name plus password, private key or SSH agent. Connections
+  pick one, or use their own user name and login method.
+- Passwords: saved in Windows Credential Manager or asked on every connect.
+- Keys: import a file, paste a key (OpenSSH or PEM), generate an Ed25519 key, or point to a key file
+  on disk (only the path is stored). Optional saved passphrase. Copy the public key with one click.
+- SSH agent: Windows OpenSSH agent or Pageant, optionally limited to one public key.
+- An empty user name is asked on connect. Identities can be edited, duplicated and deleted; the page
+  shows how many connections use each one.
+- Optional "Remember unlocked keys": a key unlocked once stays decrypted in memory until Rift closes,
+  so later connects skip the passphrase prompt. Off by default, never written to disk.
+
+### Terminal, tabs and splits
+
+<img src="docs/animations/split.gif" width="100%" alt="Splitting a pane right and down with the keyboard, htop and df in the new panes, then moving focus back to the left pane">
+
+- Tabs and split panes in any layout (split right, split down), move focus and resize panes with the
+  keyboard, duplicate a tab, go to tab 1 to 9.
+- 256 colors and truecolor, wide and non-ASCII text (umlauts, CJK, emoji), full-screen programs like
+  vim and htop, scrollback, zoom per pane, full screen (F11).
+- Copy and paste in Windows Terminal style (select, Ctrl+Shift+C / V, Ctrl+C without a selection is
+  SIGINT, right-click menu) or PuTTY style (select copies, right-click pastes).
+- Font family, size and line height, cursor style (bar, block, underline) and blinking, scrollback
+  length, bell (off, flash, sound).
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Two tabs, the active one split into a web server and a database pane"></picture>
+
+### Look
+
+<img src="docs/animations/background.gif" width="100%" alt="Settings: window background switched from Solid to Image, blur and dim sliders moved, then the terminal on the new background">
+
+- Light, dark or follow Windows. Accent color: Rift purple or your own.
+- Window background: Mica, Acrylic, Solid, or an image of your choice (PNG, JPEG, WebP) with blur and
+  dim sliders. Rift keeps a copy of the image in its config folder.
+- Windows 11 style menus and popups with keyboard navigation and shortcut hints.
+
+### Keyboard presets
+
+<img src="docs/animations/keymap.gif" width="100%" alt="Settings > Keyboard: the shortcut preset switched from Windows Terminal to MobaXterm and then to tmux, the bindings below change">
+
+- Presets: Windows Terminal (default), MobaXterm, Royal TS, PuTTY and tmux (Ctrl+B prefix,
+  sequences like `ctrl-b c`). What each preset sets and where the values come from:
+  [docs/presets.md](docs/presets.md).
+- Every shortcut can be changed or unbound; your changes stay on top of the preset. Clashes are
+  shown, changed bindings can be reset one by one.
+
+### Profiles and settings
+
+<img src="docs/animations/sidebar.gif" width="100%" alt="Typing in the sidebar search filters the connections, then switching from the Work profile to Home and back">
+
+- Profiles: separate sets of folders, identities and connections, for example work and home. Switch
+  from the sidebar; create, rename, duplicate and delete in Settings > Profiles.
+- Settings pages: Appearance, Terminal, Connections, Identities, Keyboard, Profiles, Storage, Updates,
+  About. A search box finds any setting, and each page can be reset with one click.
+- Defaults for new connections (port, user, keepalive), connect timeout, close confirmation with open
+  sessions.
+- Config folder: `%APPDATA%\Rift`, any folder you pick (Rift moves the files), or portable mode.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png"><img src="docs/screenshots/settings.png" alt="Settings > Connections with defaults for new connections, connect timeout, remember unlocked keys and close confirmation"></picture>
+
+### Welcome page
+
+<img src="docs/animations/welcome.gif" width="100%" alt="Welcome page: Customize, coming from MobaXterm, teal accent, scroll to keys and storage, Get started">
+
+- On first start: pick the tool you come from (Windows Terminal / OpenSSH, MobaXterm, Royal TS, PuTTY,
+  XPipe, tmux) and Rift sets shortcuts, copy and paste, cursor and bell to match.
+- Customize language, theme, accent color, font and size with a live preview, tick existing keys from
+  `%USERPROFILE%\.ssh` and the running SSH agent to turn them into identities, choose the config
+  folder.
+- Everything is preselected: Enter applies, Esc skips. It can be reopened in Settings > About.
+
+### Updates, install, languages
+
 - **Signed updates**: Rift checks GitHub Releases and only installs a release whose signature and hash
-  match (see [Security model](#security-model)).
+  match (see [Security model](#security-model)). The check can be turned off.
 - **Installer** for the current user, or **portable mode**: a `rift.portable` file next to `rift.exe`
   keeps the config next to the exe.
+- **English and German**, following the Windows display language or set by hand.
 
 ## Performance
 
-Measured with the release build on the development PC (Windows 11): cold start to the first painted
-frame with **500 connections in 20 folders** takes **about 290 ms** (median of 5 runs: 255, 270, 288,
-292, 320 ms). Nothing slow
-runs on the startup path (no network, no key decryption, no disk scan); the update check starts 5 s
-later in the background. Start `rift.exe` from a console to see the `first frame after N ms` line.
+**Start.** Measured with the release build on the development PC (Windows 11): cold start to the
+first painted frame with **500 connections in 20 folders** takes **about 290 ms** (median of 5 runs:
+255, 270, 288, 292, 320 ms). Nothing slow runs on the startup path (no network, no key decryption, no disk scan); the update
+check starts 5 s later in the background. Start `rift.exe` from a console to see the
+`first frame after N ms` line.
+
+**Connect.** The tab opens in the click that starts the connection. With 50 ms network latency a
+password login takes about 370 ms and an Ed25519 key login about 435 ms until the shell is ready
+(OpenSSH for Windows: about 540 ms for the key login, most of it process start). What makes the
+difference:
+
+- Happy eyeballs (RFC 8305): IPv6 and IPv4 addresses are tried in parallel with a 250 ms stagger, so
+  a host whose IPv6 address does not answer no longer waits 2 s per address.
+- The terminal request and the shell request are sent together, which saves one round trip.
+- RSA keys try `rsa-sha2-512` right away instead of waiting for the server's algorithm list.
+- Modern key exchange first (ML-KEM hybrid, curve25519), no SHA-1 groups.
+- Key decoding and the passphrase KDF run off the network threads, so one slow key does not stall
+  other sessions.
+
+Details, method and all numbers: [docs/perf-connect.md](docs/perf-connect.md).
 
 ## Install
 
@@ -125,21 +203,25 @@ bindings can be changed in Settings > Keyboard.
 | Move focus between panes | Alt+Arrow |
 | Resize pane | Alt+Shift+Arrow |
 | Copy / paste | Ctrl+Shift+C / Ctrl+Shift+V |
-| Find | Ctrl+Shift+F |
 | Zoom in / out / reset | Ctrl++ / Ctrl+- / Ctrl+0 |
 | Scroll page up / down | Ctrl+Shift+PageUp / PageDown |
 | Fullscreen | F11 |
 | Settings | Ctrl+, |
+
+In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes.
 
 ## Security model
 
 - **Secrets never touch disk or logs.** Passwords, key passphrases and imported private keys live in
   Windows Credential Manager (DPAPI, bound to your Windows user). The config files hold no secrets, so
   a leaked config exposes host names only. Config files are written atomically.
-- **Host keys are checked strictly** against `%USERPROFILE%\.ssh\known_hosts` (shared with OpenSSH).
-  Unknown hosts show the fingerprint and ask before trusting. A changed key (also a changed key type)
-  blocks the connection before authentication, shows the old and new fingerprint and writes nothing.
-  There is no "accept all" option.
+- **Host keys are checked strictly** against `%USERPROFILE%\.ssh\known_hosts` (shared with OpenSSH,
+  including hashed entries, `@revoked` and `[host]:port`). Unknown hosts show the fingerprint and ask
+  before trusting. A changed key (also a changed key type) or a revoked key blocks the connection
+  before authentication, shows the old and new fingerprint and writes nothing. There is no
+  "accept all" option.
+- **Unlocked keys stay locked by default.** "Remember unlocked keys" is opt-in; with it on, decrypted
+  keys are held in memory only, until Rift exits, and are dropped when you turn it off.
 - **A broken config is never overwritten silently.** A hand-edited or truncated file is renamed to
   `*.bad-<timestamp>` and the app starts with an error banner.
 - **Signed updates.** Rift checks GitHub Releases over HTTPS (can be turned off). Each release ships
@@ -216,8 +298,11 @@ cargo test
 ```
 
 `cargo run --example echo_server` starts a local SSH test server on port 2222 (password `test`) for
-trying the terminal. `scripts\release.ps1 -Version x.y.z` builds the installer (Inno Setup), signs it
-and publishes a release; it is run by the maintainer only, `-DryRun` stops before publishing.
+trying the terminal. `cargo run --example demo_server` is the server behind the screenshots: it
+listens on 127.0.0.2 to 127.0.0.5 port 22, accepts any user with password `test` or any key, and
+answers a few commands (`fastfetch`, `htop`, `df -h`, ...). `scripts\release.ps1 -Version x.y.z`
+builds the installer (Inno Setup), signs it and publishes a release; it is run by the maintainer only,
+`-DryRun` stops before publishing.
 
 ## Credits
 

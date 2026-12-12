@@ -1,5 +1,5 @@
 //! Demo SSH server for the README screenshots (`cargo run --example demo_server`).
-//! Listens on 127.0.0.2..=127.0.0.5 port 22, any user, password `test`.
+//! Listens on 127.0.0.2..=127.0.0.5 port 22, any user, password `test` or any key.
 //! The prompt host name depends on the loopback address dialed.
 
 use std::sync::Arc;
@@ -42,7 +42,8 @@ fn htop(size: (u32, u32)) -> String {
     let rows = size.1.max(20) as usize;
     let half = cols / 2 - 2;
     let bw = half - 12;
-    let mut o = String::from("\x1b[?1049h\x1b[H\x1b[2J");
+    // Autowrap off while drawing, so long rows are cut at the pane edge.
+    let mut o = String::from("\x1b[?1049h\x1b[?7l\x1b[H\x1b[2J");
     let cpus = [0.42f32, 0.18, 0.77, 0.31, 0.12, 0.55, 0.23, 0.66];
     for (i, c) in cpus.iter().enumerate() {
         let col = if i % 2 == 0 { 1 } else { half + 3 };
@@ -309,6 +310,24 @@ impl server::Handler for Demo {
         })
     }
 
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        _: server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    /// Any key is accepted, so key logins show no prompt in recordings.
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        _: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.user = user.to_string();
+        Ok(Auth::Accept)
+    }
+
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
@@ -376,7 +395,7 @@ impl server::Handler for Demo {
         if self.alt {
             if data == b"q" || data == b"\x1b[21~" {
                 self.alt = false;
-                let s = format!("\x1b[?1049l{}", prompt(&self.user, self.host));
+                let s = format!("\x1b[?7h\x1b[?1049l{}", prompt(&self.user, self.host));
                 session.data(channel, s.into_bytes())?;
             }
             return Ok(());
