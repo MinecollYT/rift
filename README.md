@@ -61,7 +61,7 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 <table>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections-dark.png"><img src="docs/screenshots/connections.png" alt="Connection list in folders and a terminal tab"></picture><br><b>Connections and folders</b><br>Folders, color tags, notes, search, and "Open all" to open a whole folder as tabs.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Connection list in folders and a terminal tab"></picture><br><b>Connections and folders</b><br>Folders, color tags, notes, search, and "Open all" to open a whole folder as tabs.</td>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/host-key-dark.png"><img src="docs/screenshots/host-key.png" alt="Unknown host key dialog with the SHA-256 fingerprint"></picture><br><b>Host key checks</b><br>Shared <code>known_hosts</code> with OpenSSH. Unknown keys ask first, changed keys block.</td>
   </tr>
 </table>
