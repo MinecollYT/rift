@@ -4969,7 +4969,10 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "serde",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
  "windows-registry 0.101.0",
 ]
 
