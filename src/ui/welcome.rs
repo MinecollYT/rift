@@ -201,15 +201,17 @@ impl WelcomeView {
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                 items.iter().fold(menu, |menu, (value, label)| {
                     let (value, this) = (*value, this.clone());
-                    menu.item(MenuItem::new(label.clone()).checked(value == current).on_click(
-                        move |window, cx| {
-                            this.update(cx, |view, cx| {
-                                set(&mut view.state, value);
-                                view.look_changed(window, cx);
-                            })
-                            .ok();
-                        },
-                    ))
+                    menu.item(
+                        MenuItem::new(label.clone())
+                            .checked(value == current)
+                            .on_click(move |window, cx| {
+                                this.update(cx, |view, cx| {
+                                    set(&mut view.state, value);
+                                    view.look_changed(window, cx);
+                                })
+                                .ok();
+                            }),
+                    )
                 })
             })
             .into_any_element()
@@ -555,17 +557,24 @@ impl WelcomeView {
                         .border_t_1()
                         .border_color(surf.divider)
                         .text_sm()
-                        .child(Icon::new(d.icon).size(px(16.)).text_color(muted).flex_none())
+                        .child(
+                            Icon::new(d.icon)
+                                .size(px(16.))
+                                .text_color(muted)
+                                .flex_none(),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .h_flex()
                                 .gap_1()
-                                .child(div().flex_none().text_color(muted).child(format!(
-                                    "{}:",
-                                    d.label
-                                )))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(muted)
+                                        .child(format!("{}:", d.label)),
+                                )
                                 .when_some(d.swatch, |r, c| {
                                     r.child(div().flex_none().size(px(12.)).rounded_full().bg(c))
                                 })
@@ -657,7 +666,7 @@ fn row(
                 .gap_0p5()
                 .child(div().text_sm().child(title.into()))
                 .when_some(desc, |d, t| {
-                    d.child(div().text_xs().text_color(muted).truncate().child(t))
+                    d.child(div().text_xs().text_color(muted).child(t))
                 }),
         )
         .child(div().flex_none().h_flex().gap_2().child(control))
@@ -720,7 +729,9 @@ fn described(icon: impl Into<Icon>, label_key: &str, value: String) -> Described
 
 fn describe(c: &Change, accent: Option<Rgba>) -> Described {
     match c {
-        Change::Keymap(k) => described(RiftIcon::Keyboard, "welcome.change.keymap", keymap_name(*k)),
+        Change::Keymap(k) => {
+            described(RiftIcon::Keyboard, "welcome.change.keymap", keymap_name(*k))
+        }
         Change::CopyMode(m) => described(
             RiftIcon::Clipboard,
             "welcome.change.copy_mode",
@@ -775,7 +786,11 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
             });
             Described {
                 swatch: Some(rgb(c).into()),
-                ..described(IconName::Palette, "welcome.change.accent", format!("#{c:06X}"))
+                ..described(
+                    IconName::Palette,
+                    "welcome.change.accent",
+                    format!("#{c:06X}"),
+                )
             }
         }
         Change::Font(f, size) => described(
@@ -938,6 +953,7 @@ impl Render for WelcomeView {
                                             )
                                             .child(
                                                 div()
+                                                    .max_w(px(520.))
                                                     .text_xs()
                                                     .text_center()
                                                     .text_color(muted)

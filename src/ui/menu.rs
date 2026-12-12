@@ -22,9 +22,10 @@ use gpui::{
     anchored, canvas, deferred, div, hsla, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::Button;
-use gpui_component::kbd::Kbd;
 use gpui_component::menu::ShowContextMenu;
 use gpui_component::{ActiveTheme as _, Icon, IconName, Theme};
+
+use rust_i18n::t;
 
 use crate::model::Backdrop;
 
@@ -101,7 +102,7 @@ impl MenuItem {
 }
 
 enum Entry {
-    Item(MenuItem),
+    Item(Box<MenuItem>),
     Separator,
     Label(SharedString),
 }
@@ -120,7 +121,7 @@ impl Menu {
     }
 
     pub fn item(mut self, item: MenuItem) -> Self {
-        self.entries.push(Entry::Item(item));
+        self.entries.push(Entry::Item(Box::new(item)));
         self
     }
 
@@ -148,10 +149,15 @@ impl Menu {
     }
 
     /// Item that dispatches `action`; its key binding is shown as shortcut.
-    pub fn action(mut self, label: impl Into<SharedString>, icon: impl Into<Icon>, action: Box<dyn Action>) -> Self {
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        icon: impl Into<Icon>,
+        action: Box<dyn Action>,
+    ) -> Self {
         let mut item = MenuItem::new(label).icon(icon);
         item.action = Some(action);
-        self.entries.push(Entry::Item(item));
+        self.entries.push(Entry::Item(Box::new(item)));
         self
     }
 
@@ -202,12 +208,14 @@ struct Row {
 }
 
 enum Resolved {
-    Item(Row),
+    Item(Box<Row>),
     Separator,
     Label(SharedString),
 }
 
 struct Open {
+    /// Distinguishes menus, so a stale menu's handlers cannot close a newer one.
+    id: u64,
     entries: Rc<Vec<Resolved>>,
     origin: Point<Pixels>,
     size: Size<Pixels>,
@@ -220,6 +228,7 @@ struct Open {
 #[derive(Default)]
 struct MenuLayer {
     areas: Vec<Bounds<Pixels>>,
+    next_id: u64,
     open: Option<Open>,
 }
 
@@ -257,11 +266,14 @@ pub fn layer(cx: &App) -> AnyElement {
 /// Registers the parent's bounds as a menu area (absolute, takes no space;
 /// the parent should not scroll).
 pub fn area() -> impl IntoElement {
-    canvas(|bounds, _, cx| state(cx).areas.push(bounds), |_, _, _, _| {})
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+    canvas(
+        |bounds, _, cx| state(cx).areas.push(bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// Opens `menu` at `anchor`, replacing an open one.
@@ -275,7 +287,7 @@ pub fn open(menu: Menu, anchor: Anchor, window: &mut Window, cx: &mut App) {
         .map(|e| match e {
             Entry::Separator => Resolved::Separator,
             Entry::Label(l) => Resolved::Label(l),
-            Entry::Item(item) => Resolved::Item(resolve(item, ctx.as_ref(), window)),
+            Entry::Item(item) => Resolved::Item(Box::new(resolve(*item, ctx.as_ref(), window))),
         })
         .collect();
     let has_icons = resolved
@@ -289,13 +301,21 @@ pub fn open(menu: Menu, anchor: Anchor, window: &mut Window, cx: &mut App) {
     let viewport = window.viewport_size();
     let area = pick_area(&state(cx).areas, anchor.point(), natural);
     let (origin, size) = place(anchor, natural, area, viewport);
-    let restore = window.focused(cx);
+    // Replacing an open menu keeps the focus to return to.
+    let restore = match state(cx).open.take() {
+        Some(prev) => prev.restore,
+        None => window.focused(cx),
+    };
     let focus = cx.focus_handle();
     window.focus(&focus, cx);
     let first = resolved
         .iter()
         .position(|e| matches!(e, Resolved::Item(r) if !r.disabled));
-    state(cx).open = Some(Open {
+    let layer = state(cx);
+    layer.next_id += 1;
+    let id = layer.next_id;
+    layer.open = Some(Open {
+        id,
         entries: Rc::new(resolved),
         origin,
         size,
@@ -328,14 +348,9 @@ fn resolve(item: MenuItem, ctx: Option<&FocusHandle>, window: &Window) -> Row {
                 None => window.highest_precedence_binding_for_action(action.as_ref()),
             };
             shortcut = binding.and_then(|b| {
-                b.keystrokes().first().map(|k| {
-                    Kbd::format(&gpui::Keystroke {
-                        modifiers: *k.modifiers(),
-                        key: k.key().into(),
-                        key_char: None,
-                    })
-                    .into()
-                })
+                b.keystrokes()
+                    .first()
+                    .map(|k| key_label(k.modifiers(), k.key()).into())
             });
         }
         let ctx = ctx.cloned();
@@ -352,6 +367,29 @@ fn resolve(item: MenuItem, ctx: Option<&FocusHandle>, window: &Window) -> Row {
         checked: item.checked,
         run,
     }
+}
+
+/// "Ctrl+Shift+C" in the UI language ("Strg+Umschalt+C").
+fn key_label(m: &gpui::Modifiers, key: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if m.control {
+        parts.push(t!("menu.key_ctrl").to_string());
+    }
+    if m.alt {
+        parts.push(t!("menu.key_alt").to_string());
+    }
+    if m.shift {
+        parts.push(t!("menu.key_shift").to_string());
+    }
+    if m.platform {
+        parts.push("Win".into());
+    }
+    let mut chars = key.chars();
+    parts.push(match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    });
+    parts.join("+")
 }
 
 fn text_width(text: &str, size: f32, font: &Font, window: &Window) -> Pixels {
@@ -408,7 +446,11 @@ fn measure(
 
 /// The smallest registered area that contains `at` and is wide enough for
 /// the menu with margins on both sides.
-fn pick_area(areas: &[Bounds<Pixels>], at: Point<Pixels>, menu: Size<Pixels>) -> Option<Bounds<Pixels>> {
+fn pick_area(
+    areas: &[Bounds<Pixels>],
+    at: Point<Pixels>,
+    menu: Size<Pixels>,
+) -> Option<Bounds<Pixels>> {
     areas
         .iter()
         .filter(|a| a.contains(&at) && a.size.width >= menu.width + px(2. * MARGIN))
@@ -477,10 +519,7 @@ pub fn place(
             (x, y)
         }
     };
-    (
-        point(clamp(x, l, r - w), clamp(y, t, b - h)),
-        size(w, h),
-    )
+    (point(clamp(x, l, r - w), clamp(y, t, b - h)), size(w, h))
 }
 
 fn dark(cx: &App) -> bool {
@@ -496,9 +535,9 @@ pub fn apply_popup_theme(backdrop: Backdrop, cx: &mut App) {
     let theme = Theme::global_mut(cx);
     let is_dark = theme.mode.is_dark();
     let (base, alpha): (gpui::Hsla, f32) = match (is_dark, translucent) {
-        (true, true) => (gpui::rgb(0x2b2b2b).into(), 0.86),
+        (true, true) => (gpui::rgb(0x2b2b2b).into(), 0.97),
         (true, false) => (gpui::rgb(0x2c2c2c).into(), 1.),
-        (false, true) => (gpui::rgb(0xf9f9f9).into(), 0.84),
+        (false, true) => (gpui::rgb(0xf9f9f9).into(), 0.96),
         (false, false) => (gpui::rgb(0xf9f9f9).into(), 1.),
     };
     let popover = base.opacity(alpha);
@@ -539,8 +578,12 @@ pub fn flyout_shadow(cx: &App) -> Vec<BoxShadow> {
 
 /// Common flyout surface: rounded, bordered, shadowed, translucent.
 pub fn flyout(cx: &App) -> Div {
+    // Menus are small: a bit more see-through than dialogs (with Solid the
+    // popover color is opaque and stays so).
+    let bg = cx.theme().popover;
+    let bg = if bg.a < 1. { bg.opacity(0.95) } else { bg };
     div()
-        .bg(cx.theme().popover)
+        .bg(bg)
         .text_color(cx.theme().popover_foreground)
         .border_1()
         .border_color(border(cx))
@@ -571,7 +614,9 @@ fn step(delta: isize, window: &mut Window, cx: &mut App) {
     if enabled.is_empty() {
         return;
     }
-    let pos = o.selected.and_then(|s| enabled.iter().position(|i| *i == s));
+    let pos = o
+        .selected
+        .and_then(|s| enabled.iter().position(|i| *i == s));
     let next = match (pos, delta) {
         (_, isize::MIN) => 0,
         (_, isize::MAX) => enabled.len() - 1,
@@ -583,10 +628,13 @@ fn step(delta: isize, window: &mut Window, cx: &mut App) {
 }
 
 fn activate(ix: usize, window: &mut Window, cx: &mut App) {
-    let run = state(cx).open.as_ref().and_then(|o| match o.entries.get(ix) {
-        Some(Resolved::Item(r)) if !r.disabled => r.run.clone(),
-        _ => None,
-    });
+    let run = state(cx)
+        .open
+        .as_ref()
+        .and_then(|o| match o.entries.get(ix) {
+            Some(Resolved::Item(r)) if !r.disabled => r.run.clone(),
+            _ => None,
+        });
     if let Some(run) = run {
         close(window, cx);
         run(window, cx);
@@ -599,7 +647,11 @@ fn key_down(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         "up" => step(-1, window, cx),
         "home" | "pageup" => step(isize::MIN, window, cx),
         "end" | "pagedown" => step(isize::MAX, window, cx),
-        "tab" => step(if ev.keystroke.modifiers.shift { -1 } else { 1 }, window, cx),
+        "tab" => step(
+            if ev.keystroke.modifiers.shift { -1 } else { 1 },
+            window,
+            cx,
+        ),
         "enter" | "space" => {
             if let Some(ix) = state(cx).open.as_ref().and_then(|o| o.selected) {
                 activate(ix, window, cx);
@@ -612,6 +664,7 @@ fn key_down(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
 }
 
 fn render_open(o: &Open, cx: &App) -> AnyElement {
+    let id = o.id;
     let theme = cx.theme();
     let (fg, muted) = (theme.popover_foreground, theme.muted_foreground);
     let hover = if dark(cx) {
@@ -676,7 +729,11 @@ fn render_open(o: &Open, cx: &App) -> AnyElement {
                             .justify_center()
                             .children(icon.map(|i| {
                                 i.size(px(ICON)).text_color(if r.disabled || !r.checked {
-                                    if r.disabled { muted.opacity(0.7) } else { muted }
+                                    if r.disabled {
+                                        muted.opacity(0.7)
+                                    } else {
+                                        muted
+                                    }
                                 } else {
                                     fg
                                 })
@@ -700,7 +757,11 @@ fn render_open(o: &Open, cx: &App) -> AnyElement {
         .track_focus(&o.focus)
         .key_context("RiftMenu")
         .on_key_down(|ev: &KeyDownEvent, window, cx| key_down(ev, window, cx))
-        .on_mouse_down_out(|_: &MouseDownEvent, window, cx| close(window, cx))
+        .on_mouse_down_out(move |_: &MouseDownEvent, window, cx| {
+            if state(cx).open.as_ref().is_some_and(|o| o.id == id) {
+                close(window, cx)
+            }
+        })
         .on_hover(|hovered, window, cx| {
             if !*hovered && !window.last_input_was_keyboard() {
                 select(None, window, cx)
@@ -731,19 +792,30 @@ pub trait ContextMenuExt: InteractiveElement + ParentElement + Sized {
         let f = Rc::new(f);
         let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
         let (f2, b2) = (f.clone(), bounds.clone());
-        let mut this = self.on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
+        // Capture phase runs outer to inner, so the innermost menu (a row
+        // inside a list with its own menu) is the one left open; the event
+        // still reaches the element's own handlers (e.g. select on click).
+        let mut this = self.capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
+            if ev.button != MouseButton::Right {
+                return;
+            }
             let menu = f(Menu::new(), window, cx);
             open(menu, Anchor::At(ev.position), window, cx);
         });
-        this.interactivity().on_action(move |_: &ShowContextMenu, window, cx| {
-            let Some(b) = b2.get() else {
-                cx.propagate();
-                return;
-            };
-            let menu = f2(Menu::new(), window, cx);
-            open(menu, Anchor::At(b.origin + point(px(16.), px(16.))), window, cx);
-        });
+        this.interactivity()
+            .on_action(move |_: &ShowContextMenu, window, cx| {
+                let Some(b) = b2.get() else {
+                    cx.propagate();
+                    return;
+                };
+                let menu = f2(Menu::new(), window, cx);
+                open(
+                    menu,
+                    Anchor::At(b.origin + point(px(16.), px(16.))),
+                    window,
+                    cx,
+                );
+            });
         this.child(
             canvas(
                 move |b, _, cx| {
@@ -762,8 +834,8 @@ pub trait ContextMenuExt: InteractiveElement + ParentElement + Sized {
 
 impl<E: InteractiveElement + ParentElement + Sized> ContextMenuExt for E {}
 
-/// Dropdown menu on a button. Returns a wrapper; size it like the button
-/// should be (e.g. `.w_full()`).
+/// Dropdown menu on a button. Returns a wrapper; a full-width button also
+/// needs `.w_full()` on the wrapper.
 pub trait DropdownMenuExt {
     fn dropdown_menu(self, f: impl Fn(Menu, &mut Window, &mut App) -> Menu + 'static) -> Div;
     fn dropdown_menu_with_anchor(
@@ -789,10 +861,18 @@ impl DropdownMenuExt for Button {
         div()
             .relative()
             .flex()
-            .child(self.w_full().on_click(move |_: &ClickEvent, window, cx| {
+            .child(self.on_click(move |_: &ClickEvent, window, cx| {
                 let Some(trigger) = b2.get() else { return };
                 let menu = f(Menu::new(), window, cx);
-                open(menu, Anchor::Below { trigger, align_right }, window, cx);
+                open(
+                    menu,
+                    Anchor::Below {
+                        trigger,
+                        align_right,
+                    },
+                    window,
+                    cx,
+                );
             }))
             .child(
                 canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
@@ -843,7 +923,12 @@ mod tests {
     fn stays_inside_its_area() {
         // Last pane: 400..800 x 40..600; click near its left edge, low.
         let area = Bounds::new(point(px(400.), px(40.)), size(px(400.), px(560.)));
-        let (o, _) = place(Anchor::At(point(px(395.), px(580.))), menu(), Some(area), win());
+        let (o, _) = place(
+            Anchor::At(point(px(395.), px(580.))),
+            menu(),
+            Some(area),
+            win(),
+        );
         assert!(o.x >= px(408.));
         assert!(o.y + px(150.) <= px(592.));
     }
@@ -868,7 +953,10 @@ mod tests {
             Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.))),
             Bounds::new(point(px(0.), px(0.)), size(px(300.), px(600.))),
         ];
-        assert_eq!(pick_area(&areas, point(px(10.), px(10.)), menu()), Some(areas[1]));
+        assert_eq!(
+            pick_area(&areas, point(px(10.), px(10.)), menu()),
+            Some(areas[1])
+        );
     }
 
     #[test]

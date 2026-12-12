@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
     Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -20,7 +21,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
-use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{
@@ -82,6 +82,10 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.button_primary = accent;
         c.button_primary_hover = accent.opacity(0.9);
         c.button_primary_active = accent.opacity(0.8);
+        // The accents are mid-tone: white text reads on all of them (the dark
+        // theme's default would be near-black on purple).
+        c.primary_foreground = gpui::white();
+        c.button_primary_foreground = gpui::white();
         c.ring = accent;
     });
 }
@@ -377,6 +381,8 @@ pub struct SettingsView {
     bindings: BTreeMap<Action, Entity<InputState>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
+    /// UI language the search placeholder was last set in.
+    search_locale: String,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -474,6 +480,7 @@ impl SettingsView {
             page: SettingsPage::Appearance,
             bindings,
             search,
+            search_locale: rust_i18n::locale().to_string(),
             scroll: ScrollHandle::new(),
             _subscriptions: subs,
         }
@@ -737,6 +744,14 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The language can change while this page is open.
+        let placeholder = t!("settings.search_placeholder");
+        if *rust_i18n::locale() != *self.search_locale {
+            self.search_locale = rust_i18n::locale().to_string();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
         let error = self.model.read(cx).error.clone();
         let danger = cx.theme().danger;
         div()

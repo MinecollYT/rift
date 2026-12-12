@@ -296,6 +296,8 @@ pub struct SidebarView {
     /// Profile the tree state (collapsed, selected) belongs to.
     shown_profile: String,
     search: Entity<InputState>,
+    /// UI language the search placeholder was last set in.
+    search_locale: String,
     /// Folders the user closed (this session only).
     collapsed: HashSet<Uuid>,
     rows: Vec<Row>,
@@ -340,6 +342,7 @@ impl SidebarView {
             workspace,
             shown_profile,
             search,
+            search_locale: rust_i18n::locale().to_string(),
             collapsed: HashSet::new(),
             rows: Vec::new(),
             selected: None,
@@ -873,7 +876,7 @@ impl SidebarView {
     }
 }
 
-/// Menu entry that runs `f` on the sidebar.
+/// Menu entry that runs `f` on the sidebar. `shortcut` is a locale key.
 fn entry(
     label: String,
     icon: impl Into<Icon>,
@@ -892,7 +895,7 @@ fn entry(
             this.update(cx, |this, cx| f(this, window, cx)).ok();
         });
     match shortcut {
-        Some(s) => item.shortcut(s),
+        Some(key) => item.shortcut(t!(key).to_string()),
         None => item,
     }
 }
@@ -933,7 +936,7 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
     .item(entry(
         t!("sidebar.rename").to_string(),
         RiftIcon::Pencil,
-        Some("F2"),
+        Some("sidebar.key_f2"),
         this,
         writable,
         move |s, w, cx| s.rename_folder(id, w, cx),
@@ -942,7 +945,7 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
     .item(entry(
         t!("sidebar.delete").to_string(),
         RiftIcon::Trash,
-        Some("Del"),
+        Some("sidebar.key_delete"),
         this,
         writable,
         move |s, w, cx| s.confirm_delete(&row, w, cx),
@@ -955,7 +958,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
     menu.item(entry(
         t!("sidebar.open").to_string(),
         IconName::SquareTerminal,
-        Some("Enter"),
+        Some("sidebar.key_enter"),
         this,
         true,
         move |s, _, cx| s.open_row(id, false, cx),
@@ -963,7 +966,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
     .item(entry(
         t!("sidebar.open_split").to_string(),
         RiftIcon::Columns2,
-        Some("Shift+Enter"),
+        Some("sidebar.key_shift_enter"),
         this,
         true,
         move |s, _, cx| s.open_row(id, true, cx),
@@ -972,7 +975,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
     .item(entry(
         t!("sidebar.edit").to_string(),
         RiftIcon::SquarePen,
-        Some("F2"),
+        Some("sidebar.key_f2"),
         this,
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
@@ -989,7 +992,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
     .item(entry(
         t!("sidebar.delete").to_string(),
         RiftIcon::Trash,
-        Some("Del"),
+        Some("sidebar.key_delete"),
         this,
         writable,
         move |s, w, cx| s.confirm_delete(&row, w, cx),
@@ -1087,7 +1090,15 @@ fn ask_name(
 }
 
 impl Render for SidebarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The language can change at runtime (welcome page, settings).
+        let placeholder = t!("sidebar.search");
+        if *rust_i18n::locale() != *self.search_locale {
+            self.search_locale = rust_i18n::locale().to_string();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let ws = self.workspace.read(cx);
