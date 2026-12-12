@@ -4969,8 +4969,10 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "rust-i18n",
  "tempfile",
  "windows-registry 0.101.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
