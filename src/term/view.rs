@@ -65,36 +65,6 @@ impl Target {
     }
 }
 
-/// Debug builds only: `RIFT_DEV_CONNECT=host:port` makes new tabs connect
-/// there as user `dev` (e.g. the echo server example on 127.0.0.1:2222).
-/// `RIFT_DEV_KNOWN_HOSTS` points the host key check to another file.
-#[cfg(debug_assertions)]
-pub fn dev_target(settings: &Settings) -> Option<Target> {
-    let spec = std::env::var("RIFT_DEV_CONNECT").ok()?;
-    let (host, port) = spec.trim().rsplit_once(':')?;
-    let conn = Connection {
-        name: spec.trim().to_string(),
-        host: host.to_string(),
-        port: port.parse().ok()?,
-        user: "dev".into(),
-        ..Default::default()
-    };
-    let mut opts = ConnectOptions::from_settings(settings);
-    if let Ok(path) = std::env::var("RIFT_DEV_KNOWN_HOSTS") {
-        opts.known_hosts = path.into();
-    }
-    Some(Target {
-        conn,
-        identity: None,
-        opts,
-    })
-}
-
-#[cfg(not(debug_assertions))]
-pub fn dev_target(_: &Settings) -> Option<Target> {
-    None
-}
-
 /// Message from the pump on the SSH runtime to the view.
 enum Msg {
     /// New output was parsed; draw again.
@@ -363,6 +333,11 @@ impl TerminalView {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// What this view connects to (set when opened through `connect`).
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
     }
 
     /// Wires a session's events to this view; returns the UI side task and

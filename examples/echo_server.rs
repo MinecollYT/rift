@@ -4,6 +4,8 @@
 //! port 2222). Any user, password `test`. Opens a PTY shell that echoes every
 //! byte back (Enter becomes CR LF). The host key is the fixed test key from
 //! `testdata/keys/ed25519_plain`, so known_hosts stays valid across runs.
+//! To connect, add a connection to host 127.0.0.1, port 2222 in a profile and
+//! open it from the sidebar.
 //!
 //! Commands (type them and press Enter) for checking the terminal view:
 //! - `colors`: 16/256 color table, truecolor gradient, text attributes, wide text

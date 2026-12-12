@@ -14,50 +14,38 @@ mod ssh;
 mod store;
 #[allow(dead_code)] // renderer and tab wiring arrive in later tasks
 mod term;
-#[allow(dead_code)] // pane content API is used by the terminal view and sidebar (Tasks 8, 10)
 mod ui;
 #[allow(dead_code)] // install path is wired up by the settings UI (Task 11)
 mod update;
 
-use gpui::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
-    WindowBackgroundAppearance, WindowOptions, div, px, size,
-};
-use gpui_component::sidebar::{Sidebar, SidebarHeader, SidebarMenu};
-use gpui_component::{Root, StyledExt, Theme, TitleBar};
+use gpui::{App, AppContext, TaskExt, WindowBackgroundAppearance, WindowOptions, px, size};
+use gpui_component::{Root, Theme, ThemeRegistry, TitleBar};
 use rust_i18n::t;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-/// Startup load result of config.toml, kept whole so the UI can show the
-/// corrupt/unreadable banner and refuse to save over an unreadable file.
-#[allow(dead_code)] // read by the settings UI in a later task
-struct ConfigLoad(store::LoadResult<model::Config>);
-
-impl gpui::Global for ConfigLoad {}
-
-/// Main window: title bar on top, connection sidebar on the left, tabs right.
-struct RiftWindow {
-    tabs: Entity<ui::tabs::TabsView>,
-}
-
-impl Render for RiftWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // No background on the root so the Mica material shows through.
-        div().v_flex().size_full().child(TitleBar::new()).child(
-            div()
-                .h_flex()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    Sidebar::<SidebarMenu>::new("connections")
-                        .collapsible(false)
-                        .header(SidebarHeader::new().child(t!("sidebar.placeholder").to_string()))
-                        .child(SidebarMenu::new()),
-                )
-                .child(div().flex_1().min_w_0().h_full().child(self.tabs.clone())),
-        )
-    }
+/// `gpui_component::init` with the theme global installed beforehand, with the
+/// monospace family spelled "consolas". gpui-component probes whether its
+/// default ("Consolas") is installed by also resolving a family that does not
+/// exist, and on Windows every missing family makes GPUI rescan the system
+/// font collection: about 370 ms of a 680 ms start. DirectWrite matches family
+/// names case-insensitively, so this is the same font, ships with every
+/// Windows, and the probe is skipped because the name differs from its default.
+/// `init` keeps an existing theme global, so the light/dark configs are put
+/// back from the registry right after it.
+fn init_components(cx: &mut App) {
+    let mut theme = Theme::default();
+    theme.mono_font_family = "consolas".into();
+    cx.set_global(theme);
+    gpui_component::init(cx);
+    let registry = ThemeRegistry::global(cx);
+    let (light, dark) = (
+        registry.default_light_theme().clone(),
+        registry.default_dark_theme().clone(),
+    );
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
 }
 
 /// gpui-component themes are opaque. Clear the window surface and title bar
@@ -105,11 +93,11 @@ fn main() {
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {
             // One small TOML read; a missing or broken file falls back to defaults.
-            let loaded = store::load::<model::Config>(&platform::config_dir().join("config.toml"));
+            let dir = platform::config_dir();
+            let loaded = store::load::<model::Config>(&dir.join("config.toml"));
             i18n::init(i18n::code_for(loaded.value().settings.language));
-            gpui_component::init(cx);
+            init_components(cx);
             keymap::bind(&loaded.value().settings, cx);
-            cx.set_global(ConfigLoad(loaded));
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
@@ -125,14 +113,9 @@ fn main() {
                 // Follow the system light/dark mode, which also tints Mica.
                 Theme::sync_system_appearance(Some(window), cx);
                 make_theme_translucent(cx);
-                let tabs = cx.new(ui::tabs::TabsView::new);
-                let focus = tabs.read(cx).focus_handle().clone();
+                let view = cx.new(|cx| ui::app::RiftApp::new(dir, loaded, window, cx));
+                let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
-                // Debug builds: open the dev connection right away.
-                if cfg!(debug_assertions) && std::env::var_os("RIFT_DEV_CONNECT").is_some() {
-                    tabs.update(cx, |tabs, cx| tabs.new_tab(window, cx));
-                }
-                let view = cx.new(|_| RiftWindow { tabs });
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .detach_and_log_err(cx);

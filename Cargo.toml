@@ -41,9 +41,9 @@ sha2 = "0.11"
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Threading"] }
 windows-registry = "0.101"
-windows-sys = { version = "0.101", features = ["Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Globalization", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [build-dependencies]
 embed-resource = "3.0"

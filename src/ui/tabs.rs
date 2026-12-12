@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, AnyView, AppContext as _, ClickEvent, Context, FocusHandle, Hsla,
+    AnyElement, AnyView, AppContext as _, ClickEvent, Context, DragMoveEvent, FocusHandle, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
     rgb,
@@ -16,10 +16,32 @@ use rust_i18n::t;
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
 use crate::keymap::cmd;
 use crate::model::TagColor;
-use crate::term::view::TerminalView;
 
 /// Ratio change per resize shortcut press.
 const RESIZE_STEP: f32 = 0.05;
+/// Width of the grab area of a split divider.
+const DIVIDER_GRAB: f32 = 5.;
+
+/// Payload of a divider drag: the split at `path` in tab `tab`.
+struct DividerDrag {
+    tab: usize,
+    path: Vec<bool>,
+}
+
+/// Drags need a view to draw under the cursor; a divider drag draws nothing.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Stable element id of the split at `path` (a leading 1 bit marks the length).
+fn path_id(path: &[bool]) -> u64 {
+    path.iter()
+        .fold(1u64, |v, &b| v.wrapping_shl(1) | u64::from(b))
+}
 
 pub struct Tab {
     pub title: String,
@@ -70,6 +92,7 @@ impl TabsView {
     }
 
     /// Focus target that receives the tab/pane shortcuts.
+    #[allow(dead_code, reason = "kept for dialogs that return focus (Task 11)")]
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -103,25 +126,6 @@ impl TabsView {
         self.refocus = true;
         cx.notify();
         pane
-    }
-
-    /// Opens a new tab. Debug builds connect it to `RIFT_DEV_CONNECT` (see
-    /// `term::view::dev_target`); otherwise the tab stays empty until the
-    /// connection list opens sessions (Task 10).
-    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = cx
-            .try_global::<crate::ConfigLoad>()
-            .map(|c| c.0.value().settings.clone())
-            .unwrap_or_default();
-        let Some(target) = crate::term::view::dev_target(&settings) else {
-            self.open_tab(t!("tabs.new_tab"), None, None, cx);
-            return;
-        };
-        let title = target.conn.name.clone();
-        let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
-        let focus = view.read(cx).focus_handle().clone();
-        let pane = self.open_tab(title, None, Some(view.into()), cx);
-        self.set_pane_focus(pane, focus);
     }
 
     /// Registers the focus target of `pane`'s view.
@@ -163,6 +167,7 @@ impl TabsView {
     }
 
     /// Puts `view` into `pane` (replacing the placeholder or an old view).
+    #[allow(dead_code, reason = "pane API for later views")]
     pub fn set_pane_content(&mut self, pane: PaneId, view: AnyView, cx: &mut Context<Self>) {
         self.contents.insert(pane, view);
         cx.notify();
@@ -193,8 +198,24 @@ impl TabsView {
         cx.notify();
     }
 
+    /// Closes the active tab.
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.close_tab(self.active, cx);
+    }
+
+    /// Whether any tab is open.
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// View in the focused pane of the active tab.
+    pub fn focused_view(&self) -> Option<&AnyView> {
+        let tab = self.tabs.get(self.active)?;
+        self.contents.get(&tab.focused)
+    }
+
     /// Closes the focused pane of the active tab; the last pane closes the tab.
-    fn close_focused_pane(&mut self, cx: &mut Context<Self>) {
+    pub fn close_focused_pane(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -226,14 +247,14 @@ impl TabsView {
         cx.notify();
     }
 
-    fn cycle(&mut self, step: isize, cx: &mut Context<Self>) {
+    pub fn cycle(&mut self, step: isize, cx: &mut Context<Self>) {
         let n = self.tabs.len() as isize;
         if n > 0 {
             self.activate((self.active as isize + step).rem_euclid(n) as usize, cx);
         }
     }
 
-    fn focus_dir(&mut self, dir: Direction, cx: &mut Context<Self>) {
+    pub fn focus_dir(&mut self, dir: Direction, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(pane) = tab.root.neighbor(tab.focused, dir)
         {
@@ -243,7 +264,7 @@ impl TabsView {
         }
     }
 
-    fn resize(&mut self, dir: Direction, cx: &mut Context<Self>) {
+    pub fn resize(&mut self, dir: Direction, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.root.resize(tab.focused, dir, RESIZE_STEP)
         {
@@ -329,41 +350,89 @@ impl TabsView {
                     .small()
                     .icon(IconName::Plus)
                     .tooltip(t!("tabs.new_tab").to_string())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.new_tab(window, cx);
-                    })),
+                    .on_click(|_: &ClickEvent, window, cx| {
+                        window.dispatch_action(Box::new(cmd::NewTab), cx);
+                    }),
             )
     }
 
-    fn render_node(&self, node: &PaneNode, focused: PaneId, cx: &mut Context<Self>) -> AnyElement {
+    /// `path` leads from the tab's root to `node` (`false` = `a`, `true` = `b`).
+    fn render_node(
+        &self,
+        node: &PaneNode,
+        focused: PaneId,
+        path: &[bool],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match node {
             PaneNode::Leaf(pane) => self.render_pane(*pane, *pane == focused, cx),
             PaneNode::Split { axis, ratio, a, b } => {
                 let ratio = super::panes::clamp_ratio(*ratio);
                 let border = cx.theme().border;
-                let first = self.render_node(a, focused, cx);
-                let second = self.render_node(b, focused, cx);
-                let (container, first_box, divider, second_box) = match axis {
+                let first = self.render_node(a, focused, &[path, &[false]].concat(), cx);
+                let second = self.render_node(b, focused, &[path, &[true]].concat(), cx);
+                let axis = *axis;
+                // The divider is a few pixels wide to grab, with a 1 px line.
+                let (container, first_box, divider, line, second_box) = match axis {
                     Axis::Horizontal => (
                         div().h_flex(),
                         div().h_full().flex_none().w(relative(ratio)),
+                        div().h_full().w(px(DIVIDER_GRAB)).cursor_col_resize(),
                         div().h_full().w(px(1.)),
                         div().h_full().flex_1().min_w_0(),
                     ),
                     Axis::Vertical => (
                         div().v_flex(),
                         div().w_full().flex_none().h(relative(ratio)),
+                        div().w_full().h(px(DIVIDER_GRAB)).cursor_row_resize(),
                         div().w_full().h(px(1.)),
                         div().w_full().flex_1().min_h_0(),
                     ),
                 };
+                let drag = DividerDrag {
+                    tab: self.active,
+                    path: path.to_vec(),
+                };
+                let own_path = path.to_vec();
                 container
                     .size_full()
+                    .on_drag_move(cx.listener(
+                        move |this, ev: &DragMoveEvent<DividerDrag>, _, cx| {
+                            let d = ev.drag(cx);
+                            if d.path != own_path {
+                                return;
+                            }
+                            let (b, pos) = (ev.bounds, ev.event.position);
+                            let ratio = match axis {
+                                Axis::Horizontal => (pos.x - b.left()) / b.size.width,
+                                Axis::Vertical => (pos.y - b.top()) / b.size.height,
+                            };
+                            let (tab, path) = (d.tab, d.path.clone());
+                            this.set_ratio(tab, &path, ratio, cx);
+                        },
+                    ))
                     .child(first_box.min_w_0().min_h_0().child(first))
-                    .child(divider.flex_none().bg(border))
+                    .child(
+                        divider
+                            .id(("divider", path_id(path)))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
+                            .child(line.bg(border)),
+                    )
                     .child(second_box.child(second))
                     .into_any_element()
             }
+        }
+    }
+
+    fn set_ratio(&mut self, tab: usize, path: &[bool], ratio: f32, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get_mut(tab)
+            && t.root.set_ratio(path, ratio)
+        {
+            cx.notify();
         }
     }
 
@@ -405,7 +474,7 @@ impl Render for TabsView {
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
         let body = match self.tabs.get(self.active) {
-            Some(tab) => self.render_node(&tab.root, tab.focused, cx),
+            Some(tab) => self.render_node(&tab.root, tab.focused, &[], cx),
             None => div()
                 .size_full()
                 .flex()
@@ -422,63 +491,6 @@ impl Render for TabsView {
             .min_w_0()
             .key_context("Tabs")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| {
-                this.new_tab(window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &cmd::CloseTab, _, cx| this.close_tab(this.active, cx)),
-            )
-            .on_action(cx.listener(|this, _: &cmd::ClosePane, _, cx| this.close_focused_pane(cx)))
-            .on_action(cx.listener(|this, _: &cmd::NextTab, _, cx| this.cycle(1, cx)))
-            .on_action(cx.listener(|this, _: &cmd::PrevTab, _, cx| this.cycle(-1, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab1, _, cx| this.activate(0, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab2, _, cx| this.activate(1, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab3, _, cx| this.activate(2, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab4, _, cx| this.activate(3, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab5, _, cx| this.activate(4, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab6, _, cx| this.activate(5, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab7, _, cx| this.activate(6, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab8, _, cx| this.activate(7, cx)))
-            .on_action(cx.listener(|this, _: &cmd::GotoTab9, _, cx| this.activate(8, cx)))
-            .on_action(cx.listener(|this, _: &cmd::SplitRight, _, cx| {
-                this.split_focused(Axis::Horizontal, None, cx);
-            }))
-            .on_action(cx.listener(|this, _: &cmd::SplitDown, _, cx| {
-                this.split_focused(Axis::Vertical, None, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &cmd::FocusLeft, _, cx| this.focus_dir(Direction::Left, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::FocusRight, _, cx| {
-                    this.focus_dir(Direction::Right, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::FocusUp, _, cx| this.focus_dir(Direction::Up, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::FocusDown, _, cx| this.focus_dir(Direction::Down, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::ResizePaneLeft, _, cx| {
-                    this.resize(Direction::Left, cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &cmd::ResizePaneRight, _, cx| {
-                this.resize(Direction::Right, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &cmd::ResizePaneUp, _, cx| this.resize(Direction::Up, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::ResizePaneDown, _, cx| {
-                    this.resize(Direction::Down, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|_, _: &cmd::ToggleFullscreen, window, _| window.toggle_fullscreen()),
-            )
             .child(self.render_tab_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
     }

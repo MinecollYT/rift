@@ -1,0 +1,1282 @@
+//! Connection sidebar: profile switcher, search box and folder tree.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gpui::{
+    App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
+};
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+};
+use rust_i18n::t;
+use uuid::Uuid;
+
+use super::app::Workspace;
+use super::tabs::tag_color;
+use crate::model::{Connection, Folder, Profile, TagColor};
+
+/// Ids of the connections whose name, host, user or note contains `query`
+/// (case-insensitive, Unicode aware), in profile order. An empty query
+/// returns all connections.
+pub fn filter(profile: &Profile, query: &str) -> Vec<Uuid> {
+    let q = query.trim().to_lowercase();
+    profile
+        .connections
+        .iter()
+        .filter(|c| {
+            q.is_empty()
+                || [&c.name, &c.host, &c.user, &c.note]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&q))
+        })
+        .map(|c| c.id)
+        .collect()
+}
+
+/// One visible line of the folder tree.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    Folder {
+        id: Uuid,
+        depth: usize,
+        name: String,
+        expanded: bool,
+    },
+    Conn {
+        id: Uuid,
+        depth: usize,
+        name: String,
+        detail: String,
+        color: Option<TagColor>,
+    },
+}
+
+impl Row {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Row::Folder { id, .. } | Row::Conn { id, .. } => *id,
+        }
+    }
+}
+
+/// Label of a connection: its name, or the host if it has none.
+pub fn display_name(c: &Connection) -> &str {
+    if c.name.trim().is_empty() {
+        &c.host
+    } else {
+        &c.name
+    }
+}
+
+/// `user@host[:port]`, the second line of a list entry.
+fn detail(c: &Connection) -> String {
+    let mut s = String::new();
+    if !c.user.is_empty() {
+        s.push_str(&c.user);
+        s.push('@');
+    }
+    s.push_str(&c.host);
+    if c.port != 22 {
+        s.push_str(&format!(":{}", c.port));
+    }
+    s
+}
+
+/// Parent of every folder as the tree shows it: a missing parent or a
+/// parent cycle (hand-edited file) puts the folder at the top level.
+fn effective_parents(p: &Profile) -> HashMap<Uuid, Option<Uuid>> {
+    let parent: HashMap<Uuid, Option<Uuid>> = p.folders.iter().map(|f| (f.id, f.parent)).collect();
+    p.folders
+        .iter()
+        .map(|f| {
+            let mut seen = HashSet::from([f.id]);
+            let mut cur = f.parent;
+            let ok = loop {
+                match cur {
+                    None => break true,
+                    Some(id) if !parent.contains_key(&id) || !seen.insert(id) => break false,
+                    Some(id) => cur = parent[&id],
+                }
+            };
+            (f.id, if ok { f.parent } else { None })
+        })
+        .collect()
+}
+
+/// Folder of a connection as the tree shows it (top level if the folder
+/// does not exist).
+fn conn_folder(c: &Connection, folders: &HashMap<Uuid, Option<Uuid>>) -> Option<Uuid> {
+    c.folder.filter(|f| folders.contains_key(f))
+}
+
+fn sort_key(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// Folders and connections in tree order: folders first, then connections,
+/// each sorted by name. With `matches`, only matching connections and the
+/// folders above them are listed, all expanded; otherwise folders in
+/// `collapsed` hide their content.
+pub fn build_rows(
+    p: &Profile,
+    collapsed: &HashSet<Uuid>,
+    matches: Option<&HashSet<Uuid>>,
+) -> Vec<Row> {
+    let parents = effective_parents(p);
+    let mut sub: HashMap<Option<Uuid>, Vec<&Folder>> = HashMap::new();
+    for f in &p.folders {
+        sub.entry(parents[&f.id]).or_default().push(f);
+    }
+    let mut conns: HashMap<Option<Uuid>, Vec<&Connection>> = HashMap::new();
+    for c in &p.connections {
+        if matches.is_none_or(|m| m.contains(&c.id)) {
+            conns.entry(conn_folder(c, &parents)).or_default().push(c);
+        }
+    }
+    for v in sub.values_mut() {
+        v.sort_by_cached_key(|f| sort_key(&f.name));
+    }
+    for v in conns.values_mut() {
+        v.sort_by_cached_key(|c| sort_key(display_name(c)));
+    }
+    // With a search, a folder shows only if a match is somewhere below it.
+    let mut has_match: HashSet<Uuid> = HashSet::new();
+    if matches.is_some() {
+        for c in conns.values().flatten() {
+            let mut cur = conn_folder(c, &parents);
+            while let Some(id) = cur {
+                if !has_match.insert(id) {
+                    break;
+                }
+                cur = parents[&id];
+            }
+        }
+    }
+
+    struct Walk<'a> {
+        sub: &'a HashMap<Option<Uuid>, Vec<&'a Folder>>,
+        conns: &'a HashMap<Option<Uuid>, Vec<&'a Connection>>,
+        collapsed: &'a HashSet<Uuid>,
+        searching: bool,
+        has_match: &'a HashSet<Uuid>,
+        out: Vec<Row>,
+    }
+    impl Walk<'_> {
+        fn level(&mut self, parent: Option<Uuid>, depth: usize) {
+            for f in self.sub.get(&parent).into_iter().flatten() {
+                if self.searching && !self.has_match.contains(&f.id) {
+                    continue;
+                }
+                let expanded = self.searching || !self.collapsed.contains(&f.id);
+                self.out.push(Row::Folder {
+                    id: f.id,
+                    depth,
+                    name: f.name.clone(),
+                    expanded,
+                });
+                if expanded {
+                    self.level(Some(f.id), depth + 1);
+                }
+            }
+            for c in self.conns.get(&parent).into_iter().flatten() {
+                self.out.push(Row::Conn {
+                    id: c.id,
+                    depth,
+                    name: display_name(c).to_string(),
+                    detail: detail(c),
+                    color: c.color,
+                });
+            }
+        }
+    }
+    let mut walk = Walk {
+        sub: &sub,
+        conns: &conns,
+        collapsed,
+        searching: matches.is_some(),
+        has_match: &has_match,
+        out: Vec::new(),
+    };
+    walk.level(None, 0);
+    walk.out
+}
+
+/// Every connection in `folder` and its subfolders, in tree order.
+pub fn folder_connections(p: &Profile, folder: Uuid) -> Vec<Uuid> {
+    let rows = build_rows(p, &HashSet::new(), None);
+    let Some(start) = rows.iter().position(|r| r.id() == folder) else {
+        return Vec::new();
+    };
+    let Row::Folder { depth, .. } = rows[start] else {
+        return Vec::new();
+    };
+    rows[start + 1..]
+        .iter()
+        .take_while(|r| match r {
+            Row::Folder { depth: d, .. } | Row::Conn { depth: d, .. } => *d > depth,
+        })
+        .filter_map(|r| match r {
+            Row::Conn { id, .. } => Some(*id),
+            Row::Folder { .. } => None,
+        })
+        .collect()
+}
+
+/// Removes a folder. Its subfolders and connections move up to its parent,
+/// so deleting a folder never deletes connections.
+pub fn delete_folder(p: &mut Profile, id: Uuid) {
+    let Some(ix) = p.folders.iter().position(|f| f.id == id) else {
+        return;
+    };
+    let parent = effective_parents(p)[&id];
+    p.folders.remove(ix);
+    for f in &mut p.folders {
+        if f.parent == Some(id) {
+            f.parent = parent;
+        }
+    }
+    for c in &mut p.connections {
+        if c.folder == Some(id) {
+            c.folder = parent;
+        }
+    }
+}
+
+/// Copies a connection (new id, `suffix` appended to the name) right after
+/// the original. Returns the new id.
+pub fn duplicate_connection(p: &mut Profile, id: Uuid, suffix: &str) -> Option<Uuid> {
+    let ix = p.connections.iter().position(|c| c.id == id)?;
+    let mut copy = p.connections[ix].clone();
+    copy.id = Uuid::new_v4();
+    copy.name = format!("{}{suffix}", display_name(&copy));
+    let new = copy.id;
+    p.connections.insert(ix + 1, copy);
+    Some(new)
+}
+
+// ---------------------------------------------------------------- view
+
+/// Width of the sidebar.
+const WIDTH: f32 = 260.;
+/// Height of one list row.
+const ROW_H: f32 = 40.;
+/// Indent per folder level.
+const INDENT: f32 = 14.;
+
+/// What the sidebar asks the window to do.
+pub enum SidebarEvent {
+    /// Open these connections, each in its own tab, or (with `split`) next
+    /// to the focused pane.
+    Open {
+        ids: Vec<Uuid>,
+        split: bool,
+    },
+    #[allow(dead_code, reason = "read by the connection editor (Task 11)")]
+    Edit(Uuid),
+    /// New connection, in this folder (`None` = top level).
+    #[allow(dead_code, reason = "read by the connection editor (Task 11)")]
+    NewConnection(Option<Uuid>),
+    ManageProfiles,
+}
+
+pub struct SidebarView {
+    workspace: Entity<Workspace>,
+    search: Entity<InputState>,
+    /// Folders the user closed (this session only).
+    collapsed: HashSet<Uuid>,
+    rows: Vec<Row>,
+    selected: Option<Uuid>,
+    list_focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<SidebarEvent> for SidebarView {}
+
+impl SidebarView {
+    pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.search").to_string()));
+        let subs = vec![
+            cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Change => this.rebuild(cx),
+                    // Enter in the search box opens the selected (first) match.
+                    InputEvent::PressEnter { .. } => this.open_selected(false, window, cx),
+                    _ => {}
+                }
+            }),
+            cx.observe(&workspace, |this, _, cx| this.rebuild(cx)),
+        ];
+        let mut this = Self {
+            workspace,
+            search,
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            selected: None,
+            list_focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            _subs: subs,
+        };
+        this.rebuild(cx);
+        this
+    }
+
+    pub fn list_focus(&self) -> &FocusHandle {
+        &self.list_focus
+    }
+
+    /// The selected entry, if it is a connection.
+    pub fn selected_connection(&self) -> Option<Uuid> {
+        let id = self.selected?;
+        self.rows
+            .iter()
+            .any(|r| matches!(r, Row::Conn { id: c, .. } if *c == id))
+            .then_some(id)
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Recomputes the visible rows after a profile, search or collapse change.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value();
+        let ws = self.workspace.read(cx);
+        let matches: Option<HashSet<Uuid>> =
+            (!query.trim().is_empty()).then(|| filter(&ws.profile, &query).into_iter().collect());
+        self.rows = build_rows(&ws.profile, &self.collapsed, matches.as_ref());
+        // Searching selects the first match, so Enter opens it.
+        let still_there = self
+            .selected
+            .is_some_and(|id| self.rows.iter().any(|r| r.id() == id));
+        if matches.is_some() && !still_there {
+            self.selected = self
+                .rows
+                .iter()
+                .find(|r| matches!(r, Row::Conn { .. }))
+                .map(Row::id);
+        } else if !still_there {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    fn select(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        if let Some(ix) = self.rows.iter().position(|r| r.id() == id) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn toggle_folder(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&id) {
+            self.collapsed.insert(id);
+        }
+        self.rebuild(cx);
+    }
+
+    fn open_row(&mut self, id: Uuid, split: bool, cx: &mut Context<Self>) {
+        match self.rows.iter().find(|r| r.id() == id) {
+            Some(Row::Folder { .. }) => self.toggle_folder(id, cx),
+            Some(Row::Conn { .. }) => cx.emit(SidebarEvent::Open {
+                ids: vec![id],
+                split,
+            }),
+            None => {}
+        }
+    }
+
+    fn open_selected(&mut self, split: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected {
+            self.open_row(id, split, cx);
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() as isize - 1;
+        let ix = match self
+            .selected
+            .and_then(|id| self.rows.iter().position(|r| r.id() == id))
+        {
+            Some(ix) => (ix as isize + delta).clamp(0, last),
+            None if delta < 0 => last,
+            None => 0,
+        };
+        self.select(self.rows[ix as usize].id(), cx);
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        let selected_row = self
+            .selected
+            .and_then(|id| self.rows.iter().find(|r| r.id() == id).cloned());
+        match ev.keystroke.key.as_str() {
+            "down" => self.move_selection(1, cx),
+            "up" => self.move_selection(-1, cx),
+            "home" => self.move_selection(isize::MIN / 2, cx),
+            "end" => self.move_selection(isize::MAX / 2, cx),
+            "pagedown" => self.move_selection(10, cx),
+            "pageup" => self.move_selection(-10, cx),
+            "enter" => self.open_selected(m.shift, window, cx),
+            "right" => match selected_row {
+                Some(Row::Folder {
+                    id,
+                    expanded: false,
+                    ..
+                }) => self.toggle_folder(id, cx),
+                _ => return,
+            },
+            "left" => match selected_row {
+                Some(Row::Folder {
+                    id, expanded: true, ..
+                }) => self.toggle_folder(id, cx),
+                _ => return,
+            },
+            // Same gating as the context menu: no edits on a read-only profile.
+            "delete" | "f2" if !self.workspace.read(cx).profile_writable() => return,
+            "delete" => match selected_row {
+                Some(row) => self.confirm_delete(&row, window, cx),
+                None => return,
+            },
+            "f2" => match selected_row {
+                Some(Row::Folder { id, .. }) => self.rename_folder(id, window, cx),
+                Some(Row::Conn { id, .. }) => cx.emit(SidebarEvent::Edit(id)),
+                None => return,
+            },
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Applies `f` to the profile and saves; errors go to a notification.
+    /// Returns whether the change was saved.
+    fn edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Profile),
+    ) -> bool {
+        let r = self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_profile(f);
+            cx.notify();
+            r
+        });
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                window.push_notification(t!("sidebar.save_failed", error = e).to_string(), cx);
+                false
+            }
+        }
+    }
+
+    fn new_folder(&mut self, parent: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        ask_name(
+            t!("sidebar.new_folder").to_string(),
+            "",
+            window,
+            cx,
+            move |name, window, cx| {
+                this.update(cx, |this, cx| {
+                    let folder = Folder {
+                        name,
+                        parent,
+                        ..Default::default()
+                    };
+                    let id = folder.id;
+                    if let Some(p) = parent {
+                        this.collapsed.remove(&p);
+                    }
+                    this.edit(window, cx, |p| p.folders.push(folder));
+                    this.select(id, cx);
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn rename_folder(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = self.workspace.read(cx);
+        let Some(old) = ws.profile.folders.iter().find(|f| f.id == id) else {
+            return;
+        };
+        let old = old.name.clone();
+        let this = cx.entity().downgrade();
+        ask_name(
+            t!("sidebar.rename").to_string(),
+            &old,
+            window,
+            cx,
+            move |name, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.edit(window, cx, |p| {
+                        if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
+                            f.name = name;
+                        }
+                    });
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn duplicate(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let suffix = t!("sidebar.copy_suffix").to_string();
+        let mut new = None;
+        self.edit(window, cx, |p| new = duplicate_connection(p, id, &suffix));
+        if let Some(new) = new {
+            self.select(new, cx);
+        }
+    }
+
+    fn confirm_delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, body) = match row {
+            Row::Folder { name, .. } => (
+                t!("sidebar.delete_folder_title", name = name).to_string(),
+                t!("sidebar.delete_folder_body").to_string(),
+            ),
+            Row::Conn { name, .. } => (
+                t!("sidebar.delete_connection_title", name = name).to_string(),
+                t!("sidebar.delete_connection_body").to_string(),
+            ),
+        };
+        let row = row.clone();
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let row = row.clone();
+            let this = this.clone();
+            alert
+                .confirm()
+                .bg(dialog_bg(cx))
+                .title(title.clone())
+                .description(body.clone())
+                .ok_text(t!("sidebar.delete").to_string())
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(t!("sidebar.cancel").to_string())
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.delete(&row, window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    fn delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        match *row {
+            Row::Folder { id, .. } => {
+                self.edit(window, cx, |p| delete_folder(p, id));
+            }
+            Row::Conn { id, .. } => {
+                // The saved password belongs to the connection. Only drop it
+                // once the deletion is on disk; Credential Manager calls are
+                // slow, so off the UI thread.
+                if self.edit(window, cx, |p| p.connections.retain(|c| c.id != id)) {
+                    cx.background_spawn(async move {
+                        if let Err(e) =
+                            crate::secrets::delete(id, crate::secrets::SecretKind::Password)
+                        {
+                            eprintln!("could not delete saved password: {e:#}");
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    fn switch_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let r = self.workspace.update(cx, |ws, cx| {
+            let r = ws.switch_profile(&name);
+            cx.notify();
+            r
+        });
+        if let Err(e) = r {
+            window.push_notification(t!("sidebar.switch_failed", error = e).to_string(), cx);
+        }
+        self.collapsed.clear();
+        self.selected = None;
+        self.rebuild(cx);
+    }
+
+    fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        ask_name(
+            t!("sidebar.new_profile").to_string(),
+            "",
+            window,
+            cx,
+            move |name, window, cx| {
+                this.update(cx, |this, cx| {
+                    let r = this.workspace.update(cx, |ws, cx| {
+                        let r = ws.create_profile(&name);
+                        cx.notify();
+                        r
+                    });
+                    match r {
+                        Ok(()) => {
+                            this.collapsed.clear();
+                            this.selected = None;
+                            this.rebuild(cx);
+                        }
+                        Err(e) => window.push_notification(
+                            t!("sidebar.switch_failed", error = e).to_string(),
+                            cx,
+                        ),
+                    }
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn render_profile_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.read(cx);
+        let current = ws.profile_name.clone();
+        let this = cx.entity().downgrade();
+        let workspace = self.workspace.downgrade();
+        Button::new("profile-switcher")
+            .ghost()
+            .small()
+            .w_full()
+            .label(current.clone())
+            .icon(IconName::ChevronsUpDown)
+            .tooltip(t!("sidebar.profile").to_string())
+            .dropdown_menu(move |menu, _, cx| {
+                // The folder is read when the menu opens, never at startup.
+                let names = workspace
+                    .upgrade()
+                    .map(|w| w.read(cx).profile_names())
+                    .unwrap_or_default();
+                let mut menu = menu
+                    .min_w(px(200.))
+                    .label(t!("sidebar.profiles").to_string());
+                for name in names {
+                    let this = this.clone();
+                    let checked = name == current;
+                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                        move |_, window, cx| {
+                            let name = name.clone();
+                            this.update(cx, |this, cx| this.switch_profile(name, window, cx))
+                                .ok();
+                        },
+                    ));
+                }
+                let (a, b) = (this.clone(), this.clone());
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(t!("sidebar.new_profile_item").to_string()).on_click(
+                            move |_, window, cx| {
+                                a.update(cx, |this, cx| this.new_profile(window, cx)).ok();
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("sidebar.manage_profiles").to_string()).on_click(
+                            move |_, _, cx| {
+                                b.update(cx, |_, cx| cx.emit(SidebarEvent::ManageProfiles))
+                                    .ok();
+                            },
+                        ),
+                    )
+            })
+    }
+
+    fn render_row(
+        &self,
+        row: &Row,
+        writable: bool,
+        focused_list: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = self.selected == Some(row.id());
+        let (sel_bg, hover_bg, muted, fg) = (
+            theme.sidebar_accent,
+            theme.sidebar_accent.opacity(0.5),
+            theme.muted_foreground,
+            theme.sidebar_foreground,
+        );
+        let id = row.id();
+        let this = cx.entity().downgrade();
+        let base = div()
+            .id(ElementId::Uuid(id))
+            .h(px(ROW_H))
+            .w_full()
+            .h_flex()
+            .gap_1p5()
+            .pr_2()
+            .rounded_md()
+            .text_color(fg)
+            .map(|d| {
+                if selected {
+                    d.bg(if focused_list {
+                        sel_bg
+                    } else {
+                        sel_bg.opacity(0.6)
+                    })
+                } else {
+                    d.hover(|s| s.bg(hover_bg))
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.list_focus.focus(window, cx);
+                    this.select(id, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select(id, cx)),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() == 2 {
+                    this.open_row(id, false, cx);
+                }
+            }));
+        match row {
+            Row::Folder {
+                depth,
+                name,
+                expanded,
+                ..
+            } => {
+                let row = row.clone();
+                base.pl(px(4. + *depth as f32 * INDENT))
+                    .child(
+                        div()
+                            .id(("chevron", id.as_u64_pair().0))
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_folder(id, cx);
+                            }))
+                            .child(
+                                Icon::new(if *expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .small()
+                                .text_color(muted),
+                            ),
+                    )
+                    .child(
+                        Icon::new(if *expanded {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        })
+                        .small()
+                        .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(name.clone()),
+                    )
+                    .context_menu(move |menu, _, _| folder_menu(menu, &this, &row, writable))
+                    .into_any_element()
+            }
+            Row::Conn {
+                depth,
+                name,
+                detail,
+                color,
+                ..
+            } => {
+                let row = row.clone();
+                base.pl(px(4. + *depth as f32 * INDENT + 18.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .when_some(*color, |d, c| d.bg(tag_color(c)))
+                            .when(color.is_none(), |d| d.border_1().border_color(muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .v_flex()
+                            .child(div().truncate().text_sm().child(name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(detail.clone()),
+                            ),
+                    )
+                    .context_menu(move |menu, _, _| conn_menu(menu, &this, &row, writable))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// Menu entry that runs `f` on the sidebar.
+fn entry(
+    label: String,
+    this: &WeakEntity<SidebarView>,
+    enabled: bool,
+    f: impl Fn(&mut SidebarView, &mut Window, &mut Context<SidebarView>) + 'static,
+) -> PopupMenuItem {
+    let this = this.clone();
+    let f = Rc::new(f);
+    PopupMenuItem::new(label)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| {
+            let f = f.clone();
+            this.update(cx, |this, cx| f(this, window, cx)).ok();
+        })
+}
+
+fn folder_menu(
+    menu: PopupMenu,
+    this: &WeakEntity<SidebarView>,
+    row: &Row,
+    writable: bool,
+) -> PopupMenu {
+    let id = row.id();
+    let row = row.clone();
+    menu.item(entry(
+        t!("sidebar.open_all").to_string(),
+        this,
+        true,
+        move |s, _, cx| {
+            let ids = folder_connections(&s.workspace.read(cx).profile, id);
+            if !ids.is_empty() {
+                cx.emit(SidebarEvent::Open { ids, split: false });
+            }
+        },
+    ))
+    .separator()
+    .item(entry(
+        t!("sidebar.new_connection").to_string(),
+        this,
+        writable,
+        move |_, _, cx| cx.emit(SidebarEvent::NewConnection(Some(id))),
+    ))
+    .item(entry(
+        t!("sidebar.new_folder").to_string(),
+        this,
+        writable,
+        move |s, w, cx| s.new_folder(Some(id), w, cx),
+    ))
+    .item(entry(
+        t!("sidebar.rename").to_string(),
+        this,
+        writable,
+        move |s, w, cx| s.rename_folder(id, w, cx),
+    ))
+    .separator()
+    .item(entry(
+        t!("sidebar.delete").to_string(),
+        this,
+        writable,
+        move |s, w, cx| s.confirm_delete(&row, w, cx),
+    ))
+}
+
+fn conn_menu(
+    menu: PopupMenu,
+    this: &WeakEntity<SidebarView>,
+    row: &Row,
+    writable: bool,
+) -> PopupMenu {
+    let id = row.id();
+    let row = row.clone();
+    menu.item(entry(
+        t!("sidebar.open").to_string(),
+        this,
+        true,
+        move |s, _, cx| s.open_row(id, false, cx),
+    ))
+    .item(entry(
+        t!("sidebar.open_split").to_string(),
+        this,
+        true,
+        move |s, _, cx| s.open_row(id, true, cx),
+    ))
+    .separator()
+    .item(entry(
+        t!("sidebar.edit").to_string(),
+        this,
+        writable,
+        move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
+    ))
+    .item(entry(
+        t!("sidebar.duplicate").to_string(),
+        this,
+        writable,
+        move |s, w, cx| s.duplicate(id, w, cx),
+    ))
+    .separator()
+    .item(entry(
+        t!("sidebar.delete").to_string(),
+        this,
+        writable,
+        move |s, w, cx| s.confirm_delete(&row, w, cx),
+    ))
+}
+
+/// Menu of the empty list area: create at the top level.
+fn root_menu(menu: PopupMenu, this: &WeakEntity<SidebarView>, writable: bool) -> PopupMenu {
+    menu.item(entry(
+        t!("sidebar.new_connection").to_string(),
+        this,
+        writable,
+        |_, _, cx| cx.emit(SidebarEvent::NewConnection(None)),
+    ))
+    .item(entry(
+        t!("sidebar.new_folder").to_string(),
+        this,
+        writable,
+        |s, w, cx| s.new_folder(None, w, cx),
+    ))
+}
+
+/// The theme background is cleared for Mica, so dialogs need their own.
+fn dialog_bg(cx: &App) -> gpui::Hsla {
+    cx.theme().popover
+}
+
+/// Small dialog with one text field. `on_ok` gets the trimmed, non-empty
+/// text; Enter in the field confirms too.
+fn ask_name(
+    title: String,
+    initial: &str,
+    window: &mut Window,
+    cx: &mut App,
+    on_ok: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.to_string()));
+    let on_ok = Rc::new(on_ok);
+    // Returns whether the dialog should close.
+    let submit = {
+        let input = input.clone();
+        let on_ok = on_ok.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            let name = input.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                return false;
+            }
+            on_ok(name, window, cx);
+            true
+        })
+    };
+    {
+        let submit = submit.clone();
+        window
+            .subscribe(&input, cx, move |_, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && submit(window, cx) {
+                    window.close_dialog(cx);
+                }
+            })
+            .detach();
+    }
+    let first = Cell::new(true);
+    let title: SharedString = title.into();
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        if first.replace(false) {
+            // Focused with the text selected, so typing replaces it.
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        }
+        let submit = submit.clone();
+        alert
+            .confirm()
+            .bg(dialog_bg(cx))
+            .title(title.clone())
+            .child(Input::new(&input))
+            .ok_text(t!("sidebar.ok").to_string())
+            .cancel_text(t!("sidebar.cancel").to_string())
+            .on_ok(move |_, window, cx| submit(window, cx))
+    });
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (bg, border, muted) = (theme.sidebar, theme.sidebar_border, theme.muted_foreground);
+        let ws = self.workspace.read(cx);
+        let writable = ws.profile_writable();
+        let empty_profile = ws.profile.connections.is_empty() && ws.profile.folders.is_empty();
+        let count = self.rows.len();
+        let this = cx.entity().downgrade();
+        let list = if count == 0 {
+            div()
+                .flex_1()
+                .p_3()
+                .text_sm()
+                .text_color(muted)
+                .child(if !empty_profile {
+                    t!("sidebar.no_matches").to_string()
+                } else if writable {
+                    t!("sidebar.empty").to_string()
+                } else {
+                    // The banner explains why there is nothing.
+                    String::new()
+                })
+                .into_any_element()
+        } else {
+            uniform_list(
+                "connections",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                    let focused = this.list_focus.is_focused(window);
+                    range
+                        .map(|ix| {
+                            let row = this.rows[ix].clone();
+                            this.render_row(&row, writable, focused, cx)
+                                .into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .px_1()
+            .into_any_element()
+        };
+        div()
+            .id("sidebar")
+            .flex_none()
+            .w(px(WIDTH))
+            .h_full()
+            .v_flex()
+            .gap_1()
+            .pt_1()
+            .pb_2()
+            .bg(bg)
+            .border_r_1()
+            .border_color(border)
+            .child(div().px_2().child(self.render_profile_switcher(cx)))
+            .child(
+                div().px_2().child(
+                    Input::new(&self.search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small().text_color(muted)),
+                ),
+            )
+            .child(
+                div()
+                    .id("connection-list")
+                    .key_context("ConnectionList")
+                    .track_focus(&self.list_focus)
+                    .flex_1()
+                    .min_h_0()
+                    .v_flex()
+                    .on_key_down(cx.listener(Self::key_down))
+                    .child(list)
+                    .context_menu(move |menu, _, _| root_menu(menu, &this, writable)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Connection;
+
+    fn conn(name: &str, host: &str, user: &str, note: &str) -> Connection {
+        Connection {
+            name: name.into(),
+            host: host.into(),
+            user: user.into(),
+            note: note.into(),
+            ..Default::default()
+        }
+    }
+
+    fn profile(conns: Vec<Connection>) -> Profile {
+        Profile {
+            connections: conns,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn matches_host_and_note() {
+        let p = profile(vec![
+            conn("web", "web01.example.com", "root", ""),
+            conn("db", "10.0.0.5", "postgres", "primary database"),
+            conn("mail", "mx.example.org", "admin", ""),
+        ]);
+        let ids = |v: &[usize]| v.iter().map(|&i| p.connections[i].id).collect::<Vec<_>>();
+        assert_eq!(filter(&p, "example.com"), ids(&[0]));
+        assert_eq!(filter(&p, "database"), ids(&[1]));
+        assert_eq!(filter(&p, "example"), ids(&[0, 2]));
+        assert_eq!(filter(&p, "postgres"), ids(&[1]));
+        assert!(filter(&p, "nothing").is_empty());
+    }
+
+    #[test]
+    fn case_insensitive_umlauts() {
+        let p = profile(vec![
+            conn("Müllabfuhr", "a", "", ""),
+            conn("other", "b", "", "ÄRGER"),
+        ]);
+        assert_eq!(filter(&p, "müll"), vec![p.connections[0].id]);
+        assert_eq!(filter(&p, "Müll"), vec![p.connections[0].id]);
+        assert_eq!(filter(&p, "ärger"), vec![p.connections[1].id]);
+    }
+
+    #[test]
+    fn empty_query_returns_all() {
+        let p = profile(vec![conn("a", "h1", "", ""), conn("b", "h2", "", "")]);
+        let all: Vec<_> = p.connections.iter().map(|c| c.id).collect();
+        assert_eq!(filter(&p, ""), all);
+        assert_eq!(filter(&p, "   "), all);
+    }
+
+    fn folder(name: &str, parent: Option<Uuid>) -> Folder {
+        Folder {
+            name: name.into(),
+            parent,
+            ..Default::default()
+        }
+    }
+
+    /// prod/            (folder)
+    ///   db/            (folder)
+    ///     pg           (conn)
+    ///   web            (conn)
+    /// lab              (conn, top level)
+    fn tree() -> Profile {
+        let prod = folder("prod", None);
+        let db = folder("db", Some(prod.id));
+        let mut web = conn("web", "w", "", "");
+        web.folder = Some(prod.id);
+        let mut pg = conn("pg", "p", "postgres", "");
+        pg.folder = Some(db.id);
+        Profile {
+            folders: vec![db, prod],
+            connections: vec![conn("lab", "l", "", ""), web, pg],
+            ..Default::default()
+        }
+    }
+
+    fn names(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Folder { name, depth, .. } => format!("{}{name}/", " ".repeat(*depth)),
+                Row::Conn { name, depth, .. } => format!("{}{name}", " ".repeat(*depth)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_folders_first_nested() {
+        let p = tree();
+        let rows = build_rows(&p, &HashSet::new(), None);
+        assert_eq!(names(&rows), ["prod/", " db/", "  pg", " web", "lab"]);
+        let Row::Conn { detail, .. } = &rows[2] else {
+            panic!("pg is a connection")
+        };
+        assert_eq!(detail, "postgres@p");
+    }
+
+    #[test]
+    fn collapsed_folder_hides_content() {
+        let p = tree();
+        let db = p.folders[0].id;
+        let rows = build_rows(&p, &HashSet::from([db]), None);
+        assert_eq!(names(&rows), ["prod/", " db/", " web", "lab"]);
+        assert!(matches!(
+            rows[1],
+            Row::Folder {
+                expanded: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn search_shows_matches_with_their_folders_expanded() {
+        let p = tree();
+        let prod = p.folders[1].id;
+        let hits: HashSet<Uuid> = filter(&p, "postgres").into_iter().collect();
+        // Collapse state is ignored while searching.
+        let rows = build_rows(&p, &HashSet::from([prod]), Some(&hits));
+        assert_eq!(names(&rows), ["prod/", " db/", "  pg"]);
+        let none = HashSet::new();
+        assert!(build_rows(&p, &HashSet::new(), Some(&none)).is_empty());
+    }
+
+    #[test]
+    fn broken_folder_links_go_to_top_level() {
+        let mut p = tree();
+        // Cycle: prod -> db -> prod, and a connection in a missing folder.
+        let db = p.folders[0].id;
+        p.folders[1].parent = Some(db);
+        p.connections[0].folder = Some(Uuid::new_v4());
+        let rows = build_rows(&p, &HashSet::new(), None);
+        assert_eq!(names(&rows), ["db/", " pg", "prod/", " web", "lab"]);
+    }
+
+    #[test]
+    fn folder_connections_include_subfolders() {
+        let p = tree();
+        let (db, prod) = (p.folders[0].id, p.folders[1].id);
+        let pg = p.connections[2].id;
+        let web = p.connections[1].id;
+        assert_eq!(folder_connections(&p, prod), vec![pg, web]);
+        assert_eq!(folder_connections(&p, db), vec![pg]);
+        assert!(folder_connections(&p, Uuid::new_v4()).is_empty());
+    }
+
+    #[test]
+    fn delete_folder_moves_content_to_parent() {
+        let mut p = tree();
+        let (db, prod) = (p.folders[0].id, p.folders[1].id);
+        delete_folder(&mut p, db);
+        assert_eq!(p.folders.len(), 1);
+        assert_eq!(p.connections.len(), 3);
+        assert_eq!(p.connections[2].folder, Some(prod));
+        delete_folder(&mut p, prod);
+        assert!(p.folders.is_empty());
+        assert!(p.connections.iter().all(|c| c.folder.is_none()));
+    }
+
+    #[test]
+    fn duplicate_gets_new_id_and_suffix() {
+        let mut p = tree();
+        let web = p.connections[1].clone();
+        let new = duplicate_connection(&mut p, web.id, " (copy)").unwrap();
+        assert_ne!(new, web.id);
+        let copy = &p.connections[2];
+        assert_eq!(copy.id, new);
+        assert_eq!(copy.name, "web (copy)");
+        assert_eq!(copy.folder, web.folder);
+        assert_eq!(copy.host, web.host);
+        assert!(duplicate_connection(&mut p, Uuid::new_v4(), "x").is_none());
+    }
+}
