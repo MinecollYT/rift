@@ -25,6 +25,36 @@ pub fn beep() {
     }
 }
 
+/// Time since this process was created, including loader time before `main`.
+pub fn process_age() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: all out pointers are valid FILETIMEs; the pseudo handle needs no closing.
+    unsafe {
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        ) == 0
+        {
+            return None;
+        }
+        GetSystemTimePreciseAsFileTime(&mut now);
+    }
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    // FILETIME counts 100 ns ticks.
+    let age = ticks(now).checked_sub(ticks(created))?;
+    Some(std::time::Duration::from_nanos(age.saturating_mul(100)))
+}
+
 /// Reads a string value from `HKCU\<key>`. Missing key or value is `None`.
 pub(super) fn read_registry_path(key: &str, value: &str) -> Option<PathBuf> {
     let s = windows_registry::CURRENT_USER

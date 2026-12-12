@@ -168,6 +168,22 @@ impl PaneNode {
         true
     }
 
+    /// Sets the ratio of the split at `path` (from the root, `false` = into
+    /// `a`, `true` = into `b`), clamped. Used by divider drags. Returns false
+    /// if `path` does not end at a split.
+    pub fn set_ratio(&mut self, path: &[bool], ratio: f32) -> bool {
+        match (self, path.split_first()) {
+            (PaneNode::Split { ratio: r, .. }, None) => {
+                *r = clamp_ratio(ratio);
+                true
+            }
+            (PaneNode::Split { a, b, .. }, Some((&into_b, rest))) => {
+                if into_b { b } else { a }.set_ratio(rest, ratio)
+            }
+            (PaneNode::Leaf(_), _) => false,
+        }
+    }
+
     fn layout(&self, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
             PaneNode::Leaf(id) => out.push((*id, rect)),
@@ -338,5 +354,31 @@ mod tests {
         assert_eq!(ratio(&root), MAX_RATIO);
         // No vertical divider in a horizontal split.
         assert!(!root.resize(p(1), Direction::Up, 0.1));
+    }
+
+    #[test]
+    fn set_ratio_by_path() {
+        let ratio_at = |n: &PaneNode, path: &[bool]| {
+            let mut n = n;
+            for &into_b in path {
+                let PaneNode::Split { a, b, .. } = n else {
+                    panic!("expected a split")
+                };
+                n = if into_b { b } else { a };
+            }
+            match n {
+                PaneNode::Split { ratio, .. } => *ratio,
+                PaneNode::Leaf(_) => panic!("expected a split"),
+            }
+        };
+        let mut g = grid();
+        assert!(g.set_ratio(&[], 0.3));
+        assert_eq!(ratio_at(&g, &[]), 0.3);
+        assert!(g.set_ratio(&[true], 0.95));
+        assert_eq!(ratio_at(&g, &[true]), MAX_RATIO);
+        assert_eq!(ratio_at(&g, &[false]), 0.5);
+        // Paths that end at a leaf or run past one.
+        assert!(!g.set_ratio(&[false, false], 0.4));
+        assert!(!g.set_ratio(&[true, true, true], 0.4));
     }
 }
