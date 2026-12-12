@@ -75,6 +75,14 @@ impl Candidate {
             Self::Cert(c) => c.public_key().algorithm().is_rsa(),
         }
     }
+
+    /// The public key (of the certificate).
+    pub fn key_data(&self) -> &russh::keys::ssh_key::public::KeyData {
+        match self {
+            Self::Key(k) => k.key_data(),
+            Self::Cert(c) => c.public_key(),
+        }
+    }
 }
 
 /// Identities to try, in agent order. With `wanted` (the identity's stored
