@@ -25,9 +25,21 @@ pub enum HostKeyStatus {
     Unknown,
     /// The host is listed with other key(s), or covered by a `@cert-authority`
     /// line (CA validation is not supported). Must always block the connection.
-    Mismatch { stored_fingerprint: String },
+    Mismatch { stored: StoredKey },
     /// The presented key is marked `@revoked`. Must always block the connection.
     Revoked { fingerprint: String },
+}
+
+/// What the known_hosts file holds for a host on mismatch. Kept as data so
+/// the UI can translate the wording via `t!()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredKey {
+    /// A plain host key line; SHA256 fingerprint.
+    Plain(String),
+    /// A `@cert-authority` line; SHA256 fingerprint of the CA key.
+    CertAuthority(String),
+    /// A line whose key could not be parsed; the key type field as written.
+    Unparseable(String),
 }
 
 /// OpenSSH-style SHA256 fingerprint, e.g. `SHA256:abc...`.
@@ -126,8 +138,8 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
     };
 
     let mut known = false;
-    // Fingerprint of the first stored key that covers this host.
-    let mut listed: Option<String> = None;
+    // First stored key that covers this host.
+    let mut listed: Option<StoredKey> = None;
     for line in text.lines() {
         let line = line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
@@ -154,8 +166,8 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
         let Ok(stored) = parsed else {
             // Unparseable key (e.g. ssh-dss): never trusted, but if it covers this
             // host a different presented key must block, not fall to TOFU.
-            if marker == Marker::None && hosts_match(first, &name) {
-                listed.get_or_insert_with(|| format!("unparseable {ty} key"));
+            if marker != Marker::Revoked && hosts_match(first, &name) {
+                listed.get_or_insert_with(|| StoredKey::Unparseable(ty.to_string()));
             }
             continue;
         };
@@ -173,17 +185,17 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
         if marker == Marker::None && stored.key_data() == key.key_data() {
             known = true;
         }
-        // A CA line has no host key of its own: label it so the dialog does not
+        // A CA line has no host key of its own: tag it so the dialog does not
         // present the CA fingerprint as the host's old key.
         listed.get_or_insert_with(|| match marker {
-            Marker::CertAuthority => format!("CA key {}", fingerprint(&stored)),
-            _ => fingerprint(&stored),
+            Marker::CertAuthority => StoredKey::CertAuthority(fingerprint(&stored)),
+            _ => StoredKey::Plain(fingerprint(&stored)),
         });
     }
     // A revoked line later in the file still wins, so Known is decided last.
     Ok(match (known, listed) {
         (true, _) => HostKeyStatus::Known,
-        (false, Some(stored_fingerprint)) => HostKeyStatus::Mismatch { stored_fingerprint },
+        (false, Some(stored)) => HostKeyStatus::Mismatch { stored },
         (false, None) => HostKeyStatus::Unknown,
     })
 }
@@ -267,7 +279,7 @@ mod tests {
         assert_eq!(
             check(&p, "example.org", 22, &key(ED_B)).unwrap(),
             HostKeyStatus::Mismatch {
-                stored_fingerprint: fingerprint(&key(ED_A))
+                stored: StoredKey::Plain(fingerprint(&key(ED_A)))
             }
         );
     }
@@ -328,7 +340,27 @@ mod tests {
             22,
             ED_A,
         );
-        assert!(matches!(st, HostKeyStatus::Mismatch { .. }));
+        assert_eq!(
+            st,
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::Unparseable("ssh-dss".into())
+            }
+        );
+    }
+
+    #[test]
+    fn unparseable_cert_authority_for_host_still_mismatches() {
+        let c = "@cert-authority *.example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n";
+        assert_eq!(
+            status(c, "a.example.org", 22, ED_A),
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::Unparseable("ssh-dss".into())
+            }
+        );
+        assert_eq!(status(c, "other.org", 22, ED_A), HostKeyStatus::Unknown);
+        // An unparseable revoked line still does not mark the host as listed.
+        let c = "@revoked example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n";
+        assert_eq!(status(c, "example.org", 22, ED_A), HostKeyStatus::Unknown);
     }
 
     #[test]
@@ -339,12 +371,12 @@ mod tests {
             22,
             ED_A,
         );
-        match st {
-            HostKeyStatus::Mismatch { stored_fingerprint } => {
-                assert!(stored_fingerprint.starts_with("CA key "))
+        assert_eq!(
+            st,
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::CertAuthority(fingerprint(&key(ED_B)))
             }
-            other => panic!("{other:?}"),
-        }
+        );
     }
 
     fn status(content: &str, host: &str, port: u16, k: &str) -> HostKeyStatus {
