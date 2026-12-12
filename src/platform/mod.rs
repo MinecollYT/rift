@@ -11,6 +11,8 @@ mod windows;
 use windows as sys;
 #[cfg(windows)]
 pub use windows::apply_backdrop;
+#[cfg(windows)]
+pub use windows::beep;
 
 /// A file with this name next to `rift.exe` switches on portable mode.
 pub const PORTABLE_MARKER: &str = "rift.portable";

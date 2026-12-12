@@ -5,6 +5,7 @@ mod auth;
 // Not wired into the UI yet; consumed by the connection tasks.
 #[allow(dead_code)]
 pub mod known_hosts;
+pub mod runtime;
 #[allow(dead_code)] // consumed by the terminal view (Task 8) and the main window (Task 10)
 pub mod session;
 
