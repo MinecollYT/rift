@@ -54,6 +54,10 @@ struct TestServer {
     /// Sent right in the shell request, before the reply.
     greeting: Option<&'static str>,
     refuse_pty: bool,
+    /// Floods data in the shell request and never replies.
+    flood: bool,
+    /// Never answers the shell request.
+    silent_shell: bool,
     /// Like OpenSSH < 7.2: does not know rsa-sha2-512.
     reject_rsa_sha512: bool,
 }
@@ -180,6 +184,15 @@ impl server::Handler for TestServer {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.flood {
+            for _ in 0..64 {
+                session.data(channel, vec![b'x'; 64 * 1024])?;
+            }
+            return Ok(());
+        }
+        if self.silent_shell {
+            return Ok(());
+        }
         if let Some(g) = self.greeting {
             session.data(channel, g.as_bytes().to_vec())?;
         }
@@ -882,6 +895,52 @@ async fn output_before_shell_reply_is_kept() {
     .await;
     assert!(seen.connected, "{seen:?}");
     assert!(seen.output().contains("motd-line"), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flood_before_shell_reply_closes() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            flood: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected, "{seen:?}");
+    assert!(seen.output().is_empty());
+    assert_eq!(
+        seen.closed.as_deref(),
+        Some(rust_i18n::t!("ssh.closed.protocol_error").as_ref())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unconfirmed_shell_times_out() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            silent_shell: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let mut o = opts(&env);
+    o.connect_timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), o).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected, "{seen:?}");
+    assert!(seen.closed.is_some());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test(flavor = "multi_thread")]
