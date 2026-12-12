@@ -22,7 +22,7 @@ pub struct ImportedKey {
 
 /// Parse a private key (OpenSSH, PKCS#1 or PKCS#8 PEM). Never stores anything.
 pub fn import(pem_or_openssh: &str) -> Result<ImportedKey> {
-    let text = Zeroizing::new(pem_or_openssh.trim().to_owned());
+    let text = Zeroizing::new(pem_or_openssh.trim().replace("\r\n", "\n"));
     // OpenSSH container: the public half is readable even when encrypted.
     if let Ok(key) = PrivateKey::from_openssh(text.as_str()) {
         return Ok(ImportedKey {
