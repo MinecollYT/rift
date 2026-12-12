@@ -2,3 +2,4 @@
 /.superpowers/
 *.exe
 *.pdb
+/.claude/worktrees/
