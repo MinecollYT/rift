@@ -56,8 +56,10 @@ fn main() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {
-            // TODO(merge): pass the configured Language once settings load (Task 1).
-            i18n::init(None);
+            // One small TOML read; a missing or broken file falls back to defaults.
+            let config = store::load::<model::Config>(&platform::config_dir().join("config.toml"))
+                .into_value();
+            i18n::init(i18n::code_for(config.settings.language));
             gpui_component::init(cx);
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.
