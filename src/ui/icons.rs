@@ -34,6 +34,7 @@ macro_rules! rift_icons {
 rift_icons! {
     Clipboard => "clipboard.svg",
     Command => "command.svg",
+    CopyPlus => "copy-plus.svg",
     Download => "download.svg",
     Hash => "hash.svg",
     HeartPulse => "heart-pulse.svg",
@@ -42,7 +43,9 @@ rift_icons! {
     KeyRound => "key-round.svg",
     Languages => "languages.svg",
     Layers => "layers.svg",
+    Lock => "lock.svg",
     MoveVertical => "move-vertical.svg",
+    Pencil => "pencil.svg",
     RotateCcw => "rotate-ccw.svg",
     ScrollText => "scroll-text.svg",
     Server => "server.svg",

@@ -1,33 +1,34 @@
-//! Identities page: list, import a key file (path only), import a pasted
-//! key (stored in Credential Manager), generate Ed25519, add the SSH agent,
-//! copy a public key, delete (removes the stored secret too).
+//! Identities page: reusable logins (user name plus password, key or agent).
+//! List with edit, duplicate, delete and copy public key; "New identity"
+//! and "Edit" open [`IdentityEditor`].
 //!
-//! The view keeps its own copy of the identity list and hands every new list
-//! to its `on_save` callback, which stores the profile. The list only
-//! changes when that save worked. Private key text only passes through
-//! `secrets`.
+//! The view reads and edits the workspace profile directly. Secrets only go
+//! through `secrets`, after the profile was saved (see `auth_editor`).
 
-use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::form::field;
+use gpui_component::input::{Input, InputState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
 };
 use russh::keys::ssh_key::PublicKey;
 use rust_i18n::t;
-use zeroize::Zeroizing;
+use uuid::Uuid;
 
+use super::app::Workspace;
+use super::auth_editor::AuthEditor;
 use super::dialogs;
-use crate::keys;
-use crate::model::{Identity, IdentityKind};
-use crate::secrets::{self, SecretKind};
+use super::icons::RiftIcon;
+use crate::model::{Auth, Identity, KeySource, Profile};
+use crate::secrets;
 use crate::ssh::known_hosts;
 
 /// Short display form of an OpenSSH public key line: "ssh-ed25519 SHA256:...".
@@ -40,67 +41,61 @@ pub fn public_key_summary(line: &str) -> Option<String> {
     ))
 }
 
-/// Default identity name from a key file path ("id_ed25519").
-pub fn name_from_path(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// Removes the stored secrets of an imported identity. File and agent
-/// identities have none.
-pub fn delete_secrets(identity: &Identity) -> anyhow::Result<()> {
-    if identity.kind == IdentityKind::Imported {
-        secrets::delete(identity.id, SecretKind::PrivateKey)?;
-        secrets::delete(identity.id, SecretKind::Passphrase)?;
+/// One-line description of how an identity logs in.
+pub fn auth_label(auth: &Auth) -> String {
+    match auth {
+        Auth::Password { save: true } => t!("auth.summary.password_saved").to_string(),
+        Auth::Password { save: false } => t!("auth.summary.password_asked").to_string(),
+        Auth::Key {
+            source: KeySource::Imported,
+            ..
+        } => t!("identities.kind_imported").to_string(),
+        Auth::Key {
+            source: KeySource::File { path },
+            ..
+        } => t!("identities.kind_file", path = path.display().to_string()).to_string(),
+        Auth::Agent => t!("identities.kind_agent").to_string(),
     }
-    Ok(())
 }
 
-/// Stores the full identity list (and clears references to removed ones).
-type OnSave = Rc<dyn Fn(Vec<Identity>, &mut App) -> anyhow::Result<()>>;
+/// Copy of `ident` with a new id and `suffix` appended to the name. Its
+/// secrets are copied by the caller after the profile is saved.
+pub fn duplicate_identity(ident: &Identity, suffix: &str) -> Identity {
+    Identity {
+        id: Uuid::new_v4(),
+        name: format!("{}{suffix}", ident.name),
+        ..ident.clone()
+    }
+}
+
+/// Inserts `ident` after the identity with the same id, or appends it.
+pub fn upsert_identity(p: &mut Profile, ident: Identity, after: Option<Uuid>) {
+    if let Some(i) = p.identities.iter_mut().find(|i| i.id == ident.id) {
+        *i = ident;
+        return;
+    }
+    match after.and_then(|a| p.identities.iter().position(|i| i.id == a)) {
+        Some(ix) => p.identities.insert(ix + 1, ident),
+        None => p.identities.push(ident),
+    }
+}
 
 pub struct IdentitiesView {
-    identities: Vec<Identity>,
-    on_save: OnSave,
-    name: Entity<InputState>,
-    paste: Entity<TextareaState>,
+    workspace: WeakEntity<Workspace>,
     /// Last result: (is_error, message).
     status: Option<(bool, String)>,
+    _observe: Subscription,
 }
 
 impl IdentitiesView {
-    pub fn new(
-        identities: Vec<Identity>,
-        on_save: impl Fn(Vec<Identity>, &mut App) -> anyhow::Result<()> + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t!("identities.name_placeholder").to_string())
-        });
-        let paste = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(6)
-                .placeholder(t!("identities.paste_placeholder").to_string())
-        });
+    /// Shows the identities of `workspace`'s active profile and follows it
+    /// (profile switch, welcome page, connection edits).
+    pub fn new(workspace: &Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         Self {
-            identities,
-            on_save: Rc::new(on_save),
-            name,
-            paste,
+            workspace: workspace.downgrade(),
             status: None,
+            _observe: cx.observe(workspace, |_, _, cx| cx.notify()),
         }
-    }
-
-    /// Replaces the list, e.g. after a profile switch.
-    pub fn set_identities(&mut self, identities: Vec<Identity>, cx: &mut Context<Self>) {
-        self.identities = identities;
-        cx.notify();
-    }
-
-    pub fn identities(&self) -> &[Identity] {
-        &self.identities
     }
 
     fn report(&mut self, error: bool, msg: String, cx: &mut Context<Self>) {
@@ -108,212 +103,171 @@ impl IdentitiesView {
         cx.notify();
     }
 
-    /// Saves `list` through `on_save`; on success it becomes the shown list.
-    fn save(&mut self, list: Vec<Identity>, cx: &mut Context<Self>) -> bool {
-        let on_save = self.on_save.clone();
-        match on_save(list.clone(), cx) {
-            Ok(()) => {
-                self.identities = list;
-                true
-            }
-            Err(e) => {
-                self.report(
-                    true,
-                    t!("identities.error_save", error = format!("{e:#}")).to_string(),
-                    cx,
-                );
-                false
-            }
-        }
+    fn profile<'a>(&self, cx: &'a App) -> Option<&'a Profile> {
+        self.workspace.upgrade().map(|ws| &ws.read(cx).profile)
     }
 
-    fn add(&mut self, identity: Identity, cx: &mut Context<Self>) {
-        let msg = t!("identities.added", name = identity.name).to_string();
-        let mut list = self.identities.clone();
-        list.push(identity.clone());
-        if self.save(list, cx) {
-            self.report(false, msg, cx);
-        } else if let Err(e) = delete_secrets(&identity) {
-            // Not in the profile: do not leave its key behind.
-            eprintln!("could not remove the key of an unsaved identity: {e:#}");
-        }
+    fn identity(&self, id: Uuid, cx: &App) -> Option<Identity> {
+        self.profile(cx)?
+            .identities
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
     }
 
-    /// Name typed by the user, or `fallback`.
-    fn take_name(&self, fallback: String, window: &mut Window, cx: &mut Context<Self>) -> String {
-        let typed = self.name.read(cx).value().trim().to_string();
-        self.name.update(cx, |s, cx| s.set_value("", window, cx));
-        if typed.is_empty() { fallback } else { typed }
+    /// Runs `f` on the profile and saves it.
+    fn edit<R>(
+        workspace: &WeakEntity<Workspace>,
+        cx: &mut App,
+        f: impl FnOnce(&mut Profile) -> R,
+    ) -> anyhow::Result<R> {
+        let ws = workspace
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("window closed"))?;
+        Ok(ws.update(cx, |ws, cx| {
+            let r = ws.edit_profile(f);
+            cx.notify();
+            r
+        })?)
     }
 
-    fn import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(t!("identities.import_file").to_string().into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            // Reads the .pub sibling, or parses the key file once to derive it.
-            let public = cx
-                .background_executor()
-                .spawn({
-                    let path = path.clone();
-                    async move { keys::public_from_file(&path) }
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                let name = this.take_name(name_from_path(&path), window, cx);
-                let public_key = match public {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        // Still usable: an encrypted key without .pub gets its
-                        // public half at connect time.
-                        eprintln!("no public key for {}: {e:#}", path.display());
-                        None
-                    }
-                };
-                this.add(
-                    Identity {
-                        name,
-                        kind: IdentityKind::File { path },
-                        public_key,
-                        ..Identity::default()
-                    },
-                    cx,
-                );
+    fn open_editor(
+        &mut self,
+        ident: Identity,
+        is_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let this = cx.entity().downgrade();
+        IdentityEditor::open(window, cx, ident, is_new, move |ident, cx| {
+            let name = ident.name.clone();
+            Self::edit(&workspace, cx, |p| upsert_identity(p, ident, None))?;
+            this.update(cx, |this, cx| {
+                this.report(false, t!("identities.saved", name = name).to_string(), cx)
             })
             .ok();
+            Ok(())
+        });
+    }
+
+    fn new_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let username = self
+            .workspace
+            .upgrade()
+            .map(|ws| ws.read(cx).config.settings.default_user.clone())
+            .unwrap_or_default();
+        let mut ident = Identity::default();
+        ident.login.username = username;
+        self.open_editor(ident, true, window, cx);
+    }
+
+    fn edit_identity(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ident) = self.identity(id, cx) {
+            self.open_editor(ident, false, window, cx);
+        }
+    }
+
+    fn duplicate(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(ident) = self.identity(id, cx) else {
+            return;
+        };
+        let copy = duplicate_identity(&ident, &t!("sidebar.copy_suffix"));
+        let new_id = copy.id;
+        let name = copy.name.clone();
+        if let Err(e) = Self::edit(&self.workspace, cx, |p| upsert_identity(p, copy, Some(id))) {
+            self.report(
+                true,
+                t!("identities.error_save", error = format!("{e:#}")).to_string(),
+                cx,
+            );
+            return;
+        }
+        // Credential Manager calls are slow: off the UI thread.
+        let task = cx.background_spawn(async move { secrets::copy(id, new_id) });
+        cx.spawn(async move |this, cx| {
+            let msg = match task.await {
+                Ok(()) => (false, t!("identities.saved", name = name).to_string()),
+                Err(e) => (
+                    true,
+                    t!("identities.error_store", error = format!("{e:#}")).to_string(),
+                ),
+            };
+            this.update(cx, |this, cx| this.report(msg.0, msg.1, cx))
+                .ok();
         })
         .detach();
     }
 
-    fn import_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = Zeroizing::new(self.paste.read(cx).value().to_string());
-        if text.trim().is_empty() {
-            return;
-        }
-        let imported = match keys::import(&text) {
-            Ok(k) => k,
-            Err(_) => {
-                self.report(true, t!("identities.error_invalid_key").to_string(), cx);
-                return;
-            }
-        };
-        let identity = Identity {
-            name: self.take_name(t!("identities.imported_name").to_string(), window, cx),
-            kind: IdentityKind::Imported,
-            public_key: (!imported.public_key.is_empty()).then_some(imported.public_key),
-            ..Identity::default()
-        };
-        if let Err(e) = secrets::put(identity.id, SecretKind::PrivateKey, &text) {
-            self.report(
-                true,
-                t!("identities.error_store", error = format!("{e:#}")).to_string(),
-                cx,
-            );
-            return;
-        }
-        self.paste.update(cx, |s, cx| s.set_value("", window, cx));
-        self.add(identity, cx);
-    }
-
-    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.take_name("ed25519".into(), window, cx);
-        let (private, public) = keys::generate_ed25519(&name);
-        let identity = Identity {
-            name,
-            kind: IdentityKind::Imported,
-            public_key: Some(public),
-            ..Identity::default()
-        };
-        if let Err(e) = secrets::put(identity.id, SecretKind::PrivateKey, &private) {
-            self.report(
-                true,
-                t!("identities.error_store", error = format!("{e:#}")).to_string(),
-                cx,
-            );
-            return;
-        }
-        self.add(identity, cx);
-    }
-
-    fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.take_name(t!("identities.kind_agent").to_string(), window, cx);
-        self.add(
-            Identity {
-                name,
-                kind: IdentityKind::Agent,
-                ..Identity::default()
-            },
-            cx,
-        );
-    }
-
-    fn copy_public(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(key) = self.identities.get(ix).and_then(|i| i.public_key.clone()) {
+    fn copy_public(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(key) = self.identity(id, cx).and_then(|i| i.login.public_key) {
             cx.write_to_clipboard(ClipboardItem::new_string(key));
             self.report(false, t!("identities.copied").to_string(), cx);
         }
     }
 
-    fn ask_delete(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(identity) = self.identities.get(ix).cloned() else {
+    fn ask_delete(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile(cx) else {
             return;
+        };
+        let Some(ident) = profile.identities.iter().find(|i| i.id == id).cloned() else {
+            return;
+        };
+        let users = profile.users_of(id).count();
+        let body = if users == 0 {
+            t!("identities.delete_body", name = ident.name).to_string()
+        } else {
+            t!(
+                "identities.delete_body_used",
+                name = ident.name,
+                count = users
+            )
+            .to_string()
         };
         let this = cx.entity().downgrade();
         dialogs::confirm(
             window,
             cx,
             t!("identities.delete_title").to_string(),
-            t!("identities.delete_body", name = identity.name).to_string(),
+            body,
             t!("common.delete").to_string(),
             move |_, cx| {
-                let id = identity.id;
                 this.update(cx, |this, cx| this.delete(id, cx)).ok();
             },
         );
     }
 
-    fn delete(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
-        let Some(identity) = self.identities.iter().find(|i| i.id == id).cloned() else {
-            return;
-        };
-        let list = self
-            .identities
-            .iter()
-            .filter(|i| i.id != id)
-            .cloned()
-            .collect();
-        // Profile first: if that fails, the identity and its key both stay.
-        if !self.save(list, cx) {
-            return;
+    fn delete(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        // Profile first: if that fails, the identity and its secrets stay.
+        match Self::edit(&self.workspace, cx, |p| p.remove_identity(id)) {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                self.report(
+                    true,
+                    t!("identities.error_save", error = format!("{e:#}")).to_string(),
+                    cx,
+                );
+                return;
+            }
         }
         self.status = None;
-        if let Err(e) = delete_secrets(&identity) {
-            self.report(
-                true,
-                t!("identities.error_store", error = format!("{e:#}")).to_string(),
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    fn kind_label(kind: &IdentityKind) -> String {
-        match kind {
-            IdentityKind::Imported => t!("identities.kind_imported").to_string(),
-            IdentityKind::File { path } => {
-                t!("identities.kind_file", path = path.display().to_string()).to_string()
+        crate::ssh::key_cache::forget(id);
+        let task = cx.background_spawn(async move { secrets::delete_all(id) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                this.update(cx, |this, cx| {
+                    this.report(
+                        true,
+                        t!("identities.error_store", error = format!("{e:#}")).to_string(),
+                        cx,
+                    )
+                })
+                .ok();
             }
-            IdentityKind::Agent => t!("identities.kind_agent").to_string(),
-        }
+        })
+        .detach();
+        cx.notify();
     }
 }
 
@@ -322,23 +276,32 @@ impl Render for IdentitiesView {
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
         let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let section = |title: String| super::style::section_title(title);
+        let profile = self.profile(cx).cloned().unwrap_or_default();
 
-        let rows = self.identities.iter().enumerate().map(|(ix, identity)| {
-            // Agent identities pick their key at connect time.
-            let summary: Option<SharedString> = (identity.kind != IdentityKind::Agent).then(|| {
-                identity
-                    .public_key
-                    .as_deref()
-                    .and_then(public_key_summary)
-                    .unwrap_or_else(|| t!("identities.no_public_key").to_string())
-                    .into()
-            });
-            let icon = match identity.kind {
-                IdentityKind::Agent => Icon::new(IconName::Bot),
-                IdentityKind::File { .. } => Icon::new(IconName::File),
-                IdentityKind::Imported => Icon::new(super::icons::RiftIcon::KeyRound),
+        let rows = profile.identities.iter().enumerate().map(|(ix, ident)| {
+            let id = ident.id;
+            let login = &ident.login;
+            let icon = match login.auth {
+                Auth::Password { .. } => Icon::new(RiftIcon::Lock),
+                Auth::Key { .. } => Icon::new(RiftIcon::KeyRound),
+                Auth::Agent => Icon::new(IconName::Bot),
             };
+            let user = if login.username.is_empty() {
+                t!("identities.user_asked").to_string()
+            } else {
+                login.username.clone()
+            };
+            let users = profile.users_of(id).count();
+            let detail = format!(
+                "{user} · {} · {}",
+                auth_label(&login.auth),
+                t!("identities.used_by", count = users)
+            );
+            let summary: Option<SharedString> = login
+                .public_key
+                .as_deref()
+                .and_then(public_key_summary)
+                .map(Into::into);
             div()
                 .id(("identity", ix))
                 .h_flex()
@@ -360,13 +323,8 @@ impl Render for IdentitiesView {
                         .v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().font_medium().child(identity.name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(Self::kind_label(&identity.kind)),
-                        )
+                        .child(div().text_sm().font_medium().child(ident.name.clone()))
+                        .child(div().text_xs().text_color(muted).truncate().child(detail))
                         .children(
                             summary.map(|s| div().text_xs().text_color(muted).truncate().child(s)),
                         ),
@@ -376,12 +334,35 @@ impl Render for IdentitiesView {
                         .small()
                         .ghost()
                         .icon(IconName::Copy)
-                        .label(t!("identities.copy_public").to_string())
-                        .disabled(identity.public_key.is_none())
+                        .tooltip(t!("identities.copy_public").to_string())
+                        .accessibility_label(t!("identities.copy_public").to_string())
+                        .disabled(login.public_key.is_none())
                         .on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_public(ix, cx)
+                                this.copy_public(id, cx)
                             }),
+                        ),
+                )
+                .child(
+                    Button::new(("edit", ix))
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(RiftIcon::Pencil))
+                        .tooltip(t!("identities.edit").to_string())
+                        .accessibility_label(t!("identities.edit").to_string())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.edit_identity(id, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(("duplicate", ix))
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(RiftIcon::CopyPlus))
+                        .tooltip(t!("identities.duplicate").to_string())
+                        .accessibility_label(t!("identities.duplicate").to_string())
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.duplicate(id, cx)),
                         ),
                 )
                 .child(
@@ -392,29 +373,47 @@ impl Render for IdentitiesView {
                         .tooltip(t!("common.delete").to_string())
                         .accessibility_label(t!("common.delete").to_string())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.ask_delete(ix, window, cx)
+                            this.ask_delete(id, window, cx)
                         })),
                 )
         });
 
         // Embedded in the settings page, which provides title and scrolling.
-        let card = || {
-            div()
-                .v_flex()
-                .rounded_lg()
-                .border_1()
-                .border_color(surf.card_border)
-                .bg(surf.card)
-                .overflow_hidden()
-        };
         div()
             .id("identities")
             .v_flex()
             .w_full()
             .gap_2()
             .child(
-                card()
-                    .when(self.identities.is_empty(), |d| {
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(t!("identities.intro").to_string()),
+                    )
+                    .child(
+                        Button::new("new-identity")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label(t!("identities.new").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.new_identity(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(surf.card_border)
+                    .bg(surf.card)
+                    .overflow_hidden()
+                    .when(profile.identities.is_empty(), |d| {
                         d.child(
                             div()
                                 .p_4()
@@ -433,62 +432,155 @@ impl Render for IdentitiesView {
                         .child(msg),
                 )
             })
-            .child(section(t!("identities.add_title").to_string()))
-            .child(
-                card()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        Input::new(&self.name)
-                            .aria_label(t!("identities.name_placeholder").to_string()),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                Button::new("generate")
-                                    .primary()
-                                    .label(t!("identities.generate").to_string())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.generate(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("import-file")
-                                    .label(t!("identities.import_file").to_string())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.import_file(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("add-agent")
-                                    .label(t!("identities.add_agent").to_string())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.add_agent(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(section(t!("identities.paste_title").to_string()))
-            .child(
-                card()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        Textarea::new(&self.paste)
-                            .aria_label(t!("identities.paste_placeholder").to_string()),
-                    )
-                    .child(
-                        div().h_flex().child(
-                            Button::new("import-paste")
-                                .label(t!("identities.import_paste").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.import_paste(window, cx)
-                                })),
+    }
+}
+
+/// Stores the identity in the profile (upsert by id). Must be callable
+/// again for the same identity after a secret error.
+type OnSave = Rc<dyn Fn(Identity, &mut App) -> anyhow::Result<()>>;
+
+/// Dialog for creating and editing an identity: name plus the login form.
+pub struct IdentityEditor {
+    original: Identity,
+    name: Entity<InputState>,
+    auth: Entity<AuthEditor>,
+    error: Option<String>,
+}
+
+impl IdentityEditor {
+    pub fn open(
+        window: &mut Window,
+        cx: &mut App,
+        ident: Identity,
+        is_new: bool,
+        on_save: impl Fn(Identity, &mut App) -> anyhow::Result<()> + 'static,
+    ) {
+        let editor = cx.new(|cx| Self::new(ident, is_new, window, cx));
+        let on_save: OnSave = Rc::new(on_save);
+        let title = if is_new {
+            t!("identities.title_new")
+        } else {
+            t!("identities.title_edit")
+        }
+        .to_string();
+        let focus = editor.read(cx).name.clone();
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                focus.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let save_editor = editor.clone();
+            let on_save = on_save.clone();
+            let max_h = (window.viewport_size().height - px(180.)).max(px(160.));
+            dialog
+                .title(title.clone())
+                .w(px(560.))
+                .bg(cx.theme().popover)
+                .child(
+                    div()
+                        .id("identity-editor-scroll")
+                        .max_h(max_h)
+                        .overflow_y_scroll()
+                        .pr_2()
+                        .child(editor.clone()),
+                )
+                .footer(
+                    div()
+                        .h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("identity-cancel")
+                                .label(t!("common.cancel").to_string())
+                                .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("identity-save")
+                                .primary()
+                                .label(t!("common.save").to_string())
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    let done = save_editor
+                                        .update(cx, |e, cx| e.save(&on_save, window, cx));
+                                    if done {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
                         ),
-                    ),
+                )
+        });
+    }
+
+    fn new(ident: Identity, is_new: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(ident.name.clone())
+                .placeholder(t!("identities.name_placeholder").to_string())
+        });
+        let stored = (!is_new).then_some(ident.id);
+        let auth = cx.new(|cx| AuthEditor::new(ident.id, &ident.login, stored, window, cx));
+        Self {
+            original: ident,
+            name,
+            auth,
+            error: None,
+        }
+    }
+
+    /// Saves the profile, then the secrets. True when the dialog can close.
+    fn save(&mut self, on_save: &OnSave, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.error = None;
+        let login = match self.auth.read(cx).collect(cx) {
+            Ok(l) => l,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return false;
+            }
+        };
+        let typed = self.name.read(cx).value().trim().to_string();
+        let name = if !typed.is_empty() {
+            typed
+        } else if !login.username.is_empty() {
+            login.username.clone()
+        } else {
+            t!("identities.default_name").to_string()
+        };
+        let ident = Identity {
+            name,
+            login: login.clone(),
+            ..self.original.clone()
+        };
+        if let Err(e) = on_save(ident, cx) {
+            self.error = Some(t!("identities.error_save", error = format!("{e:#}")).to_string());
+            cx.notify();
+            return false;
+        }
+        if let Err(e) = self.auth.update(cx, |a, cx| a.commit(&login, window, cx)) {
+            // The error text comes from the credential store, never the secret.
+            self.error = Some(t!("identities.error_store", error = format!("{e:#}")).to_string());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+}
+
+impl Render for IdentityEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        div()
+            .v_flex()
+            .gap_3()
+            .child(
+                field()
+                    .label(t!("identities.name").to_string())
+                    .child(Input::new(&self.name).aria_label(t!("identities.name").to_string())),
+            )
+            .child(self.auth.clone())
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().text_xs().text_color(danger).child(e)),
             )
     }
 }
@@ -496,6 +588,7 @@ impl Render for IdentitiesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys;
 
     #[test]
     fn summary_of_generated_key() {
@@ -506,27 +599,26 @@ mod tests {
     }
 
     #[test]
-    fn name_from_key_path() {
-        assert_eq!(
-            name_from_path(Path::new(r"C:\Users\x\.ssh\id_ed25519")),
-            "id_ed25519"
-        );
-    }
-
-    #[test]
-    fn file_and_agent_identities_have_no_secrets_to_delete() {
-        // Must not touch the credential store at all.
-        for kind in [
-            IdentityKind::Agent,
-            IdentityKind::File {
-                path: "C:/k".into(),
-            },
-        ] {
-            let i = Identity {
-                kind,
-                ..Identity::default()
-            };
-            delete_secrets(&i).unwrap();
-        }
+    fn duplicate_gets_new_id_and_keeps_the_login() {
+        let mut ident = Identity {
+            name: "work".into(),
+            ..Identity::default()
+        };
+        ident.login.username = "deploy".into();
+        let copy = duplicate_identity(&ident, " (copy)");
+        assert_ne!(copy.id, ident.id);
+        assert_eq!(copy.name, "work (copy)");
+        assert_eq!(copy.login, ident.login);
+        let mut p = Profile {
+            identities: vec![ident.clone(), Identity::default()],
+            ..Profile::default()
+        };
+        upsert_identity(&mut p, copy.clone(), Some(ident.id));
+        assert_eq!(p.identities[1].id, copy.id);
+        let mut edited = copy.clone();
+        edited.name = "renamed".into();
+        upsert_identity(&mut p, edited, None);
+        assert_eq!(p.identities.len(), 3);
+        assert_eq!(p.identities[1].name, "renamed");
     }
 }

@@ -30,7 +30,7 @@ use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
-use crate::model::{Config, Connection, Identity, IdentityKind, Profile, Settings};
+use crate::model::{Auth, Config, Connection, Identity, KeySource, Profile, Settings};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
 use crate::term::view::{Target, TerminalView};
@@ -127,26 +127,17 @@ pub fn upsert_connection(p: &mut Profile, conn: Connection, after: Option<Uuid>)
     }
 }
 
-/// Replaces the identity list. Connections that use an identity that is no
-/// longer listed fall back to automatic (`identity = None`).
-pub fn replace_identities(p: &mut Profile, list: Vec<Identity>) {
-    for c in &mut p.connections {
-        if c.identity
-            .is_some_and(|id| !list.iter().any(|i| i.id == id))
-        {
-            c.identity = None;
-        }
-    }
-    p.identities = list;
-}
-
 /// Same key: same key file, or the same public key.
 fn same_key(a: &Identity, b: &Identity) -> bool {
-    let same_file = matches!(
-        (&a.kind, &b.kind),
-        (IdentityKind::File { path: x }, IdentityKind::File { path: y }) if x == y
-    );
-    let same_public = match (&a.public_key, &b.public_key) {
+    let file = |i: &Identity| match &i.login.auth {
+        Auth::Key {
+            source: KeySource::File { path },
+            ..
+        } => Some(path.clone()),
+        _ => None,
+    };
+    let same_file = file(a).is_some() && file(a) == file(b);
+    let same_public = match (&a.login.public_key, &b.login.public_key) {
         (Some(x), Some(y)) => x.trim() == y.trim(),
         _ => false,
     };
@@ -223,6 +214,28 @@ impl Workspace {
         self.profile_issue = Issue::of(&loaded, &path);
         self.profile = loaded.into_value();
         self.profile_name = name.to_string();
+        // Unlocked keys belong to the identities of the old profile.
+        crate::ssh::key_cache::clear();
+        self.finish_migration();
+    }
+
+    /// A converted version 1 profile split identities per user: copy their
+    /// secrets and save at once, so the copies keep their new ids.
+    fn finish_migration(&mut self) {
+        let copies = std::mem::take(&mut self.profile.migrated_secrets);
+        if copies.is_empty() {
+            return;
+        }
+        for (from, to) in copies {
+            if let Err(e) = crate::secrets::copy(from, to) {
+                eprintln!("could not copy secrets of a converted identity: {e:#}");
+            }
+        }
+        if self.profile_writable()
+            && let Err(e) = self.save_profile()
+        {
+            eprintln!("could not save the converted profile: {e}");
+        }
     }
 
     /// Problems to show as banners, config first.
@@ -512,13 +525,10 @@ impl Workspace {
             .iter()
             .find(|c| c.id == id)?
             .clone();
-        let identity = conn
-            .identity
-            .and_then(|i| self.profile.identities.iter().find(|x| x.id == i))
-            .cloned();
+        let login = crate::credentials::resolve(&conn, &self.profile.identities);
         Some(Target {
             conn,
-            identity,
+            login,
             opts: ConnectOptions::from_settings(&self.config.settings),
         })
     }
@@ -689,13 +699,13 @@ impl RiftApp {
             }
             SidebarEvent::Edit(id) => {
                 if let Some(conn) = self.connection(*id, cx) {
-                    self.open_editor(conn, false, None, window, cx);
+                    self.open_editor(conn, false, None, Some(*id), window, cx);
                 }
             }
             SidebarEvent::Duplicate(id) => {
                 if let Some(conn) = self.connection(*id, cx) {
                     let copy = duplicate_of(&conn, &t!("sidebar.copy_suffix"));
-                    self.open_editor(copy, true, Some(*id), window, cx);
+                    self.open_editor(copy, true, Some(*id), Some(*id), window, cx);
                 }
             }
             SidebarEvent::NewConnection(folder) => self.new_connection(*folder, window, cx),
@@ -718,16 +728,19 @@ impl RiftApp {
     ) {
         let conn =
             ConnectionEditor::new_connection(&self.workspace.read(cx).config.settings, folder);
-        self.open_editor(conn, true, None, window, cx);
+        self.open_editor(conn, true, None, None, window, cx);
     }
 
     /// Connection editor dialog. Saving upserts by id (a new connection goes
     /// right after `after`, if given) and selects it in the sidebar.
+    /// `secrets_of`: whose saved secrets the own credentials use (see
+    /// [`ConnectionEditor::open`]).
     fn open_editor(
         &mut self,
         conn: Connection,
         is_new: bool,
         after: Option<Uuid>,
+        secrets_of: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -740,7 +753,7 @@ impl RiftApp {
         let profile = ws.profile.clone();
         let workspace = self.workspace.downgrade();
         let sidebar = self.sidebar.downgrade();
-        ConnectionEditor::open(window, cx, conn, is_new, &profile, move |conn, _, cx| {
+        let on_save = move |conn: Connection, _: &mut Window, cx: &mut App| {
             let id = conn.id;
             let ws = workspace
                 .upgrade()
@@ -752,7 +765,8 @@ impl RiftApp {
             })?;
             sidebar.update(cx, |s, cx| s.select(id, cx)).ok();
             Ok(())
-        });
+        };
+        ConnectionEditor::open(window, cx, conn, is_new, secrets_of, &profile, on_save);
     }
 
     /// Opens the settings tab (or switches to it if it is open; `page` then
@@ -816,6 +830,7 @@ impl RiftApp {
     /// look of open terminals.
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         apply_window_theme(s, window, cx);
+        crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
         crate::keymap::rebind(s, cx);
         // The language may have changed.
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
@@ -1403,7 +1418,7 @@ fn pane_action<A: gpui::Action>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Connection;
+    use crate::model::{Connection, Credentials};
 
     fn conn(name: &str) -> Connection {
         Connection {
@@ -1529,11 +1544,14 @@ mod tests {
         assert_eq!(ws.profile_name, "default");
     }
 
-    fn ident(name: &str, kind: IdentityKind, key: Option<&str>) -> Identity {
+    fn ident(name: &str, auth: Auth, key: Option<&str>) -> Identity {
         Identity {
             name: name.into(),
-            kind,
-            public_key: key.map(Into::into),
+            login: crate::model::Login {
+                auth,
+                public_key: key.map(Into::into),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -1559,50 +1577,123 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_identity_clears_its_connections() {
-        let mut p = Profile::default();
-        let (keep, gone) = (
-            ident("keep", IdentityKind::Agent, None),
-            ident("gone", IdentityKind::Imported, None),
-        );
-        p.identities = vec![keep.clone(), gone.clone()];
-        let (mut c1, mut c2, c3) = (conn("1"), conn("2"), conn("3"));
-        c1.identity = Some(keep.id);
-        c2.identity = Some(gone.id);
-        p.connections = vec![c1, c2, c3];
-        replace_identities(&mut p, vec![keep.clone()]);
-        assert_eq!(p.identities, std::slice::from_ref(&keep));
-        let refs: Vec<Option<Uuid>> = p.connections.iter().map(|c| c.identity).collect();
-        assert_eq!(refs, [Some(keep.id), None, None]);
-    }
-
-    #[test]
-    fn identity_delete_clears_refs_in_the_same_save() {
+    fn identity_delete_moves_connections_in_the_same_save() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = workspace(d.path());
-        let id = ident("k", IdentityKind::Agent, None);
+        let mut id = ident("k", Auth::Agent, None);
+        id.login.username = "deploy".into();
         let mut c = conn("x");
-        c.identity = Some(id.id);
+        c.credentials = Credentials::Identity { id: id.id };
         ws.edit_profile(|p| {
             p.identities.push(id.clone());
             p.connections.push(c);
         })
         .unwrap();
-        ws.edit_profile(|p| replace_identities(p, Vec::new()))
-            .unwrap();
+        ws.edit_profile(|p| p.remove_identity(id.id)).unwrap();
         let saved = store::load::<Profile>(&store::profile_path(d.path(), "default")).into_value();
         assert!(saved.identities.is_empty());
-        assert_eq!(saved.connections[0].identity, None);
+        assert_eq!(
+            saved.connections[0].credentials,
+            Credentials::Own(crate::model::Login {
+                username: "deploy".into(),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn profile_duplicate_copies_identity_secrets_to_new_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let owned = crate::secrets::TestSecrets::default();
+        let mut ws = workspace(d.path());
+        let id = ident(
+            "stored",
+            Auth::Key {
+                source: KeySource::Imported,
+                save_passphrase: false,
+            },
+            None,
+        );
+        owned.own(id.id);
+        let mut c = conn("x");
+        c.credentials = Credentials::Identity { id: id.id };
+        ws.edit_profile(|p| {
+            p.identities.push(id.clone());
+            p.connections.push(c);
+        })
+        .unwrap();
+        let key = zeroize::Zeroizing::new("PRIVATE KEY TEXT".to_string());
+        crate::secrets::put(id.id, crate::secrets::SecretKind::PrivateKey, &key).unwrap();
+        ws.duplicate_profile("default", "copy").unwrap();
+        let copy = store::load::<Profile>(&store::profile_path(d.path(), "copy")).into_value();
+        for o in copy.secret_owners() {
+            owned.own(o);
+        }
+        let new_id = copy.identities[0].id;
+        assert_ne!(new_id, id.id);
+        assert_eq!(
+            copy.connections[0].credentials,
+            Credentials::Identity { id: new_id }
+        );
+        let copied = crate::secrets::get(new_id, crate::secrets::SecretKind::PrivateKey)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.as_str(), key.as_str());
+    }
+
+    #[test]
+    fn converted_profile_copies_secrets_of_split_identities() {
+        let d = tempfile::tempdir().unwrap();
+        let owned = crate::secrets::TestSecrets::default();
+        let shared = Uuid::new_v4();
+        owned.own(shared);
+        let v1 = format!(
+            r#"version = 1
+[[identities]]
+id = "{shared}"
+name = "k"
+[identities.kind]
+type = "imported"
+[[connections]]
+host = "a"
+user = "root"
+identity = "{shared}"
+[[connections]]
+host = "b"
+user = "admin"
+identity = "{shared}"
+"#
+        );
+        std::fs::create_dir_all(d.path().join("profiles")).unwrap();
+        std::fs::write(store::profile_path(d.path(), "default"), v1).unwrap();
+        let key = zeroize::Zeroizing::new("KEY".to_string());
+        crate::secrets::put(shared, crate::secrets::SecretKind::PrivateKey, &key).unwrap();
+        let ws = workspace(d.path());
+        assert_eq!(ws.profile.identities.len(), 2);
+        let copy = ws.profile.identities[1].id;
+        owned.own(copy);
+        assert!(ws.profile.migrated_secrets.is_empty());
+        let got = crate::secrets::get(copy, crate::secrets::SecretKind::PrivateKey)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_str(), "KEY");
+        // Saved right away: loading again keeps the copy's id.
+        let again = store::load::<Profile>(&store::profile_path(d.path(), "default")).into_value();
+        assert_eq!(again.version, crate::model::PROFILE_VERSION);
+        assert_eq!(again.identities[1].id, copy);
     }
 
     #[test]
     fn merge_skips_known_keys() {
-        let path = |n: &str| IdentityKind::File {
-            path: PathBuf::from(n),
+        let path = |n: &str| Auth::Key {
+            source: KeySource::File {
+                path: PathBuf::from(n),
+            },
+            save_passphrase: false,
         };
         let mut list = vec![
             ident("a", path("C:\\k\\id_a"), Some("ssh-ed25519 AAAA a")),
-            ident("agent", IdentityKind::Agent, Some("ssh-ed25519 BBBB")),
+            ident("agent", Auth::Agent, Some("ssh-ed25519 BBBB")),
         ];
         let new = vec![
             // Same file again.
@@ -1611,9 +1702,9 @@ mod tests {
             ident("b", path("C:\\k\\id_b"), Some("ssh-ed25519 BBBB ")),
             // New, twice in the same batch.
             ident("c", path("C:\\k\\id_c"), Some("ssh-ed25519 CCCC")),
-            ident("c agent", IdentityKind::Agent, Some("ssh-ed25519 CCCC")),
+            ident("c agent", Auth::Agent, Some("ssh-ed25519 CCCC")),
             // Agent identity without a key is never a duplicate by key.
-            ident("plain agent", IdentityKind::Agent, None),
+            ident("plain agent", Auth::Agent, None),
         ];
         assert_eq!(merge_identities(&mut list, new), 2);
         let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
@@ -1656,7 +1747,10 @@ mod tests {
         assert!(foreign);
         let key = Identity {
             name: "id_ed25519".into(),
-            public_key: Some("ssh-ed25519 AAAA".into()),
+            login: crate::model::Login {
+                public_key: Some("ssh-ed25519 AAAA".into()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (errors, kept) = ws.apply_welcome(
@@ -1786,7 +1880,7 @@ mod tests {
         let mut ws = workspace(d.path());
         let ident = crate::model::Identity::default();
         let mut c = conn("x");
-        c.identity = Some(ident.id);
+        c.credentials = Credentials::Identity { id: ident.id };
         let id = c.id;
         ws.edit_profile(|p| {
             p.identities.push(ident.clone());
@@ -1794,7 +1888,8 @@ mod tests {
         })
         .unwrap();
         let t = ws.target(id).unwrap();
-        assert_eq!(t.identity.unwrap().id, ident.id);
+        assert_eq!(t.login.owner, ident.id);
+        assert_eq!(t.login.login, ident.login);
         assert!(ws.target(Uuid::new_v4()).is_none());
     }
 }

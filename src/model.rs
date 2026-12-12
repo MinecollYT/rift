@@ -259,6 +259,75 @@ impl Default for Config {
     }
 }
 
+/// Where a private key comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum KeySource {
+    /// Private key lives in Credential Manager (DPAPI file for large keys),
+    /// stored under the owner id (identity or connection).
+    Imported,
+    /// OpenSSH key file on disk; only the path is stored.
+    File { path: PathBuf },
+}
+
+/// How to log in. Secrets are never part of it, only where they live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Auth {
+    /// `save`: the password is in Credential Manager under the owner id;
+    /// otherwise it is asked on every connect.
+    Password {
+        #[serde(default)]
+        save: bool,
+    },
+    /// Private key; `save_passphrase`: an encrypted key's passphrase is in
+    /// Credential Manager under the owner id.
+    Key {
+        source: KeySource,
+        #[serde(default)]
+        save_passphrase: bool,
+    },
+    /// Windows OpenSSH agent or Pageant.
+    Agent,
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Self::Password { save: false }
+    }
+}
+
+/// User name plus auth: what an identity holds and what "own credentials"
+/// of a connection hold.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Login {
+    /// Empty: asked on connect.
+    pub username: String,
+    pub auth: Auth,
+    /// OpenSSH public key line of key and agent logins (display, copy, and
+    /// which agent key to offer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+/// Credentials of a connection: a shared identity or its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Credentials {
+    Identity {
+        id: Uuid,
+    },
+    /// Secrets are stored under the connection id.
+    Own(Login),
+}
+
+impl Default for Credentials {
+    fn default() -> Self {
+        Self::Own(Login::default())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -266,15 +335,13 @@ pub struct Connection {
     pub name: String,
     pub host: String,
     pub port: u16,
-    pub user: String,
-    pub identity: Option<Uuid>,
+    pub credentials: Credentials,
     pub folder: Option<Uuid>,
     pub color: Option<TagColor>,
     pub note: String,
     pub startup_command: String,
     /// 0 = off.
     pub keepalive_secs: u32,
-    pub save_password: bool,
 }
 
 impl Default for Connection {
@@ -284,14 +351,22 @@ impl Default for Connection {
             name: String::new(),
             host: String::new(),
             port: 22,
-            user: String::new(),
-            identity: None,
+            credentials: Credentials::default(),
             folder: None,
             color: None,
             note: String::new(),
             startup_command: String::new(),
             keepalive_secs: 30,
-            save_password: false,
+        }
+    }
+}
+
+impl Connection {
+    /// The identity this connection uses, if any.
+    pub fn identity(&self) -> Option<Uuid> {
+        match self.credentials {
+            Credentials::Identity { id } => Some(id),
+            Credentials::Own(_) => None,
         }
     }
 }
@@ -314,25 +389,14 @@ impl Default for Folder {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
-pub enum IdentityKind {
-    /// Private key lives in Credential Manager, referenced by identity id.
-    Imported,
-    File {
-        path: PathBuf,
-    },
-    #[default]
-    Agent,
-}
-
+/// Reusable, editable login bundle. Its secrets are stored under its id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Identity {
     pub id: Uuid,
     pub name: String,
-    pub kind: IdentityKind,
-    pub public_key: Option<String>,
+    #[serde(flatten)]
+    pub login: Login,
 }
 
 impl Default for Identity {
@@ -340,25 +404,54 @@ impl Default for Identity {
         Self {
             id: Uuid::new_v4(),
             name: String::new(),
-            kind: IdentityKind::default(),
-            public_key: None,
+            login: Login::default(),
         }
     }
 }
 
+/// Current profile file format. 1: user and password flag on the
+/// connection, identities were keys only.
+pub const PROFILE_VERSION: u32 = 2;
+
 /// One file per profile; the unit that gets exported/shared later. No secrets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Profile {
     pub version: u32,
     pub folders: Vec<Folder>,
     pub identities: Vec<Identity>,
     pub connections: Vec<Connection>,
+    /// (from, to) secret owners whose secrets must be copied after a
+    /// version 1 file was converted (see [`migrate_v1`]). Not stored.
+    #[serde(skip)]
+    pub migrated_secrets: Vec<(Uuid, Uuid)>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            version: PROFILE_VERSION,
+            folders: Vec::new(),
+            identities: Vec::new(),
+            connections: Vec::new(),
+            migrated_secrets: Vec::new(),
+        }
+    }
+}
+
+/// The stored fields, read after an old file was converted.
+#[derive(Deserialize)]
+#[serde(default)]
+struct ProfileFile {
+    version: u32,
+    folders: Vec<Folder>,
+    identities: Vec<Identity>,
+    connections: Vec<Connection>,
+}
+
+impl Default for ProfileFile {
+    fn default() -> Self {
+        Self {
+            // A file without a version predates the field: version 1.
             version: 1,
             folders: Vec::new(),
             identities: Vec::new(),
@@ -367,11 +460,191 @@ impl Default for Profile {
     }
 }
 
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut table = toml::Table::deserialize(d)?;
+        let version = table
+            .get("version")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1);
+        let migrated_secrets = if version < i64::from(PROFILE_VERSION) {
+            migrate_v1(&mut table)
+        } else {
+            Vec::new()
+        };
+        let f: ProfileFile = toml::Value::Table(table)
+            .try_into()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            version: f.version.max(PROFILE_VERSION),
+            folders: f.folders,
+            identities: f.identities,
+            connections: f.connections,
+            migrated_secrets,
+        })
+    }
+}
+
+/// Converts a version 1 profile in place: identity `kind` becomes `auth`,
+/// the connection's `user`, `identity` and `save_password` become
+/// `credentials`. An identity takes the user of the first connection that
+/// uses it; a connection with a different user gets a copy of the identity
+/// for that user (one per user). Returns (original, copy) pairs whose
+/// secrets the caller copies. Unknown shapes are left for serde to judge.
+pub fn migrate_v1(t: &mut toml::Table) -> Vec<(Uuid, Uuid)> {
+    use toml::{Table, Value};
+    let s = |v: &str| Value::String(v.into());
+    let mut identities: Vec<Table> = match t.remove("identities") {
+        Some(Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Table(t) => Some(t),
+                _ => None,
+            })
+            .collect(),
+        Some(other) => {
+            t.insert("identities".into(), other);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    for ident in &mut identities {
+        let Some(Value::Table(kind)) = ident.remove("kind") else {
+            continue;
+        };
+        let mut auth = Table::new();
+        match kind.get("type").and_then(Value::as_str) {
+            Some("imported") => {
+                auth.insert("type".into(), s("key"));
+                let mut src = Table::new();
+                src.insert("kind".into(), s("imported"));
+                auth.insert("source".into(), Value::Table(src));
+            }
+            Some("file") => {
+                auth.insert("type".into(), s("key"));
+                let mut src = Table::new();
+                src.insert("kind".into(), s("file"));
+                if let Some(p) = kind.get("path") {
+                    src.insert("path".into(), p.clone());
+                }
+                auth.insert("source".into(), Value::Table(src));
+            }
+            _ => {
+                auth.insert("type".into(), s("agent"));
+            }
+        }
+        ident.insert("auth".into(), Value::Table(auth));
+    }
+    let id_of = |t: &Table| t.get("id").and_then(Value::as_str).map(str::to_string);
+    // (identity id, user) -> identity id to use.
+    let mut assigned: Vec<(String, String, String)> = Vec::new();
+    let mut copies = Vec::new();
+    let mut new_idents = Vec::new();
+    if let Some(Value::Array(conns)) = t.get_mut("connections") {
+        for conn in conns.iter_mut() {
+            let Value::Table(c) = conn else { continue };
+            let user = match c.remove("user") {
+                Some(Value::String(u)) => u,
+                _ => String::new(),
+            };
+            let save = c
+                .remove("save_password")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ident = c
+                .remove("identity")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .and_then(|id| {
+                    identities
+                        .iter()
+                        .position(|i| id_of(i).as_deref() == Some(id.as_str()))
+                });
+            let mut creds = Table::new();
+            match ident {
+                Some(ix) => {
+                    let orig = id_of(&identities[ix]).unwrap_or_default();
+                    let target = if let Some((_, _, use_id)) =
+                        assigned.iter().find(|(o, u, _)| *o == orig && *u == user)
+                    {
+                        use_id.clone()
+                    } else if !assigned.iter().any(|(o, _, _)| *o == orig) {
+                        identities[ix].insert("username".into(), s(&user));
+                        assigned.push((orig.clone(), user.clone(), orig.clone()));
+                        orig.clone()
+                    } else {
+                        let mut copy = identities[ix].clone();
+                        let new_id = Uuid::new_v4();
+                        let name = copy
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        copy.insert("id".into(), s(&new_id.to_string()));
+                        copy.insert("name".into(), s(&format!("{name} ({user})")));
+                        copy.insert("username".into(), s(&user));
+                        if let Ok(old) = Uuid::parse_str(&orig) {
+                            copies.push((old, new_id));
+                        }
+                        new_idents.push(copy);
+                        assigned.push((orig.clone(), user.clone(), new_id.to_string()));
+                        new_id.to_string()
+                    };
+                    creds.insert("type".into(), s("identity"));
+                    creds.insert("id".into(), s(&target));
+                }
+                None => {
+                    creds.insert("type".into(), s("own"));
+                    creds.insert("username".into(), s(&user));
+                    let mut auth = Table::new();
+                    auth.insert("type".into(), s("password"));
+                    auth.insert("save".into(), Value::Boolean(save));
+                    creds.insert("auth".into(), Value::Table(auth));
+                }
+            }
+            c.insert("credentials".into(), Value::Table(creds));
+        }
+    }
+    identities.extend(new_idents);
+    if !identities.is_empty() {
+        t.insert(
+            "identities".into(),
+            Value::Array(identities.into_iter().map(Value::Table).collect()),
+        );
+    }
+    t.insert("version".into(), Value::Integer(PROFILE_VERSION.into()));
+    copies
+}
+
 impl Profile {
     /// Ids that secrets are stored under (connections and identities).
     pub fn secret_owners(&self) -> impl Iterator<Item = Uuid> + '_ {
         let conns = self.connections.iter().map(|c| c.id);
         conns.chain(self.identities.iter().map(|i| i.id))
+    }
+
+    /// Connections that use identity `id`.
+    pub fn users_of(&self, id: Uuid) -> impl Iterator<Item = &Connection> + '_ {
+        self.connections
+            .iter()
+            .filter(move |c| c.identity() == Some(id))
+    }
+
+    /// Removes identity `id`. Its connections switch to own credentials
+    /// with the identity's user name and a password that is asked on
+    /// connect. Returns the removed identity (its secrets are the caller's
+    /// to delete).
+    pub fn remove_identity(&mut self, id: Uuid) -> Option<Identity> {
+        let ix = self.identities.iter().position(|i| i.id == id)?;
+        let ident = self.identities.remove(ix);
+        for c in &mut self.connections {
+            if c.identity() == Some(id) {
+                c.credentials = Credentials::Own(Login {
+                    username: ident.login.username.clone(),
+                    ..Login::default()
+                });
+            }
+        }
+        Some(ident)
     }
 
     /// Gives every folder, identity and connection a new id and remaps the
@@ -408,9 +681,199 @@ impl Profile {
             remap(&mut f.parent);
         }
         for c in &mut self.connections {
-            remap(&mut c.identity);
+            if let Credentials::Identity { id } = &mut c.credentials
+                && let Some(new) = map.get(id)
+            {
+                *id = *new;
+            }
             remap(&mut c.folder);
         }
         owners
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V1: &str = r#"
+version = 1
+
+[[identities]]
+id = "11111111-1111-1111-1111-111111111111"
+name = "laptop"
+public_key = "ssh-ed25519 AAAA"
+[identities.kind]
+type = "file"
+path = 'C:\Users\x\.ssh\id_ed25519'
+
+[[identities]]
+id = "22222222-2222-2222-2222-222222222222"
+name = "stored"
+[identities.kind]
+type = "imported"
+
+[[identities]]
+id = "33333333-3333-3333-3333-333333333333"
+name = "agent"
+[identities.kind]
+type = "agent"
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000001"
+host = "a"
+user = "root"
+identity = "11111111-1111-1111-1111-111111111111"
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000002"
+host = "b"
+user = "deploy"
+identity = "22222222-2222-2222-2222-222222222222"
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000003"
+host = "c"
+user = "admin"
+identity = "22222222-2222-2222-2222-222222222222"
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000004"
+host = "d"
+user = "pi"
+save_password = true
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000005"
+host = "e"
+user = "x"
+identity = "99999999-9999-9999-9999-999999999999"
+"#;
+
+    fn uuid(s: &str) -> Uuid {
+        Uuid::parse_str(s).unwrap()
+    }
+
+    #[test]
+    fn v1_profile_converts_to_v2() {
+        let p: Profile = toml::from_str(V1).unwrap();
+        assert_eq!(p.version, PROFILE_VERSION);
+        let laptop = &p.identities[0];
+        assert_eq!(laptop.login.username, "root");
+        assert_eq!(
+            laptop.login.auth,
+            Auth::Key {
+                source: KeySource::File {
+                    path: r"C:\Users\x\.ssh\id_ed25519".into()
+                },
+                save_passphrase: false
+            }
+        );
+        assert_eq!(laptop.login.public_key.as_deref(), Some("ssh-ed25519 AAAA"));
+        let stored = &p.identities[1];
+        assert_eq!(stored.login.username, "deploy");
+        assert!(matches!(
+            stored.login.auth,
+            Auth::Key {
+                source: KeySource::Imported,
+                ..
+            }
+        ));
+        // Unused identity: no user name.
+        assert_eq!(p.identities[2].login.auth, Auth::Agent);
+        assert_eq!(p.identities[2].login.username, "");
+        // "admin" used the imported key too: a copy for that user, whose
+        // secrets the caller copies.
+        assert_eq!(p.identities.len(), 4);
+        let copy = &p.identities[3];
+        assert_eq!(copy.name, "stored (admin)");
+        assert_eq!(copy.login.username, "admin");
+        assert_eq!(p.migrated_secrets, vec![(stored.id, copy.id)]);
+
+        let c = &p.connections;
+        assert_eq!(c[0].credentials, Credentials::Identity { id: laptop.id });
+        assert_eq!(c[1].credentials, Credentials::Identity { id: stored.id });
+        assert_eq!(c[2].credentials, Credentials::Identity { id: copy.id });
+        assert_eq!(
+            c[3].credentials,
+            Credentials::Own(Login {
+                username: "pi".into(),
+                auth: Auth::Password { save: true },
+                public_key: None,
+            })
+        );
+        // Dangling identity reference: own credentials, password asked.
+        assert_eq!(
+            c[4].credentials,
+            Credentials::Own(Login {
+                username: "x".into(),
+                ..Login::default()
+            })
+        );
+    }
+
+    #[test]
+    fn v2_round_trip_is_stable() {
+        let p: Profile = toml::from_str(V1).unwrap();
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert!(!text.contains("save_password"), "{text}");
+        let again: Profile = toml::from_str(&text).unwrap();
+        assert!(again.migrated_secrets.is_empty());
+        assert_eq!(again.identities, p.identities);
+        assert_eq!(again.connections, p.connections);
+        assert_eq!(
+            uuid("11111111-1111-1111-1111-111111111111"),
+            p.identities[0].id
+        );
+    }
+
+    #[test]
+    fn empty_file_is_current_version() {
+        let p: Profile = toml::from_str("").unwrap();
+        assert_eq!(p, Profile::default());
+    }
+
+    #[test]
+    fn deleting_an_identity_moves_its_connections_to_own_credentials() {
+        let ident = Identity {
+            name: "work".into(),
+            login: Login {
+                username: "deploy".into(),
+                auth: Auth::Agent,
+                public_key: None,
+            },
+            ..Identity::default()
+        };
+        let other = Identity::default();
+        let using = Connection {
+            credentials: Credentials::Identity { id: ident.id },
+            ..Connection::default()
+        };
+        let unrelated = Connection {
+            credentials: Credentials::Identity { id: other.id },
+            ..Connection::default()
+        };
+        let mut p = Profile {
+            identities: vec![ident.clone(), other.clone()],
+            connections: vec![using, unrelated],
+            ..Profile::default()
+        };
+        assert_eq!(p.users_of(ident.id).count(), 1);
+        let removed = p.remove_identity(ident.id).unwrap();
+        assert_eq!(removed.id, ident.id);
+        assert_eq!(p.identities, vec![other.clone()]);
+        assert_eq!(
+            p.connections[0].credentials,
+            Credentials::Own(Login {
+                username: "deploy".into(),
+                auth: Auth::Password { save: false },
+                public_key: None,
+            })
+        );
+        assert_eq!(
+            p.connections[1].credentials,
+            Credentials::Identity { id: other.id }
+        );
+        assert!(p.remove_identity(ident.id).is_none());
     }
 }

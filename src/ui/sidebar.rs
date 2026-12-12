@@ -26,8 +26,9 @@ use uuid::Uuid;
 use super::app::Workspace;
 use super::icons::RiftIcon;
 use super::tabs::tag_color;
+use crate::credentials::username;
 use crate::keymap::cmd;
-use crate::model::{Connection, Folder, Profile, TagColor};
+use crate::model::{Connection, Folder, Identity, Profile, TagColor};
 
 /// Ids of the connections whose name, host, user or note contains `query`
 /// (case-insensitive, Unicode aware), in profile order. An empty query
@@ -39,9 +40,14 @@ pub fn filter(profile: &Profile, query: &str) -> Vec<Uuid> {
         .iter()
         .filter(|c| {
             q.is_empty()
-                || [&c.name, &c.host, &c.user, &c.note]
-                    .iter()
-                    .any(|f| f.to_lowercase().contains(&q))
+                || [
+                    c.name.as_str(),
+                    &c.host,
+                    username(c, &profile.identities),
+                    &c.note,
+                ]
+                .iter()
+                .any(|f| f.to_lowercase().contains(&q))
         })
         .map(|c| c.id)
         .collect()
@@ -83,10 +89,11 @@ pub fn display_name(c: &Connection) -> &str {
 }
 
 /// `user@host[:port]`, the second line of a list entry.
-fn detail(c: &Connection) -> String {
+fn detail(c: &Connection, identities: &[Identity]) -> String {
     let mut s = String::new();
-    if !c.user.is_empty() {
-        s.push_str(&c.user);
+    let user = username(c, identities);
+    if !user.is_empty() {
+        s.push_str(user);
         s.push('@');
     }
     s.push_str(&c.host);
@@ -168,6 +175,7 @@ pub fn build_rows(
     }
 
     struct Walk<'a> {
+        identities: &'a [Identity],
         sub: &'a HashMap<Option<Uuid>, Vec<&'a Folder>>,
         conns: &'a HashMap<Option<Uuid>, Vec<&'a Connection>>,
         collapsed: &'a HashSet<Uuid>,
@@ -197,13 +205,14 @@ pub fn build_rows(
                     id: c.id,
                     depth,
                     name: display_name(c).to_string(),
-                    detail: detail(c),
+                    detail: detail(c, self.identities),
                     color: c.color,
                 });
             }
         }
     }
     let mut walk = Walk {
+        identities: &p.identities,
         sub: &sub,
         conns: &conns,
         collapsed,
@@ -602,15 +611,14 @@ impl SidebarView {
                 self.edit(window, cx, |p| delete_folder(p, id));
             }
             Row::Conn { id, .. } => {
-                // The saved password belongs to the connection. Only drop it
-                // once the deletion is on disk; Credential Manager calls are
-                // slow, so off the UI thread.
+                // Secrets of own credentials belong to the connection. Only
+                // drop them once the deletion is on disk; Credential Manager
+                // calls are slow, so off the UI thread.
                 if self.edit(window, cx, |p| p.connections.retain(|c| c.id != id)) {
+                    crate::ssh::key_cache::forget(id);
                     cx.background_spawn(async move {
-                        if let Err(e) =
-                            crate::secrets::delete(id, crate::secrets::SecretKind::Password)
-                        {
-                            eprintln!("could not delete saved password: {e:#}");
+                        if let Err(e) = crate::secrets::delete_all(id) {
+                            eprintln!("could not delete saved secrets: {e:#}");
                         }
                     })
                     .detach();
@@ -1272,13 +1280,16 @@ impl Render for SidebarView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Connection;
+    use crate::model::{Connection, Credentials, Login};
 
     fn conn(name: &str, host: &str, user: &str, note: &str) -> Connection {
         Connection {
             name: name.into(),
             host: host.into(),
-            user: user.into(),
+            credentials: Credentials::Own(Login {
+                username: user.into(),
+                ..Login::default()
+            }),
             note: note.into(),
             ..Default::default()
         }

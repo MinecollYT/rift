@@ -1,5 +1,6 @@
-//! Client authentication: identity (agent, key file, imported key), then
-//! password as fallback if the server allows it.
+//! Client authentication with the resolved login: password, key (file or
+//! imported) or agent; after a refused key or agent, password as fallback
+//! if the server allows it.
 //!
 //! Secrets come from `secrets` or from the user via `SessionEvent` prompts
 //! and are kept in `Zeroizing` buffers. Nothing here is logged.
@@ -16,57 +17,70 @@ use zeroize::Zeroizing;
 
 use super::session::{ConnectOptions, SessionEvent, lost};
 use super::{agent, key_cache};
-use crate::model::{Connection, Identity, IdentityKind};
+use uuid::Uuid;
+
+use crate::credentials::Resolved;
+use crate::model::{Auth, KeySource};
 use crate::secrets::{self, SecretKind};
 
 /// How often the user may retype a password or passphrase.
 const PROMPT_ATTEMPTS: usize = 3;
 
-/// Logs in as `conn.user`. `Err` carries the translated reason to close with.
+/// Logs in with the resolved login. An empty user name is asked first.
+/// `Err` carries the translated reason to close with.
 pub(super) async fn authenticate<H: Handler>(
     h: &mut Handle<H>,
-    conn: &Connection,
-    identity: Option<&Identity>,
+    login: &Resolved,
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
-    let user = conn.user.as_str();
-    if let Some(id) = identity {
-        match identity_auth(h, user, id, opts, events).await? {
-            Some(AuthResult::Success) => return Ok(()),
-            Some(AuthResult::Failure {
-                remaining_methods, ..
-            }) if !remaining_methods.contains(&MethodKind::Password)
-                && !remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
-            {
-                return Err(t!("ssh.closed.auth_failed").to_string());
-            }
-            // Key refused or agent unavailable: try the password.
-            _ => {}
+    let user = match login.login.username.trim() {
+        "" => ask(events, |reply| SessionEvent::NeedUsername { reply })
+            .await?
+            .trim()
+            .to_string(),
+        u => u.to_string(),
+    };
+    let owner = login.owner;
+    let tried = match &login.login.auth {
+        Auth::Password { save } => return password_auth(h, &user, owner, *save, events).await,
+        Auth::Agent => agent_auth(h, &user, login.login.public_key.as_deref()).await?,
+        Auth::Key { source, .. } => key_auth(h, &user, owner, source, opts, events).await?,
+    };
+    match tried {
+        Some(AuthResult::Success) => return Ok(()),
+        Some(AuthResult::Failure {
+            remaining_methods, ..
+        }) if !remaining_methods.contains(&MethodKind::Password)
+            && !remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
+        {
+            return Err(t!("ssh.closed.auth_failed").to_string());
         }
+        // Key refused or agent unavailable: ask for the password.
+        _ => {}
     }
-    password_auth(h, conn, events).await
+    password_auth(h, &user, owner, false, events).await
 }
 
-/// `Ok(None)`: the identity could not be tried (agent missing or empty).
-async fn identity_auth<H: Handler>(
+/// `Ok(None)`: the key could not be tried.
+async fn key_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
-    id: &Identity,
+    owner: Uuid,
+    source: &KeySource,
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<Option<AuthResult>, String> {
-    let text = match &id.kind {
-        IdentityKind::Agent => return agent_auth(h, user, id).await,
-        IdentityKind::File { path } => Zeroizing::new(
+    let text = match source {
+        KeySource::File { path } => Zeroizing::new(
             std::fs::read_to_string(path)
                 .map_err(|e| t!("ssh.closed.key_error", error = e).to_string())?,
         ),
-        IdentityKind::Imported => secrets::get(id.id, SecretKind::PrivateKey)
+        KeySource::Imported => secrets::get(owner, SecretKind::PrivateKey)
             .map_err(|e| t!("ssh.closed.key_error", error = e).to_string())?
             .ok_or_else(|| t!("ssh.closed.key_missing").to_string())?,
     };
-    let key = load_key(&text, id, opts.remember_unlocked_keys, events).await?;
+    let key = load_key(&text, owner, opts.remember_unlocked_keys, events).await?;
     let is_rsa = key.algorithm().is_rsa();
     let mut rsa = RsaHash::default();
     let tried = rsa.first(is_rsa);
@@ -104,7 +118,7 @@ fn refused(r: &AuthResult) -> bool {
 /// without it, any cached copy of this identity is dropped.
 async fn load_key(
     text: &str,
-    id: &Identity,
+    owner: Uuid,
     remember: bool,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<Arc<PrivateKey>, String> {
@@ -115,20 +129,20 @@ async fn load_key(
         Err(e) => return Err(t!("ssh.closed.key_error", error = e).to_string()),
     }
     if remember {
-        if let Some(k) = key_cache::get(id.id, &text) {
+        if let Some(k) = key_cache::get(owner, &text) {
             return Ok(k);
         }
     } else {
-        key_cache::forget(id.id);
+        key_cache::forget(owner);
     }
     let unlocked = |k: PrivateKey| {
         let k = Arc::new(k);
         if remember {
-            key_cache::put(id.id, &text, k.clone());
+            key_cache::put(owner, &text, k.clone());
         }
         k
     };
-    if let Ok(Some(stored)) = secrets::get(id.id, SecretKind::Passphrase)
+    if let Ok(Some(stored)) = secrets::get(owner, SecretKind::Passphrase)
         && let Ok(k) = decode(text.clone(), Some(stored)).await
     {
         return Ok(unlocked(k));
@@ -160,12 +174,9 @@ async fn decode(
 async fn agent_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
-    id: &Identity,
+    public_key: Option<&str>,
 ) -> Result<Option<AuthResult>, String> {
-    let wanted = id
-        .public_key
-        .as_deref()
-        .and_then(|k| PublicKey::from_openssh(k.trim()).ok());
+    let wanted = public_key.and_then(|k| PublicKey::from_openssh(k.trim()).ok());
     let mut last = None;
     let mut rsa = RsaHash::default();
     for mut client in agent::connect_all().await {
@@ -215,13 +226,14 @@ async fn agent_try<H: Handler>(
 
 async fn password_auth<H: Handler>(
     h: &mut Handle<H>,
-    conn: &Connection,
+    user: &str,
+    owner: Uuid,
+    saved: bool,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
-    let user = conn.user.as_str();
     let mut kbd = false;
-    if conn.save_password
-        && let Ok(Some(stored)) = secrets::get(conn.id, SecretKind::Password)
+    if saved
+        && let Ok(Some(stored)) = secrets::get(owner, SecretKind::Password)
         && try_password(h, user, &stored, &mut kbd).await?
     {
         return Ok(());

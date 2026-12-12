@@ -10,8 +10,8 @@ use russh::keys::ssh_key::PublicKey;
 use uuid::Uuid;
 
 use crate::model::{
-    Bell, CopyMode, CursorStyle, Identity, IdentityKind, KeymapPreset, Language, Rgba, Settings,
-    Theme,
+    Auth, Bell, CopyMode, CursorStyle, Identity, KeySource, KeymapPreset, Language, Login, Rgba,
+    Settings, Theme,
 };
 
 /// "Where are you coming from?" choices.
@@ -97,7 +97,8 @@ pub fn discover_keys(ssh_dir: &Path) -> Vec<PathBuf> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyPick {
     pub name: String,
-    pub kind: IdentityKind,
+    /// Key file or agent.
+    pub auth: Auth,
     /// OpenSSH one-line public key.
     pub public_key: String,
     pub checked: bool,
@@ -124,7 +125,10 @@ pub fn pick_from_pub(pub_path: &Path) -> Option<KeyPick> {
     Some(KeyPick {
         checked: preselect(&name),
         name,
-        kind: IdentityKind::File { path: private },
+        auth: Auth::Key {
+            source: KeySource::File { path: private },
+            save_passphrase: false,
+        },
         public_key: key.to_openssh().ok()?,
     })
 }
@@ -195,7 +199,9 @@ impl WelcomeState {
     }
 
     /// Identities for the ticked keys, files first.
+    /// Identities for the ticked keys, with the default user name.
     pub fn identities(&self) -> Vec<Identity> {
+        let username = self.settings().default_user;
         self.file_keys
             .iter()
             .chain(&self.agent_keys)
@@ -203,8 +209,12 @@ impl WelcomeState {
             .map(|k| Identity {
                 id: Uuid::new_v4(),
                 name: k.name.clone(),
-                kind: k.kind.clone(),
-                public_key: Some(k.public_key.clone()),
+                login: Login {
+                    // Empty: asked on the first connect.
+                    username: username.clone(),
+                    auth: k.auth.clone(),
+                    public_key: Some(k.public_key.clone()),
+                },
             })
             .collect()
     }
@@ -335,9 +345,12 @@ mod tests {
         assert_eq!(pick.public_key, public);
         assert!(pick.checked);
         assert_eq!(
-            pick.kind,
-            IdentityKind::File {
-                path: dir.path().join("id_test")
+            pick.auth,
+            Auth::Key {
+                source: KeySource::File {
+                    path: dir.path().join("id_test")
+                },
+                save_passphrase: false,
             }
         );
     }
@@ -370,10 +383,13 @@ mod tests {
 
     #[test]
     fn identities_only_from_ticked_keys() {
-        let mut st = WelcomeState::new(Settings::default());
+        let mut st = WelcomeState::new(Settings {
+            default_user: "jonas".into(),
+            ..Settings::default()
+        });
         let k = |name: &str, checked| KeyPick {
             name: name.into(),
-            kind: IdentityKind::Agent,
+            auth: Auth::Agent,
             public_key: "ssh-ed25519 AAAA".into(),
             checked,
         };
@@ -384,7 +400,9 @@ mod tests {
             ids.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
-        assert!(ids.iter().all(|i| i.public_key.is_some()));
+        assert!(ids.iter().all(|i| i.login.public_key.is_some()));
+        // Discovered keys log in as the default user.
+        assert!(ids.iter().all(|i| i.login.username == "jonas"));
     }
 
     #[test]

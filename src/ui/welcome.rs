@@ -519,7 +519,7 @@ fn agent_pick(entry: (PublicKey, String)) -> KeyPick {
     };
     KeyPick {
         name,
-        kind: crate::model::IdentityKind::Agent,
+        auth: crate::model::Auth::Agent,
         public_key: key.to_openssh().unwrap_or_default(),
         checked: true,
     }

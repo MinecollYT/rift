@@ -33,8 +33,9 @@ use zeroize::Zeroizing;
 use super::core::{SelectKind, TermCore};
 use super::input::{self as keys, ClipboardAction};
 use super::snapshot::{Palette, Rgb, Snapshot};
+use crate::credentials::Resolved;
 use crate::keymap::cmd;
-use crate::model::{Bell, Connection, CopyMode, CursorStyle, Identity, Settings};
+use crate::model::{Bell, Connection, CopyMode, CursorStyle, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{ConnectOptions, SessionEvent, SessionHandle, runtime};
 
@@ -49,7 +50,8 @@ const INITIAL_SIZE: (u16, u16) = (80, 24);
 #[derive(Debug, Clone)]
 pub struct Target {
     pub conn: Connection,
-    pub identity: Option<Identity>,
+    /// Effective login: the identity's or the connection's own.
+    pub login: Resolved,
     pub opts: ConnectOptions,
 }
 
@@ -58,7 +60,7 @@ impl Target {
     pub fn start(&self, size: (u16, u16)) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
         runtime::start(
             self.conn.clone(),
-            self.identity.clone(),
+            self.login.clone(),
             size,
             self.opts.clone(),
         )
@@ -80,13 +82,21 @@ enum Phase {
 
 /// A question the session waits for. Dropping it (tab closed, session
 /// ended) drops the reply sender, which the session reads as "no".
+/// What a text prompt asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Password,
+    Passphrase,
+    Username,
+}
+
 enum Prompt {
     HostKey {
         fingerprint: String,
         reply: oneshot::Sender<bool>,
     },
     Secret {
-        passphrase: bool,
+        ask: Ask,
         input: Entity<InputState>,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         _enter: Subscription,
@@ -266,6 +276,8 @@ pub struct TerminalView {
     blocked: Option<(HostKeyStatus, String)>,
     /// Known when opened through `connect`; enables Reconnect.
     target: Option<Target>,
+    /// User name typed into the prompt of a login without one.
+    asked_user: Option<String>,
     title: String,
     focus: FocusHandle,
     look: Look,
@@ -317,6 +329,7 @@ impl TerminalView {
             prompt: None,
             blocked: None,
             target: None,
+            asked_user: None,
             title: title.into(),
             focus: cx.focus_handle(),
             font_size: look.font_size,
@@ -468,8 +481,15 @@ impl TerminalView {
                 self.prompt = None;
                 self.blocked = Some((status, fingerprint));
             }
-            SessionEvent::NeedPassword { reply } => self.ask_secret(false, reply, window, cx),
-            SessionEvent::NeedPassphrase { reply } => self.ask_secret(true, reply, window, cx),
+            SessionEvent::NeedPassword { reply } => {
+                self.ask_secret(Ask::Password, reply, window, cx)
+            }
+            SessionEvent::NeedPassphrase { reply } => {
+                self.ask_secret(Ask::Passphrase, reply, window, cx)
+            }
+            SessionEvent::NeedUsername { reply } => {
+                self.ask_secret(Ask::Username, reply, window, cx)
+            }
             SessionEvent::Connected => {
                 self.phase = Phase::Connected;
                 self.prompt = None;
@@ -490,12 +510,12 @@ impl TerminalView {
 
     fn ask_secret(
         &mut self,
-        passphrase: bool,
+        ask: Ask,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let input = cx.new(|cx| InputState::new(window, cx).masked(ask != Ask::Username));
         let enter = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.answer_secret(true, window, cx);
@@ -505,7 +525,7 @@ impl TerminalView {
             input.update(cx, |state, cx| state.focus(window, cx));
         }
         self.prompt = Some(Prompt::Secret {
-            passphrase,
+            ask,
             input,
             reply,
             _enter: enter,
@@ -513,8 +533,14 @@ impl TerminalView {
     }
 
     fn answer_secret(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Prompt::Secret { input, reply, .. }) = self.prompt.take() {
+        if let Some(Prompt::Secret {
+            ask, input, reply, ..
+        }) = self.prompt.take()
+        {
             let value = ok.then(|| Zeroizing::new(input.read(cx).value().to_string()));
+            if ask == Ask::Username {
+                self.asked_user = value.as_ref().map(|v| v.trim().to_string());
+            }
             // Do not keep the typed secret in the input's buffer.
             input.update(cx, |state, cx| state.set_value("", window, cx));
             let _ = reply.send(value);
@@ -1068,22 +1094,23 @@ impl TerminalView {
                         .into_any_element(),
                 ))
             }
-            (
-                Some(Prompt::Secret {
-                    passphrase, input, ..
-                }),
-                _,
-            ) => {
-                let label = if *passphrase {
-                    t!("terminal.passphrase_prompt").to_string()
-                } else {
-                    let target = match &self.target {
-                        Some(t) if !t.conn.user.is_empty() => {
-                            format!("{}@{}", t.conn.user, self.title)
-                        }
-                        _ => self.title.clone(),
-                    };
-                    t!("terminal.password_prompt", target = target).to_string()
+            (Some(Prompt::Secret { ask, input, .. }), _) => {
+                let label = match ask {
+                    Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
+                    Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
+                    Ask::Password => {
+                        let user = self
+                            .target
+                            .as_ref()
+                            .map(|t| t.login.login.username.trim())
+                            .filter(|u| !u.is_empty())
+                            .or(self.asked_user.as_deref());
+                        let target = match user {
+                            Some(u) => format!("{u}@{}", self.title),
+                            None => self.title.clone(),
+                        };
+                        t!("terminal.password_prompt", target = target).to_string()
+                    }
                 };
                 Some(centered(
                     card()

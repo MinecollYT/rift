@@ -8,7 +8,8 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
 use super::session::{ConnectOptions, SessionEvent, SessionHandle, connect};
-use crate::model::{Connection, Identity};
+use crate::credentials::Resolved;
+use crate::model::Connection;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -28,9 +29,9 @@ pub fn get() -> &'static Runtime {
 /// spawns the session task, all network work happens on the runtime.
 pub fn start(
     conn: Connection,
-    identity: Option<Identity>,
+    login: Resolved,
     size: (u16, u16),
     opts: ConnectOptions,
 ) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
-    get().block_on(connect(conn, identity, size, opts))
+    get().block_on(connect(conn, login, size, opts))
 }

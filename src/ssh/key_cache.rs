@@ -38,7 +38,7 @@ pub(super) fn get(id: Uuid, source: &str) -> Option<Arc<PrivateKey>> {
         .map(|e| e.key.clone())
 }
 
-/// Remembers the unlocked `key` of identity `id`.
+/// Remembers the unlocked `key` of secret owner `id` (identity or connection).
 pub(super) fn put(id: Uuid, source: &str, key: Arc<PrivateKey>) {
     cache().get_or_insert_with(HashMap::new).insert(
         id,
@@ -50,7 +50,6 @@ pub(super) fn put(id: Uuid, source: &str, key: Arc<PrivateKey>) {
 }
 
 /// Drops the key of one identity (edited or deleted).
-#[allow(dead_code, reason = "wired up by the identity editor redesign")]
 pub fn forget(id: Uuid) {
     if let Some(map) = cache().as_mut() {
         map.remove(&id);
@@ -58,17 +57,12 @@ pub fn forget(id: Uuid) {
 }
 
 /// Drops every cached key (setting turned off, profile switch).
-#[allow(
-    dead_code,
-    reason = "wired up with the settings row and profile switch"
-)]
 pub fn clear() {
     *cache() = None;
 }
 
 /// Call when `Settings::remember_unlocked_keys` changes: turning it off
 /// drops every cached key at once.
-#[allow(dead_code, reason = "wired up with the settings row")]
 pub fn apply_setting(enabled: bool) {
     if !enabled {
         clear();

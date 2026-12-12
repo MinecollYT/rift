@@ -28,7 +28,7 @@ use gpui_component::{
 };
 use rust_i18n::t;
 
-use super::app::{self, Workspace, replace_identities};
+use super::app::{self, Workspace};
 use super::dialogs;
 use super::icons::{self, RiftIcon};
 use super::identities::IdentitiesView;
@@ -400,28 +400,7 @@ impl SettingsView {
             update: UpdateState::Idle,
             open_sessions: Rc::new(open_sessions),
         });
-        let identities = {
-            let ws = workspace.downgrade();
-            let list = workspace.read(cx).profile.identities.clone();
-            cx.new(|cx| {
-                IdentitiesView::new(
-                    list,
-                    move |list, cx| {
-                        let ws = ws
-                            .upgrade()
-                            .ok_or_else(|| anyhow::anyhow!("window closed"))?;
-                        ws.update(cx, |ws, cx| {
-                            let r = ws.edit_profile(|p| replace_identities(p, list));
-                            cx.notify();
-                            r
-                        })?;
-                        Ok(())
-                    },
-                    window,
-                    cx,
-                )
-            })
-        };
+        let identities = cx.new(|cx| IdentitiesView::new(&workspace, cx));
         let effective = keymap::effective(model.read(cx).settings(cx));
         let mut subs = Vec::new();
         let mut bindings = BTreeMap::new();
@@ -458,14 +437,8 @@ impl SettingsView {
             cx.notify();
         }));
         // Changes from elsewhere (sidebar profile switch, welcome page).
-        subs.push(cx.observe_in(&workspace, window, |this, ws, window, cx| {
+        subs.push(cx.observe_in(&workspace, window, |this, _, window, cx| {
             this.sync_bindings(window, cx);
-            let list = ws.read(cx).profile.identities.clone();
-            this.identities.update(cx, |view, cx| {
-                if view.identities() != list.as_slice() {
-                    view.set_identities(list, cx);
-                }
-            });
             cx.notify();
         }));
         Self {
@@ -1431,6 +1404,19 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
                 )
                 .field(field!(connect_timeout_secs)),
             ),
+        Section::new().title("settings.group.security").row(
+            Row::new(
+                "remember-unlocked-keys",
+                RiftIcon::Lock,
+                "settings.remember_unlocked_keys",
+                Control::Switch(
+                    |s| s.remember_unlocked_keys,
+                    |s, v| s.remember_unlocked_keys = v,
+                ),
+            )
+            .desc("settings.remember_unlocked_keys_desc")
+            .field(field!(remember_unlocked_keys)),
+        ),
         Section::new().title("settings.group.closing").row(
             Row::new(
                 "confirm-close",

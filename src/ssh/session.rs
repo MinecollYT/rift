@@ -19,7 +19,8 @@ use zeroize::Zeroizing;
 
 use super::known_hosts::{self, HostKeyStatus};
 use super::{auth, tcp};
-use crate::model::{Connection, Identity, Settings};
+use crate::credentials::Resolved;
+use crate::model::{Connection, Settings};
 
 /// What the session reports to the UI.
 #[derive(Debug)]
@@ -48,6 +49,10 @@ pub enum SessionEvent {
     },
     /// Passphrase for the private key needed. `None` cancels.
     NeedPassphrase {
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+    },
+    /// The login has no user name. `None` cancels.
+    NeedUsername {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
     /// Logged in, shell open.
@@ -126,14 +131,14 @@ impl SessionHandle {
 /// Must be called inside a tokio runtime; the session runs as a tokio task.
 pub async fn connect(
     conn: Connection,
-    identity: Option<Identity>,
+    login: Resolved,
     size: (u16, u16),
     opts: ConnectOptions,
 ) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(256);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let reason = run(conn, identity, size, opts, &ev_tx, cmd_rx).await;
+        let reason = run(conn, login, size, opts, &ev_tx, cmd_rx).await;
         let _ = ev_tx.send(SessionEvent::Closed { reason }).await;
     });
     (SessionHandle { tx: cmd_tx }, ev_rx)
@@ -142,7 +147,7 @@ pub async fn connect(
 /// Runs the whole session and returns the reason it ended.
 async fn run(
     conn: Connection,
-    identity: Option<Identity>,
+    login: Resolved,
     mut size: (u16, u16),
     opts: ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
@@ -150,7 +155,7 @@ async fn run(
 ) -> String {
     // Connect and log in, while still honouring Close and remembering resizes.
     let established = {
-        let setup = establish(&conn, identity.as_ref(), size, &opts, events);
+        let setup = establish(&conn, &login, size, &opts, events);
         tokio::pin!(setup);
         loop {
             tokio::select! {
@@ -257,7 +262,7 @@ pub(super) const KEX_ORDER: &[russh::kex::Name] = &[
 /// TCP connect, handshake with host key check, authentication, PTY + shell.
 async fn establish(
     conn: &Connection,
-    identity: Option<&Identity>,
+    login: &Resolved,
     size: (u16, u16),
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
@@ -313,7 +318,7 @@ async fn establish(
         }
     };
 
-    if let Err(reason) = auth::authenticate(&mut handle, conn, identity, opts, events).await {
+    if let Err(reason) = auth::authenticate(&mut handle, login, opts, events).await {
         disconnect(&handle).await;
         return Err(reason);
     }

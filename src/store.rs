@@ -347,20 +347,36 @@ mod tests {
         let ids = vec![
             Identity {
                 name: "imported".into(),
-                kind: IdentityKind::Imported,
-                public_key: Some("ssh-ed25519 AAAA".into()),
+                login: Login {
+                    username: "root".into(),
+                    auth: Auth::Key {
+                        source: KeySource::Imported,
+                        save_passphrase: true,
+                    },
+                    public_key: Some("ssh-ed25519 AAAA".into()),
+                },
                 ..Default::default()
             },
             Identity {
                 name: "file".into(),
-                kind: IdentityKind::File {
-                    path: PathBuf::from("C:/Users/x/.ssh/id_ed25519"),
+                login: Login {
+                    username: "deploy".into(),
+                    auth: Auth::Key {
+                        source: KeySource::File {
+                            path: PathBuf::from("C:/Users/x/.ssh/id_ed25519"),
+                        },
+                        save_passphrase: false,
+                    },
+                    public_key: None,
                 },
                 ..Default::default()
             },
             Identity {
                 name: "agent".into(),
-                kind: IdentityKind::Agent,
+                login: Login {
+                    auth: Auth::Agent,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ];
@@ -368,14 +384,21 @@ mod tests {
             .map(|i| Connection {
                 name: format!("c{i}"),
                 host: format!("h{i}.example.com"),
-                user: "root".into(),
-                identity: Some(ids[i].id),
+                // The middle one has own credentials with a saved password.
+                credentials: if i == 1 {
+                    Credentials::Own(Login {
+                        username: "pi".into(),
+                        auth: Auth::Password { save: true },
+                        public_key: None,
+                    })
+                } else {
+                    Credentials::Identity { id: ids[i].id }
+                },
                 folder: Some(f2.id),
                 color: Some(TagColor::Teal),
                 note: "multi\nline \"note\"".into(),
                 startup_command: "tmux a".into(),
                 port: 2200 + i as u16,
-                save_password: i == 1,
                 ..Default::default()
             })
             .collect();
@@ -490,9 +513,17 @@ mod tests {
         );
         // References point into the copy.
         for (c, o) in copy.connections.iter().zip(&orig.connections) {
-            let ident = copy.identities.iter().find(|i| Some(i.id) == c.identity);
-            let orig_ident = orig.identities.iter().find(|i| Some(i.id) == o.identity);
-            assert_eq!(ident.unwrap().name, orig_ident.unwrap().name);
+            match (c.identity(), o.identity()) {
+                (Some(new), Some(old)) => {
+                    let ident = copy.identities.iter().find(|i| i.id == new);
+                    let orig_ident = orig.identities.iter().find(|i| i.id == old);
+                    assert_eq!(ident.unwrap().name, orig_ident.unwrap().name);
+                    // Identity secrets are copied from the old id to the new.
+                    assert!(owners.contains(&(old, new)));
+                }
+                (None, None) => assert_eq!(c.credentials, o.credentials),
+                _ => panic!("credentials kind changed"),
+            }
             assert_eq!(c.folder, Some(copy.folders[1].id));
             assert!(owners.contains(&(o.id, c.id)));
         }
@@ -646,8 +677,10 @@ mod tests {
         let c = toml::to_string_pretty(&sample_config()).unwrap();
         let p = toml::to_string_pretty(&sample_profile()).unwrap();
         for s in [c, p] {
-            // `save_password` is a bool flag, not a secret.
-            let s = s.replace("save_password", "");
+            // Flags and auth kinds, not secrets.
+            let s = s
+                .replace("save_passphrase", "")
+                .replace("type = \"password\"", "");
             for word in ["password", "passphrase", "private"] {
                 assert!(!s.contains(word), "{word} found in:\n{s}");
             }
@@ -663,7 +696,7 @@ mod tests {
                 .map(|i| Connection {
                     name: format!("c{i}"),
                     host: format!("h{i}"),
-                    identity: Some(Uuid::new_v4()),
+                    credentials: Credentials::Identity { id: Uuid::new_v4() },
                     ..Default::default()
                 })
                 .collect(),

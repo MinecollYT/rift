@@ -2,29 +2,28 @@
 //!
 //! Entry point: [`ConnectionEditor::open`]. The editor never persists the
 //! profile itself; it hands the finished `Connection` to `on_save`. Only after
-//! `on_save` succeeds does the optional server password go to `secrets`
-//! (Credential Manager), so a failed profile save never orphans a secret.
+//! `on_save` succeeds do the secrets of its own credentials go to `secrets`
+//! (Credential Manager, see `auth_editor`), so a failed profile save never
+//! orphans a secret.
 
 use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::form::field;
 use gpui_component::input::{Input, InputState};
 use gpui_component::searchable_list::SearchableListItem;
-use gpui_component::select::{Select, SelectState};
-use gpui_component::switch::Switch;
+use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::{ActiveTheme as _, IndexPath, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
-use crate::model::{Connection, Profile, Settings, TagColor};
-use crate::secrets::{self, SecretKind};
+use super::auth_editor::AuthEditor;
+use crate::model::{Connection, Credentials, Login, Profile, Settings, TagColor};
 
 /// The form field an error belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,19 +136,19 @@ pub struct ConnectionEditor {
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
-    user: Entity<InputState>,
-    identity: ChoiceSelect<Option<Uuid>>,
+    /// `None`: own credentials.
+    credentials: ChoiceSelect<Option<Uuid>>,
+    auth: Entity<AuthEditor>,
     folder: ChoiceSelect<Option<Uuid>>,
     color: ChoiceSelect<Option<TagColor>>,
     note: Entity<InputState>,
     startup_command: Entity<InputState>,
     keepalive: Entity<InputState>,
-    save_password: bool,
-    password: Entity<InputState>,
     errors: Vec<FieldError>,
-    /// Error from saving the profile or the Credential Manager, shown at the
-    /// bottom of the form (outside the password block, which may be hidden).
+    /// Error from the login form, saving the profile or the Credential
+    /// Manager, shown at the bottom of the form.
     secret_error: Option<String>,
+    _credentials_changed: Subscription,
 }
 
 impl ConnectionEditor {
@@ -157,7 +156,10 @@ impl ConnectionEditor {
     pub fn new_connection(settings: &Settings, folder: Option<Uuid>) -> Connection {
         Connection {
             port: settings.default_port.max(1),
-            user: settings.default_user.clone(),
+            credentials: Credentials::Own(Login {
+                username: settings.default_user.clone(),
+                ..Login::default()
+            }),
             keepalive_secs: settings.default_keepalive_secs,
             folder,
             ..Connection::default()
@@ -166,17 +168,20 @@ impl ConnectionEditor {
 
     /// Opens the editor as a dialog for `conn` ([`Self::new_connection`] or a
     /// copy for a new one, with `is_new`). `profile` supplies the identity
-    /// and folder choices. `on_save` gets the validated connection; it must
-    /// store the profile. Needs a `gpui_component::Root` window.
+    /// and folder choices. `secrets_of`: the id whose saved secrets belong
+    /// to the own credentials of `conn` (its own id when editing, the
+    /// original's for a duplicate). `on_save` gets the validated connection;
+    /// it must store the profile. Needs a `gpui_component::Root` window.
     pub fn open(
         window: &mut Window,
         cx: &mut App,
         conn: Connection,
         is_new: bool,
+        secrets_of: Option<Uuid>,
         profile: &Profile,
         on_save: impl Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()> + 'static,
     ) {
-        let editor = cx.new(|cx| Self::new(conn, is_new, profile, window, cx));
+        let editor = cx.new(|cx| Self::new(conn, is_new, secrets_of, profile, window, cx));
         let on_save: OnSave = Rc::new(on_save);
         let title = if is_new {
             t!("editor.title_new")
@@ -213,14 +218,13 @@ impl ConnectionEditor {
                                 .primary()
                                 .label(t!("common.save").to_string())
                                 .on_click(move |_: &ClickEvent, window, cx| {
-                                    let Some((conn, password)) =
-                                        save_editor.update(cx, |e, cx| e.save(cx))
+                                    let Some(conn) = save_editor.update(cx, |e, cx| e.save(cx))
                                     else {
                                         return;
                                     };
                                     let saved = on_save(conn.clone(), window, cx);
                                     let done = save_editor.update(cx, |e, cx| {
-                                        e.after_profile_saved(conn, saved, &password, cx)
+                                        e.after_profile_saved(conn, saved, window, cx)
                                     });
                                     if done {
                                         window.close_dialog(cx);
@@ -234,6 +238,7 @@ impl ConnectionEditor {
     pub fn new(
         conn: Connection,
         is_new: bool,
+        secrets_of: Option<Uuid>,
         profile: &Profile,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -248,30 +253,32 @@ impl ConnectionEditor {
                 .placeholder("example.com")
         });
         let port = text(conn.port.to_string(), window, cx);
-        let user = text(conn.user.clone(), window, cx);
         let note = text(conn.note.clone(), window, cx);
         let startup_command = text(conn.startup_command.clone(), window, cx);
         let keepalive = text(conn.keepalive_secs.to_string(), window, cx);
-        let password_hint = if conn.save_password && !is_new {
-            t!("editor.password_unchanged").to_string()
-        } else {
-            String::new()
-        };
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(password_hint)
-        });
-
-        let mut identities = vec![Choice {
-            label: t!("editor.identity_auto").to_string().into(),
+        let mut choices = vec![Choice {
+            label: t!("editor.own_credentials").to_string().into(),
             value: None,
         }];
-        identities.extend(profile.identities.iter().map(|i| Choice {
-            label: i.name.clone().into(),
-            value: Some(i.id),
+        choices.extend(profile.identities.iter().map(|i| {
+            Choice {
+                label: t!("editor.identity_choice", name = i.name)
+                    .to_string()
+                    .into(),
+                value: Some(i.id),
+            }
         }));
-        let identity = choice_select(identities, &conn.identity, window, cx);
+        let credentials = choice_select(choices, &conn.identity(), window, cx);
+        let _credentials_changed = cx.subscribe(
+            &credentials,
+            |_, _, _: &SelectEvent<Vec<Choice<Option<Uuid>>>>, cx| cx.notify(),
+        );
+        let (own, stored) = match &conn.credentials {
+            Credentials::Own(login) => (login.clone(), secrets_of),
+            Credentials::Identity { .. } => (Login::default(), None),
+        };
+        let owner = conn.id;
+        let auth = cx.new(|cx| AuthEditor::new(owner, &own, stored, window, cx));
 
         let mut folders = vec![Choice {
             label: t!("editor.folder_none").to_string().into(),
@@ -294,22 +301,21 @@ impl ConnectionEditor {
         let color = choice_select(colors, &conn.color, window, cx);
 
         Self {
-            save_password: conn.save_password,
             original: conn,
             is_new,
             name,
             host,
             port,
-            user,
-            identity,
+            credentials,
+            auth,
             folder,
             color,
             note,
             startup_command,
             keepalive,
-            password,
             errors: Vec::new(),
             secret_error: None,
+            _credentials_changed,
         }
     }
 
@@ -335,13 +341,11 @@ impl ConnectionEditor {
             name: if name.is_empty() { host.clone() } else { name },
             host,
             port,
-            user: value(&self.user).trim().to_string(),
-            identity: self
-                .identity
-                .read(cx)
-                .selected_value()
-                .cloned()
-                .unwrap_or(None),
+            credentials: match self.identity(cx) {
+                Some(id) => Credentials::Identity { id },
+                // Filled in by `save` from the login form.
+                None => Credentials::Own(Login::default()),
+            },
             folder: self
                 .folder
                 .read(cx)
@@ -357,7 +361,6 @@ impl ConnectionEditor {
             note: value(&self.note),
             startup_command: value(&self.startup_command),
             keepalive_secs,
-            save_password: self.save_password,
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -368,11 +371,20 @@ impl ConnectionEditor {
         }
     }
 
-    /// Validates the form. Returns the connection to hand to `on_save` and
-    /// the typed password. `None` keeps the dialog open with errors shown.
-    fn save(&mut self, cx: &mut Context<Self>) -> Option<(Connection, Zeroizing<String>)> {
+    /// Selected identity; `None` means own credentials.
+    fn identity(&self, cx: &App) -> Option<Uuid> {
+        self.credentials
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or(None)
+    }
+
+    /// Validates the form. Returns the connection to hand to `on_save`.
+    /// `None` keeps the dialog open with errors shown.
+    fn save(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
         self.secret_error = None;
-        let conn = match self.collect(cx) {
+        let mut conn = match self.collect(cx) {
             Ok(c) => c,
             Err(errors) => {
                 self.errors = errors;
@@ -381,22 +393,27 @@ impl ConnectionEditor {
             }
         };
         self.errors.clear();
-        let password = Zeroizing::new(self.password.read(cx).value().to_string());
-        if needs_password(&conn, &self.original, self.is_new, &password) {
-            self.secret_error = Some(t!("editor.error.password_required").to_string());
-            cx.notify();
-            return None;
+        if let Credentials::Own(_) = conn.credentials {
+            match self.auth.read(cx).collect(cx) {
+                Ok(login) => conn.credentials = Credentials::Own(login),
+                Err(e) => {
+                    self.secret_error = Some(e);
+                    cx.notify();
+                    return None;
+                }
+            }
         }
-        Some((conn, password))
+        Some(conn)
     }
 
-    /// Runs after `on_save`: on success stores or removes the saved password.
+    /// Runs after `on_save`: on success stores the secrets of own
+    /// credentials, or drops them when the connection now uses an identity.
     /// Returns true when the dialog can close.
     fn after_profile_saved(
         &mut self,
         conn: Connection,
         saved: anyhow::Result<()>,
-        password: &Zeroizing<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Err(e) = saved {
@@ -404,18 +421,10 @@ impl ConnectionEditor {
             cx.notify();
             return false;
         }
-        let had_secret = self.original.save_password && !self.is_new;
-        let result = if conn.save_password {
-            if password.is_empty() {
-                Ok(())
-            } else {
-                secrets::put(conn.id, SecretKind::Password, password)
-            }
-        } else if had_secret {
-            secrets::delete(conn.id, SecretKind::Password)
-        } else {
-            Ok(())
-        };
+        let result = self.auth.update(cx, |auth, cx| match &conn.credentials {
+            Credentials::Own(login) => auth.commit(login, window, cx),
+            Credentials::Identity { .. } => auth.forget_stored(),
+        });
         // The profile now holds `conn`; a retry must treat it as existing.
         self.original = conn;
         self.is_new = false;
@@ -436,12 +445,6 @@ impl ConnectionEditor {
     }
 }
 
-/// Saving a password needs one typed in, unless one is already stored.
-fn needs_password(conn: &Connection, original: &Connection, is_new: bool, password: &str) -> bool {
-    let had_secret = original.save_password && !is_new;
-    conn.save_password && password.is_empty() && !had_secret
-}
-
 impl Render for ConnectionEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
@@ -452,6 +455,7 @@ impl Render for ConnectionEditor {
             Input::new(state).id(id).aria_label(label)
         };
         let l = |key: &str| t!(key).to_string();
+        let own = self.identity(cx).is_none();
 
         let form = div()
             .v_flex()
@@ -469,34 +473,32 @@ impl Render for ConnectionEditor {
                     .children(err(self.error(Field::Host))),
             )
             .child(
-                div()
-                    .h_flex()
-                    .gap_3()
-                    .child(
-                        div().w(px(120.)).child(
-                            field()
-                                .label(l("editor.port"))
-                                .child(input("port", &self.port, l("editor.port")))
-                                .children(err(self.error(Field::Port))),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(field().label(l("editor.user")).child(input(
-                                "user",
-                                &self.user,
-                                l("editor.user"),
-                            ))),
-                    ),
-            )
-            .child(
-                field().label(l("editor.identity")).child(
-                    Select::new(&self.identity)
-                        .id("identity")
-                        .accessibility_label(l("editor.identity")),
+                div().w(px(120.)).child(
+                    field()
+                        .label(l("editor.port"))
+                        .child(input("port", &self.port, l("editor.port")))
+                        .children(err(self.error(Field::Port))),
                 ),
             )
+            .child(
+                field()
+                    .label(l("editor.credentials"))
+                    .description(l("editor.credentials_hint"))
+                    .child(
+                        Select::new(&self.credentials)
+                            .id("credentials")
+                            .accessibility_label(l("editor.credentials")),
+                    ),
+            )
+            .when(own, |form| {
+                form.child(
+                    div()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(cx.theme().border)
+                        .child(self.auth.clone()),
+                )
+            })
             .child(
                 div()
                     .h_flex()
@@ -537,24 +539,6 @@ impl Render for ConnectionEditor {
                 &self.note,
                 l("editor.note"),
             )))
-            .child(
-                field().child(
-                    Switch::new("save-password")
-                        .checked(self.save_password)
-                        .label(l("editor.save_password"))
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.save_password = *checked;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .when(self.save_password, |form| {
-                form.child(field().label(l("editor.password")).child(input(
-                    "password",
-                    &self.password,
-                    l("editor.password"),
-                )))
-            })
             .children(err(self.secret_error.clone()));
         div()
             .id("editor-scroll")
@@ -575,24 +559,6 @@ mod tests {
             port,
             ..Connection::default()
         }
-    }
-
-    #[test]
-    fn password_required_only_without_stored_secret() {
-        let on = Connection {
-            save_password: true,
-            ..Connection::default()
-        };
-        let off = Connection::default();
-        // New connection, switch on, nothing typed: blocked.
-        assert!(needs_password(&on, &off, true, ""));
-        // Edit that turns saving on: blocked until a password is typed.
-        assert!(needs_password(&on, &off, false, ""));
-        assert!(!needs_password(&on, &off, false, "pw"));
-        // Edit with a stored secret: empty keeps it.
-        assert!(!needs_password(&on, &on, false, ""));
-        // Saving off: never required.
-        assert!(!needs_password(&off, &on, false, ""));
     }
 
     #[test]
