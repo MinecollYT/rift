@@ -205,8 +205,23 @@ pub async fn download_and_install(rel: Release) -> Result<()> {
     )?;
     verify_release(&installer, &manifest, &sig, RELEASE_PUBKEY, &rel.version)?;
     let path = write_installer(&rel.version, &installer)?;
+    // Silent mode would otherwise block on the per-user/all-users dialog; keep the current mode.
+    let all_users = std::env::current_exe()
+        .map(|e| {
+            let e = e.to_string_lossy().to_lowercase();
+            ["programfiles", "programfiles(x86)"]
+                .iter()
+                .filter_map(|v| std::env::var(v).ok())
+                .any(|pf| e.starts_with(&pf.to_lowercase()))
+        })
+        .unwrap_or(false);
     std::process::Command::new(&path)
         .arg("/SILENT")
+        .arg(if all_users {
+            "/ALLUSERS"
+        } else {
+            "/CURRENTUSER"
+        })
         .spawn()
         .context("could not start installer")?;
     std::process::exit(0);

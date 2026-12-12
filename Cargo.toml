@@ -7,6 +7,9 @@ description = "Native Windows SSH connection manager and terminal"
 publish = false
 
 [dependencies]
+# only for examples/make_icon.rs (feature "icon-tool")
+resvg = { version = "0.51", optional = true }
+ico = { version = "0.6", optional = true }
 # gpui-component 0.13 pins the gpui-pre snapshot; keep the alias named `gpui`
 # so there is exactly one gpui in the tree and gpui macros resolve.
 gpui = { package = "gpui-pre", version = "=0.3.16" }
@@ -47,9 +50,6 @@ embed-resource = "3.0"
 
 [dev-dependencies]
 tempfile = "3.27"
-# only for examples/make_icon.rs (one-off icon generator)
-resvg = "0.51"
-ico = "0.6"
 
 [profile.release]
 lto = "fat"
@@ -57,6 +57,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-[lints.cargo]
-# resvg/ico are only used by examples/make_icon.rs
-unused_dependencies = "allow"
+[features]
+icon-tool = ["dep:resvg", "dep:ico"]
+
+[[example]]
+name = "make_icon"
+required-features = ["icon-tool"]

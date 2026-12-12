@@ -1,6 +1,6 @@
 //! One-off tool: renders `assets/rift.ico` from the SVGs in docs/icons/final.
 //! 16-32 px come from rift-small.svg, 48-256 px from rift.svg.
-//! Run: `cargo run --example make_icon`
+//! Run: `cargo run --features icon-tool --example make_icon`
 use resvg::{tiny_skia, usvg};
 
 fn render(svg: &str, size: u32) -> ico::IconImage {

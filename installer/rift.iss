@@ -60,6 +60,25 @@ begin
     Result := ExpandConstant('{userappdata}\Rift');
 end;
 
+procedure RemoveRiftData(Dir: String);
+var
+  FindRec: TFindRec;
+begin
+  // Only Rift's own files: the user may have pointed ConfigDir at a shared folder.
+  DelTree(Dir + '\profiles', True, True, True);
+  DeleteFile(Dir + '\config.toml');
+  if FindFirst(Dir + '\config.toml.bad-*', FindRec) then
+  try
+    repeat
+      if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        DeleteFile(Dir + '\' + FindRec.Name);
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+  RemoveDir(Dir); // only succeeds when empty
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Dir: String;
@@ -70,6 +89,9 @@ begin
     Dir := ConfigDir();
     if DirExists(Dir) and
        (MsgBox(FmtMessage(CustomMessage('RemoveSettings'), [Dir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
-      DelTree(Dir, True, True, True);
+    begin
+      RemoveRiftData(Dir);
+      RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Rift');
+    end;
   end;
 end;
