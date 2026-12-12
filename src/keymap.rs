@@ -193,7 +193,6 @@ pub fn effective(settings: &Settings) -> BTreeMap<Action, Option<String>> {
 
 /// Bindings used by more than one action, as (binding, actions) sorted by
 /// binding. Compared case-insensitively with whitespace collapsed.
-#[allow(dead_code)] // shown by the shortcut editor (Task 11)
 pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Action>)> {
     let mut by_keys: BTreeMap<String, Vec<Action>> = BTreeMap::new();
     for (action, keys) in map {
@@ -211,6 +210,69 @@ pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Act
         .into_iter()
         .filter(|(_, actions)| actions.len() > 1)
         .collect()
+}
+
+/// Pairs `(shorter, longer)` where `shorter`'s whole key sequence starts
+/// `longer`'s (e.g. `ctrl-b` and `ctrl-b c`). GPUI then waits for more keys
+/// after `ctrl-b`, so one of the two never fires as expected. Compared like
+/// [`conflicts`]; exact duplicates are left to [`conflicts`].
+pub fn prefix_conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(Action, Action)> {
+    let strokes: Vec<(Action, Vec<String>)> = map
+        .iter()
+        .filter_map(|(a, k)| Some((*a, normalized_strokes(k.as_deref()?))))
+        .filter(|(_, s)| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for (short, s) in &strokes {
+        for (long, l) in &strokes {
+            if s.len() < l.len() && l.starts_with(s) {
+                out.push((*short, *long));
+            }
+        }
+    }
+    out
+}
+
+/// Every other action whose binding clashes with `action`'s, exactly or as
+/// a prefix in either direction. Shown as a warning in the shortcut editor.
+pub fn clashes_with(map: &BTreeMap<Action, Option<String>>, action: Action) -> Vec<Action> {
+    let mut out: Vec<Action> = conflicts(map)
+        .into_iter()
+        .filter(|(_, actions)| actions.contains(&action))
+        .flat_map(|(_, actions)| actions)
+        .chain(prefix_conflicts(map).into_iter().filter_map(|(s, l)| {
+            if s == action {
+                Some(l)
+            } else if l == action {
+                Some(s)
+            } else {
+                None
+            }
+        }))
+        .filter(|a| *a != action)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn normalized_strokes(keys: &str) -> Vec<String> {
+    keys.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// True if `binding` is a non-empty sequence of keystrokes GPUI can parse.
+pub fn is_valid_binding(binding: &str) -> bool {
+    let (strokes, _) = to_gpui(binding);
+    if strokes.trim().is_empty() {
+        return false;
+    }
+    for stroke in strokes.split_whitespace() {
+        match gpui::Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Windows) {
+            Ok(k) if !k.key.is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Translates a Rift binding to GPUI syntax. Returns the keystrokes and
@@ -402,5 +464,53 @@ mod tests {
         assert_eq!(to_gpui("ctrl-minus"), ("ctrl--".into(), true));
         assert_eq!(to_gpui("ctrl-b %"), ("ctrl-b %".into(), false));
         assert_eq!(to_gpui("ctrl--"), ("ctrl--".into(), false));
+    }
+
+    #[test]
+    fn prefix_clash_detected() {
+        let mut s = Settings {
+            keymap_preset: KeymapPreset::Tmux,
+            ..Default::default()
+        };
+        // A lone prefix key shadows every "ctrl-b ..." sequence.
+        s.keymap_overrides
+            .insert(Action::Find, Some("Ctrl-B".into()));
+        let map = effective(&s);
+        let p = prefix_conflicts(&map);
+        assert!(!p.is_empty());
+        assert!(p.iter().all(|(short, _)| *short == Action::Find));
+        assert!(p.contains(&(Action::Find, Action::NewTab)), "{p:?}");
+        assert!(clashes_with(&map, Action::NewTab).contains(&Action::Find));
+        assert!(clashes_with(&map, Action::Find).contains(&Action::NewTab));
+    }
+
+    #[test]
+    fn no_prefix_clash_for_shared_modifier_or_distinct_keys() {
+        let mut map = BTreeMap::new();
+        map.insert(Action::NewTab, Some("ctrl-b c".to_string()));
+        map.insert(Action::CloseTab, Some("ctrl-b x".to_string()));
+        map.insert(Action::Find, Some("ctrl-bb".to_string()));
+        map.insert(Action::Copy, None);
+        assert!(prefix_conflicts(&map).is_empty());
+        assert!(clashes_with(&map, Action::NewTab).is_empty());
+        assert!(clashes_with(&map, Action::Copy).is_empty());
+    }
+
+    #[test]
+    fn presets_have_no_prefix_clashes() {
+        for p in ALL {
+            let map = preset(p);
+            assert!(prefix_conflicts(&map).is_empty(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn binding_validation() {
+        assert!(is_valid_binding("ctrl-shift-t"));
+        assert!(is_valid_binding("ctrl-b %"));
+        assert!(is_valid_binding("alt-shift-plus"));
+        assert!(!is_valid_binding(""));
+        assert!(!is_valid_binding("ctrl-"));
+        assert!(!is_valid_binding("ctrl-shift-"));
     }
 }

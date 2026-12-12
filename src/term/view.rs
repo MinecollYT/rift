@@ -35,7 +35,7 @@ use super::input::{self as keys, ClipboardAction};
 use super::snapshot::{Palette, Rgb, Snapshot};
 use crate::keymap::cmd;
 use crate::model::{Bell, Connection, CopyMode, CursorStyle, Identity, Settings};
-use crate::ssh::known_hosts::{HostKeyStatus, StoredKey};
+use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{ConnectOptions, SessionEvent, SessionHandle, runtime};
 
 const MIN_FONT_SIZE: f32 = 6.0;
@@ -968,18 +968,9 @@ impl TerminalView {
                 )
             };
             let stored = match status {
-                HostKeyStatus::Mismatch { stored } => Some(match stored {
-                    StoredKey::Plain(fp) => {
-                        (t!("terminal.host_key.stored").to_string(), fp.clone())
-                    }
-                    StoredKey::CertAuthority(fp) => {
-                        (t!("terminal.host_key.stored_ca").to_string(), fp.clone())
-                    }
-                    StoredKey::Unparseable(kind) => (
-                        t!("terminal.host_key.stored_unparseable").to_string(),
-                        kind.clone(),
-                    ),
-                }),
+                HostKeyStatus::Mismatch { stored } => {
+                    Some(crate::ui::dialogs::stored_key_text(stored))
+                }
                 _ => None,
             };
             return Some(centered(
