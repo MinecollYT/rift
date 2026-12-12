@@ -1,0 +1,562 @@
+//! Atomic TOML store for the app config and per-profile files.
+//! Functions take explicit paths; callers resolve them via `platform::config_dir()`.
+
+// Not wired into the UI yet (later tasks consume it).
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::model::Profile;
+
+#[derive(Debug)]
+pub enum LoadResult<T> {
+    Ok(T),
+    /// File does not exist; holds defaults.
+    Missing(T),
+    /// File content was invalid. It was moved to `backup`, `value` holds defaults.
+    Corrupt {
+        value: T,
+        backup: PathBuf,
+        error: String,
+    },
+    /// File content was invalid and moving it away failed. The bad file is still at the
+    /// original path; callers must NOT save over it.
+    QuarantineFailed {
+        value: T,
+        error: String,
+    },
+    /// File could not be read (permission, lock, IO error). Nothing was moved; `value`
+    /// holds defaults. Callers must NOT save over the file.
+    Unreadable {
+        value: T,
+        error: String,
+    },
+}
+
+impl<T> LoadResult<T> {
+    /// The loaded value, or defaults when missing/corrupt.
+    pub fn into_value(self) -> T {
+        match self {
+            Self::Ok(v)
+            | Self::Missing(v)
+            | Self::Corrupt { value: v, .. }
+            | Self::QuarantineFailed { value: v, .. }
+            | Self::Unreadable { value: v, .. } => v,
+        }
+    }
+}
+
+/// Move a bad file out of the way, never overwrite or delete it.
+fn quarantine(path: &Path) -> io::Result<PathBuf> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let name = name.unwrap_or_else(|| "file".into());
+    let mut n = 0u32;
+    loop {
+        let suffix = if n == 0 {
+            format!("bad-{ts}")
+        } else {
+            format!("bad-{ts}-{n}")
+        };
+        let backup = path.with_file_name(format!("{name}.{suffix}"));
+        if !backup.exists() {
+            fs::rename(path, &backup)?;
+            return Ok(backup);
+        }
+        n += 1;
+    }
+}
+
+pub fn load<T: Default + DeserializeOwned>(path: &Path) -> LoadResult<T> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return LoadResult::Missing(T::default()),
+        Err(e) => {
+            return LoadResult::Unreadable {
+                value: T::default(),
+                error: e.to_string(),
+            };
+        }
+    };
+    // Notepad writes a BOM on hand edits.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let parsed = match std::str::from_utf8(bytes) {
+        Ok(s) if s.trim().is_empty() => Err("file is empty".to_string()),
+        Ok(s) => toml::from_str::<T>(s).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match parsed {
+        Ok(v) => LoadResult::Ok(v),
+        Err(error) => corrupt(path, error),
+    }
+}
+
+fn corrupt<T: Default>(path: &Path, error: String) -> LoadResult<T> {
+    match quarantine(path) {
+        Ok(backup) => LoadResult::Corrupt {
+            value: T::default(),
+            backup,
+            error,
+        },
+        Err(e) => LoadResult::QuarantineFailed {
+            value: T::default(),
+            error: format!("{error}; backup failed: {e}"),
+        },
+    }
+}
+
+/// Write `<file>.tmp`, flush to disk, rename over the target.
+pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let text = toml::to_string_pretty(value).map_err(io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.flush()?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+// ---- profiles ----
+
+pub fn profile_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("profiles").join(format!("{name}.toml"))
+}
+
+pub fn list_profiles(dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir.join("profiles")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
+pub fn validate_profile_name(name: &str) -> bool {
+    let len = name.chars().count();
+    if !(1..=64).contains(&len) || name.contains("..") {
+        return false;
+    }
+    if name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return false;
+    }
+    // Reserved device names are reserved with any extension too ("con.x").
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let up = stem.to_ascii_uppercase();
+    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((up.starts_with("COM") || up.starts_with("LPT"))
+            && up.len() == 4
+            && matches!(up.as_bytes()[3], b'1'..=b'9'));
+    !reserved
+}
+
+fn invalid_name(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("invalid profile name: {name:?}"),
+    )
+}
+
+fn already_exists(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("profile exists: {name}"),
+    )
+}
+
+/// Create an empty profile. Fails if it exists.
+pub fn create_profile(dir: &Path, name: &str) -> io::Result<()> {
+    if !validate_profile_name(name) {
+        return Err(invalid_name(name));
+    }
+    let text = toml::to_string_pretty(&Profile::default()).map_err(io::Error::other)?;
+    let path = profile_path(dir, name);
+    fs::create_dir_all(dir.join("profiles"))?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| map_exists(e, name))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+fn map_exists(e: io::Error, name: &str) -> io::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        already_exists(name)
+    } else {
+        e
+    }
+}
+
+/// Profile names compare case-insensitively on Windows (case-insensitive file system).
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Rename a profile file. The caller updates `Config::active_profile` if needed.
+pub fn rename_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
+    if !validate_profile_name(from) {
+        return Err(invalid_name(from));
+    }
+    if !validate_profile_name(to) {
+        return Err(invalid_name(to));
+    }
+    let dst = profile_path(dir, to);
+    // hard_link fails if `dst` exists, so a racing create is never overwritten.
+    let src = profile_path(dir, from);
+    fs::hard_link(&src, &dst).map_err(|e| map_exists(e, to))?;
+    fs::remove_file(&src)
+}
+
+pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
+    if !validate_profile_name(from) {
+        return Err(invalid_name(from));
+    }
+    if !validate_profile_name(to) {
+        return Err(invalid_name(to));
+    }
+    let dst = profile_path(dir, to);
+    let mut src = fs::File::open(profile_path(dir, from))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst)
+        .map_err(|e| map_exists(e, to))?;
+    io::copy(&mut src, &mut out)?;
+    out.sync_all()
+}
+
+/// Delete a profile. Refuses the active profile and the last remaining one.
+pub fn delete_profile(dir: &Path, name: &str, active: &str) -> io::Result<()> {
+    if !validate_profile_name(name) {
+        return Err(invalid_name(name));
+    }
+    if same_name(name, active) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot delete the active profile",
+        ));
+    }
+    if list_profiles(dir).len() <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot delete the last profile",
+        ));
+    }
+    fs::remove_file(profile_path(dir, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+    use std::time::Instant;
+    use uuid::Uuid;
+
+    fn sample_profile() -> Profile {
+        let f1 = Folder {
+            name: "prod".into(),
+            ..Default::default()
+        };
+        let f2 = Folder {
+            name: "db".into(),
+            parent: Some(f1.id),
+            ..Default::default()
+        };
+        let ids = vec![
+            Identity {
+                name: "imported".into(),
+                kind: IdentityKind::Imported,
+                public_key: Some("ssh-ed25519 AAAA".into()),
+                ..Default::default()
+            },
+            Identity {
+                name: "file".into(),
+                kind: IdentityKind::File {
+                    path: PathBuf::from("C:/Users/x/.ssh/id_ed25519"),
+                },
+                ..Default::default()
+            },
+            Identity {
+                name: "agent".into(),
+                kind: IdentityKind::Agent,
+                ..Default::default()
+            },
+        ];
+        let conns = (0..3)
+            .map(|i| Connection {
+                name: format!("c{i}"),
+                host: format!("h{i}.example.com"),
+                user: "root".into(),
+                identity: Some(ids[i].id),
+                folder: Some(f2.id),
+                color: Some(TagColor::Teal),
+                note: "multi\nline \"note\"".into(),
+                startup_command: "tmux a".into(),
+                port: 2200 + i as u16,
+                save_password: i == 1,
+                ..Default::default()
+            })
+            .collect();
+        Profile {
+            folders: vec![f1, f2],
+            identities: ids,
+            connections: conns,
+            ..Default::default()
+        }
+    }
+
+    fn sample_config() -> Config {
+        let mut c = Config {
+            active_profile: "work".into(),
+            ..Default::default()
+        };
+        c.settings.accent = Some(Rgba {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        });
+        c.settings.keymap_preset = KeymapPreset::Tmux;
+        c.settings
+            .keymap_overrides
+            .insert(Action::NewTab, Some("ctrl-n".into()));
+        c.settings.keymap_overrides.insert(Action::GotoTab9, None);
+        c
+    }
+
+    #[test]
+    fn roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = sample_profile();
+        let pp = d.path().join("p.toml");
+        save(&pp, &p).unwrap();
+        assert!(!d.path().join("p.toml.tmp").exists());
+        assert_eq!(load::<Profile>(&pp).into_value(), p);
+        assert!(matches!(load::<Profile>(&pp), LoadResult::Ok(_)));
+
+        let c = sample_config();
+        let cp = d.path().join("config.toml");
+        save(&cp, &c).unwrap();
+        assert!(matches!(load::<Config>(&cp), LoadResult::Ok(ref v) if *v == c));
+    }
+
+    #[test]
+    fn profiles_list_create_rename_delete() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        assert!(list_profiles(dir).is_empty());
+        create_profile(dir, "work").unwrap();
+        create_profile(dir, "home").unwrap();
+        assert_eq!(list_profiles(dir), ["home", "work"]);
+        assert!(create_profile(dir, "work").is_err());
+
+        // duplicate copies content
+        save(&profile_path(dir, "work"), &sample_profile()).unwrap();
+        duplicate_profile(dir, "work", "work2").unwrap();
+        assert_eq!(
+            load::<Profile>(&profile_path(dir, "work2")).into_value(),
+            load::<Profile>(&profile_path(dir, "work")).into_value()
+        );
+        assert!(duplicate_profile(dir, "work", "home").is_err());
+
+        rename_profile(dir, "home", "casa").unwrap();
+        assert_eq!(list_profiles(dir), ["casa", "work", "work2"]);
+        assert!(rename_profile(dir, "casa", "work").is_err());
+        assert!(rename_profile(dir, "casa", "..\\x").is_err());
+
+        // active is refused
+        assert!(delete_profile(dir, "work", "work").is_err());
+        delete_profile(dir, "work2", "work").unwrap();
+        delete_profile(dir, "casa", "work").unwrap();
+        // last one is refused even if not active
+        assert!(delete_profile(dir, "work", "other").is_err());
+        assert_eq!(list_profiles(dir), ["work"]);
+    }
+
+    #[test]
+    fn profile_name_rejects_traversal() {
+        for bad in [
+            "..\\x", "../x", "a/b", "a\\b", "CON", "con", "nul.txt", "COM1", "lpt9", "",
+        ] {
+            assert!(!validate_profile_name(bad), "{bad:?} should be invalid");
+        }
+        assert!(!validate_profile_name(&"a".repeat(65)));
+        assert!(!validate_profile_name("a:b"));
+        assert!(!validate_profile_name("trailing."));
+        for good in [
+            "default",
+            "work 2",
+            "Büro",
+            "COM10",
+            "console",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_profile_name(good), "{good:?} should be valid");
+        }
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        match load::<Config>(&d.path().join("nope.toml")) {
+            LoadResult::Missing(c) => {
+                assert_eq!(c.settings.font_family, "Cascadia Mono");
+                assert_eq!(c.settings.scrollback, 10_000);
+                assert_eq!(c.active_profile, "default");
+            }
+            _ => panic!("expected Missing"),
+        }
+    }
+
+    #[test]
+    fn corrupt_file_is_moved_not_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let bytes = b"[[connections]\nname=";
+        fs::write(&p, bytes).unwrap();
+        match load::<Profile>(&p) {
+            LoadResult::Corrupt { backup, .. } => {
+                assert_eq!(fs::read(&backup).unwrap(), bytes);
+                assert!(!p.exists());
+            }
+            _ => panic!("expected Corrupt"),
+        }
+    }
+
+    #[test]
+    fn quarantine_name_and_collision() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, "x=").unwrap();
+        let LoadResult::Corrupt { backup: b1, .. } = load::<Config>(&p) else {
+            panic!("expected Corrupt");
+        };
+        assert!(
+            b1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.toml.bad-")
+        );
+        // Same second: the loop must bump the counter.
+        fs::write(&p, "y=").unwrap();
+        let LoadResult::Corrupt { backup: b2, .. } = load::<Config>(&p) else {
+            panic!("expected Corrupt");
+        };
+        assert_ne!(b1, b2);
+        assert_eq!(fs::read(&b1).unwrap(), b"x=");
+        assert_eq!(fs::read(&b2).unwrap(), b"y=");
+    }
+
+    #[test]
+    fn io_error_does_not_quarantine() {
+        let d = tempfile::tempdir().unwrap();
+        // A directory at the path: read fails with a non-NotFound error.
+        let p = d.path().join("config.toml");
+        fs::create_dir(&p).unwrap();
+        assert!(matches!(load::<Config>(&p), LoadResult::Unreadable { .. }));
+        assert!(p.is_dir());
+    }
+
+    #[test]
+    fn bom_is_accepted() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, b"\xEF\xBB\xBF[settings]\nfont_size = 15.0\n").unwrap();
+        assert!(matches!(load::<Config>(&p), LoadResult::Ok(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_active_is_case_insensitive() {
+        let d = tempfile::tempdir().unwrap();
+        create_profile(d.path(), "Work").unwrap();
+        create_profile(d.path(), "other").unwrap();
+        assert!(delete_profile(d.path(), "Work", "work").is_err());
+    }
+
+    #[test]
+    fn empty_file_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, b"").unwrap();
+        assert!(matches!(load::<Config>(&p), LoadResult::Corrupt { .. }));
+    }
+
+    #[test]
+    fn older_files_with_missing_fields_load() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        fs::write(&p, "[settings]\nfont_size = 15.0\n").unwrap();
+        let c = load::<Config>(&p).into_value();
+        assert_eq!(c.settings.font_size, 15.0);
+        assert_eq!(c.settings.scrollback, 10_000);
+    }
+
+    #[test]
+    fn no_secret_fields() {
+        let c = toml::to_string_pretty(&sample_config()).unwrap();
+        let p = toml::to_string_pretty(&sample_profile()).unwrap();
+        for s in [c, p] {
+            // `save_password` is a bool flag, not a secret.
+            let s = s.replace("save_password", "");
+            for word in ["password", "passphrase", "private"] {
+                assert!(!s.contains(word), "{word} found in:\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn load_500_connections_fast() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("p.toml");
+        let prof = Profile {
+            connections: (0..500)
+                .map(|i| Connection {
+                    name: format!("c{i}"),
+                    host: format!("h{i}"),
+                    identity: Some(Uuid::new_v4()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        save(&p, &prof).unwrap();
+        let t = Instant::now();
+        let r = load::<Profile>(&p).into_value();
+        let el = t.elapsed();
+        assert_eq!(r.connections.len(), 500);
+        // Strict budget only in release; debug builds are ~5x slower.
+        let limit = if cfg!(debug_assertions) { 100 } else { 20 };
+        assert!(el.as_millis() < limit, "took {el:?}");
+    }
+}

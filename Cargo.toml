@@ -13,6 +13,9 @@ gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 gpui-component = "0.13"
 gpui-kit-assets = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+uuid = { version = "1.29", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.101"
