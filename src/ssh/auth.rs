@@ -5,11 +5,13 @@
 //! Secrets come from `secrets` or from the user via `SessionEvent` prompts
 //! and are kept in `Zeroizing` buffers. Nothing here is logged.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use russh::MethodKind;
 use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
-use russh::keys::ssh_key::{HashAlg, PrivateKey, PublicKey};
+use russh::keys::ssh_key::public::KeyData;
+use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, PrivateKeyWithHashAlg, decode_secret_key};
 use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
@@ -26,11 +28,166 @@ use crate::secrets::{self, SecretKind};
 /// How often the user may retype a password or passphrase.
 const PROMPT_ATTEMPTS: usize = 3;
 
+/// What a key or agent login tried before falling back to the password.
+/// Plain data for the user (prompt and close message): never a private key
+/// or passphrase, only the public key's type and fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthFallback {
+    pub user: String,
+    /// `host:port`.
+    pub host: String,
+    pub tried: Tried,
+    /// Key type and SHA256 fingerprint of the last key offered.
+    pub key: Option<String>,
+    /// Signature algorithm of the last RSA attempt (`rsa-sha2-512`, `ssh-rsa`).
+    pub rsa_hash: Option<String>,
+    /// Methods the server still accepts, as it named them.
+    pub remaining: Vec<String>,
+    pub partial_success: bool,
+}
+
+/// The login method that did not get through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tried {
+    KeyFile(PathBuf),
+    ImportedKey,
+    Agent(AgentOutcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentOutcome {
+    /// Neither the OpenSSH agent nor Pageant answered.
+    NotRunning,
+    /// The agent runs but holds no (matching) key.
+    NoMatchingKey,
+    /// The agent declined to sign every key (locked, user said no).
+    Declined,
+    /// The server refused the agent's keys.
+    Refused,
+}
+
+impl AuthFallback {
+    fn new(user: &str, host: &str, tried: Tried) -> Self {
+        Self {
+            user: user.to_string(),
+            host: host.to_string(),
+            tried,
+            key: None,
+            rsa_hash: None,
+            remaining: Vec::new(),
+            partial_success: false,
+        }
+    }
+
+    /// The server refused a key that was actually offered.
+    fn key_refused(&self) -> bool {
+        !self.partial_success
+            && matches!(
+                self.tried,
+                Tried::KeyFile(_) | Tried::ImportedKey | Tried::Agent(AgentOutcome::Refused)
+            )
+    }
+
+    /// One translated sentence: why the password is asked.
+    pub fn headline(&self) -> String {
+        if self.partial_success {
+            return t!("ssh.fallback.partial").to_string();
+        }
+        match self.tried {
+            Tried::Agent(AgentOutcome::NotRunning) => t!("ssh.fallback.agent_not_running"),
+            Tried::Agent(AgentOutcome::NoMatchingKey) => t!("ssh.fallback.agent_no_key"),
+            Tried::Agent(AgentOutcome::Declined) => t!("ssh.fallback.agent_declined"),
+            _ => t!("ssh.fallback.key_refused"),
+        }
+        .to_string()
+    }
+
+    /// Translated technical details, one `label: value` per line.
+    pub fn details(&self) -> String {
+        let method = match &self.tried {
+            Tried::KeyFile(p) => t!("ssh.fallback.method_file", path = p.display()),
+            Tried::ImportedKey => t!("ssh.fallback.method_imported"),
+            Tried::Agent(_) => t!("ssh.fallback.method_agent"),
+        };
+        let none = || t!("ssh.fallback.none").to_string();
+        let mut lines = vec![
+            format!("{}: {method}", t!("ssh.fallback.label_method")),
+            format!("{}: {}", t!("ssh.fallback.label_user"), self.user),
+            format!("{}: {}", t!("ssh.fallback.label_host"), self.host),
+        ];
+        if let Some(k) = &self.key {
+            lines.push(format!("{}: {k}", t!("ssh.fallback.label_key")));
+        }
+        if let Some(r) = &self.rsa_hash {
+            lines.push(format!("{}: {r}", t!("ssh.fallback.label_rsa_hash")));
+        }
+        if let Tried::Agent(outcome) = self.tried {
+            let o = match outcome {
+                AgentOutcome::NotRunning => t!("ssh.fallback.agent_not_running"),
+                AgentOutcome::NoMatchingKey => t!("ssh.fallback.agent_no_key"),
+                AgentOutcome::Declined => t!("ssh.fallback.agent_declined"),
+                AgentOutcome::Refused => t!("ssh.fallback.key_refused"),
+            };
+            lines.push(format!("{}: {o}", t!("ssh.fallback.label_agent")));
+        }
+        let remaining = if self.remaining.is_empty() {
+            none()
+        } else {
+            self.remaining.join(", ")
+        };
+        lines.push(format!(
+            "{}: {remaining}",
+            t!("ssh.fallback.label_remaining")
+        ));
+        let partial = if self.partial_success {
+            t!("ssh.fallback.yes")
+        } else {
+            t!("ssh.fallback.no")
+        };
+        lines.push(format!("{}: {partial}", t!("ssh.fallback.label_partial")));
+        if self.key_refused() {
+            lines.push(t!("ssh.fallback.hint", user = self.user).to_string());
+        }
+        lines.join("\n")
+    }
+
+    /// Takes the server's answer to the last attempt.
+    fn record(&mut self, r: &AuthResult) {
+        if let AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } = r
+        {
+            self.remaining = remaining_methods
+                .iter()
+                .map(|m| <&str>::from(m).to_string())
+                .collect();
+            self.partial_success = *partial_success;
+        }
+    }
+
+    /// Notes the key (and for RSA the signature hash) about to be offered.
+    fn offering(&mut self, key: &KeyData, hash: Option<HashAlg>) {
+        let algorithm = key.algorithm();
+        self.rsa_hash = algorithm
+            .clone()
+            .is_rsa()
+            .then(|| Algorithm::Rsa { hash }.as_str().to_string());
+        self.key = Some(format!(
+            "{} {}",
+            algorithm.as_str(),
+            key.fingerprint(HashAlg::Sha256)
+        ));
+    }
+}
+
 /// Logs in with the resolved login. An empty user name is asked first.
+/// `host` (`host:port`) only goes into the fallback details.
 /// `Err` carries the translated reason to close with.
 pub(super) async fn authenticate<H: Handler>(
     h: &mut Handle<H>,
     login: &Resolved,
+    host: &str,
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
@@ -42,11 +199,28 @@ pub(super) async fn authenticate<H: Handler>(
         u => u.to_string(),
     };
     let owner = login.owner;
-    let tried = match &login.login.auth {
-        Auth::Password { save } => return password_auth(h, &user, owner, *save, events).await,
-        Auth::Agent => agent_auth(h, &user, login.login.public_key.as_deref()).await?,
-        Auth::Key { source, .. } => key_auth(h, &user, owner, source, opts, events).await?,
+    let (tried, mut why) = match &login.login.auth {
+        Auth::Password { save } => {
+            return password_auth(h, &user, owner, *save, None, events).await;
+        }
+        Auth::Agent => {
+            let mut why = AuthFallback::new(&user, host, Tried::Agent(AgentOutcome::NotRunning));
+            let r = agent_auth(h, &user, login.login.public_key.as_deref(), &mut why).await?;
+            (r, why)
+        }
+        Auth::Key { source, .. } => {
+            let tried = match source {
+                KeySource::File { path } => Tried::KeyFile(path.clone()),
+                KeySource::Imported => Tried::ImportedKey,
+            };
+            let mut why = AuthFallback::new(&user, host, tried);
+            let r = key_auth(h, &user, owner, source, opts, events, &mut why).await?;
+            (r, why)
+        }
     };
+    if let Some(r) = &tried {
+        why.record(r);
+    }
     match tried {
         Some(AuthResult::Success) => return Ok(()),
         Some(AuthResult::Failure {
@@ -54,12 +228,17 @@ pub(super) async fn authenticate<H: Handler>(
         }) if !remaining_methods.contains(&MethodKind::Password)
             && !remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
         {
-            return Err(t!("ssh.closed.auth_failed").to_string());
+            return Err(format!(
+                "{}: {}\n{}",
+                t!("ssh.closed.auth_failed"),
+                why.headline(),
+                why.details()
+            ));
         }
         // Key refused or agent unavailable: ask for the password.
         _ => {}
     }
-    password_auth(h, &user, owner, false, events).await
+    password_auth(h, &user, owner, false, Some(why), events).await
 }
 
 /// `Ok(None)`: the key could not be tried.
@@ -70,6 +249,7 @@ async fn key_auth<H: Handler>(
     source: &KeySource,
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
+    why: &mut AuthFallback,
 ) -> Result<Option<AuthResult>, String> {
     let text = match source {
         KeySource::File { path } => Zeroizing::new(
@@ -84,6 +264,7 @@ async fn key_auth<H: Handler>(
     let is_rsa = key.algorithm().is_rsa();
     let mut rsa = RsaHash::default();
     let tried = rsa.first(is_rsa);
+    why.offering(key.public_key().key_data(), tried);
     let r = h
         .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.clone(), tried))
         .await
@@ -92,6 +273,7 @@ async fn key_auth<H: Handler>(
         && refused(&r)
         && let Some(hash) = rsa.retry(h, tried).await
     {
+        why.offering(key.public_key().key_data(), hash);
         return h
             .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash))
             .await
@@ -175,27 +357,40 @@ async fn agent_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
     public_key: Option<&str>,
+    why: &mut AuthFallback,
 ) -> Result<Option<AuthResult>, String> {
     let wanted = public_key.and_then(|k| PublicKey::from_openssh(k.trim()).ok());
     let mut last = None;
     let mut rsa = RsaHash::default();
-    for mut client in agent::connect_all().await {
+    let clients = agent::connect_all().await;
+    if !clients.is_empty() {
+        why.tried = Tried::Agent(AgentOutcome::NoMatchingKey);
+    }
+    for mut client in clients {
         let Ok(available) = client.request_identities().await else {
             continue;
         };
         for candidate in agent::candidates(available, wanted.as_ref()) {
             let is_rsa = candidate.is_rsa();
             let tried = rsa.first(is_rsa);
+            if last.is_none() {
+                why.tried = Tried::Agent(AgentOutcome::Declined);
+            }
+            why.offering(candidate.key_data(), tried);
             let mut r = agent_try(h, user, candidate.clone(), tried, &mut client).await;
             if is_rsa
                 && r.as_ref().is_ok_and(refused)
                 && let Some(hash) = rsa.retry(h, tried).await
             {
+                why.offering(candidate.key_data(), hash);
                 r = agent_try(h, user, candidate, hash, &mut client).await;
             }
             match r {
                 Ok(AuthResult::Success) => return Ok(Some(AuthResult::Success)),
-                Ok(failure) => last = Some(failure),
+                Ok(failure) => {
+                    why.tried = Tried::Agent(AgentOutcome::Refused);
+                    last = Some(failure)
+                }
                 // The agent declined to sign (locked, user said no): next key.
                 Err(_) => {}
             }
@@ -229,6 +424,7 @@ async fn password_auth<H: Handler>(
     user: &str,
     owner: Uuid,
     saved: bool,
+    reason: Option<AuthFallback>,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
     let mut kbd = false;
@@ -239,7 +435,8 @@ async fn password_auth<H: Handler>(
         return Ok(());
     }
     for _ in 0..PROMPT_ATTEMPTS {
-        let pw = ask(events, |reply| SessionEvent::NeedPassword { reply }).await?;
+        let reason = reason.clone();
+        let pw = ask(events, |reply| SessionEvent::NeedPassword { reply, reason }).await?;
         if try_password(h, user, &pw, &mut kbd).await? {
             return Ok(());
         }

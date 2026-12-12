@@ -17,6 +17,7 @@ use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use super::auth::AuthFallback;
 use super::known_hosts::{self, HostKeyStatus};
 use super::{auth, tcp};
 use crate::credentials::Resolved;
@@ -43,9 +44,11 @@ pub enum SessionEvent {
         status: HostKeyStatus,
         fingerprint: String,
     },
-    /// Server password needed. `None` cancels.
+    /// Server password needed. `None` cancels. `reason`: why a key or agent
+    /// login fell back to the password.
     NeedPassword {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        reason: Option<AuthFallback>,
     },
     /// Passphrase for the private key needed. `None` cancels.
     NeedPassphrase {
@@ -318,7 +321,15 @@ async fn establish(
         }
     };
 
-    if let Err(reason) = auth::authenticate(&mut handle, login, opts, events).await {
+    if let Err(reason) = auth::authenticate(
+        &mut handle,
+        login,
+        &format!("{host}:{}", conn.port),
+        opts,
+        events,
+    )
+    .await
+    {
         disconnect(&handle).await;
         return Err(reason);
     }

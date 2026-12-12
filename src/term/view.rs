@@ -37,7 +37,7 @@ use crate::credentials::Resolved;
 use crate::keymap::cmd;
 use crate::model::{Bell, Connection, CopyMode, CursorStyle, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
-use crate::ssh::{ConnectOptions, SessionEvent, SessionHandle, runtime};
+use crate::ssh::{AuthFallback, ConnectOptions, SessionEvent, SessionHandle, runtime};
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 72.0;
@@ -100,6 +100,8 @@ enum Prompt {
         input: Entity<InputState>,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         _enter: Subscription,
+        /// Why a key login fell back to the password; details shown on demand.
+        fallback: Option<(AuthFallback, bool)>,
     },
 }
 
@@ -481,8 +483,11 @@ impl TerminalView {
                 self.prompt = None;
                 self.blocked = Some((status, fingerprint));
             }
-            SessionEvent::NeedPassword { reply } => {
-                self.ask_secret(Ask::Password, reply, window, cx)
+            SessionEvent::NeedPassword { reply, reason } => {
+                self.ask_secret(Ask::Password, reply, window, cx);
+                if let Some(Prompt::Secret { fallback, .. }) = &mut self.prompt {
+                    *fallback = reason.map(|r| (r, false));
+                }
             }
             SessionEvent::NeedPassphrase { reply } => {
                 self.ask_secret(Ask::Passphrase, reply, window, cx)
@@ -529,6 +534,7 @@ impl TerminalView {
             input,
             reply,
             _enter: enter,
+            fallback: None,
         });
     }
 
@@ -547,6 +553,64 @@ impl TerminalView {
         }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Collapsible technical details of a key/agent fallback, with a copy button
+    /// (overlay text is not selectable).
+    fn fallback_details(
+        &self,
+        why: &AuthFallback,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let toggle = Button::new("fallback-details")
+            .ghost()
+            .small()
+            .icon(if open {
+                gpui_component::IconName::ChevronDown
+            } else {
+                gpui_component::IconName::ChevronRight
+            })
+            .label(t!("terminal.fallback.details").to_string())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if let Some(Prompt::Secret {
+                    fallback: Some((_, open)),
+                    ..
+                }) = &mut this.prompt
+                {
+                    *open = !*open;
+                }
+                cx.notify();
+            }));
+        let text = why.details();
+        div()
+            .v_flex()
+            .gap_2()
+            .child(div().h_flex().child(toggle))
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded(px(4.))
+                        .bg(cx.theme().muted)
+                        .font_family(self.look.font_family.clone())
+                        .text_xs()
+                        .child(text.clone()),
+                )
+                .child(
+                    div().h_flex().child(
+                        Button::new("fallback-copy")
+                            .small()
+                            .outline()
+                            .icon(gpui_component::IconName::Copy)
+                            .label(t!("terminal.fallback.copy").to_string())
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                            }),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 
     fn answer_host_key(&mut self, trust: bool, cx: &mut Context<Self>) {
@@ -1099,7 +1163,15 @@ impl TerminalView {
                         .into_any_element(),
                 ))
             }
-            (Some(Prompt::Secret { ask, input, .. }), _) => {
+            (
+                Some(Prompt::Secret {
+                    ask,
+                    input,
+                    fallback,
+                    ..
+                }),
+                _,
+            ) => {
                 let label = match ask {
                     Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
                     Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
@@ -1120,6 +1192,15 @@ impl TerminalView {
                 Some(centered(
                     card()
                         .min_w(px(320.))
+                        .when_some(fallback.as_ref(), |d, (why, open)| {
+                            d.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().warning)
+                                    .child(why.headline()),
+                            )
+                            .child(self.fallback_details(why, *open, cx))
+                        })
                         .child(div().text_sm().child(label))
                         .child(Input::new(input))
                         .child(
