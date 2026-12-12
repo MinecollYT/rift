@@ -1,0 +1,75 @@
+//! Windows 11 specifics: Mica backdrop, registry, well-known folders.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gpui::{Window, WindowBackgroundAppearance};
+
+/// Registry key (under HKCU) that holds Rift's per-user settings pointer.
+pub(super) const REGISTRY_KEY: &str = r"Software\Rift";
+/// Registry value holding a user-chosen config folder.
+pub(super) const CONFIG_DIR_VALUE: &str = "ConfigDir";
+
+/// Puts the Windows 11 Mica material behind the window.
+pub fn apply_backdrop(window: &mut Window) {
+    window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+}
+
+/// Reads a string value from `HKCU\<key>`. Missing key or value is `None`.
+pub(super) fn read_registry_path(key: &str, value: &str) -> Option<PathBuf> {
+    let s = windows_registry::CURRENT_USER
+        .open(key)
+        .ok()?
+        .get_string(value)
+        .ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Writes `path` as a string value to `HKCU\<key>`, creating the key.
+pub(super) fn write_registry_path(key: &str, value: &str, path: &Path) -> io::Result<()> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path is not valid Unicode"))?;
+    windows_registry::CURRENT_USER
+        .create(key)?
+        .set_string(value, s)?;
+    Ok(())
+}
+
+/// `%APPDATA%\Rift`, the default config folder.
+pub(super) fn default_config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join("AppData").join("Roaming")))
+        .unwrap_or_default()
+        .join("Rift")
+}
+
+/// `%USERPROFILE%`, the user's home folder.
+pub(super) fn home_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_roundtrip_under_test_key() {
+        // Own throwaway key so the real Software\Rift setting is never touched.
+        let key = format!(r"Software\Rift-test-{}", std::process::id());
+        let dir = PathBuf::from(r"D:\Some Folder\Rift config ä");
+        assert_eq!(read_registry_path(&key, CONFIG_DIR_VALUE), None);
+        write_registry_path(&key, CONFIG_DIR_VALUE, &dir).unwrap();
+        let read = read_registry_path(&key, CONFIG_DIR_VALUE);
+        windows_registry::CURRENT_USER.remove_tree(&key).unwrap();
+        assert_eq!(read, Some(dir));
+    }
+
+    #[test]
+    fn default_config_dir_ends_in_rift() {
+        assert!(default_config_dir().ends_with("Rift"));
+        assert!(default_config_dir().is_absolute());
+    }
+}

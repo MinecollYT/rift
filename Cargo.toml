@@ -1,0 +1,27 @@
+[package]
+name = "rift"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "Native Windows SSH connection manager and terminal"
+publish = false
+
+[dependencies]
+# gpui-component 0.13 pins the gpui-pre snapshot; keep the alias named `gpui`
+# so there is exactly one gpui in the tree and gpui macros resolve.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+gpui-component = "0.13"
+gpui-kit-assets = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

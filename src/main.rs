@@ -1,0 +1,74 @@
+// No console window in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod platform;
+
+use gpui::{
+    App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
+    WindowBackgroundAppearance, WindowOptions, div, px, size,
+};
+use gpui_component::sidebar::{Sidebar, SidebarHeader, SidebarMenu};
+use gpui_component::{Root, StyledExt, Theme, TitleBar};
+
+/// App name. A proper noun, so it is not translated.
+const APP_NAME: &str = "Rift";
+
+/// Main window: title bar on top, connection sidebar on the left.
+struct RiftWindow;
+
+impl Render for RiftWindow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // No background on the root so the Mica material shows through.
+        div().v_flex().size_full().child(TitleBar::new()).child(
+            div().h_flex().flex_1().min_h_0().child(
+                Sidebar::<SidebarMenu>::new("connections")
+                    .collapsible(false)
+                    .header(SidebarHeader::new().child(APP_NAME))
+                    .child(SidebarMenu::new()),
+            ),
+        )
+    }
+}
+
+/// gpui-component themes are opaque. Clear the window surface and title bar
+/// and let the sidebar tint the backdrop, so Mica shows through.
+/// Must run again after every theme change (light/dark switch).
+fn make_theme_translucent(cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+    let clear = gpui::transparent_black();
+    let sidebar = theme.colors.sidebar.opacity(0.5);
+    theme.colors.background = clear;
+    theme.tokens.background = clear.into();
+    theme.colors.title_bar = clear;
+    theme.tokens.title_bar = clear.into();
+    theme.colors.sidebar = sidebar;
+    theme.tokens.sidebar = sidebar.into();
+}
+
+fn main() {
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx: &mut App| {
+            gpui_component::init(cx);
+            let options = WindowOptions {
+                // Mica from the first frame avoids an opaque flash at startup.
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                window_min_size: Some(size(px(640.), px(400.))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(APP_NAME.into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
+            };
+            cx.open_window(options, |window, cx| {
+                platform::apply_backdrop(window);
+                // Follow the system light/dark mode, which also tints Mica.
+                Theme::sync_system_appearance(Some(window), cx);
+                make_theme_translucent(cx);
+                let view = cx.new(|_| RiftWindow);
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}
