@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod keymap;
 #[allow(dead_code)] // consumers arrive in later tasks
 mod keys;
 mod model;
@@ -11,11 +12,13 @@ mod ssh;
 mod store;
 #[allow(dead_code)] // renderer and tab wiring arrive in later tasks
 mod term;
+#[allow(dead_code)] // pane content API is used by the terminal view and sidebar (Tasks 8, 10)
+mod ui;
 #[allow(dead_code)] // install path is wired up by the settings UI (Task 11)
 mod update;
 
 use gpui::{
-    App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
+    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
     WindowBackgroundAppearance, WindowOptions, div, px, size,
 };
 use gpui_component::sidebar::{Sidebar, SidebarHeader, SidebarMenu};
@@ -31,19 +34,26 @@ struct ConfigLoad(store::LoadResult<model::Config>);
 
 impl gpui::Global for ConfigLoad {}
 
-/// Main window: title bar on top, connection sidebar on the left.
-struct RiftWindow;
+/// Main window: title bar on top, connection sidebar on the left, tabs right.
+struct RiftWindow {
+    tabs: Entity<ui::tabs::TabsView>,
+}
 
 impl Render for RiftWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // No background on the root so the Mica material shows through.
         div().v_flex().size_full().child(TitleBar::new()).child(
-            div().h_flex().flex_1().min_h_0().child(
-                Sidebar::<SidebarMenu>::new("connections")
-                    .collapsible(false)
-                    .header(SidebarHeader::new().child(t!("sidebar.placeholder").to_string()))
-                    .child(SidebarMenu::new()),
-            ),
+            div()
+                .h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    Sidebar::<SidebarMenu>::new("connections")
+                        .collapsible(false)
+                        .header(SidebarHeader::new().child(t!("sidebar.placeholder").to_string()))
+                        .child(SidebarMenu::new()),
+                )
+                .child(div().flex_1().min_w_0().h_full().child(self.tabs.clone())),
         )
     }
 }
@@ -95,8 +105,9 @@ fn main() {
             // One small TOML read; a missing or broken file falls back to defaults.
             let loaded = store::load::<model::Config>(&platform::config_dir().join("config.toml"));
             i18n::init(i18n::code_for(loaded.value().settings.language));
-            cx.set_global(ConfigLoad(loaded));
             gpui_component::init(cx);
+            keymap::bind(&loaded.value().settings, cx);
+            cx.set_global(ConfigLoad(loaded));
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
@@ -112,7 +123,10 @@ fn main() {
                 // Follow the system light/dark mode, which also tints Mica.
                 Theme::sync_system_appearance(Some(window), cx);
                 make_theme_translucent(cx);
-                let view = cx.new(|_| RiftWindow);
+                let tabs = cx.new(ui::tabs::TabsView::new);
+                let focus = tabs.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+                let view = cx.new(|_| RiftWindow { tabs });
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .detach_and_log_err(cx);
