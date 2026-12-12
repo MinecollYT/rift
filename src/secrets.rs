@@ -59,7 +59,18 @@ fn file_path(dir: &Path, owner: Uuid, kind: SecretKind) -> PathBuf {
     dir.join(format!("{}-{owner}.bin", kind.as_str()))
 }
 
+/// Serializes Credential Manager access across threads and processes.
+/// While another thread or process writes or deletes credentials, `CredReadW`
+/// sometimes reports `ERROR_NOT_FOUND` for an entry that exists (measured:
+/// with 8 threads, a read right after a successful write failed about 1 in
+/// 400 times and the same read 200 ms later succeeded; parallel test
+/// processes hit it too). The windows-native-keyring-store docs note the same.
+fn cred_lock() -> Option<cred_mutex::Guard> {
+    cred_mutex::lock()
+}
+
 fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) -> Result<()> {
+    let _lock = cred_lock();
     let entry = entry(owner, kind)?;
     let path = file_path(dir, owner, kind);
     if value.len() <= BLOB_LIMIT {
@@ -77,6 +88,7 @@ fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) 
 }
 
 fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<String>>> {
+    let _lock = cred_lock();
     let bytes = match entry(owner, kind)?.get_secret() {
         Ok(b) => Some(Zeroizing::new(b)),
         Err(keyring_core::Error::NoEntry) => match fs::read(file_path(dir, owner, kind)) {
@@ -96,6 +108,7 @@ fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<
 }
 
 fn delete_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<()> {
+    let _lock = cred_lock();
     delete_credential(&entry(owner, kind)?)?;
     remove_file(&file_path(dir, owner, kind))
 }
@@ -144,6 +157,46 @@ pub fn get(owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<String>>> {
 )]
 pub fn delete(owner: Uuid, kind: SecretKind) -> Result<()> {
     delete_in(&keys_dir(), owner, kind)
+}
+
+/// Named mutex (per Windows session) around Credential Manager calls.
+mod cred_mutex {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use windows::core::w;
+
+    /// Longest wait for the lock. A stuck holder must not hang the UI or a
+    /// connect, so after this the call goes ahead unlocked.
+    const TIMEOUT_MS: u32 = 5_000;
+
+    pub struct Guard(HANDLE);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: the handle is an owned mutex acquired on this thread.
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// `None` if the mutex could not be created or the wait timed out.
+    pub fn lock() -> Option<Guard> {
+        // SAFETY: plain Win32 calls with a static name; the handle is closed
+        // on every path.
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\Rift.CredentialManager")).ok()?;
+            let r = WaitForSingleObject(h, TIMEOUT_MS);
+            // An abandoned mutex (holder crashed) is ours now.
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                Some(Guard(h))
+            } else {
+                let _ = CloseHandle(h);
+                None
+            }
+        }
+    }
 }
 
 /// Windows DPAPI (current user scope) for values too big for Credential Manager.
