@@ -4,6 +4,7 @@
 mod model;
 mod platform;
 mod store;
+mod secrets;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
