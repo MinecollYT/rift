@@ -1,14 +1,14 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod model;
 mod i18n;
 #[allow(dead_code)] // consumers arrive in later tasks
 mod keys;
+mod model;
 mod platform;
-mod store;
 mod secrets;
 mod ssh;
+mod store;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,

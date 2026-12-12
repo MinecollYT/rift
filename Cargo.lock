@@ -5696,6 +5696,7 @@ dependencies = [
  "gpui-pre-platform",
  "keyring",
  "keyring-core",
+ "rand 0.10.5",
  "russh",
  "rust-i18n",
  "serde",
