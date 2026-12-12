@@ -9,6 +9,8 @@ mod platform;
 mod secrets;
 mod ssh;
 mod store;
+#[allow(dead_code)] // renderer and tab wiring arrive in later tasks
+mod term;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
