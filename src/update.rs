@@ -20,10 +20,11 @@ use anyhow::{Context, Result, bail};
 use russh::keys::ssh_key::{PublicKey, SshSig};
 use sha2::{Digest, Sha256};
 
-/// OpenSSH public key that signs releases. Placeholder until Task 13 fills in
-/// the real key; while it does not parse, `check` and `download_and_install`
-/// refuse to do anything.
-pub const RELEASE_PUBKEY: &str = "PLACEHOLDER-FILLED-IN-TASK-13";
+/// OpenSSH public key that signs releases (private half: `~/.ssh/rift-sign`,
+/// never leaves the release machine). If it ever fails to parse, `check` and
+/// `download_and_install` refuse to do anything.
+pub const RELEASE_PUBKEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGyVDFlLKj21dau2pbulisKJ++8bA2u7zmHySNioaZWA rift-release";
 
 /// SshSig namespace used by `ssh-keygen -Y sign -n rift-release`.
 const NAMESPACE: &str = "rift-release";
@@ -327,9 +328,10 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_key_refuses() {
-        assert!(!pubkey_configured());
+    fn release_key_parses_and_garbage_key_refuses() {
+        assert!(pubkey_configured());
         assert!(verify(b"x", "", RELEASE_PUBKEY).is_err());
+        assert!(verify(b"x", "", "PLACEHOLDER").is_err());
     }
 
     #[test]

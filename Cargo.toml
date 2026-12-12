@@ -42,11 +42,21 @@ windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32
 windows-registry = "0.101"
 windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [dev-dependencies]
 tempfile = "3.27"
+# only for examples/make_icon.rs (one-off icon generator)
+resvg = "0.51"
+ico = "0.6"
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.cargo]
+# resvg/ico are only used by examples/make_icon.rs
+unused_dependencies = "allow"
