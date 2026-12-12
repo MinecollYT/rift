@@ -1,0 +1,336 @@
+//! Platform layer. Everything OS-specific goes through here so a Linux port
+//! only has to add a sibling of `windows.rs`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as sys;
+#[cfg(windows)]
+pub use windows::apply_backdrop;
+
+/// A file with this name next to `rift.exe` switches on portable mode.
+pub const PORTABLE_MARKER: &str = "rift.portable";
+
+/// Folder that holds `config.toml` and `profiles\`.
+///
+/// Order: `rift.portable` next to the exe -> exe folder; else the
+/// `HKCU\Software\Rift\ConfigDir` registry value; else `%APPDATA%\Rift`.
+#[allow(dead_code, reason = "consumed by the config store in a later task")]
+pub fn config_dir() -> PathBuf {
+    resolve_config_dir(
+        exe_dir().as_deref(),
+        || sys::read_registry_path(sys::REGISTRY_KEY, sys::CONFIG_DIR_VALUE),
+        sys::default_config_dir,
+    )
+}
+
+/// Moves the config folder to `new` and remembers it in the registry.
+///
+/// Copies every file, verifies the copies byte for byte, writes the registry
+/// value and only then deletes the old files. On any failure before the
+/// registry write the new copies are removed again and the old folder stays
+/// as it was. Refused in portable mode, where the exe folder always wins.
+#[allow(dead_code, reason = "consumed by the settings page in a later task")]
+pub fn set_config_dir(new: &Path) -> io::Result<()> {
+    if exe_dir().is_some_and(|d| is_portable(&d)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "portable mode: the config folder is fixed next to rift.exe",
+        ));
+    }
+    if !new.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config folder must be an absolute path",
+        ));
+    }
+    move_config_dir(&config_dir(), new, |dir| {
+        sys::write_registry_path(sys::REGISTRY_KEY, sys::CONFIG_DIR_VALUE, dir)
+    })
+}
+
+/// `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH.
+#[allow(dead_code, reason = "consumed by the SSH layer in a later task")]
+pub fn known_hosts_path() -> PathBuf {
+    sys::home_dir().join(".ssh").join("known_hosts")
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+fn is_portable(exe_dir: &Path) -> bool {
+    exe_dir.join(PORTABLE_MARKER).is_file()
+}
+
+/// Pure resolution order, lookups are lazy so portable mode never touches
+/// the registry.
+fn resolve_config_dir(
+    exe_dir: Option<&Path>,
+    registry: impl FnOnce() -> Option<PathBuf>,
+    default: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if let Some(dir) = exe_dir.filter(|d| is_portable(d)) {
+        return dir.to_path_buf();
+    }
+    registry().unwrap_or_else(default)
+}
+
+/// Copy, verify, `commit`, then delete the old files. See [`set_config_dir`].
+fn move_config_dir(
+    old: &Path,
+    new: &Path,
+    commit: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    if new.starts_with(old) || old.starts_with(new) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "new config folder must not be inside the old one or contain it",
+        ));
+    }
+
+    let files = if old.is_dir() {
+        list_files(old)?
+    } else {
+        Vec::new()
+    };
+    fs::create_dir_all(new)?;
+
+    let mut created = Vec::new();
+    let result = copy_and_verify(old, new, &files, &mut created).and_then(|()| commit(new));
+    if let Err(e) = result {
+        for path in &created {
+            let _ = fs::remove_file(path);
+        }
+        return Err(e);
+    }
+
+    // The move is committed. Leftovers in the old folder are harmless, so
+    // cleanup errors are ignored instead of reported as a failed move.
+    for rel in &files {
+        let _ = fs::remove_file(old.join(rel));
+    }
+    remove_empty_dirs(old);
+    Ok(())
+}
+
+fn copy_and_verify(
+    old: &Path,
+    new: &Path,
+    files: &[PathBuf],
+    created: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    for rel in files {
+        let (src, dst) = (old.join(rel), new.join(rel));
+        if dst.exists() {
+            // Identical leftovers (e.g. from an earlier, interrupted move)
+            // are fine; anything else would be silently overwritten.
+            if fs::read(&src)? == fs::read(&dst)? {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists in the new folder", rel.display()),
+            ));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dst)?;
+        created.push(dst);
+    }
+    for rel in files {
+        if fs::read(old.join(rel))? != fs::read(new.join(rel))? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("copy of {} does not match the original", rel.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Regular files below `root`, as paths relative to it. Links are skipped.
+fn list_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for entry in fs::read_dir(root.join(&rel))? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let child = rel.join(entry.file_name());
+            if ty.is_dir() {
+                stack.push(child);
+            } else if ty.is_file() {
+                out.push(child);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Removes `dir` and its subfolders bottom-up, but only those that are empty.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write(path: &Path, data: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn portable_marker_wins_over_registry() {
+        let exe = TempDir::new().unwrap();
+        write(&exe.path().join(PORTABLE_MARKER), "");
+        let dir = resolve_config_dir(
+            Some(exe.path()),
+            || panic!("registry must not be read in portable mode"),
+            || PathBuf::from(r"C:\appdata\Rift"),
+        );
+        assert_eq!(dir, exe.path());
+    }
+
+    #[test]
+    fn registry_wins_over_appdata() {
+        let exe = TempDir::new().unwrap();
+        let dir = resolve_config_dir(
+            Some(exe.path()),
+            || Some(PathBuf::from(r"D:\cfg")),
+            || PathBuf::from(r"C:\appdata\Rift"),
+        );
+        assert_eq!(dir, PathBuf::from(r"D:\cfg"));
+    }
+
+    #[test]
+    fn appdata_is_the_default() {
+        let dir = resolve_config_dir(None, || None, || PathBuf::from(r"C:\appdata\Rift"));
+        assert_eq!(dir, PathBuf::from(r"C:\appdata\Rift"));
+    }
+
+    #[test]
+    fn known_hosts_is_shared_with_openssh() {
+        assert!(known_hosts_path().ends_with(r".ssh\known_hosts"));
+    }
+
+    #[test]
+    fn move_copies_commits_then_removes_old() {
+        let tmp = TempDir::new().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        write(&old.join("config.toml"), "theme = 'dark'");
+        write(&old.join("profiles").join("default.toml"), "[[connection]]");
+
+        let mut committed = None;
+        move_config_dir(&old, &new, |d| {
+            // Copies must be complete before the pointer moves.
+            assert!(d.join("profiles").join("default.toml").is_file());
+            committed = Some(d.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(committed.as_deref(), Some(new.as_path()));
+        assert_eq!(
+            fs::read_to_string(new.join("config.toml")).unwrap(),
+            "theme = 'dark'"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("profiles").join("default.toml")).unwrap(),
+            "[[connection]]"
+        );
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn failed_commit_keeps_old_and_removes_copies() {
+        let tmp = TempDir::new().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        write(&old.join("config.toml"), "a");
+
+        let err = move_config_dir(&old, &new, |_| Err(io::Error::other("registry"))).unwrap_err();
+
+        assert_eq!(err.to_string(), "registry");
+        assert_eq!(fs::read_to_string(old.join("config.toml")).unwrap(), "a");
+        assert!(!new.join("config.toml").exists());
+    }
+
+    #[test]
+    fn differing_file_in_target_is_never_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        write(&old.join("config.toml"), "old");
+        write(&old.join("profiles").join("a.toml"), "a");
+        write(&new.join("profiles").join("a.toml"), "someone else's");
+
+        let err = move_config_dir(&old, &new, |_| panic!("must not commit")).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(new.join("profiles").join("a.toml")).unwrap(),
+            "someone else's"
+        );
+        assert!(old.join("config.toml").is_file());
+    }
+
+    #[test]
+    fn identical_file_in_target_is_accepted() {
+        let tmp = TempDir::new().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        write(&old.join("config.toml"), "same");
+        write(&new.join("config.toml"), "same");
+
+        move_config_dir(&old, &new, |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read_to_string(new.join("config.toml")).unwrap(), "same");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn nested_target_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let old = tmp.path().join("old");
+        write(&old.join("config.toml"), "x");
+
+        let err =
+            move_config_dir(&old, &old.join("sub"), |_| panic!("must not commit")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = move_config_dir(&old, tmp.path(), |_| panic!("must not commit")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn missing_old_folder_just_commits() {
+        let tmp = TempDir::new().unwrap();
+        let new = tmp.path().join("new");
+        let mut committed = false;
+        move_config_dir(&tmp.path().join("never-created"), &new, |_| {
+            committed = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(committed);
+        assert!(new.is_dir());
+    }
+}
