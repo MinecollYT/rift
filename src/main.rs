@@ -68,6 +68,9 @@ fn main() {
             let loaded = store::load::<model::Config>(&dir.join("config.toml"));
             i18n::init(i18n::code_for(loaded.value().settings.language));
             init_components(cx);
+            // Must stay after every other key binding registration
+            // (gpui_component::init above): `bind` snapshots them as the base
+            // that `keymap::rebind` restores; later ones are dropped on a rebind.
             keymap::bind(&loaded.value().settings, cx);
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.

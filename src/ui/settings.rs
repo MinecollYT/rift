@@ -26,7 +26,7 @@ use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
-use super::app::{Workspace, replace_identities};
+use super::app::{self, Workspace, replace_identities};
 use super::dialogs;
 use super::identities::IdentitiesView;
 use crate::keymap;
@@ -143,7 +143,7 @@ enum UpdateState {
     Checking,
     UpToDate,
     Available(update::Release),
-    Installing,
+    /// The check failed (install failures live in [`Workspace::install`]).
     Failed(String),
 }
 
@@ -263,6 +263,13 @@ impl SettingsModel {
     }
 
     fn check_updates_now(&mut self, cx: &mut Context<Self>) {
+        // A failed install can be retried after a new check.
+        self.workspace.update(cx, |ws, cx| {
+            if matches!(ws.install, Some(app::Install::Failed(_))) {
+                ws.install = None;
+                cx.notify();
+            }
+        });
         self.update = UpdateState::Checking;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -283,47 +290,27 @@ impl SettingsModel {
         .detach();
     }
 
-    /// Installing exits Rift, so open sessions get the "Close Rift?" prompt
-    /// first (same rule as closing the window).
+    /// Install button: the shared install of the app (one at a time, also
+    /// guards against the update banner starting a second one).
     fn request_install(model: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let m = model.read(cx);
-        let open = (m.open_sessions)(cx);
-        if dialogs::should_confirm_close(m.settings(cx), open) {
-            let model = model.clone();
-            dialogs::confirm_close(window, cx, open, move |_, cx| {
-                model.update(cx, |m, cx| m.install_update(cx))
-            });
-        } else {
-            model.update(cx, |m, cx| m.install_update(cx));
-        }
-    }
-
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let UpdateState::Available(rel) = self.update.clone() else {
+        let UpdateState::Available(rel) = m.update.clone() else {
             return;
         };
-        self.update = UpdateState::Installing;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            // Exits the process once the verified installer runs.
-            let result = cx
-                .background_executor()
-                .spawn(async move { update::download_and_install(rel).await })
-                .await;
-            if let Err(e) = result {
-                this.update(cx, |this, cx| {
-                    this.update = UpdateState::Failed(format!("{e:#}"));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
+        let open = (m.open_sessions)(cx);
+        let workspace = m.workspace.clone();
+        app::request_install(&workspace, rel, open, window, cx);
     }
 }
 
 /// Pages in sidebar order, for [`SettingsView::with_page`].
-#[allow(dead_code, reason = "one variant per page; the index selects the page")]
+// Only some variants are built outside this module (e.g. `Profiles` from
+// the sidebar); the others exist so `as usize` matches the page order of
+// `SettingsView::render`. `expect` flags it once every variant is used.
+#[expect(
+    dead_code,
+    reason = "variant index = page index; not every page is opened directly"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     Appearance,
@@ -1108,34 +1095,44 @@ fn updates_page(m: &Entity<SettingsModel>) -> SettingPage {
                 .description(t!("settings.check_updates_hint").to_string()),
             )
             .item(SettingItem::render(move |_, _, cx| {
-                let state = status.read(cx).update.clone();
+                let model = status.read(cx);
+                let state = model.update.clone();
+                let install = model.workspace.read(cx).install.clone();
                 let (m1, m2) = (status.clone(), status.clone());
-                let text = match &state {
-                    UpdateState::Idle => String::new(),
-                    UpdateState::Checking => t!("settings.updates.checking").to_string(),
-                    UpdateState::UpToDate => t!("settings.updates.up_to_date").to_string(),
-                    UpdateState::Available(rel) => {
+                let text = match (&install, &state) {
+                    (Some(app::Install::Running), _) => {
+                        t!("settings.updates.installing").to_string()
+                    }
+                    (Some(app::Install::Failed(e)), _) | (None, UpdateState::Failed(e)) => {
+                        t!("settings.updates.failed", error = e).to_string()
+                    }
+                    (None, UpdateState::Idle) => String::new(),
+                    (None, UpdateState::Checking) => t!("settings.updates.checking").to_string(),
+                    (None, UpdateState::UpToDate) => t!("settings.updates.up_to_date").to_string(),
+                    (None, UpdateState::Available(rel)) => {
                         t!("settings.updates.available", version = rel.version).to_string()
                     }
-                    UpdateState::Installing => t!("settings.updates.installing").to_string(),
-                    UpdateState::Failed(e) => t!("settings.updates.failed", error = e).to_string(),
                 };
-                let busy = matches!(state, UpdateState::Checking | UpdateState::Installing);
+                let running = matches!(install, Some(app::Install::Running));
+                let busy = running || matches!(state, UpdateState::Checking);
                 div()
                     .h_flex()
                     .gap_3()
                     .w_full()
                     .child(div().flex_1().text_sm().child(text))
-                    .when(matches!(state, UpdateState::Available(_)), |d| {
-                        d.child(
-                            Button::new("install-update")
-                                .primary()
-                                .label(t!("settings.updates.install").to_string())
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    SettingsModel::request_install(&m2, window, cx)
-                                }),
-                        )
-                    })
+                    .when(
+                        install.is_none() && matches!(state, UpdateState::Available(_)),
+                        |d| {
+                            d.child(
+                                Button::new("install-update")
+                                    .primary()
+                                    .label(t!("settings.updates.install").to_string())
+                                    .on_click(move |_: &ClickEvent, window, cx| {
+                                        SettingsModel::request_install(&m2, window, cx)
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("check-updates")
                             .label(t!("settings.updates.check_now").to_string())

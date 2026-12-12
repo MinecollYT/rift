@@ -204,20 +204,33 @@ impl TabsView {
 
     /// Activates the tab whose pane shows `view`. False if none does.
     pub fn activate_view(&mut self, view: &AnyView, cx: &mut Context<Self>) -> bool {
-        let Some(pane) = self
-            .contents
-            .iter()
-            .find(|(_, v)| v.entity_id() == view.entity_id())
-            .map(|(p, _)| *p)
-        else {
-            return false;
-        };
-        let Some(ix) = self.tabs.iter().position(|t| t.root.contains(pane)) else {
+        let Some((ix, pane)) = self.tab_of_view(view) else {
             return false;
         };
         self.tabs[ix].focused = pane;
         self.activate(ix, cx);
         true
+    }
+
+    /// Renames the tab whose pane shows `view` (e.g. after a language change).
+    pub fn set_view_title(&mut self, view: &AnyView, title: String, cx: &mut Context<Self>) {
+        if let Some((ix, _)) = self.tab_of_view(view)
+            && self.tabs[ix].title != title
+        {
+            self.tabs[ix].title = title;
+            cx.notify();
+        }
+    }
+
+    /// Index of the tab and the pane that show `view`.
+    fn tab_of_view(&self, view: &AnyView) -> Option<(usize, PaneId)> {
+        let pane = self
+            .contents
+            .iter()
+            .find(|(_, v)| v.entity_id() == view.entity_id())
+            .map(|(p, _)| *p)?;
+        let ix = self.tabs.iter().position(|t| t.root.contains(pane))?;
+        Some((ix, pane))
     }
 
     /// Whether any tab is open.

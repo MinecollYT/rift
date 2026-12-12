@@ -26,7 +26,7 @@ use super::panes::{Axis, Direction};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::TabsView;
-use super::welcome::{WelcomeOutcome, WelcomeView};
+use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
 use crate::model::{Config, Connection, Identity, IdentityKind, Profile, Settings};
 use crate::ssh::ConnectOptions;
@@ -101,6 +101,10 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or_default()
 }
 
+fn welcome_error(e: String, window: &mut Window, cx: &mut App) {
+    window.push_notification(t!("app.welcome_save_failed", error = e).to_string(), cx);
+}
+
 fn read_only_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -170,6 +174,17 @@ pub struct Workspace {
     pub profile_name: String,
     pub profile: Profile,
     profile_issue: Option<Issue>,
+    /// Update install, shared by the update banner and Settings > Updates
+    /// so only one install runs at a time.
+    pub install: Option<Install>,
+}
+
+/// State of an update install (see [`request_install`]).
+#[derive(Clone)]
+pub enum Install {
+    /// Downloading and verifying; Rift exits once the installer runs.
+    Running,
+    Failed(String),
 }
 
 impl Workspace {
@@ -185,6 +200,7 @@ impl Workspace {
             config_issue,
             profile: Profile::default(),
             profile_issue: None,
+            install: None,
         };
         let name = ws.config.active_profile.clone();
         ws.load_profile(&name);
@@ -250,19 +266,33 @@ impl Workspace {
     }
 
     /// Renames profile `from`. Renaming the active one saves it first (so
-    /// it has a file) and makes `to` the active profile.
+    /// it has a file) and makes `to` the active profile; that needs a
+    /// writable config.toml (it names the active profile). If saving
+    /// config.toml fails, the rename is undone on disk and in memory.
     pub fn rename_profile(&mut self, from: &str, to: &str) -> io::Result<()> {
         let active = from == self.profile_name;
-        if active {
-            self.save_profile()?;
+        if !active {
+            return store::rename_profile(&self.dir, from, to);
         }
+        if !self.config_writable() {
+            return Err(read_only_error());
+        }
+        self.save_profile()?;
         store::rename_profile(&self.dir, from, to)?;
-        if active {
-            self.profile_name = to.to_string();
-            self.config.active_profile = to.to_string();
-            if self.config_writable() {
-                store::save(&self.dir.join("config.toml"), &self.config)?;
+        self.profile_name = to.to_string();
+        self.config.active_profile = to.to_string();
+        if let Err(e) = self.save_config() {
+            // If the undo fails too, memory keeps following the file (`to`).
+            match store::rename_profile(&self.dir, to, from) {
+                Ok(()) => {
+                    self.profile_name = from.to_string();
+                    self.config.active_profile = from.to_string();
+                }
+                Err(undo) => {
+                    eprintln!("could not undo profile rename {to:?} -> {from:?}: {undo}")
+                }
             }
+            return Err(e);
         }
         Ok(())
     }
@@ -411,12 +441,62 @@ fn apply_look(settings: &Settings, window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The update banner.
-#[derive(Clone)]
-enum UpdateBanner {
-    Available(update::Release),
-    Installing,
-    Failed(String),
+/// Install button of the update banner and of Settings > Updates.
+/// Installing exits Rift, so open sessions get the "Close Rift?" prompt
+/// first. The state lives in [`Workspace::install`]; while an install runs,
+/// a second request does nothing.
+pub fn request_install(
+    workspace: &Entity<Workspace>,
+    rel: update::Release,
+    open_sessions: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ws = workspace.read(cx);
+    if matches!(ws.install, Some(Install::Running)) {
+        return;
+    }
+    if dialogs::should_confirm_close(&ws.config.settings, open_sessions) {
+        let workspace = workspace.clone();
+        dialogs::confirm_close(window, cx, open_sessions, move |_, cx| {
+            start_install(&workspace, rel.clone(), cx)
+        });
+    } else {
+        start_install(workspace, rel, cx);
+    }
+}
+
+fn start_install(workspace: &Entity<Workspace>, rel: update::Release, cx: &mut App) {
+    // Checked again here: the other entry point may have started one while
+    // the confirm dialog was open.
+    let started = workspace.update(cx, |ws, cx| {
+        if matches!(ws.install, Some(Install::Running)) {
+            return false;
+        }
+        ws.install = Some(Install::Running);
+        cx.notify();
+        true
+    });
+    if !started {
+        return;
+    }
+    let workspace = workspace.downgrade();
+    cx.spawn(async move |cx| {
+        // Exits the process once the verified installer runs.
+        let result = cx
+            .background_executor()
+            .spawn(async move { update::download_and_install(rel).await })
+            .await;
+        if let Err(e) = result {
+            workspace
+                .update(cx, |ws, cx| {
+                    ws.install = Some(Install::Failed(format!("{e:#}")));
+                    cx.notify();
+                })
+                .ok();
+        }
+    })
+    .detach();
 }
 
 /// Root view of the main window.
@@ -429,7 +509,8 @@ pub struct RiftApp {
     _settings_sub: Option<Subscription>,
     /// Shown instead of the sidebar and tabs (first run, Settings > About).
     welcome: Option<Entity<WelcomeView>>,
-    update: Option<UpdateBanner>,
+    /// Release found by the startup check; the banner shows while it is set.
+    update: Option<update::Release>,
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
     _subs: Vec<Subscription>,
@@ -545,6 +626,8 @@ impl RiftApp {
     ) {
         let ws = self.workspace.read(cx);
         if !ws.profile_writable() {
+            // The sidebar disables its entries, but shortcuts still land here.
+            window.push_notification(read_only_error().to_string(), cx);
             return;
         }
         let profile = ws.profile.clone();
@@ -621,6 +704,13 @@ impl RiftApp {
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         apply_window_theme(s, window, cx);
         crate::keymap::rebind(s, cx);
+        // The language may have changed.
+        if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
+            let view: AnyView = view.into();
+            self.tabs.update(cx, |tabs, cx| {
+                tabs.set_view_title(&view, t!("app.settings").to_string(), cx)
+            });
+        }
         let terminals: Vec<Entity<TerminalView>> = self
             .tabs
             .read(cx)
@@ -667,44 +757,77 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) {
         self.welcome = None;
-        let mut errors = Vec::new();
         match outcome {
             WelcomeOutcome::Skipped => {
                 if first_run && let Err(e) = self.workspace.read(cx).save_config() {
-                    errors.push(e.to_string());
+                    welcome_error(e.to_string(), window, cx);
                 }
             }
             WelcomeOutcome::Finished(f) => {
-                let f = *f;
-                let settings = f.settings.clone();
-                self.workspace.update(cx, |ws, cx| {
-                    if let Some(dir) = f.config_dir {
-                        match platform::set_config_dir(&dir) {
-                            Ok(()) => ws.dir = dir,
-                            Err(e) => errors.push(e.to_string()),
-                        }
+                let mut f = *f;
+                match f.config_dir.take() {
+                    // Copying the files can be slow (network folder): off the
+                    // UI thread, like Settings > Storage > Move.
+                    Some(dir) => {
+                        cx.spawn_in(window, async move |this, cx| {
+                            let moved = cx
+                                .background_executor()
+                                .spawn({
+                                    let dir = dir.clone();
+                                    async move { platform::set_config_dir(&dir) }
+                                })
+                                .await
+                                .map(|()| dir);
+                            this.update_in(cx, |app, window, cx| {
+                                app.apply_welcome(f, Some(moved), window, cx)
+                            })
+                            .ok();
+                        })
+                        .detach();
                     }
-                    ws.config.settings = f.settings;
-                    if let Err(e) = ws.save_config() {
-                        errors.push(e.to_string());
-                    }
-                    if !f.identities.is_empty()
-                        && let Err(e) =
-                            ws.edit_profile(|p| merge_identities(&mut p.identities, f.identities))
-                    {
-                        errors.push(e.to_string());
-                    }
-                    cx.notify();
-                });
-                self.apply_settings(&settings, window, cx);
+                    None => self.apply_welcome(f, None, window, cx),
+                }
             }
-        }
-        for e in errors {
-            window.push_notification(t!("app.welcome_save_failed", error = e).to_string(), cx);
         }
         let focus = self.sidebar.read(cx).list_focus().clone();
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Saves what the welcome page collected: into the new config folder if
+    /// `moved` is `Some(Ok(_))`, the current one otherwise.
+    fn apply_welcome(
+        &mut self,
+        f: Finished,
+        moved: Option<io::Result<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = f.settings.clone();
+        let errors = self.workspace.update(cx, |ws, cx| {
+            let mut errors = Vec::new();
+            match moved {
+                Some(Ok(dir)) => ws.dir = dir,
+                Some(Err(e)) => errors.push(e.to_string()),
+                None => {}
+            }
+            ws.config.settings = f.settings;
+            if let Err(e) = ws.save_config() {
+                errors.push(e.to_string());
+            }
+            if !f.identities.is_empty()
+                && let Err(e) =
+                    ws.edit_profile(|p| merge_identities(&mut p.identities, f.identities))
+            {
+                errors.push(e.to_string());
+            }
+            cx.notify();
+            errors
+        });
+        self.apply_settings(&settings, window, cx);
+        for e in errors {
+            welcome_error(e, window, cx);
+        }
     }
 
     /// Asks before closing the window while sessions are open.
@@ -746,44 +869,7 @@ impl RiftApp {
                 .await;
             if let Some(rel) = found {
                 this.update(cx, |app, cx| {
-                    app.update = Some(UpdateBanner::Available(rel));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
-    /// Install button of the update banner. Installing exits Rift, so open
-    /// sessions get the "Close Rift?" prompt first.
-    fn request_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let n = open_sessions(&self.tabs, cx);
-        if dialogs::should_confirm_close(&self.workspace.read(cx).config.settings, n) {
-            let this = cx.weak_entity();
-            dialogs::confirm_close(window, cx, n, move |_, cx| {
-                this.update(cx, |app, cx| app.install_update(cx)).ok();
-            });
-        } else {
-            self.install_update(cx);
-        }
-    }
-
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(UpdateBanner::Available(rel)) = self.update.clone() else {
-            return;
-        };
-        self.update = Some(UpdateBanner::Installing);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            // Exits the process once the verified installer runs.
-            let result = cx
-                .background_executor()
-                .spawn(async move { update::download_and_install(rel).await })
-                .await;
-            if let Err(e) = result {
-                this.update(cx, |app, cx| {
-                    app.update = Some(UpdateBanner::Failed(format!("{e:#}")));
+                    app.update = Some(rel);
                     cx.notify();
                 })
                 .ok();
@@ -793,15 +879,14 @@ impl RiftApp {
     }
 
     fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let state = self.update.clone()?;
+        let rel = self.update.clone()?;
+        let install = self.workspace.read(cx).install.clone();
         let theme = cx.theme();
         let (bg, fg) = (theme.primary.opacity(0.15), theme.foreground);
-        let text = match &state {
-            UpdateBanner::Available(rel) => {
-                t!("settings.updates.available", version = rel.version).to_string()
-            }
-            UpdateBanner::Installing => t!("settings.updates.installing").to_string(),
-            UpdateBanner::Failed(e) => t!("settings.updates.failed", error = e).to_string(),
+        let text = match &install {
+            None => t!("settings.updates.available", version = rel.version).to_string(),
+            Some(Install::Running) => t!("settings.updates.installing").to_string(),
+            Some(Install::Failed(e)) => t!("settings.updates.failed", error = e).to_string(),
         };
         Some(
             div()
@@ -818,18 +903,19 @@ impl RiftApp {
                 .text_color(fg)
                 .text_sm()
                 .child(div().flex_1().min_w_0().child(text))
-                .when(matches!(state, UpdateBanner::Available(_)), |d| {
+                .when(install.is_none(), |d| {
                     d.child(
                         Button::new("update-install")
                             .primary()
                             .small()
                             .label(t!("settings.updates.install").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.request_install(window, cx)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let n = open_sessions(&this.tabs, cx);
+                                request_install(&this.workspace, rel.clone(), n, window, cx)
                             })),
                     )
                 })
-                .when(!matches!(state, UpdateBanner::Installing), |d| {
+                .when(!matches!(install, Some(Install::Running)), |d| {
                     d.child(
                         Button::new("update-dismiss")
                             .ghost()
@@ -1367,6 +1453,31 @@ mod tests {
         assert!(ws.delete_profile("home").is_err(), "active one is refused");
         ws.delete_profile("copy").unwrap();
         assert_eq!(ws.profile_names(), ["home"]);
+    }
+
+    #[test]
+    fn rename_active_profile_rolls_back_if_config_save_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        // A folder in place of config.toml: loading worked, saving fails.
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        assert!(ws.rename_profile("default", "home").is_err());
+        assert_eq!(ws.profile_name, "default");
+        assert_eq!(ws.config.active_profile, "default");
+        assert!(store::profile_path(d.path(), "default").exists());
+        assert!(!store::profile_path(d.path(), "home").exists());
+    }
+
+    #[test]
+    fn rename_active_profile_needs_writable_config() {
+        let d = tempfile::tempdir().unwrap();
+        // Unreadable config.toml (a folder): read-only for this session.
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        let mut ws = workspace(d.path());
+        assert!(!ws.config_writable());
+        assert!(ws.rename_profile("default", "home").is_err());
+        assert_eq!(ws.profile_name, "default");
+        assert!(!store::profile_path(d.path(), "home").exists());
     }
 
     #[test]
