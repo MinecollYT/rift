@@ -6,6 +6,7 @@ mod i18n;
 mod platform;
 mod store;
 mod secrets;
+mod ssh;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
