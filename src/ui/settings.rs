@@ -77,6 +77,7 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
     }
     let accent = accent_color(settings);
     Theme::update(cx, |theme| {
+        let dark = theme.mode.is_dark();
         let c = &mut theme.colors;
         c.primary = accent;
         c.primary_hover = accent.opacity(0.9);
@@ -89,6 +90,13 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.primary_foreground = gpui::white();
         c.button_primary_foreground = gpui::white();
         c.ring = accent;
+        // Text fields and selects: gpui-component draws their 1 px outline in
+        // `input`, whose default almost vanishes on Mica. Win11-like contrast.
+        c.input = if dark {
+            gpui::hsla(0., 0., 1., 0.22)
+        } else {
+            gpui::hsla(0., 0., 0., 0.25)
+        };
     });
 }
 
@@ -581,7 +589,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_nav(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav(&self, width: NavWidth, cx: &mut Context<Self>) -> impl IntoElement {
         let surf = style::surfaces(cx);
         let theme = cx.theme();
         let (fg, muted, accent) = (theme.foreground, theme.muted_foreground, theme.primary);
@@ -589,7 +597,11 @@ impl SettingsView {
         div()
             .id("settings-nav")
             .flex_none()
-            .w(px(if compact { 184. } else { 232. }))
+            .w(px(match width {
+                NavWidth::Wide => 232.,
+                NavWidth::Compact => 184.,
+                NavWidth::Icons => 52.,
+            }))
             .h_full()
             .v_flex()
             .gap_0p5()
@@ -623,8 +635,9 @@ impl SettingsView {
                                     } else {
                                         muted
                                     }))
-                                    .child(title.clone()),
+                                    .when(width != NavWidth::Icons, |d| d.child(title.clone())),
                             )
+                            .when(width == NavWidth::Icons, |b| b.tooltip(title.clone()))
                             .accessibility_label(title)
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.select_page(page, window, cx)
@@ -646,7 +659,12 @@ impl SettingsView {
             }))
     }
 
-    fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(
+        &self,
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let surf = style::surfaces(cx);
         let muted = cx.theme().muted_foreground;
@@ -665,9 +683,13 @@ impl SettingsView {
                 .child(
                     div()
                         .h_flex()
+                        // The reset button moves below the title when the
+                        // column is too narrow for both.
+                        .flex_wrap()
                         .items_end()
                         .justify_between()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_1()
                         .pb_3()
                         .child(style::page_title(self.page.title()))
                         .when(changed > 0, |d| {
@@ -762,7 +784,8 @@ impl SettingsView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .px_8()
+                    .when(narrow, |d| d.px_4())
+                    .when(!narrow, |d| d.px_8())
                     .pt_6()
                     .pb_10()
                     .child(body),
@@ -783,6 +806,14 @@ impl Render for SettingsView {
         }
         let error = self.model.read(cx).error.clone();
         let danger = cx.theme().danger;
+        let width = window.viewport_size().width;
+        let nav = if width < px(NAV_ICONS_BELOW) {
+            NavWidth::Icons
+        } else if width < px(1100.) {
+            NavWidth::Compact
+        } else {
+            NavWidth::Wide
+        };
         div()
             .v_flex()
             .size_full()
@@ -803,10 +834,21 @@ impl Render for SettingsView {
                     .min_h_0()
                     .h_flex()
                     // Narrow windows give the cards more room.
-                    .child(self.render_nav(window.viewport_size().width < px(1100.), cx))
-                    .child(self.render_content(window, cx)),
+                    .child(self.render_nav(nav, cx))
+                    .child(self.render_content(nav == NavWidth::Icons, window, cx)),
             )
     }
+}
+
+/// Window width below which the page list shows icons only, so the cards
+/// keep a readable width next to the connection sidebar.
+const NAV_ICONS_BELOW: f32 = 880.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavWidth {
+    Wide,
+    Compact,
+    Icons,
 }
 
 // ---- page model ----
@@ -998,6 +1040,9 @@ fn render_section(
         .into_any_element()
 }
 
+/// Width of a row's icon column including the gap to the label.
+const ROW_ICON_COLUMN: f32 = 36.;
+
 fn render_row(
     m: &Entity<SettingsModel>,
     row: Row,
@@ -1009,41 +1054,61 @@ fn render_row(
     let muted = cx.theme().muted_foreground;
     let label: SharedString = row.label.clone().into();
     let control = render_control(m, row.id, &label, row.control, window, cx);
+    // The control wraps below the text when the row gets too narrow. The
+    // row's left padding includes the icon column so a wrapped control lines
+    // up with the label; the icon group pulls itself back by that much.
     div()
         .h_flex()
         .w_full()
         .min_h(px(64.))
-        // The control wraps below the text when the row gets too narrow.
         .flex_wrap()
         .items_center()
         .gap_x_4()
         .gap_y_2()
-        .px_4()
+        .pl(px(16. + ROW_ICON_COLUMN))
+        .pr_4()
         .py_2p5()
         .when(divider, |d| d.border_t_1().border_color(surf.divider))
         .child(
             div()
-                .flex_none()
-                .w(px(20.))
-                .flex()
-                .justify_center()
-                .when_some(row.icon, |d, icon| d.child(icon.text_color(muted))),
+                .h_flex()
+                .items_center()
+                .flex_1()
+                // Below this the control moves to its own line.
+                .min_w(px(180. + ROW_ICON_COLUMN))
+                .ml(px(-ROW_ICON_COLUMN))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(ROW_ICON_COLUMN))
+                        .pr(px(ROW_ICON_COLUMN - 20.))
+                        .flex()
+                        .justify_center()
+                        .when_some(row.icon, |d, icon| d.child(icon.text_color(muted))),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_sm().child(label))
+                        .when_some(row.description, |d, t| {
+                            d.child(div().text_xs().text_color(muted).child(t))
+                        })
+                        .when_some(row.note, |d, (t, color)| {
+                            d.child(div().text_xs().text_color(color).child(t))
+                        }),
+                ),
         )
         .child(
             div()
-                .v_flex()
-                .flex_1()
-                .min_w(px(240.))
-                .gap_0p5()
-                .child(div().text_sm().child(label))
-                .when_some(row.description, |d, t| {
-                    d.child(div().text_xs().text_color(muted).child(t))
-                })
-                .when_some(row.note, |d, (t, color)| {
-                    d.child(div().text_xs().text_color(color).child(t))
-                }),
+                .flex_none()
+                .max_w_full()
+                .h_flex()
+                .gap_2()
+                .child(control),
         )
-        .child(div().flex_none().h_flex().gap_2().child(control))
         .into_any_element()
 }
 
@@ -1854,13 +1919,13 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
             };
             let (m1, m2, m3, m4) = (m.clone(), m.clone(), m.clone(), m.clone());
             let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
-            div()
+            // Name and badge on the left; the actions wrap below them (and
+            // among themselves) when the card gets narrow.
+            let title = div()
                 .h_flex()
-                .min_h(px(56.))
+                .flex_1()
+                .min_w(px(120.))
                 .gap_2()
-                .px_4()
-                .py_2()
-                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
                 .child(
                     div()
                         .flex_none()
@@ -1882,6 +1947,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                 .when(is_active, |d| {
                     d.child(
                         div()
+                            .flex_none()
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -1889,7 +1955,12 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                             .bg(accent.opacity(0.15))
                             .child(t!("settings.profiles.active").to_string()),
                     )
-                })
+                });
+            let actions = div()
+                .h_flex()
+                .flex_wrap()
+                .max_w_full()
+                .gap_2()
                 .when(!is_active, |d| {
                     d.child(btn("activate", "settings.profiles.activate").on_click(
                         move |_: &ClickEvent, _, cx| {
@@ -1955,7 +2026,18 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                                 },
                             );
                         }),
-                )
+                );
+            div()
+                .h_flex()
+                .flex_wrap()
+                .min_h(px(56.))
+                .gap_x_2()
+                .gap_y_1()
+                .px_4()
+                .py_2()
+                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+                .child(title)
+                .child(actions)
         }))
         .into_any_element()
 }

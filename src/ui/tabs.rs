@@ -63,6 +63,8 @@ pub struct Tab {
     pub title: String,
     pub kind: TabKind,
     pub color: Option<TagColor>,
+    /// Connection icon id (`conn_icons`); `None` shows the kind's icon.
+    pub icon: Option<String>,
     pub root: PaneNode,
     pub focused: PaneId,
 }
@@ -121,6 +123,7 @@ impl TabsView {
         title: impl Into<String>,
         kind: TabKind,
         color: Option<TagColor>,
+        icon: Option<String>,
         content: Option<AnyView>,
         cx: &mut Context<Self>,
     ) -> PaneId {
@@ -132,6 +135,7 @@ impl TabsView {
             title: title.into(),
             kind,
             color,
+            icon,
             root: PaneNode::Leaf(pane),
             focused: pane,
         });
@@ -380,8 +384,10 @@ impl TabsView {
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
                 .child(
-                    tab.kind
-                        .icon()
+                    tab.icon
+                        .as_deref()
+                        .and_then(super::conn_icons::find)
+                        .map_or_else(|| tab.kind.icon(), |i| i.icon())
                         .small()
                         .flex_none()
                         .map(|i| match tab.color {

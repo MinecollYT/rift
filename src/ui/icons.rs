@@ -54,6 +54,7 @@ rift_icons! {
     Pencil => "pencil.svg",
     RotateCcw => "rotate-ccw.svg",
     ScrollText => "scroll-text.svg",
+    Shapes => "shapes.svg",
     Server => "server.svg",
     ShieldAlert => "shield-alert.svg",
     Sparkles => "sparkles.svg",
@@ -89,6 +90,9 @@ impl AssetSource for Assets {
         if let Some((_, data)) = FILES.iter().chain(LOGOS).find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(data)));
         }
+        if let Some(data) = super::conn_icons::load(path) {
+            return Ok(Some(Cow::Borrowed(data)));
+        }
         gpui_kit_assets::Assets.load(path)
     }
 
@@ -101,6 +105,12 @@ impl AssetSource for Assets {
                 .filter(|(p, _)| p.starts_with(path))
                 .map(|(p, _)| SharedString::from(*p)),
         );
+        let catalog: Vec<SharedString> = super::conn_icons::CATALOG
+            .iter()
+            .filter(|i| i.path.starts_with(path) && !out.iter().any(|o| o == i.path))
+            .map(|i| SharedString::from(i.path))
+            .collect();
+        out.extend(catalog);
         Ok(out)
     }
 }

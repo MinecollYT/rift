@@ -23,6 +23,7 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use super::auth_editor::AuthEditor;
+use super::{conn_icons, icon_picker};
 use crate::model::{Connection, Credentials, Login, Profile, Settings, TagColor};
 
 /// The form field an error belongs to.
@@ -141,6 +142,8 @@ pub struct ConnectionEditor {
     auth: Entity<AuthEditor>,
     folder: ChoiceSelect<Option<Uuid>>,
     color: ChoiceSelect<Option<TagColor>>,
+    /// Chosen icon id (`conn_icons`), `None` = default.
+    icon: Option<String>,
     note: Entity<InputState>,
     startup_command: Entity<InputState>,
     keepalive: Entity<InputState>,
@@ -322,6 +325,7 @@ impl ConnectionEditor {
             value: Some(*c),
         }));
         let color = choice_select(colors, &conn.color, window, cx);
+        let icon = conn.icon.clone();
 
         Self {
             original: conn,
@@ -333,6 +337,7 @@ impl ConnectionEditor {
             auth,
             folder,
             color,
+            icon,
             note,
             startup_command,
             keepalive,
@@ -383,6 +388,7 @@ impl ConnectionEditor {
                 .selected_value()
                 .cloned()
                 .unwrap_or(None),
+            icon: self.icon.clone(),
             note: value(&self.note),
             startup_command: value(&self.startup_command),
             keepalive_secs,
@@ -460,6 +466,43 @@ impl ConnectionEditor {
             return false;
         }
         true
+    }
+
+    /// Shows the chosen icon in the tag color; opens the picker.
+    fn icon_button(&self, cx: &mut Context<Self>) -> Button {
+        let color = self
+            .color
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .flatten()
+            .map_or(cx.theme().muted_foreground, super::tabs::tag_color);
+        let label = match self.icon.as_deref().and_then(conn_icons::find) {
+            Some(i) => i.label(),
+            None => t!("icon_picker.default").to_string(),
+        };
+        let this = cx.entity().downgrade();
+        let current = self.icon.clone();
+        Button::new("icon")
+            .icon(conn_icons::connection_icon(self.icon.as_deref()).text_color(color))
+            .label(label)
+            .accessibility_label(t!("icon_picker.choose").to_string())
+            .on_click(move |_: &ClickEvent, window, cx| {
+                let this = this.clone();
+                icon_picker::open(
+                    window,
+                    cx,
+                    icon_picker::Kind::Connection,
+                    current.clone(),
+                    move |icon, _, cx| {
+                        this.update(cx, |e, cx| {
+                            e.icon = icon;
+                            cx.notify();
+                        })
+                        .ok();
+                    },
+                );
+            })
     }
 
     fn error(&self, field: Field) -> Option<String> {
@@ -545,6 +588,11 @@ impl Render for ConnectionEditor {
                                     .accessibility_label(l("editor.color.label")),
                             ),
                         ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(field().label(l("editor.icon")).child(self.icon_button(cx))),
                     ),
             )
             .child(field().label(l("editor.startup_command")).child(input(

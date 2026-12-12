@@ -56,10 +56,13 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 - Sidebar with folders and subfolders, color tags (9 colors) and a search box that filters as you
   type and keeps the folder path of each match.
+- Icons for connections and folders: about 240 to pick from (Lucide symbols plus OS and service logos
+  like Debian, Proxmox, Docker or PostgreSQL), searchable in English and German, tinted with the
+  color tag. Sidebar and tabs show them.
 - Double-click or Enter opens a connection in a new tab, Shift+Enter opens it in a split next to the
   current pane. "Open all" on a folder opens every connection in it as tabs.
 - Right-click menu: open, open in split, edit (F2), duplicate, delete (Del), new connection, new
-  folder, rename folder. Deleting a folder moves its content up one level, no connection is lost.
+  folder, edit folder (name and icon), change icon. Deleting a folder moves its content up one level, no connection is lost.
 - Connection fields: name, host, port, credentials, folder, color tag, note, startup command (runs
   after login) and keepalive interval.
 - The tab opens in the same click and shows "Connecting to ..." until the shell is ready. A dropped
