@@ -8,6 +8,7 @@ pub mod dialogs;
 pub mod icons;
 pub mod identities;
 pub mod menu;
+pub mod notice;
 pub mod panes;
 pub mod settings;
 pub mod sidebar;

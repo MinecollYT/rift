@@ -2,6 +2,7 @@
 
 pub mod agent;
 mod auth;
+pub mod error;
 pub mod key_cache;
 // Not wired into the UI yet; consumed by the connection tasks.
 #[allow(dead_code)]
@@ -10,7 +11,7 @@ pub mod runtime;
 pub mod session;
 mod tcp;
 
-pub use auth::AuthFallback;
+pub use error::ConnectError;
 #[allow(unused_imports)]
 // consumed by the terminal view (Task 8) and the main window (Task 10)
 pub use session::{ConnectOptions, SessionEvent, SessionHandle, connect};

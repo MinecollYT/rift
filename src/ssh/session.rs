@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Handle};
 use russh::keys::PublicKeyOrCertificate;
@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use super::auth::AuthFallback;
+use super::error::{ConnectError, ErrorKind, duration_text};
 use super::known_hosts::{self, HostKeyStatus};
 use super::{auth, tcp};
 use crate::credentials::Resolved;
@@ -62,8 +63,8 @@ pub enum SessionEvent {
     Connected,
     /// Bytes from the remote shell (stdout and stderr).
     Output(Vec<u8>),
-    /// The session is over; translated reason for the user.
-    Closed { reason: String },
+    /// The session is over; why, for the user.
+    Closed { reason: ConnectError },
 }
 
 /// Settings for `connect` that do not belong to the connection itself.
@@ -141,10 +142,25 @@ pub async fn connect(
     let (ev_tx, ev_rx) = mpsc::channel(256);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let reason = run(conn, login, size, opts, &ev_tx, cmd_rx).await;
+        let (host, port) = (conn.host.trim().to_string(), conn.port);
+        let mut reason = run(conn, login, size, opts, &ev_tx, cmd_rx).await;
+        if reason.is_failure() {
+            reason = with_target(reason, &host, port)
+                .detail(t!("ssh.detail.rift"), env!("CARGO_PKG_VERSION"));
+        }
         let _ = ev_tx.send(SessionEvent::Closed { reason }).await;
     });
     (SessionHandle { tx: cmd_tx }, ev_rx)
+}
+
+/// Puts host name and port first unless the details already name the host.
+fn with_target(e: ConnectError, host: &str, port: u16) -> ConnectError {
+    let named = [t!("ssh.detail.host"), t!("ssh.detail.host_name")];
+    if e.details.iter().any(|(l, _)| named.iter().any(|n| n == l)) {
+        return e;
+    }
+    e.context(t!("ssh.detail.port"), port)
+        .context(t!("ssh.detail.host_name"), host)
 }
 
 /// Runs the whole session and returns the reason it ended.
@@ -155,7 +171,7 @@ async fn run(
     opts: ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
     mut cmds: mpsc::UnboundedReceiver<Command>,
-) -> String {
+) -> ConnectError {
     // Connect and log in, while still honouring Close and remembering resizes.
     let established = {
         let setup = establish(&conn, &login, size, &opts, events);
@@ -164,7 +180,7 @@ async fn run(
             tokio::select! {
                 r = &mut setup => break r,
                 cmd = cmds.recv() => match cmd {
-                    None | Some(Command::Close) => return t!("ssh.closed.by_user").to_string(),
+                    None | Some(Command::Close) => return ConnectError::by_user(),
                     Some(Command::Resize(c, r)) => size = (c, r),
                     // Nothing to type into yet.
                     Some(Command::Write(_)) => {}
@@ -179,11 +195,11 @@ async fn run(
 
     if events.send(SessionEvent::Connected).await.is_err() {
         disconnect(&handle).await;
-        return t!("ssh.closed.by_user").to_string();
+        return ConnectError::by_user();
     }
     if !early.is_empty() && events.send(SessionEvent::Output(early)).await.is_err() {
         disconnect(&handle).await;
-        return t!("ssh.closed.by_user").to_string();
+        return ConnectError::by_user();
     }
     if size != opened_size {
         let _ = channel
@@ -194,31 +210,49 @@ async fn run(
         let line = format!("{}\n", conn.startup_command.trim_end());
         if let Err(e) = channel.data(line.as_bytes()).await {
             disconnect(&handle).await;
-            return lost(&e);
+            return ConnectError::lost(&e);
         }
     }
 
+    let since = Instant::now();
+    let mut exit_status = None;
     let reason = loop {
         tokio::select! {
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if events.send(SessionEvent::Output(data.to_vec())).await.is_err() {
-                        break t!("ssh.closed.by_user").to_string();
+                        break ConnectError::by_user();
                     }
                 }
-                Some(ChannelMsg::Close) | None => break t!("ssh.closed.remote").to_string(),
+                Some(ChannelMsg::ExitStatus { exit_status: s }) => exit_status = Some(s),
+                Some(ChannelMsg::Close) => {
+                    let e = ConnectError::new(ErrorKind::ClosedByServer, t!("ssh.err.closed_by_server"));
+                    break match exit_status {
+                        Some(s) => e.detail(t!("ssh.detail.exit_status"), s),
+                        None => e,
+                    }
+                    .detail(t!("ssh.detail.connected_for"), duration_text(since.elapsed()));
+                }
+                // The connection ended without the channel being closed.
+                None => {
+                    break ConnectError::new(ErrorKind::ConnectionLost, t!("ssh.err.lost"))
+                        .hint(t!("ssh.hint.lost"))
+                        .detail(t!("ssh.detail.error"), t!("ssh.detail.no_close"))
+                        .detail(t!("ssh.detail.connected_for"), duration_text(since.elapsed()));
+                }
                 Some(_) => {}
             },
             cmd = cmds.recv() => match cmd {
                 Some(Command::Write(bytes)) => {
                     if let Err(e) = channel.data(&bytes[..]).await {
-                        break lost(&e);
+                        break ConnectError::lost(&e)
+                            .detail(t!("ssh.detail.connected_for"), duration_text(since.elapsed()));
                     }
                 }
                 Some(Command::Resize(c, r)) => {
                     let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
                 }
-                None | Some(Command::Close) => break t!("ssh.closed.by_user").to_string(),
+                None | Some(Command::Close) => break ConnectError::by_user(),
             },
         }
     };
@@ -228,10 +262,6 @@ async fn run(
 
 async fn disconnect(handle: &Handle<ClientHandler>) {
     let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
-}
-
-pub(super) fn lost(e: &russh::Error) -> String {
-    t!("ssh.closed.lost", error = e.to_string()).to_string()
 }
 
 type Established = (
@@ -269,17 +299,15 @@ async fn establish(
     size: (u16, u16),
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
-) -> Result<Established, String> {
+) -> Result<Established, ConnectError> {
     let host = conn.host.trim();
-    let stream =
-        match tokio::time::timeout(opts.connect_timeout, tcp::connect(host, conn.port)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(t!("ssh.closed.connect_failed", host = host, error = e).to_string());
-            }
-            Err(_) => return Err(t!("ssh.closed.timeout", host = host).to_string()),
-        };
+    let port = conn.port;
+    let stream = tcp::connect(host, port, opts.connect_timeout)
+        .await
+        .map_err(|f| ConnectError::from_tcp(f, host, port, opts.connect_timeout))?;
     let _ = stream.set_nodelay(true);
+    let (stream, banner) = tcp::Recorded::new(stream);
+    let banner = move || banner.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     let stored = known_hosts::stored_algorithms(&opts.known_hosts, host, conn.port);
     let config = Arc::new(client::Config {
@@ -310,16 +338,27 @@ async fn establish(
             Ok(r) => break r,
             // The user is looking at the host key prompt: keep waiting.
             Err(_) if shared.prompting.load(Ordering::SeqCst) => continue,
-            Err(_) => return Err(t!("ssh.closed.timeout", host = host).to_string()),
+            Err(_) => {
+                return Err(ConnectError::handshake(
+                    None,
+                    &banner(),
+                    host,
+                    port,
+                    opts.connect_timeout,
+                ));
+            }
         }
     };
     let mut handle = match result {
         Ok(h) => h,
         Err(e) => {
             let reason = shared.reason.lock().unwrap().take();
-            return Err(reason.unwrap_or_else(|| lost(&e)));
+            return Err(reason.unwrap_or_else(|| {
+                ConnectError::handshake(Some(&e), &banner(), host, port, opts.connect_timeout)
+            }));
         }
     };
+    let server = banner();
 
     if let Err(reason) = auth::authenticate(
         &mut handle,
@@ -331,11 +370,20 @@ async fn establish(
     .await
     {
         disconnect(&handle).await;
-        return Err(reason);
+        return Err(reason.with_server(&server));
     }
 
+    // Which request a refusal or timeout belongs to.
+    const STEPS: [&str; 3] = ["session", "pty-req", "shell"];
+    let step = std::sync::atomic::AtomicUsize::new(0);
     let opened = tokio::time::timeout(opts.connect_timeout, async {
-        let mut ch = handle.channel_open_session().await.map_err(|e| lost(&e))?;
+        let mut ch = handle.channel_open_session().await.map_err(|e| {
+            ConnectError::new(ErrorKind::ShellRefused, t!("ssh.err.shell_refused"))
+                .hint(t!("ssh.hint.shell_refused"))
+                .detail(t!("ssh.detail.request"), "session")
+                .detail(t!("ssh.detail.error"), e)
+        })?;
+        step.store(1, Ordering::Relaxed);
         // pty-req and shell go out back to back (as OpenSSH does): one round
         // trip less. Replies come in request order (RFC 4254 5.4), and any
         // Failure closes the session, so the counting below is enough.
@@ -349,20 +397,36 @@ async fn establish(
             &[],
         )
         .await
-        .map_err(|e| lost(&e))?;
-        ch.request_shell(true).await.map_err(|e| lost(&e))?;
+        .map_err(|e| ConnectError::lost(&e))?;
+        ch.request_shell(true)
+            .await
+            .map_err(|e| ConnectError::lost(&e))?;
         let mut early = Vec::new();
-        confirmed(&mut ch, &mut early).await?;
-        confirmed(&mut ch, &mut early).await?;
-        Ok::<_, String>((ch, early))
+        confirmed(&mut ch, &mut early, "pty-req").await?;
+        step.store(2, Ordering::Relaxed);
+        confirmed(&mut ch, &mut early, "shell").await?;
+        Ok::<_, ConnectError>((ch, early))
     })
     .await
-    .unwrap_or_else(|_| Err(t!("ssh.closed.timeout", host = host).to_string()));
+    .unwrap_or_else(|_| {
+        Err(
+            ConnectError::new(ErrorKind::ShellTimeout, t!("ssh.err.shell_timeout"))
+                .hint(t!("ssh.hint.shell_timeout"))
+                .detail(
+                    t!("ssh.detail.request"),
+                    STEPS[step.load(Ordering::Relaxed)],
+                )
+                .detail(
+                    t!("ssh.detail.timeout"),
+                    format!("{} s", opts.connect_timeout.as_secs()),
+                ),
+        )
+    });
     match opened {
         Ok((ch, early)) => Ok((handle, ch, size, early)),
         Err(reason) => {
             disconnect(&handle).await;
-            Err(reason)
+            Err(reason.with_server(&server))
         }
     }
 }
@@ -373,18 +437,39 @@ const MAX_EARLY_OUTPUT: usize = 1024 * 1024;
 
 /// Waits for the server's answer to a channel request sent with want_reply.
 /// Shell output arriving meanwhile is appended to `early`, not dropped.
+/// `request`: its name (`pty-req`, `shell`), for the error details.
 async fn confirmed(
     ch: &mut russh::Channel<client::Msg>,
     early: &mut Vec<u8>,
-) -> Result<(), String> {
+    request: &str,
+) -> Result<(), ConnectError> {
     loop {
         match ch.wait().await {
             Some(ChannelMsg::Success) => return Ok(()),
-            Some(ChannelMsg::Failure) => return Err(t!("ssh.closed.shell_refused").to_string()),
-            Some(ChannelMsg::Close) | None => return Err(t!("ssh.closed.remote").to_string()),
+            Some(ChannelMsg::Failure) => {
+                return Err(ConnectError::new(
+                    ErrorKind::ShellRefused,
+                    t!("ssh.err.shell_refused"),
+                )
+                .hint(t!("ssh.hint.shell_refused"))
+                .detail(t!("ssh.detail.request"), request));
+            }
+            Some(ChannelMsg::Close) | None => {
+                return Err(
+                    ConnectError::new(ErrorKind::ShellRefused, t!("ssh.err.shell_closed"))
+                        .hint(t!("ssh.hint.shell_refused"))
+                        .detail(t!("ssh.detail.request"), request),
+                );
+            }
             Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                 if early.len() + data.len() > MAX_EARLY_OUTPUT {
-                    return Err(t!("ssh.closed.protocol_error").to_string());
+                    return Err(ConnectError::new(
+                        ErrorKind::TooMuchEarlyOutput,
+                        t!("ssh.err.early_output"),
+                    )
+                    .hint(t!("ssh.hint.early_output"))
+                    .detail(t!("ssh.detail.request"), request)
+                    .detail(t!("ssh.detail.limit"), "1 MiB"));
                 }
                 early.extend_from_slice(&data);
             }
@@ -397,7 +482,7 @@ async fn confirmed(
 #[derive(Default)]
 struct Shared {
     /// Why the handshake was refused (host key), for the `Closed` event.
-    reason: Mutex<Option<String>>,
+    reason: Mutex<Option<ConnectError>>,
     /// A host key prompt is open; the handshake timeout is suspended.
     prompting: AtomicBool,
 }
@@ -413,17 +498,27 @@ struct ClientHandler {
 impl ClientHandler {
     /// `Ok(())` if the key may be used. Only an `Unknown` key asks the user;
     /// a mismatch, revoked key or host certificate never reaches auth.
-    async fn verify(&self, key: &PublicKeyOrCertificate) -> Result<(), String> {
+    async fn verify(&self, key: &PublicKeyOrCertificate) -> Result<(), ConnectError> {
+        let file = || self.known_hosts.display().to_string();
         let key = match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
             // Host certificates would need CA validation: not supported in v1.
             PublicKeyOrCertificate::Certificate(_) => {
-                return Err(t!("ssh.closed.host_cert_unsupported").to_string());
+                return Err(ConnectError::new(
+                    ErrorKind::HostCertUnsupported,
+                    t!("ssh.err.host_cert_unsupported"),
+                )
+                .hint(t!("ssh.hint.host_cert_unsupported")));
             }
         };
         let fingerprint = known_hosts::fingerprint(key);
-        let status = known_hosts::check(&self.known_hosts, &self.host, self.port, key)
-            .map_err(|e| t!("ssh.closed.known_hosts_error", error = e).to_string())?;
+        let status =
+            known_hosts::check(&self.known_hosts, &self.host, self.port, key).map_err(|e| {
+                ConnectError::new(ErrorKind::KnownHostsError, t!("ssh.err.known_hosts"))
+                    .hint(t!("ssh.hint.known_hosts"))
+                    .detail(t!("ssh.detail.known_hosts"), file())
+                    .detail(t!("ssh.detail.error"), e)
+            })?;
         match status {
             HostKeyStatus::Known => Ok(()),
             HostKeyStatus::Unknown => {
@@ -433,7 +528,7 @@ impl ClientHandler {
                     .events
                     .send(SessionEvent::HostKey {
                         status,
-                        fingerprint,
+                        fingerprint: fingerprint.clone(),
                         reply: tx,
                     })
                     .await
@@ -441,7 +536,11 @@ impl ClientHandler {
                 let accepted = sent && rx.await.unwrap_or(false);
                 self.shared.prompting.store(false, Ordering::SeqCst);
                 if !accepted {
-                    return Err(t!("ssh.closed.host_key_rejected").to_string());
+                    return Err(ConnectError::new(
+                        ErrorKind::HostKeyRejected,
+                        t!("ssh.err.host_key_rejected"),
+                    )
+                    .detail(t!("ssh.detail.offered_key"), fingerprint));
                 }
                 // Trusted for this session even if saving fails; it asks again next time.
                 if let Err(e) = known_hosts::add(&self.known_hosts, &self.host, self.port, key) {
@@ -450,11 +549,25 @@ impl ClientHandler {
                 Ok(())
             }
             HostKeyStatus::Mismatch { .. } | HostKeyStatus::Revoked { .. } => {
-                let reason = if matches!(status, HostKeyStatus::Revoked { .. }) {
-                    t!("ssh.closed.host_key_revoked")
+                let mut reason = if let HostKeyStatus::Mismatch { stored } = &status {
+                    let (label, value) = crate::ui::dialogs::stored_key_text(stored);
+                    ConnectError::new(ErrorKind::HostKeyChanged, t!("ssh.err.host_key_changed"))
+                        .hint(t!("ssh.hint.host_key_changed"))
+                        .detail(t!("ssh.detail.offered_key"), &fingerprint)
+                        .detail(label, value)
                 } else {
-                    t!("ssh.closed.host_key_mismatch")
+                    ConnectError::new(ErrorKind::HostKeyRevoked, t!("ssh.err.host_key_revoked"))
+                        .hint(t!("ssh.hint.host_key_revoked"))
+                        .detail(t!("ssh.detail.offered_key"), &fingerprint)
                 };
+                reason = reason
+                    .detail(t!("ssh.detail.key_type"), key.algorithm().as_str())
+                    .detail(t!("ssh.detail.known_hosts"), file());
+                let lines = known_hosts::lines_for(&self.known_hosts, &self.host, self.port);
+                if !lines.is_empty() {
+                    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+                    reason = reason.detail(t!("ssh.detail.lines"), lines.join(", "));
+                }
                 let _ = self
                     .events
                     .send(SessionEvent::HostKeyBlocked {
@@ -462,7 +575,7 @@ impl ClientHandler {
                         fingerprint,
                     })
                     .await;
-                Err(reason.to_string())
+                Err(reason)
             }
         }
     }
