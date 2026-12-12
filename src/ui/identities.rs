@@ -390,18 +390,22 @@ impl Render for IdentitiesView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(muted)
                             .child(t!("identities.intro").to_string()),
                     )
+                    // Long translations wrap the intro, never squeeze the button.
                     .child(
-                        Button::new("new-identity")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label(t!("identities.new").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.new_identity(window, cx)
-                            })),
+                        div().flex_none().child(
+                            Button::new("new-identity")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label(t!("identities.new").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.new_identity(window, cx)
+                                })),
+                        ),
                     ),
             )
             .child(
