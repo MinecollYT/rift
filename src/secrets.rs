@@ -39,8 +39,15 @@ impl SecretKind {
     }
 }
 
+/// Credential target prefix. Tests use their own namespace so they can never
+/// read, overwrite or purge real `Rift/` entries.
+#[cfg(not(test))]
+const PREFIX: &str = "Rift";
+#[cfg(test)]
+const PREFIX: &str = "RiftTest";
+
 fn target(owner: Uuid, kind: SecretKind) -> String {
-    format!("Rift/{}/{owner}", kind.as_str())
+    format!("{PREFIX}/{}/{owner}", kind.as_str())
 }
 
 fn entry(owner: Uuid, kind: SecretKind) -> Result<keyring_core::Entry> {
@@ -128,8 +135,41 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(not(test))]
 fn keys_dir() -> PathBuf {
     crate::platform::config_dir().join("keys")
+}
+
+/// Tests never touch the real config folder: DPAPI fallback files go to a
+/// per-process temp folder.
+#[cfg(test)]
+fn keys_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rift-test-keys-{}", std::process::id()))
+}
+
+/// Deletes every secret of the tracked owners on drop (also on panic), in
+/// the test namespace only. Use one per test and `own` every id the test
+/// creates, directly or indirectly (copies, duplicates).
+#[cfg(test)]
+#[derive(Default)]
+pub struct TestSecrets(std::sync::Mutex<Vec<Uuid>>);
+
+#[cfg(test)]
+impl TestSecrets {
+    pub fn own(&self, id: Uuid) -> Uuid {
+        self.0.lock().unwrap().push(id);
+        id
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSecrets {
+    fn drop(&mut self) {
+        for id in self.0.get_mut().unwrap().drain(..) {
+            let _ = delete_all(id);
+        }
+        let _ = fs::remove_dir(keys_dir());
+    }
 }
 
 /// Stores `value`, replacing any earlier one.
@@ -187,9 +227,13 @@ pub fn delete_all(owner: Uuid) -> Result<()> {
         .try_for_each(|kind| delete_in(&dir, owner, kind))
 }
 
-/// `Rift/<kind>/<uuid>`, exactly as [`target`] writes it.
+/// `<PREFIX>/<kind>/<uuid>`, exactly as [`target`] writes it.
 fn is_rift_target(name: &str) -> bool {
-    let Some((kind, id)) = name.strip_prefix("Rift/").and_then(|r| r.split_once('/')) else {
+    let Some((kind, id)) = name
+        .strip_prefix(PREFIX)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.split_once('/'))
+    else {
         return false;
     };
     ALL_KINDS.iter().any(|k| k.as_str() == kind) && Uuid::try_parse(id).is_ok()
@@ -200,7 +244,7 @@ fn is_rift_target(name: &str) -> bool {
 /// to remove Rift's data). Returns how many were deleted.
 pub fn purge_credentials() -> Result<usize> {
     let _lock = cred_lock();
-    let targets = cred_enum::targets("Rift/*").context("listing credentials")?;
+    let targets = cred_enum::targets(&format!("{PREFIX}/*")).context("listing credentials")?;
     let mut deleted = 0;
     for name in targets.iter().filter(|n| is_rift_target(n)) {
         cred_enum::delete(name).context("deleting credential")?;
@@ -434,12 +478,14 @@ mod tests {
         assert!(is_rift_target(&target(id, SecretKind::Password)));
         assert!(is_rift_target(&target(id, SecretKind::PrivateKey)));
         for other in [
-            "Rift",
-            "Rift/Password",
-            "Rift/Password/not-a-uuid",
-            "Rift/Token/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
+            "RiftTest",
+            "RiftTest/Password",
+            "RiftTest/Password/not-a-uuid",
+            "RiftTest/Token/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
+            // The production namespace is never ours in tests.
+            "Rift/Password/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
             "git:https://github.com",
-            "RiftX/Password/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
+            "RiftTestX/Password/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
         ] {
             assert!(!is_rift_target(other), "{other}");
         }
@@ -451,10 +497,13 @@ mod tests {
         let (id, c) = setup();
         put_in(c.1.path(), id, SecretKind::Passphrase, &z("x")).unwrap();
         let name = target(id, SecretKind::Passphrase);
-        let found = cred_enum::targets(&name).unwrap();
-        assert_eq!(found, vec![name.clone()]);
-        cred_enum::delete(&name).unwrap();
-        assert!(cred_enum::targets(&name).unwrap().is_empty());
+        {
+            let _lock = cred_lock();
+            let found = cred_enum::targets(&name).unwrap();
+            assert_eq!(found, vec![name.clone()]);
+            cred_enum::delete(&name).unwrap();
+            assert!(cred_enum::targets(&name).unwrap().is_empty());
+        }
         assert!(
             get_in(c.1.path(), id, SecretKind::Passphrase)
                 .unwrap()

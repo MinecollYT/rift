@@ -15,7 +15,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::known_hosts::{self, HostKeyStatus};
@@ -407,7 +406,8 @@ async fn saved_password_is_used_without_prompt() {
     let env = env(srv.port, Some(&srv.host_key));
     let mut c = conn(srv.port);
     c.save_password = true;
-    let _cleanup = SecretCleanup(c.id);
+    let _cleanup = secrets::TestSecrets::default();
+    _cleanup.own(c.id);
     secrets::put(c.id, SecretKind::Password, &Zeroizing::new(PASSWORD.into())).unwrap();
     let (_h, mut rx) = connect(c, None, (80, 24), opts(&env)).await;
     let mut seen = Seen::default();
@@ -418,20 +418,6 @@ async fn saved_password_is_used_without_prompt() {
 
 fn client_key() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
-}
-
-/// Deletes test secrets even if an assertion fails.
-struct SecretCleanup(Uuid);
-impl Drop for SecretCleanup {
-    fn drop(&mut self) {
-        for k in [
-            SecretKind::PrivateKey,
-            SecretKind::Passphrase,
-            SecretKind::Password,
-        ] {
-            let _ = secrets::delete(self.0, k);
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -461,7 +447,8 @@ async fn imported_key_auth() {
         kind: IdentityKind::Imported,
         ..Default::default()
     };
-    let _cleanup = SecretCleanup(id.id);
+    let _cleanup = secrets::TestSecrets::default();
+    _cleanup.own(id.id);
     secrets::put(
         id.id,
         SecretKind::PrivateKey,
