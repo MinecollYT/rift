@@ -46,9 +46,13 @@ fn init_components(cx: &mut App) {
 }
 
 /// gpui-component themes are opaque. Clear the window surface and title bar
-/// so the Mica or Acrylic backdrop shows through (kept with `Solid`).
-/// Must run again after every theme change (light/dark switch).
+/// so the Mica or Acrylic backdrop (or the background picture) shows through
+/// (kept with `Solid`). Must run again after every theme change (light/dark
+/// switch).
 fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
+    cx.set_global(ui::style::PictureBackdrop(
+        backdrop == model::Backdrop::Image,
+    ));
     let theme = Theme::global_mut(cx);
     if backdrop == model::Backdrop::Solid {
         // A Windows 11 like neutral instead of the theme's pure black/white.

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
     Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -20,7 +21,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{
@@ -29,6 +30,7 @@ use gpui_component::{
 use rust_i18n::t;
 
 use super::app::{self, Workspace};
+use super::background;
 use super::dialogs;
 use super::icons::{self, RiftIcon};
 use super::identities::IdentitiesView;
@@ -82,6 +84,10 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.button_primary = accent;
         c.button_primary_hover = accent.opacity(0.9);
         c.button_primary_active = accent.opacity(0.8);
+        // The accents are mid-tone: white text reads on all of them (the dark
+        // theme's default would be near-black on purple).
+        c.primary_foreground = gpui::white();
+        c.button_primary_foreground = gpui::white();
         c.ring = accent;
     });
 }
@@ -272,6 +278,60 @@ impl SettingsModel {
         .detach();
     }
 
+    /// "Choose image...": copies the picked file into the config folder
+    /// (off the UI thread) and switches the window background to it.
+    fn choose_background(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("settings.background.choose").to_string().into()),
+        });
+        let dir = self.workspace.read(cx).dir.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(src) = paths.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { background::import(&src, &dir) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(name) => this.edit(
+                    |s| {
+                        s.background_image = Some(name);
+                        s.backdrop = Backdrop::Image;
+                    },
+                    cx,
+                ),
+                Err(e) => this.fail(
+                    t!("settings.background.error", error = format!("{e:#}")).to_string(),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Remove image": back to Mica, the copy and the cache are deleted.
+    fn remove_background(&mut self, cx: &mut Context<Self>) {
+        let dir = self.workspace.read(cx).dir.clone();
+        self.edit(
+            |s| {
+                s.background_image = None;
+                s.backdrop = Backdrop::Mica;
+            },
+            cx,
+        );
+        cx.background_executor()
+            .spawn(async move { background::remove(&dir) })
+            .detach();
+    }
+
     fn check_updates_now(&mut self, cx: &mut Context<Self>) {
         // A failed install can be retried after a new check.
         self.workspace.update(cx, |ws, cx| {
@@ -377,6 +437,8 @@ pub struct SettingsView {
     bindings: BTreeMap<Action, Entity<InputState>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
+    /// UI language the search placeholder was last set in.
+    search_locale: String,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -447,6 +509,7 @@ impl SettingsView {
             page: SettingsPage::Appearance,
             bindings,
             search,
+            search_locale: rust_i18n::locale().to_string(),
             scroll: ScrollHandle::new(),
             _subscriptions: subs,
         }
@@ -497,7 +560,7 @@ impl SettingsView {
     fn build_page(&self, page: SettingsPage, cx: &App) -> Page {
         let m = &self.model;
         match page {
-            SettingsPage::Appearance => appearance_page(m),
+            SettingsPage::Appearance => appearance_page(m, cx),
             SettingsPage::Terminal => terminal_page(m),
             SettingsPage::Connections => connections_page(m),
             SettingsPage::Identities => identities_page(&self.identities),
@@ -686,23 +749,38 @@ impl SettingsView {
                 );
             }
         }
+        // Menus opened in here keep their margin to this area.
         div()
-            .id("settings-content")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px_8()
-            .pt_6()
-            .pb_10()
-            .child(body)
+            .child(super::menu::area())
+            .child(
+                div()
+                    .id("settings-content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px_8()
+                    .pt_6()
+                    .pb_10()
+                    .child(body),
+            )
             .into_any_element()
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The language can change while this page is open.
+        let placeholder = t!("settings.search_placeholder");
+        if *rust_i18n::locale() != *self.search_locale {
+            self.search_locale = rust_i18n::locale().to_string();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
         let error = self.model.read(cx).error.clone();
         let danger = cx.theme().danger;
         div()
@@ -1052,8 +1130,8 @@ fn render_control(
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     labels.iter().enumerate().fold(menu, |menu, (i, l)| {
                         let (m, set) = (m.clone(), set.clone());
-                        menu.item(PopupMenuItem::new(l.clone()).checked(i == ix).on_click(
-                            move |_, _, cx| {
+                        menu.item(MenuItem::new(l.clone()).checked(i == ix).on_click(
+                            move |_, cx| {
                                 let set = set.clone();
                                 m.update(cx, |m, cx| m.edit(|s| set(s, i), cx))
                             },
@@ -1116,6 +1194,7 @@ const LANGUAGES: &[(Language, &str)] = &[
 const BACKDROPS: &[(Backdrop, &str)] = &[
     (Backdrop::Mica, "settings.backdrop.mica"),
     (Backdrop::Acrylic, "settings.backdrop.acrylic"),
+    (Backdrop::Image, "settings.backdrop.image"),
     (Backdrop::Solid, "settings.backdrop.solid"),
 ];
 const THEMES: &[(ThemeSetting, &str)] = &[
@@ -1202,8 +1281,129 @@ fn element(f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Element
     Rc::new(f)
 }
 
-fn appearance_page(_: &Entity<SettingsModel>) -> Page {
-    Page::new(vec![
+/// Slider state of a percentage row, kept across renders by row id.
+struct SliderInput {
+    state: Entity<SliderState>,
+    /// The setting value last shown, to pick up changes made elsewhere.
+    synced: u8,
+    _sub: Subscription,
+}
+
+/// 0 to 100 slider bound to a setting. Commits when the thumb is released
+/// (or moved by a key), so dragging does not write config.toml every frame.
+fn percent_slider(
+    m: &Entity<SettingsModel>,
+    id: &'static str,
+    label_key: &'static str,
+    get: Get<u8>,
+    set: Set<u8>,
+) -> Control {
+    let m = m.clone();
+    Control::Element(element(move |window, cx| {
+        let value = get(m.read(cx).settings(cx));
+        let holder = window.use_keyed_state(
+            SharedString::from(format!("settings-slider-{id}")),
+            cx,
+            |_, cx| {
+                let state = cx.new(|_| {
+                    SliderState::new()
+                        .min(0.)
+                        .max(100.)
+                        .step(1.)
+                        .default_value(f32::from(value))
+                });
+                let m = m.clone();
+                let _sub = cx.subscribe(&state, move |_, _, ev: &SliderEvent, cx| {
+                    if let SliderEvent::Release(v) = ev {
+                        let v = v.start().round().clamp(0., 100.) as u8;
+                        m.update(cx, |m, cx| {
+                            if get(m.settings(cx)) != v {
+                                m.edit(|s| set(s, v), cx)
+                            }
+                        });
+                    }
+                });
+                SliderInput {
+                    state,
+                    synced: value,
+                    _sub,
+                }
+            },
+        );
+        let state = holder.read(cx).state.clone();
+        // A change from elsewhere (reset page). The thumb may be ahead of
+        // the setting while it is dragged, so compare with the last sync.
+        if holder.read(cx).synced != value {
+            holder.update(cx, |h, _| h.synced = value);
+            state.update(cx, |s, cx| s.set_value(f32::from(value), window, cx));
+        }
+        let shown = state.read(cx).value().start().round() as u8;
+        div()
+            .h_flex()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(160.))
+                    .child(Slider::new(&state).accessibility_label(t!(label_key).to_string())),
+            )
+            .child(
+                div()
+                    .w(px(36.))
+                    .text_sm()
+                    .text_right()
+                    .child(shown.to_string()),
+            )
+            .into_any_element()
+    }))
+}
+
+/// Picture row: file state, "Choose image..." and "Remove image".
+fn background_image_row(m: &Entity<SettingsModel>, cx: &App) -> Row {
+    let has_image = m.read(cx).settings(cx).background_image.is_some();
+    let model = m.clone();
+    Row::new(
+        "background-image",
+        RiftIcon::Image,
+        "settings.background.image",
+        Control::Element(element(move |_, cx| {
+            let has_image = model.read(cx).settings(cx).background_image.is_some();
+            let (choose, remove) = (model.clone(), model.clone());
+            div()
+                .h_flex()
+                .gap_2()
+                .when(has_image, |d| {
+                    d.child(
+                        Button::new("background-remove")
+                            .ghost()
+                            .small()
+                            .label(t!("settings.background.remove").to_string())
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                remove.update(cx, |m, cx| m.remove_background(cx))
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("background-choose")
+                        .outline()
+                        .small()
+                        .label(t!("settings.background.choose").to_string())
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            choose.update(cx, |m, cx| m.choose_background(cx))
+                        }),
+                )
+                .into_any_element()
+        })),
+    )
+    .desc(if has_image {
+        "settings.background.chosen"
+    } else {
+        "settings.background.none"
+    })
+}
+
+fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
+    let picture = m.read(cx).settings(cx).backdrop == Backdrop::Image;
+    let mut sections = vec![
         Section::new()
             .row(
                 Row::new(
@@ -1245,7 +1445,47 @@ fn appearance_page(_: &Entity<SettingsModel>) -> Page {
                 .desc("settings.accent.desc")
                 .field(field!(accent)),
             ),
-    ])
+    ];
+    if picture {
+        sections.push(
+            Section::new()
+                .title("settings.background.title")
+                .row(background_image_row(m, cx))
+                .row(
+                    Row::new(
+                        "background-blur",
+                        RiftIcon::Droplet,
+                        "settings.background.blur",
+                        percent_slider(
+                            m,
+                            "background-blur",
+                            "settings.background.blur",
+                            |s| s.background_blur,
+                            |s, v| s.background_blur = v,
+                        ),
+                    )
+                    .desc("settings.background.blur_desc")
+                    .field(field!(background_blur)),
+                )
+                .row(
+                    Row::new(
+                        "background-dim",
+                        RiftIcon::SunDim,
+                        "settings.background.dim",
+                        percent_slider(
+                            m,
+                            "background-dim",
+                            "settings.background.dim",
+                            |s| s.background_dim,
+                            |s, v| s.background_dim = v,
+                        ),
+                    )
+                    .desc("settings.background.dim_desc")
+                    .field(field!(background_dim)),
+                ),
+        );
+    }
+    Page::new(sections)
 }
 
 fn terminal_page(_: &Entity<SettingsModel>) -> Page {

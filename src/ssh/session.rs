@@ -323,7 +323,7 @@ async fn establish(
         return Err(reason);
     }
 
-    let opened = async {
+    let opened = tokio::time::timeout(opts.connect_timeout, async {
         let mut ch = handle.channel_open_session().await.map_err(|e| lost(&e))?;
         // pty-req and shell go out back to back (as OpenSSH does): one round
         // trip less. Replies come in request order (RFC 4254 5.4), and any
@@ -344,8 +344,9 @@ async fn establish(
         confirmed(&mut ch, &mut early).await?;
         confirmed(&mut ch, &mut early).await?;
         Ok::<_, String>((ch, early))
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| Err(t!("ssh.closed.timeout", host = host).to_string()));
     match opened {
         Ok((ch, early)) => Ok((handle, ch, size, early)),
         Err(reason) => {
@@ -354,6 +355,10 @@ async fn establish(
         }
     }
 }
+
+/// Cap for output buffered before the shell is confirmed. Legit output
+/// (motd, banner) is tiny; a hostile server must not exhaust memory here.
+const MAX_EARLY_OUTPUT: usize = 1024 * 1024;
 
 /// Waits for the server's answer to a channel request sent with want_reply.
 /// Shell output arriving meanwhile is appended to `early`, not dropped.
@@ -367,6 +372,9 @@ async fn confirmed(
             Some(ChannelMsg::Failure) => return Err(t!("ssh.closed.shell_refused").to_string()),
             Some(ChannelMsg::Close) | None => return Err(t!("ssh.closed.remote").to_string()),
             Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                if early.len() + data.len() > MAX_EARLY_OUTPUT {
+                    return Err(t!("ssh.closed.protocol_error").to_string());
+                }
                 early.extend_from_slice(&data);
             }
             Some(_) => {}

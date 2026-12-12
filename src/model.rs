@@ -39,6 +39,8 @@ pub enum Backdrop {
     Acrylic,
     /// Plain theme color, no transparency.
     Solid,
+    /// A picture of the user's choice ([`Settings::background_image`]).
+    Image,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -186,6 +188,14 @@ pub struct Settings {
     pub language: Language,
     pub theme: Theme,
     pub backdrop: Backdrop,
+    /// File name of the background picture's copy in the config folder
+    /// (relative, so it survives a move of the folder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_image: Option<String>,
+    /// Blur of the background picture, 0 (sharp) to 100.
+    pub background_blur: u8,
+    /// How much the theme color covers the picture, 0 to 100.
+    pub background_dim: u8,
     pub font_family: String,
     pub font_size: f32,
     pub scrollback: usize,
@@ -218,6 +228,9 @@ impl Default for Settings {
             language: Language::default(),
             theme: Theme::default(),
             backdrop: Backdrop::default(),
+            background_image: None,
+            background_blur: 30,
+            background_dim: 40,
             font_family: "Cascadia Mono".into(),
             font_size: 13.0,
             scrollback: 10_000,

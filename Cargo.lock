@@ -5849,6 +5849,7 @@ dependencies = [
  "gpui-pre-platform",
  "hmac 0.13.0",
  "ico",
+ "image",
  "keyring",
  "keyring-core",
  "rand 0.10.5",

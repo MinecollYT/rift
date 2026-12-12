@@ -10,10 +10,27 @@ pub fn resolve(locale_name: &str) -> &'static str {
     }
 }
 
-/// Locale name of the Windows user profile, e.g. "de-DE". Empty if unavailable.
+/// The Windows display language of the user, e.g. "de-DE" (the language
+/// Windows itself shows, not the regional format). Falls back to the user
+/// locale. Empty if unavailable.
 #[cfg(windows)]
 fn system_locale_name() -> String {
-    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    use windows_sys::Win32::Globalization::{
+        GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME,
+    };
+    let mut buf = [0u16; 256];
+    let (mut count, mut len) = (0u32, buf.len() as u32);
+    // SAFETY: buf is valid for `len` u16 writes; the call writes a
+    // double-NUL terminated list of language names into it.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buf.as_mut_ptr(), &mut len)
+    };
+    if ok != 0 && count > 0 {
+        let first: Vec<u16> = buf.iter().copied().take_while(|c| *c != 0).collect();
+        if !first.is_empty() {
+            return String::from_utf16_lossy(&first);
+        }
+    }
     let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
     // SAFETY: buf is valid for 85 u16 writes, matching the length passed.
     let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };

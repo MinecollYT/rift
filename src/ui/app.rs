@@ -6,12 +6,14 @@ use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, canvas, div, img, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Entity,
+    FocusHandle, Focusable as _, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement, Render, RenderImage, Styled, StyledImage as _, Subscription, WeakEntity, Window,
+    canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
@@ -21,6 +23,7 @@ use gpui_component::{
 use rust_i18n::t;
 use uuid::Uuid;
 
+use super::background;
 use super::connection_editor::ConnectionEditor;
 use super::dialogs;
 use super::icons;
@@ -30,7 +33,7 @@ use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
-use crate::model::{Auth, Config, Connection, Identity, KeySource, Profile, Settings};
+use crate::model::{Auth, Backdrop, Config, Connection, Identity, KeySource, Profile, Settings};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
 use crate::term::view::{Target, TerminalView};
@@ -549,6 +552,7 @@ pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App
     platform::apply_backdrop(window, settings.backdrop);
     platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
     crate::make_theme_translucent(cx, settings.backdrop);
+    super::menu::apply_popup_theme(settings.backdrop, cx);
 }
 
 /// Applies the look of `settings` (language, theme, accent) to the app.
@@ -630,7 +634,21 @@ pub struct RiftApp {
     update: Option<update::Release>,
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
+    background: Background,
     _subs: Vec<Subscription>,
+}
+
+/// The background picture as drawn (Backdrop::Image).
+#[derive(Default)]
+struct Background {
+    /// Copy name and blur the picture is (being) made for; `None` = no picture.
+    key: Option<(String, u8)>,
+    image: Option<Arc<RenderImage>>,
+    /// Bumped on every change; a load that finishes late is dropped.
+    generation: u64,
+    /// Fade-in animation id: changes only when a picture appears, not when
+    /// a new blur replaces the one on screen.
+    fade: u64,
 }
 
 impl RiftApp {
@@ -664,8 +682,11 @@ impl RiftApp {
             welcome: None,
             update: None,
             painted: Rc::new(Cell::new(false)),
+            background: Background::default(),
             _subs: subs,
         };
+        let settings = app.workspace.read(cx).config.settings.clone();
+        app.sync_background(&settings, true, window, cx);
         if first_run {
             app.open_welcome(true, window, cx);
         }
@@ -831,6 +852,7 @@ impl RiftApp {
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         apply_window_theme(s, window, cx);
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
+        self.sync_background(s, false, window, cx);
         crate::keymap::rebind(s, cx);
         // The language may have changed.
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
@@ -848,6 +870,109 @@ impl RiftApp {
         for t in terminals {
             t.update(cx, |t, cx| t.apply_settings(s, window, cx));
         }
+    }
+
+    /// Loads or rebuilds the background picture when the picture or its blur
+    /// changed. Decoding and blurring run on a background thread; at
+    /// `startup` the cached picture is loaded (built only if it is missing),
+    /// the first frame shows the plain backdrop and the picture fades in.
+    fn sync_background(
+        &mut self,
+        s: &Settings,
+        startup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let want = match (&s.backdrop, &s.background_image) {
+            (Backdrop::Image, Some(name)) => Some((name.clone(), s.background_blur)),
+            _ => None,
+        };
+        if want == self.background.key {
+            return;
+        }
+        self.background.key = want.clone();
+        self.background.generation += 1;
+        let generation = self.background.generation;
+        let Some((name, blur)) = want else {
+            if let Some(old) = self.background.image.take() {
+                cx.drop_image(old, Some(window));
+            }
+            cx.notify();
+            return;
+        };
+        let dir = self.workspace.read(cx).dir.clone();
+        let screen = screen_pixels(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if !startup {
+                // Debounce: slider steps from the keyboard come quickly.
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let current = this
+                    .read_with(cx, |app, _| app.background.generation == generation)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match startup
+                        .then(|| background::load_cache(&dir, &name))
+                        .flatten()
+                    {
+                        Some(img) => Ok(img),
+                        None => background::build_cache(&dir, &name, blur, screen),
+                    }
+                })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                if app.background.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(img) => {
+                        match app.background.image.replace(img) {
+                            Some(old) => cx.drop_image(old, Some(window)),
+                            None => app.background.fade = generation,
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => eprintln!("background image: {e:#}"),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The background picture with the dim layer over it, behind everything.
+    fn render_background(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let image = self.background.image.clone()?;
+        let s = &self.workspace.read(cx).config.settings;
+        let dim = f32::from(s.background_dim.min(100)) / 100.;
+        let veil = if cx.theme().is_dark() {
+            gpui::hsla(0., 0., 0.08, dim)
+        } else {
+            gpui::hsla(0., 0., 0.97, dim)
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    img(ImageSource::Render(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(div().absolute().inset_0().bg(veil))
+                .with_animation(
+                    ("background-fade", self.background.fade),
+                    Animation::new(Duration::from_millis(250)),
+                    |d, t| d.opacity(t),
+                ),
+        )
     }
 
     /// Shows the welcome page. On the first run, Skip still writes a default
@@ -1262,18 +1387,25 @@ impl Render for RiftApp {
         if let Some(welcome) = self.welcome.clone() {
             // No window shortcuts while the welcome page is up.
             return div()
+                .relative()
                 .v_flex()
                 .size_full()
+                .child(super::menu::layer(cx))
+                .children(self.render_background(cx))
                 .child(self.render_title_bar(cx))
                 .child(div().flex_1().min_h_0().child(welcome))
                 .child(probe)
                 .into_any_element();
         }
         let tabs = self.tabs.clone();
-        // No background on the root so the Mica material shows through.
+        // No background on the root so the Mica material (or the background
+        // picture, drawn first) shows through.
         div()
+            .relative()
             .v_flex()
             .size_full()
+            .child(super::menu::layer(cx))
+            .children(self.render_background(cx))
             .key_context("Rift")
             .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
@@ -1372,6 +1504,20 @@ impl Render for RiftApp {
             .child(probe)
             .into_any_element()
     }
+}
+
+/// Size of the window's display in physical pixels (the background picture
+/// is cached at that size).
+fn screen_pixels(window: &Window, cx: &App) -> (u32, u32) {
+    let size = window
+        .display(cx)
+        .map(|d| d.bounds().size)
+        .unwrap_or_else(|| window.viewport_size());
+    let scale = window.scale_factor();
+    (
+        (f32::from(size.width) * scale).round() as u32,
+        (f32::from(size.height) * scale).round() as u32,
+    )
 }
 
 /// Invisible element that logs the first painted frame.

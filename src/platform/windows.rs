@@ -17,7 +17,7 @@ pub fn apply_backdrop(window: &mut Window, backdrop: crate::model::Backdrop) {
         Backdrop::Solid => {
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         }
-        Backdrop::Mica => {
+        Backdrop::Mica | Backdrop::Image => {
             window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
         }
         Backdrop::Acrylic => {
