@@ -40,6 +40,17 @@ pub enum LoadResult<T> {
 }
 
 impl<T> LoadResult<T> {
+    /// Borrow the loaded value (defaults when missing/corrupt).
+    pub fn value(&self) -> &T {
+        match self {
+            Self::Ok(v)
+            | Self::Missing(v)
+            | Self::Corrupt { value: v, .. }
+            | Self::QuarantineFailed { value: v, .. }
+            | Self::Unreadable { value: v, .. } => v,
+        }
+    }
+
     /// The loaded value, or defaults when missing/corrupt.
     pub fn into_value(self) -> T {
         match self {

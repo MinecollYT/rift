@@ -1,14 +1,20 @@
 //! Host key checking against an OpenSSH-format `known_hosts` file.
 //!
-//! Thin layer over russh's helpers (plain, `[host]:port` and hashed `|1|`
-//! entries). Unlike russh's `check_known_hosts_path`, a stored key of a
-//! different type for the same host counts as a mismatch, never as unknown.
+//! Own parser following sshd(8) "SSH_KNOWN_HOSTS FILE FORMAT": whitespace
+//! separated fields, comma lists, `*`/`?` wildcards, `!negation`,
+//! `[host]:port`, hashed `|1|` entries, `@revoked` and `@cert-authority`.
+//! Fails closed: only a missing file means "unknown"; revoked keys and hosts
+//! covered by a CA line never come back as `Unknown`/`Known` by accident.
 
 use std::io;
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{Error, known_hosts};
+use sha1::Sha1;
 
 /// Result of comparing a presented host key with the known_hosts file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +23,23 @@ pub enum HostKeyStatus {
     Known,
     /// The host is not listed (or the file does not exist).
     Unknown,
-    /// The host is listed with other key(s). Must always block the connection.
-    Mismatch { stored_fingerprint: String },
+    /// The host is listed with other key(s), or covered by a `@cert-authority`
+    /// line (CA validation is not supported). Must always block the connection.
+    Mismatch { stored: StoredKey },
+    /// The presented key is marked `@revoked`. Must always block the connection.
+    Revoked { fingerprint: String },
+}
+
+/// What the known_hosts file holds for a host on mismatch. Kept as data so
+/// the UI can translate the wording via `t!()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredKey {
+    /// A plain host key line; SHA256 fingerprint.
+    Plain(String),
+    /// A `@cert-authority` line; SHA256 fingerprint of the CA key.
+    CertAuthority(String),
+    /// A line whose key could not be parsed; the key type field as written.
+    Unparseable(String),
 }
 
 /// OpenSSH-style SHA256 fingerprint, e.g. `SHA256:abc...`.
@@ -33,23 +54,149 @@ fn to_io(e: Error) -> io::Error {
     }
 }
 
+/// `*` and `?` glob match (ASCII case-insensitive, like OpenSSH host matching).
+fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len()
+            && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t]))
+        {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn hashed_match(entry: &str, name: &str) -> bool {
+    let Some(rest) = entry.strip_prefix("|1|") else {
+        return false;
+    };
+    let Some((salt, hash)) = rest.split_once('|') else {
+        return false;
+    };
+    let (Ok(salt), Ok(hash)) = (STANDARD.decode(salt), STANDARD.decode(hash)) else {
+        return false;
+    };
+    let Ok(mut mac) = <Hmac<Sha1> as KeyInit>::new_from_slice(&salt) else {
+        return false;
+    };
+    mac.update(name.to_ascii_lowercase().as_bytes());
+    mac.verify_slice(&hash).is_ok()
+}
+
+/// Does the hosts field of a line cover `name` (`host` or `[host]:port`)?
+fn hosts_match(field: &str, name: &str) -> bool {
+    if field.starts_with("|1|") {
+        return hashed_match(field, name);
+    }
+    let mut positive = false;
+    for pat in field.split(',') {
+        if let Some(neg) = pat.strip_prefix('!') {
+            if wildcard(neg.as_bytes(), name.as_bytes()) {
+                return false;
+            }
+        } else if wildcard(pat.as_bytes(), name.as_bytes()) {
+            positive = true;
+        }
+    }
+    positive
+}
+
+#[derive(PartialEq)]
+enum Marker {
+    None,
+    Revoked,
+    CertAuthority,
+}
+
 /// Check `key` for `host:port` against the known_hosts file at `path`.
 pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<HostKeyStatus> {
-    let stored = match known_hosts::known_host_keys_path(host, port, path) {
-        Ok(keys) => keys,
-        Err(Error::IO(e)) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(HostKeyStatus::Unknown);
-        }
-        Err(e) => return Err(to_io(e)),
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HostKeyStatus::Unknown),
+        Err(e) => return Err(e),
     };
-    if stored.iter().any(|(_, k)| k.key_data() == key.key_data()) {
-        return Ok(HostKeyStatus::Known);
+    let text = String::from_utf8_lossy(&bytes);
+    let name = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+
+    let mut known = false;
+    // First stored key that covers this host.
+    let mut listed: Option<StoredKey> = None;
+    for line in text.lines() {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(mut first) = fields.next() else {
+            continue;
+        };
+        let marker = match first {
+            "@revoked" => Marker::Revoked,
+            "@cert-authority" => Marker::CertAuthority,
+            m if m.starts_with('@') => continue, // unknown marker: OpenSSH skips
+            _ => Marker::None,
+        };
+        if marker != Marker::None {
+            let Some(h) = fields.next() else { continue };
+            first = h;
+        }
+        let (Some(ty), Some(b64)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let parsed = PublicKey::from_openssh(&format!("{ty} {b64}"));
+        let Ok(stored) = parsed else {
+            // Unparseable key (e.g. ssh-dss): never trusted, but if it covers this
+            // host a different presented key must block, not fall to TOFU.
+            if marker != Marker::Revoked && hosts_match(first, &name) {
+                listed.get_or_insert_with(|| StoredKey::Unparseable(ty.to_string()));
+            }
+            continue;
+        };
+        if marker == Marker::Revoked {
+            if stored.key_data() == key.key_data() {
+                return Ok(HostKeyStatus::Revoked {
+                    fingerprint: fingerprint(key),
+                });
+            }
+            continue;
+        }
+        if !hosts_match(first, &name) {
+            continue;
+        }
+        if marker == Marker::None && stored.key_data() == key.key_data() {
+            known = true;
+        }
+        // A CA line has no host key of its own: tag it so the dialog does not
+        // present the CA fingerprint as the host's old key.
+        listed.get_or_insert_with(|| match marker {
+            Marker::CertAuthority => StoredKey::CertAuthority(fingerprint(&stored)),
+            _ => StoredKey::Plain(fingerprint(&stored)),
+        });
     }
-    Ok(match stored.first() {
-        Some((_, k)) => HostKeyStatus::Mismatch {
-            stored_fingerprint: fingerprint(k),
-        },
-        None => HostKeyStatus::Unknown,
+    // A revoked line later in the file still wins, so Known is decided last.
+    Ok(match (known, listed) {
+        (true, _) => HostKeyStatus::Known,
+        (false, Some(stored)) => HostKeyStatus::Mismatch { stored },
+        (false, None) => HostKeyStatus::Unknown,
     })
 }
 
@@ -132,7 +279,7 @@ mod tests {
         assert_eq!(
             check(&p, "example.org", 22, &key(ED_B)).unwrap(),
             HostKeyStatus::Mismatch {
-                stored_fingerprint: fingerprint(&key(ED_A))
+                stored: StoredKey::Plain(fingerprint(&key(ED_A)))
             }
         );
     }
@@ -175,13 +322,192 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_markers_ignored() {
+    fn comments_and_non_matching_markers_ignored() {
         let (_d, p) = file(&format!(
             "# example.org {ED_B}\n\n@cert-authority *.example.org {ED_B}\n@revoked example.org {ED_B}\nexample.org {ED_A}\n"
         ));
         assert_eq!(
             check(&p, "example.org", 22, &key(ED_A)).unwrap(),
             HostKeyStatus::Known
+        );
+    }
+
+    #[test]
+    fn unparseable_key_type_for_host_still_mismatches() {
+        let st = status(
+            "example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n",
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert_eq!(
+            st,
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::Unparseable("ssh-dss".into())
+            }
+        );
+    }
+
+    #[test]
+    fn unparseable_cert_authority_for_host_still_mismatches() {
+        let c = "@cert-authority *.example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n";
+        assert_eq!(
+            status(c, "a.example.org", 22, ED_A),
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::Unparseable("ssh-dss".into())
+            }
+        );
+        assert_eq!(status(c, "other.org", 22, ED_A), HostKeyStatus::Unknown);
+        // An unparseable revoked line still does not mark the host as listed.
+        let c = "@revoked example.org ssh-dss AAAAB3NzaC1kc3MAAAAA\n";
+        assert_eq!(status(c, "example.org", 22, ED_A), HostKeyStatus::Unknown);
+    }
+
+    #[test]
+    fn cert_authority_mismatch_is_labelled() {
+        let st = status(
+            &format!("@cert-authority example.org {ED_B}\n"),
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert_eq!(
+            st,
+            HostKeyStatus::Mismatch {
+                stored: StoredKey::CertAuthority(fingerprint(&key(ED_B)))
+            }
+        );
+    }
+
+    fn status(content: &str, host: &str, port: u16, k: &str) -> HostKeyStatus {
+        let (_d, p) = file(content);
+        check(&p, host, port, &key(k)).unwrap()
+    }
+
+    #[test]
+    fn revoked_key_blocks_even_if_known() {
+        let st = status(
+            &format!("example.org {ED_A}\n@revoked example.org {ED_A}\n"),
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert_eq!(
+            st,
+            HostKeyStatus::Revoked {
+                fingerprint: fingerprint(&key(ED_A))
+            }
+        );
+        // Revoked line before the known line too.
+        let st = status(
+            &format!("@revoked example.org {ED_A}\nexample.org {ED_A}\n"),
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert!(matches!(st, HostKeyStatus::Revoked { .. }));
+    }
+
+    #[test]
+    fn revoked_matches_any_host() {
+        let st = status(
+            &format!("@revoked unrelated.example {ED_A}\n"),
+            "example.org",
+            22,
+            ED_A,
+        );
+        assert!(matches!(st, HostKeyStatus::Revoked { .. }));
+        let st = status(
+            &format!("@revoked unrelated.example {ED_A}\n"),
+            "example.org",
+            22,
+            ED_B,
+        );
+        assert_eq!(st, HostKeyStatus::Unknown);
+    }
+
+    #[test]
+    fn cert_authority_for_host_is_mismatch_not_unknown() {
+        let c = format!("@cert-authority *.example.org {ED_B}\n");
+        assert!(matches!(
+            status(&c, "a.example.org", 22, ED_A),
+            HostKeyStatus::Mismatch { .. }
+        ));
+        // Even presenting the CA key itself as a plain host key is not trusted.
+        assert!(matches!(
+            status(&c, "a.example.org", 22, ED_B),
+            HostKeyStatus::Mismatch { .. }
+        ));
+        assert_eq!(status(&c, "other.org", 22, ED_A), HostKeyStatus::Unknown);
+    }
+
+    #[test]
+    fn wildcard_entry_mismatch() {
+        let c = format!("*.example.org {ED_A}\n");
+        assert_eq!(status(&c, "a.example.org", 22, ED_A), HostKeyStatus::Known);
+        assert!(matches!(
+            status(&c, "a.example.org", 22, ED_B),
+            HostKeyStatus::Mismatch { .. }
+        ));
+        assert_eq!(status(&c, "example.com", 22, ED_B), HostKeyStatus::Unknown);
+    }
+
+    #[test]
+    fn negated_pattern_excludes() {
+        let c = format!("*.example.org,!bad.example.org {ED_A}\n");
+        assert_eq!(status(&c, "ok.example.org", 22, ED_A), HostKeyStatus::Known);
+        assert_eq!(
+            status(&c, "bad.example.org", 22, ED_A),
+            HostKeyStatus::Unknown
+        );
+        let c = format!("!bad.example.org,*.example.org {ED_A}\n");
+        assert_eq!(
+            status(&c, "bad.example.org", 22, ED_A),
+            HostKeyStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn comma_list_and_tabs() {
+        let c = format!("one.org,two.org\t{ED_A}\n  three.org \t {ED_B}  \n");
+        assert_eq!(status(&c, "two.org", 22, ED_A), HostKeyStatus::Known);
+        assert_eq!(status(&c, "three.org", 22, ED_B), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn question_mark_wildcard() {
+        let c = format!("host?.org {ED_A}\n");
+        assert_eq!(status(&c, "host1.org", 22, ED_A), HostKeyStatus::Known);
+        assert_eq!(status(&c, "host12.org", 22, ED_A), HostKeyStatus::Unknown);
+        assert_eq!(status(&c, "host.org", 22, ED_A), HostKeyStatus::Unknown);
+    }
+
+    #[test]
+    fn io_error_other_than_notfound_is_err() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check(dir.path(), "example.org", 22, &key(ED_A)).is_err());
+    }
+
+    #[test]
+    fn garbage_lines_never_turn_mismatch_into_unknown() {
+        let c =
+            format!("example.org {ED_B}\nexample.org ssh-ed25519 !!!notbase64\njunk\n@revoked\n");
+        assert!(matches!(
+            status(&c, "example.org", 22, ED_A),
+            HostKeyStatus::Mismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn wildcard_port_entry() {
+        let c = format!("[*.example.org]:2222 {ED_A}\n");
+        assert_eq!(
+            status(&c, "a.example.org", 2222, ED_A),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            status(&c, "a.example.org", 22, ED_A),
+            HostKeyStatus::Unknown
         );
     }
 

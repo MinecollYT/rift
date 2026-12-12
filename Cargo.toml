@@ -24,6 +24,9 @@ rust-i18n = "4"
 # ring instead of the default aws-lc-rs: aws-lc-sys needs NASM on Windows.
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
 rand = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
+base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }

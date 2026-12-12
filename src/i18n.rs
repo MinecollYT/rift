@@ -31,7 +31,6 @@ fn system_locale_name() -> String {
 
 /// Sets the global UI language. `override_code` is the explicit user choice
 /// ("de" or "en"); `None` means "System" (follow the Windows user locale).
-/// The merge with Task 1 maps `model::Language` to this argument.
 pub fn init(override_code: Option<&str>) {
     let code = match override_code {
         Some(c) => resolve(c),
@@ -40,10 +39,28 @@ pub fn init(override_code: Option<&str>) {
     rust_i18n::set_locale(code);
 }
 
+/// Maps the configured language to the `init` argument (`System` -> `None`).
+pub fn code_for(language: crate::model::Language) -> Option<&'static str> {
+    use crate::model::Language;
+    match language {
+        Language::System => None,
+        Language::En => Some("en"),
+        Language::De => Some("de"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn language_maps_to_code() {
+        use crate::model::Language;
+        assert_eq!(code_for(Language::System), None);
+        assert_eq!(code_for(Language::En), Some("en"));
+        assert_eq!(code_for(Language::De), Some("de"));
+    }
 
     #[test]
     fn system_de_maps_to_de() {
