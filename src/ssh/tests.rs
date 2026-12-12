@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -48,6 +48,8 @@ struct TestServer {
     client_key: Option<PublicKey>,
     /// Close the channel right after the shell starts.
     drop_on_shell: bool,
+    /// Like `PasswordAuthentication no`: the password only via keyboard-interactive.
+    kbd_only: bool,
 }
 
 impl server::Server for TestServer {
@@ -67,10 +69,41 @@ impl server::Handler for TestServer {
 
     async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
         self.probe.auth_calls.fetch_add(1, Ordering::SeqCst);
+        if self.kbd_only {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(
+                    &[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: false,
+            });
+        }
         Ok(if password == PASSWORD {
             Auth::Accept
         } else {
             Auth::reject()
+        })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        self.probe.auth_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(match response {
+            None => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Password: ".into(), false)].into(),
+            },
+            Some(mut r) => {
+                if r.next().as_deref() == Some(PASSWORD.as_bytes()) {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                }
+            }
         })
     }
 
@@ -160,9 +193,19 @@ struct Running {
 
 async fn start(client_key: Option<PublicKey>, drop_on_shell: bool) -> Running {
     let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-    let host_key = host.public_key().clone();
+    start_with(vec![host], client_key, drop_on_shell, false).await
+}
+
+/// Server with these host keys; `Running::host_key` is the first one.
+async fn start_with(
+    keys: Vec<PrivateKey>,
+    client_key: Option<PublicKey>,
+    drop_on_shell: bool,
+    kbd_only: bool,
+) -> Running {
+    let host_key = keys[0].public_key().clone();
     let cfg = Arc::new(server::Config {
-        keys: vec![host],
+        keys,
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::from_millis(1)),
         ..Default::default()
@@ -174,6 +217,7 @@ async fn start(client_key: Option<PublicKey>, drop_on_shell: bool) -> Running {
         probe: probe.clone(),
         client_key,
         drop_on_shell,
+        kbd_only,
     };
     tokio::spawn(async move {
         let _ = srv.run_on_socket(cfg, &listener).await;
@@ -320,6 +364,41 @@ async fn password_auth_opens_pty_and_echoes() {
     h.close();
     pump(&mut rx, &script, &mut seen, |_| false).await;
     assert!(seen.closed.is_some());
+}
+
+/// `PasswordAuthentication no` + keyboard-interactive (FreeBSD default, PAM).
+#[tokio::test(flavor = "multi_thread")]
+async fn password_via_keyboard_interactive() {
+    let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let srv = start_with(vec![host], None, false, true).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let script = Script {
+        trust_host: true,
+        password: Some(PASSWORD),
+        ..Default::default()
+    };
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert_eq!(seen.password_prompts, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_password_via_keyboard_interactive_fails() {
+    let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let srv = start_with(vec![host], None, false, true).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let script = Script {
+        trust_host: true,
+        password: Some("wrong"),
+        ..Default::default()
+    };
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    assert_eq!(seen.password_prompts, 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,6 +578,45 @@ async fn mismatch_never_reaches_auth() {
     assert_eq!(seen.password_prompts, 0);
     assert_eq!(srv.probe.auth_calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read(&env.known_hosts).unwrap(), before);
+}
+
+fn ecdsa_key() -> PrivateKey {
+    let alg = Algorithm::Ecdsa {
+        curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+    };
+    PrivateKey::random(&mut rand::rng(), alg).unwrap()
+}
+
+/// known_hosts written by OpenSSH before 8.5 holds only the ECDSA key; the
+/// server also offers Ed25519 (which russh prefers). Must connect, not block.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_key_type_is_negotiated_first() {
+    let ecdsa = ecdsa_key();
+    let ed = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let stored = ecdsa.public_key().clone();
+    let srv = start_with(vec![ed, ecdsa], None, false, false).await;
+    let env = env(srv.port, Some(&stored));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert!(seen.blocked.is_empty() && seen.host_key_prompts.is_empty());
+}
+
+/// A host stored as ECDSA that now only offers Ed25519 changed its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_key_type_still_blocks() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(ecdsa_key().public_key()));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    assert!(matches!(
+        seen.blocked.as_slice(),
+        [HostKeyStatus::Mismatch { .. }]
+    ));
+    assert_eq!(srv.probe.auth_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

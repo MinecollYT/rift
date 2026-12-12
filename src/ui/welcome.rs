@@ -609,7 +609,9 @@ impl Render for WelcomeView {
             .overflow_y_scroll()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
-                    "enter" => this.finish(window, cx),
+                    // Only on the page itself: a focused control (Customize,
+                    // Choose folder, ...) clicks on Enter key-up, after this.
+                    "enter" if this.focus.is_focused(window) => this.finish(window, cx),
                     "escape" => this.skip(window, cx),
                     _ => {}
                 }

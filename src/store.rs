@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use uuid::Uuid;
+
 use crate::model::Profile;
 
 #[derive(Debug)]
@@ -225,7 +227,7 @@ fn map_exists(e: io::Error, name: &str) -> io::Error {
 }
 
 /// Profile names compare case-insensitively on Windows (case-insensitive file system).
-fn same_name(a: &str, b: &str) -> bool {
+pub fn same_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.to_lowercase() == b.to_lowercase()
     } else {
@@ -248,22 +250,61 @@ pub fn rename_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
     fs::remove_file(&src)
 }
 
-pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
+/// Reads a profile file without quarantining it on errors (unlike [`load`]).
+fn read_profile(dir: &Path, name: &str) -> io::Result<Profile> {
+    let bytes = fs::read(profile_path(dir, name))?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    toml::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Copies profile `from` to the new profile `to`, with new ids for every
+/// folder, identity and connection (see [`Profile::renew_ids`]). Returns the
+/// (old, new) ids of the secret owners so the caller can copy the secrets.
+pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<Vec<(Uuid, Uuid)>> {
     if !validate_profile_name(from) {
         return Err(invalid_name(from));
     }
     if !validate_profile_name(to) {
         return Err(invalid_name(to));
     }
-    let dst = profile_path(dir, to);
-    let mut src = fs::File::open(profile_path(dir, from))?;
+    let mut profile = read_profile(dir, from)?;
+    let owners = profile.renew_ids();
+    let text = toml::to_string_pretty(&profile).map_err(io::Error::other)?;
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&dst)
+        .open(profile_path(dir, to))
         .map_err(|e| map_exists(e, to))?;
-    io::copy(&mut src, &mut out)?;
-    out.sync_all()
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    Ok(owners)
+}
+
+/// Secret owners of profile `name` that no other profile uses: the other
+/// files in `dir` and `active` (the in-memory active profile). Profiles
+/// duplicated by older versions share ids, and their secrets must survive.
+/// Empty if the file cannot be read or parsed.
+pub fn exclusive_secret_owners(dir: &Path, name: &str, active: &Profile) -> Vec<Uuid> {
+    let Ok(profile) = read_profile(dir, name) else {
+        return Vec::new();
+    };
+    let mut used: std::collections::HashSet<Uuid> = active.secret_owners().collect();
+    for other in list_profiles(dir) {
+        if same_name(&other, name) {
+            continue;
+        }
+        match read_profile(dir, &other) {
+            Ok(p) => used.extend(p.secret_owners()),
+            // Unknown ids: keep every secret rather than guess.
+            Err(_) => return Vec::new(),
+        }
+    }
+    profile
+        .secret_owners()
+        .filter(|id| !used.contains(id))
+        .collect()
 }
 
 /// Delete a profile. Refuses the active profile and the last remaining one.
@@ -391,12 +432,18 @@ mod tests {
         assert_eq!(list_profiles(dir), ["home", "work"]);
         assert!(create_profile(dir, "work").is_err());
 
-        // duplicate copies content
+        // duplicate copies content (with new ids, see duplicate_gets_new_ids)
         save(&profile_path(dir, "work"), &sample_profile()).unwrap();
         duplicate_profile(dir, "work", "work2").unwrap();
+        let names = |p: Profile| {
+            p.connections
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            load::<Profile>(&profile_path(dir, "work2")).into_value(),
-            load::<Profile>(&profile_path(dir, "work")).into_value()
+            names(load::<Profile>(&profile_path(dir, "work2")).into_value()),
+            names(load::<Profile>(&profile_path(dir, "work")).into_value())
         );
         assert!(duplicate_profile(dir, "work", "home").is_err());
 
@@ -412,6 +459,67 @@ mod tests {
         // last one is refused even if not active
         assert!(delete_profile(dir, "work", "other").is_err());
         assert_eq!(list_profiles(dir), ["work"]);
+    }
+
+    /// Secrets are keyed by connection/identity id: a copy that kept the ids
+    /// would share (and on delete destroy) the original's secrets.
+    #[test]
+    fn duplicate_gets_new_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let orig = sample_profile();
+        save(&profile_path(dir, "work"), &orig).unwrap();
+        let owners = duplicate_profile(dir, "work", "work2").unwrap();
+        let copy = load::<Profile>(&profile_path(dir, "work2")).into_value();
+
+        let old_ids: Vec<Uuid> = orig
+            .secret_owners()
+            .chain(orig.folders.iter().map(|f| f.id))
+            .collect();
+        let new_ids: Vec<Uuid> = copy
+            .secret_owners()
+            .chain(copy.folders.iter().map(|f| f.id))
+            .collect();
+        assert!(new_ids.iter().all(|id| !old_ids.contains(id)));
+        // (old, new) for every identity and connection, in step with the copy.
+        assert_eq!(owners.len(), 6);
+        assert!(
+            owners
+                .iter()
+                .all(|(o, n)| old_ids.contains(o) && new_ids.contains(n))
+        );
+        // References point into the copy.
+        for (c, o) in copy.connections.iter().zip(&orig.connections) {
+            let ident = copy.identities.iter().find(|i| Some(i.id) == c.identity);
+            let orig_ident = orig.identities.iter().find(|i| Some(i.id) == o.identity);
+            assert_eq!(ident.unwrap().name, orig_ident.unwrap().name);
+            assert_eq!(c.folder, Some(copy.folders[1].id));
+            assert!(owners.contains(&(o.id, c.id)));
+        }
+        assert_eq!(copy.folders[1].parent, Some(copy.folders[0].id));
+        assert_eq!(copy.connections[1].host, orig.connections[1].host);
+    }
+
+    #[test]
+    fn exclusive_owners_skip_ids_used_elsewhere() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let a = sample_profile();
+        // An older byte-for-byte duplicate shares connection 0.
+        let mut b = Profile::default();
+        b.connections.push(a.connections[0].clone());
+        let mut active = Profile::default();
+        active.identities.push(a.identities[2].clone());
+        save(&profile_path(dir, "a"), &a).unwrap();
+        save(&profile_path(dir, "b"), &b).unwrap();
+
+        let owners = exclusive_secret_owners(dir, "a", &active);
+        let expect: Vec<Uuid> = a
+            .secret_owners()
+            .filter(|id| *id != a.connections[0].id && *id != a.identities[2].id)
+            .collect();
+        assert_eq!(owners, expect);
+        assert!(exclusive_secret_owners(dir, "missing", &active).is_empty());
     }
 
     #[test]

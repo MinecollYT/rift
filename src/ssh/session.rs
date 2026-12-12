@@ -246,7 +246,12 @@ async fn establish(
         };
     let _ = stream.set_nodelay(true);
 
+    let stored = known_hosts::stored_algorithms(&opts.known_hosts, host, conn.port);
     let config = Arc::new(client::Config {
+        preferred: russh::Preferred {
+            key: known_hosts::host_key_order(&stored, &russh::Preferred::DEFAULT.key).into(),
+            ..Default::default()
+        },
         keepalive_interval: (conn.keepalive_secs > 0)
             .then(|| Duration::from_secs(u64::from(conn.keepalive_secs))),
         keepalive_max: 3,

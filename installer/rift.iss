@@ -6,6 +6,9 @@
 #ifndef ExePath
   #error Pass /DExePath=path\to\rift.exe
 #endif
+#ifndef NoticesPath
+  #error Pass /DNoticesPath=path\to\THIRD_PARTY_LICENSES.txt (scripts\third-party-notices.ps1)
+#endif
 #ifndef OutDir
   #define OutDir "."
 #endif
@@ -40,11 +43,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 
 [CustomMessages]
-english.RemoveSettings=Also remove Rift settings and saved connections (%1)?
-german.RemoveSettings=Auch Rift-Einstellungen und gespeicherte Verbindungen entfernen (%1)?
+english.RemoveSettings=Also remove Rift settings, saved connections, passwords and keys (%1)?
+german.RemoveSettings=Auch Rift-Einstellungen, gespeicherte Verbindungen, Passwörter und Schlüssel entfernen (%1)?
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "rift.exe"; Flags: ignoreversion
+; Licenses: Rift's own, the overview, and the texts of every linked crate.
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#NoticesPath}"; DestDir: "{app}"; DestName: "THIRD_PARTY_LICENSES.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Rift"; Filename: "{app}\rift.exe"
@@ -66,6 +73,8 @@ var
 begin
   // Only Rift's own files: the user may have pointed ConfigDir at a shared folder.
   DelTree(Dir + '\profiles', True, True, True);
+  // Private keys too large for Credential Manager (DPAPI-encrypted, see secrets.rs).
+  DelTree(Dir + '\keys', True, True, True);
   DeleteFile(Dir + '\config.toml');
   if FindFirst(Dir + '\config.toml.bad-*', FindRec) then
   try
@@ -82,14 +91,19 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Dir: String;
+  ResultCode: Integer;
 begin
   // Settings stay unless the user ticks yes; silent uninstalls (updates) keep them.
-  if (CurUninstallStep = usPostUninstall) and not UninstallSilent() then
+  // Asked before the files go: rift.exe removes its Credential Manager entries.
+  if (CurUninstallStep = usUninstall) and not UninstallSilent() then
   begin
     Dir := ConfigDir();
     if DirExists(Dir) and
        (MsgBox(FmtMessage(CustomMessage('RemoveSettings'), [Dir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     begin
+      // Saved passwords, passphrases and keys (targets Rift/<kind>/<uuid>).
+      if not Exec(ExpandConstant('{app}\rift.exe'), '--purge-secrets', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+        Log('rift.exe --purge-secrets failed: ' + IntToStr(ResultCode));
       RemoveRiftData(Dir);
       RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Rift');
     end;

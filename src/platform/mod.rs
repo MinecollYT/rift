@@ -92,10 +92,15 @@ fn move_config_dir(
     new: &Path,
     commit: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    if old == new {
+    // Compare what the paths resolve to: on Windows the same folder can be
+    // spelled with other casing, through a junction, a subst drive or an 8.3
+    // name. Taking it for a different folder would delete the "old" files,
+    // which are the very same files.
+    let (old_real, new_real) = (resolve(old)?, resolve(new)?);
+    if old_real == new_real {
         return Ok(());
     }
-    if new.starts_with(old) || old.starts_with(new) {
+    if new_real.starts_with(&old_real) || old_real.starts_with(&new_real) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "new config folder must not be inside the old one or contain it",
@@ -125,6 +130,29 @@ fn move_config_dir(
     }
     remove_empty_dirs(old);
     Ok(())
+}
+
+/// `path` with links, casing and short names resolved: the deepest existing
+/// ancestor canonicalized, the not yet existing rest appended as given.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::canonicalize(cur) {
+            Ok(mut real) => {
+                real.extend(rest.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+                    return Err(e);
+                };
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn copy_and_verify(
@@ -321,6 +349,36 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = move_config_dir(&old, tmp.path(), |_| panic!("must not commit")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The same folder spelled differently must not count as a move: the
+    /// cleanup would delete the only copy of every file.
+    #[test]
+    fn same_folder_other_spelling_keeps_files() {
+        let tmp = TempDir::new().unwrap();
+        let old = tmp.path().join("cfg");
+        write(&old.join("config.toml"), "keep");
+        write(&old.join("keys").join("PrivateKey-x.bin"), "blob");
+        let other = tmp.path().join("CFG").join(".").join("profiles").join("..");
+        assert_ne!(old, other);
+
+        move_config_dir(&old, &other, |_| panic!("must not commit")).unwrap();
+
+        assert_eq!(fs::read_to_string(old.join("config.toml")).unwrap(), "keep");
+        assert!(old.join("keys").join("PrivateKey-x.bin").is_file());
+    }
+
+    #[test]
+    fn nested_target_other_spelling_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let old = tmp.path().join("cfg");
+        write(&old.join("config.toml"), "x");
+        let err = move_config_dir(&old, &tmp.path().join("CFG").join("sub"), |_| {
+            panic!("must not commit")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(old.join("config.toml").is_file());
     }
 
     #[test]

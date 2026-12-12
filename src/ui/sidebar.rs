@@ -12,8 +12,10 @@ use gpui::{
     uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
+use gpui_component::menu::{
+    ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu,
+};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -297,6 +299,10 @@ pub struct SidebarView {
     rows: Vec<Row>,
     selected: Option<Uuid>,
     list_focus: FocusHandle,
+    /// Set by Shift+F10 on the list: the list's menu then shows the
+    /// selected row's entries (rows are never focused, so their own menus
+    /// cannot open from the keyboard).
+    keyboard_menu: Rc<Cell<bool>>,
     scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
@@ -335,7 +341,9 @@ impl SidebarView {
             collapsed: HashSet::new(),
             rows: Vec::new(),
             selected: None,
-            list_focus: cx.focus_handle(),
+            // A tab stop, so the list is reachable from the search box with Tab.
+            list_focus: cx.focus_handle().tab_stop(true),
+            keyboard_menu: Rc::default(),
             scroll: UniformListScrollHandle::new(),
             _subs: subs,
         };
@@ -431,14 +439,17 @@ impl SidebarView {
         self.select(self.rows[ix as usize].id(), cx);
     }
 
+    fn selected_row(&self) -> Option<Row> {
+        let id = self.selected?;
+        self.rows.iter().find(|r| r.id() == id).cloned()
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         if m.control || m.alt || m.platform {
             return;
         }
-        let selected_row = self
-            .selected
-            .and_then(|id| self.rows.iter().find(|r| r.id() == id).cloned());
+        let selected_row = self.selected_row();
         match ev.keystroke.key.as_str() {
             "down" => self.move_selection(1, cx),
             "up" => self.move_selection(-1, cx),
@@ -1082,12 +1093,24 @@ impl Render for SidebarView {
             .border_color(border)
             .child(div().px_2().child(self.render_profile_switcher(cx)))
             .child(
-                div().px_2().child(
-                    Input::new(&self.search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).small().text_color(muted)),
-                ),
+                div()
+                    .px_2()
+                    // Down in the search box moves on to the list (to the first
+                    // match if nothing is selected), like a combo box.
+                    // Captured: the input binds Down itself (to move the caret).
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        if this.selected.is_none() {
+                            this.move_selection(1, cx);
+                        }
+                        this.list_focus.focus(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        Input::new(&self.search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small().text_color(muted)),
+                    ),
             )
             .child(
                 div()
@@ -1098,8 +1121,32 @@ impl Render for SidebarView {
                     .min_h_0()
                     .v_flex()
                     .on_key_down(cx.listener(Self::key_down))
+                    // Registered before `context_menu`'s own handler, so it
+                    // runs first and then lets the menu open.
+                    .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| {
+                        this.keyboard_menu.set(this.selected.is_some());
+                        cx.propagate();
+                    }))
                     .child(list)
-                    .context_menu(move |menu, _, _| root_menu(menu, &this, writable)),
+                    .context_menu({
+                        let keyboard = self.keyboard_menu.clone();
+                        move |menu, _, cx| {
+                            let row = keyboard
+                                .replace(false)
+                                .then(|| this.upgrade())
+                                .flatten()
+                                .and_then(|s| s.read(cx).selected_row());
+                            match row {
+                                Some(row @ Row::Folder { .. }) => {
+                                    folder_menu(menu, &this, &row, writable)
+                                }
+                                Some(row @ Row::Conn { .. }) => {
+                                    conn_menu(menu, &this, &row, writable)
+                                }
+                                None => root_menu(menu, &this, writable),
+                            }
+                        }
+                    }),
             )
             .child(
                 div()

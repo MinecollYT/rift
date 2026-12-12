@@ -245,11 +245,17 @@ impl SettingsModel {
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(()) => {
-                    this.workspace.update(cx, |ws, cx| {
-                        ws.dir = dir;
+                    let saved = this.workspace.update(cx, |ws, cx| {
                         cx.notify();
+                        ws.moved_to(dir)
                     });
                     this.error = None;
+                    if let Err(e) = saved {
+                        this.fail(
+                            t!("settings.storage.error", error = e.to_string()).to_string(),
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
                 Err(e) => this.fail(

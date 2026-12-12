@@ -159,6 +159,104 @@ pub fn delete(owner: Uuid, kind: SecretKind) -> Result<()> {
     delete_in(&keys_dir(), owner, kind)
 }
 
+const ALL_KINDS: [SecretKind; 3] = [
+    SecretKind::PrivateKey,
+    SecretKind::Passphrase,
+    SecretKind::Password,
+];
+
+fn copy_in(dir: &Path, from: Uuid, to: Uuid) -> Result<()> {
+    for kind in ALL_KINDS {
+        if let Some(value) = get_in(dir, from, kind)? {
+            put_in(dir, to, kind, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies every secret of `from` to `to` (duplicated profiles).
+pub fn copy(from: Uuid, to: Uuid) -> Result<()> {
+    copy_in(&keys_dir(), from, to)
+}
+
+/// Removes every secret of `owner` (deleted profiles). Succeeds if there are none.
+pub fn delete_all(owner: Uuid) -> Result<()> {
+    let dir = keys_dir();
+    ALL_KINDS
+        .into_iter()
+        .try_for_each(|kind| delete_in(&dir, owner, kind))
+}
+
+/// `Rift/<kind>/<uuid>`, exactly as [`target`] writes it.
+fn is_rift_target(name: &str) -> bool {
+    let Some((kind, id)) = name.strip_prefix("Rift/").and_then(|r| r.split_once('/')) else {
+        return false;
+    };
+    ALL_KINDS.iter().any(|k| k.as_str() == kind) && Uuid::try_parse(id).is_ok()
+}
+
+/// Deletes every Rift entry of the current user from Credential Manager
+/// (`rift.exe --purge-secrets`, run by the uninstaller when the user asks
+/// to remove Rift's data). Returns how many were deleted.
+pub fn purge_credentials() -> Result<usize> {
+    let _lock = cred_lock();
+    let targets = cred_enum::targets("Rift/*").context("listing credentials")?;
+    let mut deleted = 0;
+    for name in targets.iter().filter(|n| is_rift_target(n)) {
+        cred_enum::delete(name).context("deleting credential")?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+/// Direct Credential Manager enumeration (keyring has no search).
+mod cred_enum {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    /// Target names of the generic credentials matching `filter`.
+    pub fn targets(filter: &str) -> windows::core::Result<Vec<String>> {
+        let filter = HSTRING::from(filter);
+        let mut count = 0u32;
+        let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: out pointers are valid; the list is freed with CredFree below.
+        let r = unsafe { CredEnumerateW(PCWSTR(filter.as_ptr()), None, &mut count, &mut list) };
+        if let Err(e) = r {
+            return if e.code() == ERROR_NOT_FOUND.to_hresult() {
+                Ok(Vec::new())
+            } else {
+                Err(e)
+            };
+        }
+        let mut out = Vec::new();
+        // SAFETY: on success `list` holds `count` valid credential pointers.
+        unsafe {
+            for cred in std::slice::from_raw_parts(list, count as usize) {
+                let cred = &**cred;
+                if cred.Type == CRED_TYPE_GENERIC
+                    && let Ok(name) = cred.TargetName.to_string()
+                {
+                    out.push(name);
+                }
+            }
+            CredFree(list.cast());
+        }
+        Ok(out)
+    }
+
+    pub fn delete(target: &str) -> windows::core::Result<()> {
+        let target = HSTRING::from(target);
+        // SAFETY: plain Win32 call with a valid string.
+        match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            r => r,
+        }
+    }
+}
+
 /// Named mutex (per Windows session) around Credential Manager calls.
 mod cred_mutex {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -297,6 +395,71 @@ mod tests {
         );
         delete_in(d, id, SecretKind::Password).unwrap();
         assert!(get_in(d, id, SecretKind::Password).unwrap().is_none());
+    }
+
+    #[test]
+    fn copy_duplicates_every_kind() {
+        let (from, c) = setup();
+        let to = Uuid::new_v4();
+        // Credential entries of `to` (key files live in `d`, removed below).
+        let _cleanup_to = Cleanup(to, tempfile::tempdir().unwrap());
+        let d = c.1.path();
+        put_in(d, from, SecretKind::Password, &z("pw")).unwrap();
+        put_in(
+            d,
+            from,
+            SecretKind::PrivateKey,
+            &z(&"k".repeat(BLOB_LIMIT + 1)),
+        )
+        .unwrap();
+        copy_in(d, from, to).unwrap();
+        // Deleting the original leaves the copy intact.
+        delete_in(d, from, SecretKind::Password).unwrap();
+        delete_in(d, from, SecretKind::PrivateKey).unwrap();
+        let got = |k| get_in(d, to, k).unwrap().map(|v| v.to_string());
+        assert_eq!(got(SecretKind::Password).as_deref(), Some("pw"));
+        assert_eq!(
+            got(SecretKind::PrivateKey).map(|v| v.len()),
+            Some(BLOB_LIMIT + 1)
+        );
+        assert_eq!(got(SecretKind::Passphrase), None);
+        for k in ALL_KINDS {
+            delete_in(d, to, k).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_rift_targets_are_purged() {
+        let id = Uuid::new_v4();
+        assert!(is_rift_target(&target(id, SecretKind::Password)));
+        assert!(is_rift_target(&target(id, SecretKind::PrivateKey)));
+        for other in [
+            "Rift",
+            "Rift/Password",
+            "Rift/Password/not-a-uuid",
+            "Rift/Token/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
+            "git:https://github.com",
+            "RiftX/Password/6d1f2b7e-5c0a-4e57-9b6b-7a1e2c3d4f10",
+        ] {
+            assert!(!is_rift_target(other), "{other}");
+        }
+    }
+
+    /// Enumeration works and finds an entry written through keyring.
+    #[test]
+    fn enumeration_sees_rift_entries() {
+        let (id, c) = setup();
+        put_in(c.1.path(), id, SecretKind::Passphrase, &z("x")).unwrap();
+        let name = target(id, SecretKind::Passphrase);
+        let found = cred_enum::targets(&name).unwrap();
+        assert_eq!(found, vec![name.clone()]);
+        cred_enum::delete(&name).unwrap();
+        assert!(cred_enum::targets(&name).unwrap().is_empty());
+        assert!(
+            get_in(c.1.path(), id, SecretKind::Passphrase)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
