@@ -2,15 +2,17 @@
 //! key (stored in Credential Manager), generate Ed25519, add the SSH agent,
 //! copy a public key, delete (removes the stored secret too).
 //!
-//! The view keeps its own copy of the identity list and emits
-//! [`IdentitiesEvent::Changed`] with the full new list; the owner stores the
-//! profile. Private key text only passes through `secrets`.
+//! The view keeps its own copy of the identity list and hands every new list
+//! to its `on_save` callback, which stores the profile. The list only
+//! changes when that save worked. Private key text only passes through
+//! `secrets`.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui::{
-    AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -25,11 +27,6 @@ use crate::keys;
 use crate::model::{Identity, IdentityKind};
 use crate::secrets::{self, SecretKind};
 use crate::ssh::known_hosts;
-
-pub enum IdentitiesEvent {
-    /// The full list after an add or delete. Store it in the profile.
-    Changed(Vec<Identity>),
-}
 
 /// Short display form of an OpenSSH public key line: "ssh-ed25519 SHA256:...".
 pub fn public_key_summary(line: &str) -> Option<String> {
@@ -58,18 +55,25 @@ pub fn delete_secrets(identity: &Identity) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Stores the full identity list (and clears references to removed ones).
+type OnSave = Rc<dyn Fn(Vec<Identity>, &mut App) -> anyhow::Result<()>>;
+
 pub struct IdentitiesView {
     identities: Vec<Identity>,
+    on_save: OnSave,
     name: Entity<InputState>,
     paste: Entity<TextareaState>,
     /// Last result: (is_error, message).
     status: Option<(bool, String)>,
 }
 
-impl EventEmitter<IdentitiesEvent> for IdentitiesView {}
-
 impl IdentitiesView {
-    pub fn new(identities: Vec<Identity>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        identities: Vec<Identity>,
+        on_save: impl Fn(Vec<Identity>, &mut App) -> anyhow::Result<()> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("identities.name_placeholder").to_string())
         });
@@ -80,6 +84,7 @@ impl IdentitiesView {
         });
         Self {
             identities,
+            on_save: Rc::new(on_save),
             name,
             paste,
             status: None,
@@ -101,11 +106,35 @@ impl IdentitiesView {
         cx.notify();
     }
 
+    /// Saves `list` through `on_save`; on success it becomes the shown list.
+    fn save(&mut self, list: Vec<Identity>, cx: &mut Context<Self>) -> bool {
+        let on_save = self.on_save.clone();
+        match on_save(list.clone(), cx) {
+            Ok(()) => {
+                self.identities = list;
+                true
+            }
+            Err(e) => {
+                self.report(
+                    true,
+                    t!("identities.error_save", error = format!("{e:#}")).to_string(),
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
     fn add(&mut self, identity: Identity, cx: &mut Context<Self>) {
         let msg = t!("identities.added", name = identity.name).to_string();
-        self.identities.push(identity);
-        self.report(false, msg, cx);
-        cx.emit(IdentitiesEvent::Changed(self.identities.clone()));
+        let mut list = self.identities.clone();
+        list.push(identity.clone());
+        if self.save(list, cx) {
+            self.report(false, msg, cx);
+        } else if let Err(e) = delete_secrets(&identity) {
+            // Not in the profile: do not leave its key behind.
+            eprintln!("could not remove the key of an unsaved identity: {e:#}");
+        }
     }
 
     /// Name typed by the user, or `fallback`.
@@ -251,21 +280,27 @@ impl IdentitiesView {
     }
 
     fn delete(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
-        let Some(ix) = self.identities.iter().position(|i| i.id == id) else {
+        let Some(identity) = self.identities.iter().find(|i| i.id == id).cloned() else {
             return;
         };
-        if let Err(e) = delete_secrets(&self.identities[ix]) {
-            // Keep the entry so the secret is not orphaned in the store.
+        let list = self
+            .identities
+            .iter()
+            .filter(|i| i.id != id)
+            .cloned()
+            .collect();
+        // Profile first: if that fails, the identity and its key both stay.
+        if !self.save(list, cx) {
+            return;
+        }
+        self.status = None;
+        if let Err(e) = delete_secrets(&identity) {
             self.report(
                 true,
                 t!("identities.error_store", error = format!("{e:#}")).to_string(),
                 cx,
             );
-            return;
         }
-        self.identities.remove(ix);
-        self.status = None;
-        cx.emit(IdentitiesEvent::Changed(self.identities.clone()));
         cx.notify();
     }
 

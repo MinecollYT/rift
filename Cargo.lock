@@ -5852,6 +5852,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "rand 0.10.5",
+ "raw-window-handle",
  "resvg 0.51.0",
  "russh",
  "rust-i18n",

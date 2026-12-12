@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{App, KeyBinding};
+use gpui::{App, Global, KeyBinding};
 
 use crate::model::{Action, KeymapPreset, Settings};
 
@@ -350,9 +350,32 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
     }
 }
 
+/// Key bindings that were registered before Rift's own (gpui-component's),
+/// kept so [`rebind`] can restore them after clearing the keymap.
+struct BaseBindings(Vec<KeyBinding>);
+
+impl Global for BaseBindings {}
+
+/// Replaces Rift's key bindings with the effective keymap of `settings`.
+/// GPUI cannot remove single bindings, so the keymap is cleared and the
+/// other bindings are registered again.
+pub fn rebind(settings: &Settings, cx: &mut App) {
+    let base = cx
+        .try_global::<BaseBindings>()
+        .map(|b| b.0.clone())
+        .unwrap_or_default();
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    bind(settings, cx);
+}
+
 /// Registers the effective keymap as global GPUI key bindings. Invalid
 /// bindings (e.g. a hand-edited override) are skipped and logged.
 pub fn bind(settings: &Settings, cx: &mut App) {
+    if !cx.has_global::<BaseBindings>() {
+        let base = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(BaseBindings(base));
+    }
     let mut bindings = Vec::new();
     for (action, keys) in effective(settings) {
         let Some(keys) = keys else { continue };

@@ -15,6 +15,30 @@ pub fn apply_backdrop(window: &mut Window) {
     window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
 }
 
+/// Light or dark Mica tint and title bar. GPUI only follows the Windows
+/// setting; Rift's Light/Dark theme setting can differ from it.
+pub fn set_dark_backdrop(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let value: i32 = dark.into();
+    // SAFETY: valid HWND of our own window; the attribute is a BOOL read
+    // from a pointer that lives for the call.
+    unsafe {
+        DwmSetWindowAttribute(
+            h.hwnd.get() as _,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&value as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 /// Plays the default system sound (terminal bell).
 pub fn beep() {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;

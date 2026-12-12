@@ -94,7 +94,7 @@ enum Prompt {
 }
 
 /// Terminal settings the view reads, copied from `Settings`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Look {
     font_family: SharedString,
     font_size: f32,
@@ -103,6 +103,20 @@ struct Look {
     cursor_blink: bool,
     bell: Bell,
     copy_mode: CopyMode,
+}
+
+impl Look {
+    fn from_settings(settings: &Settings) -> Self {
+        Look {
+            font_family: settings.font_family.clone().into(),
+            font_size: settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            line_height: settings.line_height.clamp(0.8, 3.0),
+            cursor: settings.cursor,
+            cursor_blink: settings.cursor_blink,
+            bell: settings.bell,
+            copy_mode: settings.copy_mode,
+        }
+    }
 }
 
 /// Grid geometry of the last frame, for mouse and IME positions.
@@ -280,15 +294,7 @@ impl TerminalView {
         let dirty = Arc::new(AtomicBool::new(false));
         let bell = term.get().bell_signal();
         let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
-        let look = Look {
-            font_family: settings.font_family.clone().into(),
-            font_size: settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-            line_height: settings.line_height.clamp(0.8, 3.0),
-            cursor: settings.cursor,
-            cursor_blink: settings.cursor_blink,
-            bell: settings.bell,
-            copy_mode: settings.copy_mode,
-        };
+        let look = Look::from_settings(settings);
         let blink = look.cursor_blink.then(|| Self::blink_task(window, cx));
         Self {
             term,
@@ -338,6 +344,34 @@ impl TerminalView {
     /// What this view connects to (set when opened through `connect`).
     pub fn target(&self) -> Option<&Target> {
         self.target.as_ref()
+    }
+
+    /// Whether the session is still connecting or connected.
+    pub fn is_open(&self) -> bool {
+        !matches!(self.phase, Phase::Closed { .. })
+    }
+
+    /// Takes over changed look settings (font, cursor, bell, copy mode).
+    /// A look change resets a zoom; the scrollback size applies to new
+    /// sessions only.
+    pub fn apply_settings(
+        &mut self,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let look = Look::from_settings(settings);
+        // Another setting changed: keep the zoom.
+        if look == self.look {
+            return;
+        }
+        if look.cursor_blink != self.look.cursor_blink {
+            self._blink = look.cursor_blink.then(|| Self::blink_task(window, cx));
+            self.blink_on = true;
+        }
+        self.font_size = look.font_size;
+        self.look = look;
+        cx.notify();
     }
 
     /// Wires a session's events to this view; returns the UI side task and

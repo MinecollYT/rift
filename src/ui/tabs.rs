@@ -91,12 +91,6 @@ impl TabsView {
         }
     }
 
-    /// Focus target that receives the tab/pane shortcuts.
-    #[allow(dead_code, reason = "kept for dialogs that return focus (Task 11)")]
-    pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
-    }
-
     fn alloc_pane(&mut self) -> PaneId {
         let id = PaneId(self.next_pane);
         self.next_pane += 1;
@@ -201,6 +195,29 @@ impl TabsView {
     /// Closes the active tab.
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
         self.close_tab(self.active, cx);
+    }
+
+    /// Views of all panes in all tabs.
+    pub fn views(&self) -> impl Iterator<Item = &AnyView> {
+        self.contents.values()
+    }
+
+    /// Activates the tab whose pane shows `view`. False if none does.
+    pub fn activate_view(&mut self, view: &AnyView, cx: &mut Context<Self>) -> bool {
+        let Some(pane) = self
+            .contents
+            .iter()
+            .find(|(_, v)| v.entity_id() == view.entity_id())
+            .map(|(p, _)| *p)
+        else {
+            return false;
+        };
+        let Some(ix) = self.tabs.iter().position(|t| t.root.contains(pane)) else {
+            return false;
+        };
+        self.tabs[ix].focused = pane;
+        self.activate(ix, cx);
+        true
     }
 
     /// Whether any tab is open.

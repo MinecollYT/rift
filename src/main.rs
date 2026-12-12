@@ -2,21 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
-#[allow(dead_code)] // wired up by the settings UI (Task 11)
 mod keymap;
-#[allow(dead_code)] // consumers arrive in later tasks
 mod keys;
 mod model;
-#[allow(dead_code)] // opened by the main window (Task 10)
 mod onboarding;
 mod platform;
 mod secrets;
 mod ssh;
 mod store;
-#[allow(dead_code)] // renderer and tab wiring arrive in later tasks
 mod term;
 mod ui;
-#[allow(dead_code)] // install path is wired up by the settings UI (Task 11)
 mod update;
 
 use gpui::{App, AppContext, TaskExt, WindowBackgroundAppearance, WindowOptions, px, size};
@@ -64,31 +59,6 @@ fn make_theme_translucent(cx: &mut App) {
     theme.tokens.sidebar = sidebar.into();
 }
 
-/// Looks for a newer release 5 s after start, off the startup path and on the
-/// background executor. Respects `settings.check_updates`.
-fn spawn_update_check(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_secs(5))
-            .await;
-        cx.background_executor()
-            .spawn(async {
-                if !update::updates_enabled(&platform::config_dir().join("config.toml")) {
-                    return;
-                }
-                match update::check(env!("CARGO_PKG_VERSION")).await {
-                    // TODO(Task 11): show this in settings/About with an install button
-                    // that calls update::download_and_install.
-                    Ok(Some(rel)) => eprintln!("update available: {}", rel.version),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("update check skipped: {e:#}"),
-                }
-            })
-            .await;
-    })
-    .detach();
-}
-
 fn main() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
@@ -111,9 +81,9 @@ fn main() {
             };
             cx.open_window(options, |window, cx| {
                 platform::apply_backdrop(window);
-                // Follow the system light/dark mode, which also tints Mica.
-                Theme::sync_system_appearance(Some(window), cx);
-                make_theme_translucent(cx);
+                // Theme setting (System follows Windows, which also tints
+                // Mica) and accent color.
+                ui::app::apply_window_theme(&loaded.value().settings, window, cx);
                 let view = cx.new(|cx| ui::app::RiftApp::new(dir, loaded, window, cx));
                 let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
@@ -121,6 +91,5 @@ fn main() {
             })
             .detach_and_log_err(cx);
             cx.activate(true);
-            spawn_update_check(cx);
         });
 }

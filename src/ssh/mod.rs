@@ -6,7 +6,6 @@ mod auth;
 #[allow(dead_code)]
 pub mod known_hosts;
 pub mod runtime;
-#[allow(dead_code)] // consumed by the terminal view (Task 8) and the main window (Task 10)
 pub mod session;
 
 #[allow(unused_imports)]

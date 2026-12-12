@@ -29,6 +29,10 @@ pub enum SessionEvent {
     /// key, adds it to known_hosts and continues; `false` or a dropped sender
     /// ends the session.
     HostKey {
+        #[allow(
+            dead_code,
+            reason = "always Unknown today; kept for the event's readers"
+        )]
         status: HostKeyStatus,
         fingerprint: String,
         reply: oneshot::Sender<bool>,

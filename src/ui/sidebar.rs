@@ -15,13 +15,15 @@ use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
 };
 use rust_i18n::t;
 use uuid::Uuid;
 
 use super::app::Workspace;
 use super::tabs::tag_color;
+use crate::keymap::cmd;
 use crate::model::{Connection, Folder, Profile, TagColor};
 
 /// Ids of the connections whose name, host, user or note contains `query`
@@ -251,16 +253,13 @@ pub fn delete_folder(p: &mut Profile, id: Uuid) {
     }
 }
 
-/// Copies a connection (new id, `suffix` appended to the name) right after
-/// the original. Returns the new id.
-pub fn duplicate_connection(p: &mut Profile, id: Uuid, suffix: &str) -> Option<Uuid> {
-    let ix = p.connections.iter().position(|c| c.id == id)?;
-    let mut copy = p.connections[ix].clone();
-    copy.id = Uuid::new_v4();
-    copy.name = format!("{}{suffix}", display_name(&copy));
-    let new = copy.id;
-    p.connections.insert(ix + 1, copy);
-    Some(new)
+/// Copy of a connection with a new id and `suffix` appended to the name.
+pub fn duplicate_of(conn: &Connection, suffix: &str) -> Connection {
+    Connection {
+        id: Uuid::new_v4(),
+        name: format!("{}{suffix}", display_name(conn)),
+        ..conn.clone()
+    }
 }
 
 // ---------------------------------------------------------------- view
@@ -280,16 +279,18 @@ pub enum SidebarEvent {
         ids: Vec<Uuid>,
         split: bool,
     },
-    #[allow(dead_code, reason = "read by the connection editor (Task 11)")]
     Edit(Uuid),
+    /// Open the editor on a copy of this connection.
+    Duplicate(Uuid),
     /// New connection, in this folder (`None` = top level).
-    #[allow(dead_code, reason = "read by the connection editor (Task 11)")]
     NewConnection(Option<Uuid>),
     ManageProfiles,
 }
 
 pub struct SidebarView {
     workspace: Entity<Workspace>,
+    /// Profile the tree state (collapsed, selected) belongs to.
+    shown_profile: String,
     search: Entity<InputState>,
     /// Folders the user closed (this session only).
     collapsed: HashSet<Uuid>,
@@ -315,10 +316,21 @@ impl SidebarView {
                     _ => {}
                 }
             }),
-            cx.observe(&workspace, |this, _, cx| this.rebuild(cx)),
+            cx.observe(&workspace, |this, ws, cx| {
+                // Switched elsewhere (settings page): forget the old tree state.
+                let name = &ws.read(cx).profile_name;
+                if *name != this.shown_profile {
+                    this.shown_profile = name.clone();
+                    this.collapsed.clear();
+                    this.selected = None;
+                }
+                this.rebuild(cx)
+            }),
         ];
+        let shown_profile = workspace.read(cx).profile_name.clone();
         let mut this = Self {
             workspace,
+            shown_profile,
             search,
             collapsed: HashSet::new(),
             rows: Vec::new(),
@@ -371,7 +383,7 @@ impl SidebarView {
         cx.notify();
     }
 
-    fn select(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn select(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.selected = Some(id);
         if let Some(ix) = self.rows.iter().position(|r| r.id() == id) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
@@ -536,15 +548,6 @@ impl SidebarView {
                 .ok();
             },
         );
-    }
-
-    fn duplicate(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let suffix = t!("sidebar.copy_suffix").to_string();
-        let mut new = None;
-        self.edit(window, cx, |p| new = duplicate_connection(p, id, &suffix));
-        if let Some(new) = new {
-            self.select(new, cx);
-        }
     }
 
     fn confirm_delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -933,7 +936,7 @@ fn conn_menu(
         t!("sidebar.duplicate").to_string(),
         this,
         writable,
-        move |s, w, cx| s.duplicate(id, w, cx),
+        move |_, _, cx| cx.emit(SidebarEvent::Duplicate(id)),
     ))
     .separator()
     .item(entry(
@@ -1097,6 +1100,35 @@ impl Render for SidebarView {
                     .on_key_down(cx.listener(Self::key_down))
                     .child(list)
                     .context_menu(move |menu, _, _| root_menu(menu, &this, writable)),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("sidebar-new-connection")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t!("sidebar.new_connection").to_string())
+                            .disabled(!writable)
+                            .on_click(|_: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(cmd::NewConnection), cx)
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("sidebar-settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .tooltip(t!("app.settings").to_string())
+                            .accessibility_label(t!("app.settings").to_string())
+                            .on_click(|_: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(cmd::OpenSettings), cx)
+                            }),
+                    ),
             )
     }
 }
@@ -1268,15 +1300,12 @@ mod tests {
 
     #[test]
     fn duplicate_gets_new_id_and_suffix() {
-        let mut p = tree();
-        let web = p.connections[1].clone();
-        let new = duplicate_connection(&mut p, web.id, " (copy)").unwrap();
-        assert_ne!(new, web.id);
-        let copy = &p.connections[2];
-        assert_eq!(copy.id, new);
+        let p = tree();
+        let web = &p.connections[1];
+        let copy = duplicate_of(web, " (copy)");
+        assert_ne!(copy.id, web.id);
         assert_eq!(copy.name, "web (copy)");
         assert_eq!(copy.folder, web.folder);
         assert_eq!(copy.host, web.host);
-        assert!(duplicate_connection(&mut p, Uuid::new_v4(), "x").is_none());
     }
 }

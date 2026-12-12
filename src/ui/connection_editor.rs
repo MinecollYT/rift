@@ -153,25 +153,29 @@ pub struct ConnectionEditor {
 }
 
 impl ConnectionEditor {
-    /// Opens the editor as a dialog. `conn = None` creates a new connection
-    /// with the defaults from `settings`. `profile` supplies the identity and
-    /// folder choices. `on_save` gets the validated connection; it must
+    /// A new connection with the defaults from `settings`, in `folder`.
+    pub fn new_connection(settings: &Settings, folder: Option<Uuid>) -> Connection {
+        Connection {
+            port: settings.default_port.max(1),
+            user: settings.default_user.clone(),
+            keepalive_secs: settings.default_keepalive_secs,
+            folder,
+            ..Connection::default()
+        }
+    }
+
+    /// Opens the editor as a dialog for `conn` ([`Self::new_connection`] or a
+    /// copy for a new one, with `is_new`). `profile` supplies the identity
+    /// and folder choices. `on_save` gets the validated connection; it must
     /// store the profile. Needs a `gpui_component::Root` window.
     pub fn open(
         window: &mut Window,
         cx: &mut App,
-        conn: Option<Connection>,
+        conn: Connection,
+        is_new: bool,
         profile: &Profile,
-        settings: &Settings,
         on_save: impl Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()> + 'static,
     ) {
-        let is_new = conn.is_none();
-        let conn = conn.unwrap_or_else(|| Connection {
-            port: settings.default_port.max(1),
-            user: settings.default_user.clone(),
-            keepalive_secs: settings.default_keepalive_secs,
-            ..Connection::default()
-        });
         let editor = cx.new(|cx| Self::new(conn, is_new, profile, window, cx));
         let on_save: OnSave = Rc::new(on_save);
         let title = if is_new {
@@ -191,6 +195,8 @@ impl ConnectionEditor {
             dialog
                 .title(title.clone())
                 .w(px(560.))
+                // The theme background is cleared for Mica.
+                .bg(cx.theme().popover)
                 .child(editor.clone())
                 .footer(
                     div()

@@ -1,13 +1,14 @@
 //! Settings page: every `Settings` field in grouped cards (Appearance,
-//! Terminal, Connections, Keyboard, Profiles, Storage, Updates, About),
+//! Terminal, Connections, Identities, Keyboard, Profiles, Storage, Updates,
+//! About),
 //! built on gpui-component's settings layout (sidebar + search).
 //!
-//! [`SettingsView`] owns a copy of the `Config`, saves `config.toml` on every
-//! change and emits [`SettingsEvent`] so the app can re-apply theme, keymap
-//! and terminal look, reload a switched profile or follow a moved folder.
+//! [`SettingsView`] edits the app's [`Workspace`] (config.toml is saved on
+//! every change) and emits [`SettingsEvent`] so the app can re-apply theme,
+//! keymap and terminal look. Profiles and the config folder are changed
+//! through the workspace too, so the sidebar follows on its own.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -25,10 +26,12 @@ use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
+use super::app::{Workspace, replace_identities};
 use super::dialogs;
+use super::identities::IdentitiesView;
 use crate::keymap;
 use crate::model::{
-    Action, Bell, Config, CopyMode, CursorStyle, KeymapPreset, Language, Rgba, Settings,
+    Action, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Rgba, Settings,
     Theme as ThemeSetting,
 };
 use crate::{i18n, platform, store, update};
@@ -37,13 +40,11 @@ use crate::{i18n, platform, store, update};
 pub const RIFT_PURPLE: u32 = 0x8344ff;
 
 pub enum SettingsEvent {
-    /// Settings changed and were saved: re-apply theme ([`apply_theme`]),
-    /// key bindings and terminal look.
+    /// Settings changed (and were saved if possible): re-apply theme
+    /// ([`apply_theme`]), key bindings and terminal look.
     Changed(Settings),
-    /// The active profile is now this one (switched or renamed): reload it.
-    ProfileChanged(String),
-    /// The config folder was moved here.
-    ConfigDirMoved(PathBuf),
+    /// "Show welcome page" on the About page.
+    ShowWelcome,
 }
 
 /// Accent color for `settings` (Rift purple unless the user picked one).
@@ -146,13 +147,12 @@ enum UpdateState {
     Failed(String),
 }
 
-/// The data behind the page. Field closures of the settings layout read and
-/// write it through its entity.
+/// The data behind the page. Config and profiles live in the app's
+/// [`Workspace`]; every change goes through it, so the sidebar and this page
+/// never save different copies. Field closures of the settings layout read
+/// and write through this entity.
 pub struct SettingsModel {
-    config: Config,
-    dir: PathBuf,
-    /// false if config.toml exists but could not be read: never save over it.
-    can_save: bool,
+    workspace: Entity<Workspace>,
     error: Option<String>,
     invalid: BTreeSet<Action>,
     update: UpdateState,
@@ -163,39 +163,33 @@ pub struct SettingsModel {
 impl EventEmitter<SettingsEvent> for SettingsModel {}
 
 impl SettingsModel {
-    fn settings(&self) -> &Settings {
-        &self.config.settings
-    }
-
-    fn save(&mut self) -> bool {
-        if !self.can_save {
-            self.error = Some(t!("settings.error_not_saved").to_string());
-            return false;
-        }
-        match store::save(&self.dir.join("config.toml"), &self.config) {
-            Ok(()) => {
-                self.error = None;
-                true
-            }
-            Err(e) => {
-                self.error = Some(t!("settings.error_save", error = e.to_string()).to_string());
-                false
-            }
-        }
+    fn settings<'a>(&self, cx: &'a App) -> &'a Settings {
+        &self.workspace.read(cx).config.settings
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let before = self.config.settings.clone();
-        f(&mut self.config.settings);
-        if self.config.settings == before {
+        let language = self.settings(cx).language;
+        let result = self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_settings(f);
+            if r.is_some() {
+                cx.notify();
+            }
+            r.map(|r| (r, ws.config_writable()))
+        });
+        let Some((result, writable)) = result else {
             return;
-        }
-        if self.config.settings.language != before.language {
-            i18n::init(i18n::code_for(self.config.settings.language));
+        };
+        let settings = self.settings(cx).clone();
+        if settings.language != language {
+            i18n::init(i18n::code_for(settings.language));
             cx.refresh_windows();
         }
-        self.save();
-        cx.emit(SettingsEvent::Changed(self.config.settings.clone()));
+        self.error = match result {
+            Ok(()) => None,
+            Err(_) if !writable => Some(t!("settings.error_not_saved").to_string()),
+            Err(e) => Some(t!("settings.error_save", error = e.to_string()).to_string()),
+        };
+        cx.emit(SettingsEvent::Changed(settings));
         cx.notify();
     }
 
@@ -204,75 +198,27 @@ impl SettingsModel {
         cx.notify();
     }
 
-    fn profiles(&self) -> Vec<String> {
-        let mut names = store::list_profiles(&self.dir);
-        // The active profile may not have a file yet.
-        if !names.contains(&self.config.active_profile) {
-            names.push(self.config.active_profile.clone());
-            names.sort();
-        }
-        names
-    }
-
-    fn set_active(&mut self, name: String, cx: &mut Context<Self>) {
-        self.config.active_profile = name.clone();
-        if self.save() {
-            cx.emit(SettingsEvent::ProfileChanged(name));
-        }
-        cx.notify();
-    }
-
-    fn profile_op(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) -> bool {
-        match result {
+    /// Runs a profile operation on the workspace and shows its error.
+    fn profile_op(
+        &mut self,
+        op: impl FnOnce(&mut Workspace) -> std::io::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let r = self.workspace.update(cx, |ws, cx| {
+            let r = op(ws);
+            cx.notify();
+            r
+        });
+        match r {
             Ok(()) => {
                 self.error = None;
                 cx.notify();
-                true
             }
-            Err(e) => {
-                self.fail(
-                    t!("settings.profiles.error", error = e.to_string()).to_string(),
-                    cx,
-                );
-                false
-            }
+            Err(e) => self.fail(
+                t!("settings.profiles.error", error = e.to_string()).to_string(),
+                cx,
+            ),
         }
-    }
-
-    fn create_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        let r = store::create_profile(&self.dir, name);
-        self.profile_op(r, cx);
-    }
-
-    /// The active profile is listed even before its file exists; write it so
-    /// rename and duplicate have a source file.
-    fn ensure_profile_file(&self, name: &str) -> std::io::Result<()> {
-        if store::profile_path(&self.dir, name).exists() {
-            Ok(())
-        } else {
-            store::create_profile(&self.dir, name)
-        }
-    }
-
-    fn rename_profile(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let r = self
-            .ensure_profile_file(from)
-            .and_then(|()| store::rename_profile(&self.dir, from, to));
-        if self.profile_op(r, cx) && self.config.active_profile == from {
-            self.set_active(to.to_string(), cx);
-        }
-    }
-
-    fn duplicate_profile(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let r = self
-            .ensure_profile_file(from)
-            .and_then(|()| store::duplicate_profile(&self.dir, from, to));
-        self.profile_op(r, cx);
-    }
-
-    fn delete_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        let r = store::delete_profile(&self.dir, name, &self.config.active_profile);
-        self.profile_op(r, cx);
     }
 
     fn move_config_dir(&mut self, cx: &mut Context<Self>) {
@@ -289,6 +235,7 @@ impl SettingsModel {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
+            // Everything is saved on change, so the files on disk are current.
             let result = cx
                 .background_executor()
                 .spawn({
@@ -298,9 +245,11 @@ impl SettingsModel {
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(()) => {
-                    this.dir = dir.clone();
+                    this.workspace.update(cx, |ws, cx| {
+                        ws.dir = dir;
+                        cx.notify();
+                    });
                     this.error = None;
-                    cx.emit(SettingsEvent::ConfigDirMoved(dir));
                     cx.notify();
                 }
                 Err(e) => this.fail(
@@ -339,7 +288,7 @@ impl SettingsModel {
     fn request_install(model: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let m = model.read(cx);
         let open = (m.open_sessions)(cx);
-        if dialogs::should_confirm_close(m.settings(), open) {
+        if dialogs::should_confirm_close(m.settings(cx), open) {
             let model = model.clone();
             dialogs::confirm_close(window, cx, open, move |_, cx| {
                 model.update(cx, |m, cx| m.install_update(cx))
@@ -374,11 +323,13 @@ impl SettingsModel {
 }
 
 /// Pages in sidebar order, for [`SettingsView::with_page`].
+#[allow(dead_code, reason = "one variant per page; the index selects the page")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     Appearance,
     Terminal,
     Connections,
+    Identities,
     Keyboard,
     Profiles,
     Storage,
@@ -388,6 +339,7 @@ pub enum SettingsPage {
 
 pub struct SettingsView {
     model: Entity<SettingsModel>,
+    identities: Entity<IdentitiesView>,
     initial_page: SettingsPage,
     bindings: BTreeMap<Action, Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
@@ -396,29 +348,45 @@ pub struct SettingsView {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
-    /// `config_dir` holds config.toml and profiles\. Pass `can_save = false`
-    /// when config.toml could not be read (`LoadResult::Unreadable` or
-    /// `QuarantineFailed`), so the page never overwrites it. `open_sessions`
-    /// returns the live SSH session count; installing an update asks first
-    /// when it is non-zero.
+    /// Settings of `workspace` (config, profiles, identities of the active
+    /// profile). `open_sessions` returns the live SSH session count;
+    /// installing an update asks first when it is non-zero.
     pub fn new(
-        config: Config,
-        config_dir: PathBuf,
-        can_save: bool,
+        workspace: Entity<Workspace>,
         open_sessions: impl Fn(&App) -> usize + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let model = cx.new(|_| SettingsModel {
-            config,
-            dir: config_dir,
-            can_save,
+            workspace: workspace.clone(),
             error: None,
             invalid: BTreeSet::new(),
             update: UpdateState::Idle,
             open_sessions: Rc::new(open_sessions),
         });
-        let effective = keymap::effective(model.read(cx).settings());
+        let identities = {
+            let ws = workspace.downgrade();
+            let list = workspace.read(cx).profile.identities.clone();
+            cx.new(|cx| {
+                IdentitiesView::new(
+                    list,
+                    move |list, cx| {
+                        let ws = ws
+                            .upgrade()
+                            .ok_or_else(|| anyhow::anyhow!("window closed"))?;
+                        ws.update(cx, |ws, cx| {
+                            let r = ws.edit_profile(|p| replace_identities(p, list));
+                            cx.notify();
+                            r
+                        })?;
+                        Ok(())
+                    },
+                    window,
+                    cx,
+                )
+            })
+        };
+        let effective = keymap::effective(model.read(cx).settings(cx));
         let mut subs = Vec::new();
         let mut bindings = BTreeMap::new();
         for (action, keys) in effective {
@@ -437,30 +405,37 @@ impl SettingsView {
         subs.push(cx.subscribe(&model, |_, _, ev: &SettingsEvent, cx| {
             cx.emit(match ev {
                 SettingsEvent::Changed(s) => SettingsEvent::Changed(s.clone()),
-                SettingsEvent::ProfileChanged(p) => SettingsEvent::ProfileChanged(p.clone()),
-                SettingsEvent::ConfigDirMoved(d) => SettingsEvent::ConfigDirMoved(d.clone()),
+                SettingsEvent::ShowWelcome => SettingsEvent::ShowWelcome,
             })
         }));
         subs.push(cx.observe_in(&model, window, |this, _, window, cx| {
             this.sync_bindings(window, cx);
             cx.notify();
         }));
+        // Changes from elsewhere (sidebar profile switch, welcome page).
+        subs.push(cx.observe_in(&workspace, window, |this, ws, window, cx| {
+            this.sync_bindings(window, cx);
+            let list = ws.read(cx).profile.identities.clone();
+            this.identities.update(cx, |view, cx| {
+                if view.identities() != list.as_slice() {
+                    view.set_identities(list, cx);
+                }
+            });
+            cx.notify();
+        }));
         Self {
             model,
+            identities,
             initial_page: SettingsPage::Appearance,
             bindings,
             _subscriptions: subs,
         }
     }
 
-    /// Opens on `page` instead of Appearance (e.g. About from the welcome page).
+    /// Opens on `page` instead of Appearance.
     pub fn with_page(mut self, page: SettingsPage) -> Self {
         self.initial_page = page;
         self
-    }
-
-    pub fn settings<'a>(&self, cx: &'a App) -> &'a Settings {
-        self.model.read(cx).settings()
     }
 
     fn commit_binding(&mut self, action: Action, text: &str, cx: &mut Context<Self>) {
@@ -481,7 +456,7 @@ impl SettingsView {
     /// Shows the effective bindings in fields the user is not editing.
     fn sync_bindings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        let effective = keymap::effective(model.settings());
+        let effective = keymap::effective(model.settings(cx));
         let invalid = model.invalid.clone();
         for (action, input) in &self.bindings {
             if invalid.contains(action) || input.read(cx).focus_handle(cx).is_focused(window) {
@@ -500,11 +475,12 @@ impl SettingsView {
             appearance_page(m),
             terminal_page(m),
             connections_page(m),
+            identities_page(&self.identities),
             keyboard_page(m, &self.bindings),
             profiles_page(m),
             storage_page(m),
             updates_page(m),
-            about_page(),
+            about_page(m),
         ]
     }
 }
@@ -549,7 +525,7 @@ type Set<T> = fn(&mut Settings, T);
 fn switch(m: &Entity<SettingsModel>, get: Get<bool>, set: Set<bool>) -> SettingField<bool> {
     let (r, w) = (m.clone(), m.clone());
     SettingField::switch(
-        move |cx| get(r.read(cx).settings()),
+        move |cx| get(r.read(cx).settings(cx)),
         move |v, cx| w.update(cx, |m, cx| m.edit(|s| set(s, v), cx)),
     )
 }
@@ -563,7 +539,7 @@ fn number(
     let (r, w) = (m.clone(), m.clone());
     SettingField::number_input(
         NumberFieldOptions { min, max, step },
-        move |cx| get(r.read(cx).settings()),
+        move |cx| get(r.read(cx).settings(cx)),
         move |v, cx| {
             let v = v.clamp(min, max);
             w.update(cx, |m, cx| m.edit(|s| set(s, v), cx))
@@ -578,7 +554,7 @@ fn text(
 ) -> SettingField<SharedString> {
     let (r, w) = (m.clone(), m.clone());
     SettingField::input(
-        move |cx| get(r.read(cx).settings()).into(),
+        move |cx| get(r.read(cx).settings(cx)).into(),
         move |v, cx| w.update(cx, |m, cx| m.edit(|s| set(s, v.to_string()), cx)),
     )
 }
@@ -599,7 +575,7 @@ fn choice<T: Copy + PartialEq + 'static>(
     SettingField::dropdown(
         items,
         move |cx| {
-            let v = get(r.read(cx).settings());
+            let v = get(r.read(cx).settings(cx));
             let ix = options.iter().position(|(o, _)| *o == v).unwrap_or(0);
             ix.to_string().into()
         },
@@ -670,7 +646,7 @@ fn accent_field(m: &Entity<SettingsModel>) -> SettingField<SharedString> {
     SettingField::dropdown(
         items,
         move |cx| {
-            let accent = r.read(cx).settings().accent;
+            let accent = r.read(cx).settings(cx).accent;
             ACCENTS
                 .iter()
                 .position(|(_, hex)| hex.map(rgba_of) == accent)
@@ -856,8 +832,8 @@ fn binding_row(
     cx: &mut App,
 ) -> AnyElement {
     let model = m.read(cx);
-    let effective = keymap::effective(model.settings());
-    let overridden = model.settings().keymap_overrides.contains_key(&action);
+    let effective = keymap::effective(model.settings(cx));
+    let overridden = model.settings(cx).keymap_overrides.contains_key(&action);
     let invalid = model.invalid.contains(&action);
     let clashes = keymap::clashes_with(&effective, action);
     let theme = cx.theme();
@@ -944,7 +920,11 @@ fn profiles_page(m: &Entity<SettingsModel>) -> SettingPage {
                             cx,
                             t!("settings.profiles.new").to_string(),
                             String::new(),
-                            move |name, cx| m.update(cx, |m, cx| m.create_profile(&name, cx)),
+                            move |name, cx| {
+                                m.update(cx, |m, cx| {
+                                    m.profile_op(|ws| store::create_profile(&ws.dir, &name), cx)
+                                })
+                            },
                         );
                     }),
             )
@@ -984,9 +964,9 @@ fn ask_profile_name(
 }
 
 fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
-    let model = m.read(cx);
-    let active = model.config.active_profile.clone();
-    let names = model.profiles();
+    let ws = m.read(cx).workspace.read(cx);
+    let active = ws.profile_name.clone();
+    let names = ws.profile_names();
     let muted = cx.theme().muted_foreground;
     div()
         .v_flex()
@@ -1022,7 +1002,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                         .disabled(is_active)
                         .on_click(move |_: &ClickEvent, _, cx| {
                             let n = n1.clone();
-                            m1.update(cx, |m, cx| m.set_active(n, cx))
+                            m1.update(cx, |m, cx| m.profile_op(|ws| ws.switch_profile(&n), cx))
                         }),
                 )
                 .child(btn("rename", "settings.profiles.rename").on_click(
@@ -1033,7 +1013,11 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                             cx,
                             t!("settings.profiles.rename").to_string(),
                             from.clone(),
-                            move |to, cx| m.update(cx, |m, cx| m.rename_profile(&from, &to, cx)),
+                            move |to, cx| {
+                                m.update(cx, |m, cx| {
+                                    m.profile_op(|ws| ws.rename_profile(&from, &to), cx)
+                                })
+                            },
                         );
                     },
                 ))
@@ -1045,7 +1029,11 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                             cx,
                             t!("settings.profiles.duplicate").to_string(),
                             format!("{from} 2"),
-                            move |to, cx| m.update(cx, |m, cx| m.duplicate_profile(&from, &to, cx)),
+                            move |to, cx| {
+                                m.update(cx, |m, cx| {
+                                    m.profile_op(|ws| ws.duplicate_profile(&from, &to), cx)
+                                })
+                            },
                         );
                     },
                 ))
@@ -1061,7 +1049,11 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                                 t!("settings.profiles.delete_title").to_string(),
                                 t!("settings.profiles.delete_body", name = name).to_string(),
                                 t!("common.delete").to_string(),
-                                move |_, cx| m.update(cx, |m, cx| m.delete_profile(&name, cx)),
+                                move |_, cx| {
+                                    m.update(cx, |m, cx| {
+                                        m.profile_op(|ws| ws.delete_profile(&name), cx)
+                                    })
+                                },
                             );
                         }),
                 )
@@ -1075,7 +1067,7 @@ fn storage_page(m: &Entity<SettingsModel>) -> SettingPage {
         SettingGroup::new()
             .description(t!("settings.storage.hint").to_string())
             .item(SettingItem::render(move |_, _, cx| {
-                let dir = m.read(cx).dir.display().to_string();
+                let dir = m.read(cx).workspace.read(cx).dir.display().to_string();
                 let m = m.clone();
                 div()
                     .h_flex()
@@ -1156,9 +1148,18 @@ fn updates_page(m: &Entity<SettingsModel>) -> SettingPage {
     )
 }
 
-fn about_page() -> SettingPage {
+fn identities_page(view: &Entity<IdentitiesView>) -> SettingPage {
+    let view = view.clone();
+    SettingPage::new(t!("settings.page.identities").to_string()).group(SettingGroup::new().item(
+        SettingItem::render(move |_, _, _| div().w_full().child(view.clone())),
+    ))
+}
+
+fn about_page(m: &Entity<SettingsModel>) -> SettingPage {
+    let m = m.clone();
     SettingPage::new(t!("settings.page.about").to_string()).group(SettingGroup::new().item(
-        SettingItem::render(|_, _, cx| {
+        SettingItem::render(move |_, _, cx| {
+            let m = m.clone();
             let muted = cx.theme().muted_foreground;
             div()
                 .v_flex()
@@ -1183,6 +1184,15 @@ fn about_page() -> SettingPage {
                         .text_xs()
                         .text_color(muted)
                         .child(t!("settings.about.third_party").to_string()),
+                )
+                .child(
+                    div().h_flex().pt_2().child(
+                        Button::new("show-welcome")
+                            .label(t!("settings.about.show_welcome").to_string())
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                m.update(cx, |_, cx| cx.emit(SettingsEvent::ShowWelcome))
+                            }),
+                    ),
                 )
         }),
     ))
