@@ -212,6 +212,9 @@ pub struct Settings {
     pub default_user: String,
     pub default_keepalive_secs: u32,
     pub connect_timeout_secs: u32,
+    /// Keep decrypted private keys in memory until Rift exits so later
+    /// connects skip the passphrase and the KDF. Never on disk. Off by default.
+    pub remember_unlocked_keys: bool,
     pub confirm_close: bool,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
@@ -242,6 +245,7 @@ impl Default for Settings {
             default_user: String::new(),
             default_keepalive_secs: 30,
             connect_timeout_secs: 10,
+            remember_unlocked_keys: false,
             confirm_close: true,
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),

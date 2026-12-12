@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::ui::menu::ContextMenuExt as _;
 use gpui::{
     AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
@@ -23,7 +24,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use rust_i18n::t;
@@ -941,17 +941,22 @@ impl TerminalView {
             theme.muted_foreground,
             theme.danger,
         );
+        let shadow = crate::ui::menu::flyout_shadow(cx);
+        // Shrinks with a narrow pane (long fingerprints wrap) instead of
+        // being clipped by it.
         let card = || {
             div()
                 .v_flex()
                 .gap_3()
                 .p_4()
+                .w_full()
+                .min_w_0()
                 .max_w(px(520.))
-                .rounded_lg()
+                .rounded(px(8.))
                 .border_1()
                 .border_color(border)
                 .bg(popover)
-                .shadow_lg()
+                .shadow(shadow.clone())
         };
         let centered = |child: gpui::AnyElement| {
             div()
@@ -1216,8 +1221,16 @@ impl Render for TerminalView {
             let focus = self.focus.clone();
             base.context_menu(move |menu, _, _| {
                 menu.action_context(focus.clone())
-                    .menu(t!("terminal.copy").to_string(), Box::new(cmd::Copy))
-                    .menu(t!("terminal.paste").to_string(), Box::new(cmd::Paste))
+                    .action(
+                        t!("terminal.copy").to_string(),
+                        gpui_component::IconName::Copy,
+                        Box::new(cmd::Copy),
+                    )
+                    .action(
+                        t!("terminal.paste").to_string(),
+                        crate::ui::icons::RiftIcon::ClipboardPaste,
+                        Box::new(cmd::Paste),
+                    )
             })
             .into_any_element()
         } else {

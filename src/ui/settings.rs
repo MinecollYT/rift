@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
     Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
@@ -20,7 +21,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use gpui_component::theme::{Theme, ThemeMode};
@@ -84,6 +84,10 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.button_primary = accent;
         c.button_primary_hover = accent.opacity(0.9);
         c.button_primary_active = accent.opacity(0.8);
+        // The accents are mid-tone: white text reads on all of them (the dark
+        // theme's default would be near-black on purple).
+        c.primary_foreground = gpui::white();
+        c.button_primary_foreground = gpui::white();
         c.ring = accent;
     });
 }
@@ -433,6 +437,8 @@ pub struct SettingsView {
     bindings: BTreeMap<Action, Entity<InputState>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
+    /// UI language the search placeholder was last set in.
+    search_locale: String,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -530,6 +536,7 @@ impl SettingsView {
             page: SettingsPage::Appearance,
             bindings,
             search,
+            search_locale: rust_i18n::locale().to_string(),
             scroll: ScrollHandle::new(),
             _subscriptions: subs,
         }
@@ -769,23 +776,38 @@ impl SettingsView {
                 );
             }
         }
+        // Menus opened in here keep their margin to this area.
         div()
-            .id("settings-content")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px_8()
-            .pt_6()
-            .pb_10()
-            .child(body)
+            .child(super::menu::area())
+            .child(
+                div()
+                    .id("settings-content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px_8()
+                    .pt_6()
+                    .pb_10()
+                    .child(body),
+            )
             .into_any_element()
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The language can change while this page is open.
+        let placeholder = t!("settings.search_placeholder");
+        if *rust_i18n::locale() != *self.search_locale {
+            self.search_locale = rust_i18n::locale().to_string();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
         let error = self.model.read(cx).error.clone();
         let danger = cx.theme().danger;
         div()
@@ -1135,8 +1157,8 @@ fn render_control(
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     labels.iter().enumerate().fold(menu, |menu, (i, l)| {
                         let (m, set) = (m.clone(), set.clone());
-                        menu.item(PopupMenuItem::new(l.clone()).checked(i == ix).on_click(
-                            move |_, _, cx| {
+                        menu.item(MenuItem::new(l.clone()).checked(i == ix).on_click(
+                            move |_, cx| {
                                 let set = set.clone();
                                 m.update(cx, |m, cx| m.edit(|s| set(s, i), cx))
                             },
