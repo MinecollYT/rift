@@ -284,22 +284,28 @@ impl TabsView {
         }
     }
 
-    pub fn focus_dir(&mut self, dir: Direction, cx: &mut Context<Self>) {
+    /// Moves focus to the neighbouring pane. False if there is none.
+    pub fn focus_dir(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(pane) = tab.root.neighbor(tab.focused, dir)
         {
             tab.focused = pane;
             self.refocus = true;
             cx.notify();
+            return true;
         }
+        false
     }
 
-    pub fn resize(&mut self, dir: Direction, cx: &mut Context<Self>) {
+    /// Moves the nearest divider. False if there is none on that axis.
+    pub fn resize(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.root.resize(tab.focused, dir, RESIZE_STEP)
         {
             cx.notify();
+            return true;
         }
+        false
     }
 
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {

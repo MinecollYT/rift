@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use russh::MethodKind;
-use russh::client::{AuthResult, Handle, Handler};
+use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::{HashAlg, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, PrivateKeyWithHashAlg, decode_secret_key};
 use rust_i18n::t;
@@ -35,7 +35,9 @@ pub(super) async fn authenticate<H: Handler>(
             Some(AuthResult::Success) => return Ok(()),
             Some(AuthResult::Failure {
                 remaining_methods, ..
-            }) if !remaining_methods.contains(&MethodKind::Password) => {
+            }) if !remaining_methods.contains(&MethodKind::Password)
+                && !remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
+            {
                 return Err(t!("ssh.closed.auth_failed").to_string());
             }
             // Key refused or agent unavailable: try the password.
@@ -140,28 +142,82 @@ async fn password_auth<H: Handler>(
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(), String> {
     let user = conn.user.as_str();
+    let mut kbd = false;
     if conn.save_password
         && let Ok(Some(stored)) = secrets::get(conn.id, SecretKind::Password)
+        && try_password(h, user, &stored, &mut kbd).await?
     {
-        let r = h
-            .authenticate_password(user, stored.as_str())
-            .await
-            .map_err(|e| lost(&e))?;
-        if r.success() {
-            return Ok(());
-        }
+        return Ok(());
     }
     for _ in 0..PROMPT_ATTEMPTS {
         let pw = ask(events, |reply| SessionEvent::NeedPassword { reply }).await?;
-        let r = h
-            .authenticate_password(user, pw.as_str())
-            .await
-            .map_err(|e| lost(&e))?;
-        if r.success() {
+        if try_password(h, user, &pw, &mut kbd).await? {
             return Ok(());
         }
     }
     Err(t!("ssh.closed.auth_failed").to_string())
+}
+
+/// One password attempt. Uses the "password" method until the server says
+/// it does not take it but offers keyboard-interactive (sshd with
+/// `PasswordAuthentication no`, FreeBSD's default and many PAM setups);
+/// from then on (`kbd`) the password answers the keyboard-interactive prompt.
+async fn try_password<H: Handler>(
+    h: &mut Handle<H>,
+    user: &str,
+    pw: &str,
+    kbd: &mut bool,
+) -> Result<bool, String> {
+    if !*kbd {
+        match h
+            .authenticate_password(user, pw)
+            .await
+            .map_err(|e| lost(&e))?
+        {
+            AuthResult::Success => return Ok(true),
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => {
+                if remaining_methods.contains(&MethodKind::Password)
+                    || !remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                {
+                    return Ok(false);
+                }
+                *kbd = true;
+            }
+        }
+    }
+    keyboard_interactive(h, user, pw).await
+}
+
+/// Keyboard-interactive login answering password prompts with `pw`.
+/// Other prompts (echoed ones such as one-time codes) are not supported.
+async fn keyboard_interactive<H: Handler>(
+    h: &mut Handle<H>,
+    user: &str,
+    pw: &str,
+) -> Result<bool, String> {
+    let mut r = h
+        .authenticate_keyboard_interactive_start(user, None::<String>)
+        .await
+        .map_err(|e| lost(&e))?;
+    // PAM may send an empty info request around the password prompt.
+    for _ in 0..4 {
+        r = match r {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                if prompts.len() > 1 || prompts.iter().any(|p| p.echo) {
+                    return Err(t!("ssh.closed.auth_failed").to_string());
+                }
+                let answers = prompts.iter().map(|_| pw.to_string()).collect();
+                h.authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| lost(&e))?
+            }
+        };
+    }
+    Ok(false)
 }
 
 /// Sends a prompt and waits for the answer. `None` or a dropped reply cancels.

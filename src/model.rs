@@ -347,3 +347,51 @@ impl Default for Profile {
         }
     }
 }
+
+impl Profile {
+    /// Ids that secrets are stored under (connections and identities).
+    pub fn secret_owners(&self) -> impl Iterator<Item = Uuid> + '_ {
+        let conns = self.connections.iter().map(|c| c.id);
+        conns.chain(self.identities.iter().map(|i| i.id))
+    }
+
+    /// Gives every folder, identity and connection a new id and remaps the
+    /// references between them. Returns the (old, new) pairs of the secret
+    /// owners, so their secrets can be copied. A copied profile must not
+    /// share ids with its original: secrets are keyed by id, so deleting
+    /// a connection in one would delete the other's saved password.
+    pub fn renew_ids(&mut self) -> Vec<(Uuid, Uuid)> {
+        let mut map = std::collections::HashMap::new();
+        let mut renew = |id: &mut Uuid| {
+            let new = Uuid::new_v4();
+            map.insert(*id, new);
+            let pair = (*id, new);
+            *id = new;
+            pair
+        };
+        for f in &mut self.folders {
+            renew(&mut f.id);
+        }
+        let mut owners: Vec<(Uuid, Uuid)> = self
+            .identities
+            .iter_mut()
+            .map(|i| renew(&mut i.id))
+            .collect();
+        owners.extend(self.connections.iter_mut().map(|c| renew(&mut c.id)));
+        // A dangling reference keeps its old value; it matched nothing before
+        // and matches nothing now.
+        let remap = |r: &mut Option<Uuid>| {
+            if let Some(new) = r.and_then(|id| map.get(&id)) {
+                *r = Some(*new);
+            }
+        };
+        for f in &mut self.folders {
+            remap(&mut f.parent);
+        }
+        for c in &mut self.connections {
+            remap(&mut c.identity);
+            remap(&mut c.folder);
+        }
+        owners
+    }
+}

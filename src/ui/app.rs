@@ -272,6 +272,7 @@ impl Workspace {
     pub fn rename_profile(&mut self, from: &str, to: &str) -> io::Result<()> {
         let active = from == self.profile_name;
         if !active {
+            self.refuse_active_name(to)?;
             return store::rename_profile(&self.dir, from, to);
         }
         if !self.config_writable() {
@@ -297,18 +298,59 @@ impl Workspace {
         Ok(())
     }
 
+    /// The active profile may have no file (first run, or its file was
+    /// corrupt and moved away), so the file system does not stop another
+    /// profile from taking its name. The in-memory profile would then be
+    /// saved over the moved data.
+    fn refuse_active_name(&self, to: &str) -> io::Result<()> {
+        if store::same_name(to, &self.profile_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("profile exists: {to}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Copies profile `from` to a new profile `to` (the active one is saved
-    /// first, so the copy is current).
+    /// first, so the copy is current). The copy gets new ids and its own
+    /// copies of the saved passwords and keys, so the two never share a
+    /// secret.
     pub fn duplicate_profile(&mut self, from: &str, to: &str) -> io::Result<()> {
+        self.refuse_active_name(to)?;
         if from == self.profile_name {
             self.save_profile()?;
         }
-        store::duplicate_profile(&self.dir, from, to)
+        let owners = store::duplicate_profile(&self.dir, from, to)?;
+        // Every secret is tried; the last error is reported.
+        let mut failed = None;
+        for (old, new) in owners {
+            if let Err(e) = crate::secrets::copy(old, new) {
+                failed = Some(e);
+            }
+        }
+        match failed {
+            Some(e) => Err(io::Error::other(format!("{e:#}"))),
+            None => Ok(()),
+        }
     }
 
-    /// Deletes a profile file; the active one is refused.
+    /// Deletes a profile file and the secrets of its connections and
+    /// identities (unless another profile uses the same ids); the active
+    /// one is refused.
     pub fn delete_profile(&mut self, name: &str) -> io::Result<()> {
-        store::delete_profile(&self.dir, name, &self.profile_name)
+        let owners = store::exclusive_secret_owners(&self.dir, name, &self.profile);
+        store::delete_profile(&self.dir, name, &self.profile_name)?;
+        let mut failed = None;
+        for id in owners {
+            if let Err(e) = crate::secrets::delete_all(id) {
+                failed = Some(e);
+            }
+        }
+        match failed {
+            Some(e) => Err(io::Error::other(format!("{e:#}"))),
+            None => Ok(()),
+        }
     }
 
     fn save_profile(&self) -> io::Result<()> {
@@ -386,6 +428,68 @@ impl Workspace {
         }
         store::create_profile(&self.dir, name)?;
         self.switch_profile(name)
+    }
+
+    /// The config folder was moved to `dir` (copied, verified, registry
+    /// written). Saves the in-memory state there once more: an edit made
+    /// while the copy ran may have gone to the old folder after its file was
+    /// copied. Memory is always current, every edit saves from it.
+    pub fn moved_to(&mut self, dir: PathBuf) -> io::Result<()> {
+        self.dir = dir;
+        if self.config_writable() && self.dir.join("config.toml").exists() {
+            self.save_config()?;
+        }
+        if self.profile_writable() && store::profile_path(&self.dir, &self.profile_name).exists() {
+            self.save_profile()?;
+        }
+        Ok(())
+    }
+
+    /// Whether moving the config folder to `dir` would bring in a config.toml
+    /// that is not ours (reinstall, second PC on a synced folder): the target
+    /// has one and the current folder has none. Checked before the move.
+    pub fn target_has_foreign_config(&self, dir: &Path) -> bool {
+        dir.join("config.toml").exists() && !self.dir.join("config.toml").exists()
+    }
+
+    /// Saves what the welcome page collected. The config folder is always
+    /// reloaded after a move (`moved` is `Some(Ok(dir))`), so data already in
+    /// `dir` is never overwritten by in-memory defaults. If the target held
+    /// a config.toml of its own (`foreign_config`, see
+    /// [`Self::target_has_foreign_config`]) that config is kept and the
+    /// welcome settings are dropped; the chosen keys are added either way.
+    /// Returns the errors, and whether existing settings were kept.
+    pub fn apply_welcome(
+        &mut self,
+        moved: Option<io::Result<PathBuf>>,
+        foreign_config: bool,
+        settings: Settings,
+        identities: Vec<Identity>,
+    ) -> (Vec<String>, bool) {
+        let mut errors = Vec::new();
+        let mut existing = false;
+        match moved {
+            Some(Ok(dir)) => {
+                existing = foreign_config;
+                self.dir = dir;
+                // Never save the in-memory defaults over data in the new folder.
+                self.reload();
+            }
+            Some(Err(e)) => errors.push(e.to_string()),
+            None => {}
+        }
+        if !existing {
+            self.config.settings = settings;
+            if let Err(e) = self.save_config() {
+                errors.push(e.to_string());
+            }
+        }
+        if !identities.is_empty()
+            && let Err(e) = self.edit_profile(|p| merge_identities(&mut p.identities, identities))
+        {
+            errors.push(e.to_string());
+        }
+        (errors, existing)
     }
 
     /// Reads config and profile again (the "Retry" button of a read-only
@@ -769,6 +873,7 @@ impl RiftApp {
                     // Copying the files can be slow (network folder): off the
                     // UI thread, like Settings > Storage > Move.
                     Some(dir) => {
+                        let foreign = self.workspace.read(cx).target_has_foreign_config(&dir);
                         cx.spawn_in(window, async move |this, cx| {
                             let moved = cx
                                 .background_executor()
@@ -779,13 +884,13 @@ impl RiftApp {
                                 .await
                                 .map(|()| dir);
                             this.update_in(cx, |app, window, cx| {
-                                app.apply_welcome(f, Some(moved), window, cx)
+                                app.apply_welcome(f, Some(moved), foreign, window, cx)
                             })
                             .ok();
                         })
                         .detach();
                     }
-                    None => self.apply_welcome(f, None, window, cx),
+                    None => self.apply_welcome(f, None, false, window, cx),
                 }
             }
         }
@@ -800,30 +905,21 @@ impl RiftApp {
         &mut self,
         f: Finished,
         moved: Option<io::Result<PathBuf>>,
+        foreign_config: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = f.settings.clone();
-        let errors = self.workspace.update(cx, |ws, cx| {
-            let mut errors = Vec::new();
-            match moved {
-                Some(Ok(dir)) => ws.dir = dir,
-                Some(Err(e)) => errors.push(e.to_string()),
-                None => {}
-            }
-            ws.config.settings = f.settings;
-            if let Err(e) = ws.save_config() {
-                errors.push(e.to_string());
-            }
-            if !f.identities.is_empty()
-                && let Err(e) =
-                    ws.edit_profile(|p| merge_identities(&mut p.identities, f.identities))
-            {
-                errors.push(e.to_string());
-            }
+        let (errors, existing, settings) = self.workspace.update(cx, |ws, cx| {
+            let (errors, existing) =
+                ws.apply_welcome(moved, foreign_config, f.settings, f.identities);
             cx.notify();
-            errors
+            (errors, existing, ws.config.settings.clone())
         });
+        if existing {
+            // The welcome page previewed its own look; show the loaded one.
+            apply_look(&settings, window, cx);
+            window.push_notification(t!("app.welcome_existing_loaded").to_string(), cx);
+        }
         self.apply_settings(&settings, window, cx);
         for e in errors {
             welcome_error(e, window, cx);
@@ -1056,6 +1152,7 @@ impl RiftApp {
                         .xsmall()
                         .icon(IconName::Close)
                         .tooltip(t!("app.banner.dismiss").to_string())
+                        .accessibility_label(t!("app.banner.dismiss").to_string())
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.workspace.update(cx, |ws, cx| {
                                 ws.dismiss_moved();
@@ -1151,28 +1248,28 @@ impl Render for RiftApp {
             .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab9| {
                 t.activate(8, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::FocusLeft| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusLeft| {
                 t.focus_dir(Direction::Left, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::FocusRight| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusRight| {
                 t.focus_dir(Direction::Right, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::FocusUp| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusUp| {
                 t.focus_dir(Direction::Up, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::FocusDown| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusDown| {
                 t.focus_dir(Direction::Down, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ResizePaneLeft| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneLeft| {
                 t.resize(Direction::Left, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ResizePaneRight| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneRight| {
                 t.resize(Direction::Right, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ResizePaneUp| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneUp| {
                 t.resize(Direction::Up, cx)
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
                 t.resize(Direction::Down, cx)
             }))
             .child(TitleBar::new())
@@ -1213,6 +1310,22 @@ fn tab_action<A: gpui::Action>(
     let tabs = tabs.downgrade();
     move |action, _, cx| {
         tabs.update(cx, |t, cx| f(t, cx, action)).ok();
+    }
+}
+
+/// Like [`tab_action`] for pane focus and resize: when there is no pane or
+/// divider in that direction the keystroke goes on to the terminal (Alt+arrows
+/// are word movement in many shells), instead of being swallowed.
+fn pane_action<A: gpui::Action>(
+    tabs: &Entity<TabsView>,
+    f: impl Fn(&mut TabsView, &mut Context<TabsView>, &A) -> bool + 'static,
+) -> impl Fn(&A, &mut Window, &mut gpui::App) + 'static {
+    let tabs = tabs.downgrade();
+    move |action, _, cx| {
+        let done = tabs.update(cx, |t, cx| f(t, cx, action)).unwrap_or(false);
+        if !done {
+            cx.propagate();
+        }
     }
 }
 
@@ -1453,6 +1566,111 @@ mod tests {
         assert!(ws.delete_profile("home").is_err(), "active one is refused");
         ws.delete_profile("copy").unwrap();
         assert_eq!(ws.profile_names(), ["home"]);
+    }
+
+    /// First run, welcome page moves the config folder onto a folder that
+    /// already holds Rift data: it must be loaded, not overwritten.
+    #[test]
+    fn welcome_move_onto_existing_data_keeps_it() {
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cfg = Config::default();
+        cfg.settings.keymap_preset = crate::model::KeymapPreset::Tmux;
+        store::save(&new.path().join("config.toml"), &cfg).unwrap();
+        let mut existing = Profile::default();
+        existing.connections.push(conn("server"));
+        store::save(&store::profile_path(new.path(), "default"), &existing).unwrap();
+
+        let mut ws = workspace(old.path());
+        let foreign = ws.target_has_foreign_config(new.path());
+        assert!(foreign);
+        let key = Identity {
+            name: "id_ed25519".into(),
+            public_key: Some("ssh-ed25519 AAAA".into()),
+            ..Default::default()
+        };
+        let (errors, kept) = ws.apply_welcome(
+            Some(Ok(new.path().to_path_buf())),
+            foreign,
+            Settings::default(),
+            vec![key],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(kept);
+
+        let cfg = store::load::<Config>(&new.path().join("config.toml")).into_value();
+        assert_eq!(cfg.settings.keymap_preset, crate::model::KeymapPreset::Tmux);
+        let saved =
+            store::load::<Profile>(&store::profile_path(new.path(), "default")).into_value();
+        assert_eq!(saved.connections.len(), 1, "connections must survive");
+        assert_eq!(saved.identities.len(), 1, "chosen key is added");
+        assert_eq!(ws.profile, saved);
+    }
+
+    #[test]
+    fn welcome_move_onto_empty_folder_applies_choices() {
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut ws = workspace(old.path());
+        let foreign = ws.target_has_foreign_config(new.path());
+        let settings = Settings {
+            font_size: 17.0,
+            ..Default::default()
+        };
+        let (errors, kept) = ws.apply_welcome(
+            Some(Ok(new.path().to_path_buf())),
+            foreign,
+            settings,
+            vec![],
+        );
+        assert!(errors.is_empty() && !kept);
+        let cfg = store::load::<Config>(&new.path().join("config.toml")).into_value();
+        assert_eq!(cfg.settings.font_size, 17.0);
+    }
+
+    /// The active profile has no file (its corrupt file was moved away):
+    /// another profile must not take its name, or the in-memory empty
+    /// profile is saved over the moved data later.
+    #[test]
+    fn profile_ops_refuse_the_active_name_without_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut work = Profile::default();
+        work.connections.push(conn("a"));
+        store::save(&store::profile_path(d.path(), "work"), &work).unwrap();
+        let mut ws = workspace(d.path());
+        assert!(!store::profile_path(d.path(), "default").exists());
+
+        let err = ws.rename_profile("work", "default").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(ws.rename_profile("work", "DEFAULT").is_err());
+        let err = ws.duplicate_profile("work", "default").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(store::profile_path(d.path(), "work").exists());
+        assert!(!store::profile_path(d.path(), "default").exists());
+    }
+
+    #[test]
+    fn move_resaves_memory_into_the_new_folder() {
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut ws = workspace(old.path());
+        ws.edit_profile(|p| p.connections.push(conn("a"))).unwrap();
+        ws.save_config().unwrap();
+        // The move copied this state, then an edit landed in the old folder.
+        std::fs::copy(
+            old.path().join("config.toml"),
+            new.path().join("config.toml"),
+        )
+        .unwrap();
+        std::fs::create_dir(new.path().join("profiles")).unwrap();
+        std::fs::copy(
+            store::profile_path(old.path(), "default"),
+            store::profile_path(new.path(), "default"),
+        )
+        .unwrap();
+        ws.edit_profile(|p| p.connections.push(conn("b"))).unwrap();
+
+        ws.moved_to(new.path().to_path_buf()).unwrap();
+        let saved =
+            store::load::<Profile>(&store::profile_path(new.path(), "default")).into_value();
+        assert_eq!(saved.connections.len(), 2);
     }
 
     #[test]

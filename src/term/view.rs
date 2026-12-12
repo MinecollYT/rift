@@ -189,6 +189,18 @@ impl SharedTerm {
     }
 }
 
+/// Typed text (also dead keys, AltGr and IME) arrives through the input
+/// handler; handling it in `key_down` as well would send it twice.
+/// `prefer_character_input` alone is not enough: GPUI replays a pending
+/// multi-stroke prefix (e.g. the tmux preset's Ctrl+B) as a key-down with
+/// that flag set but without `key_char`, and such a key never reaches the
+/// input handler, so it must be sent from `key_down`.
+fn is_text_input(ev: &KeyDownEvent) -> bool {
+    let key = &ev.keystroke;
+    let m = &key.modifiers;
+    key.key_char.is_some() && (ev.prefer_character_input || (!m.control && !m.alt && !m.platform))
+}
+
 fn hsla(c: Rgb) -> Hsla {
     gpui::rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
 }
@@ -622,11 +634,7 @@ impl TerminalView {
         }
         let key = &ev.keystroke;
         let m = &key.modifiers;
-        // Typed text (also dead keys, AltGr and IME) arrives through the
-        // input handler; handling it here as well would send it twice.
-        if ev.prefer_character_input
-            || (key.key_char.is_some() && !m.control && !m.alt && !m.platform)
-        {
+        if is_text_input(ev) {
             return;
         }
         if m.control && !m.alt && !m.shift && !m.platform {
@@ -1191,7 +1199,10 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)),
             )
-            // cmd::Find stays unhandled: v1 has no search in the terminal.
+            // v1 has no search in the terminal. Find is still bound by the
+            // presets, so swallow it: unhandled, the keystroke would fall
+            // through to key_down and send e.g. ^F to the remote.
+            .on_action(cx.listener(|_, _: &cmd::Find, _, _| {}))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1335,6 +1346,29 @@ impl FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_down(keystroke: &'static str, prefer_character_input: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
+            is_held: false,
+            prefer_character_input,
+        }
+    }
+
+    #[test]
+    fn replayed_ctrl_b_goes_to_the_terminal() {
+        // GPUI's replay of a pending prefix: flag set, no key_char.
+        assert!(!is_text_input(&key_down("ctrl-b", true)));
+        assert!(!is_text_input(&key_down("ctrl-b", false)));
+    }
+
+    #[test]
+    fn typed_text_is_left_to_the_input_handler() {
+        // AltGr text (e.g. "@" on a German layout) comes as ctrl-alt with a key_char.
+        assert!(is_text_input(&key_down("ctrl-alt-q->@", true)));
+        assert!(is_text_input(&key_down("a->a", false)));
+        assert!(!is_text_input(&key_down("ctrl-c", false)));
+    }
 
     #[test]
     fn geometry_maps_pixels_to_cells() {

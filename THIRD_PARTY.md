@@ -24,7 +24,9 @@ About 450 crates in the Windows build. Their licenses are all permissive:
 MIT, Apache-2.0 (with or without LLVM exception), BSD-2-Clause, BSD-3-Clause,
 ISC, Zlib, Unicode-3.0, Unlicense, 0BSD, BSL-1.0, CC0-1.0 and MPL-2.0
 (`option-ext`, file-level copyleft, used unmodified).
-Regenerate the full list with `cargo metadata` or `cargo about` before a release.
+The full list with every license text is generated at release time by
+`scripts/third-party-notices.ps1` and installed as `THIRD_PARTY_LICENSES.txt`
+next to `rift.exe` (together with this file and `LICENSE.txt`).
 
 ## Copied code
 

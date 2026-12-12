@@ -60,6 +60,17 @@ fn make_theme_translucent(cx: &mut App) {
 }
 
 fn main() {
+    // Run by the uninstaller when the user chose to remove Rift's data.
+    if std::env::args().nth(1).as_deref() == Some("--purge-secrets") {
+        let code = match secrets::purge_credentials() {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("purging credentials failed: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {

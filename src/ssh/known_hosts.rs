@@ -12,7 +12,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::ssh_key::{HashAlg, PublicKey};
+use russh::keys::ssh_key::{Algorithm, HashAlg, PublicKey};
 use russh::keys::{Error, known_hosts};
 use sha1::Sha1;
 
@@ -200,6 +200,57 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
     })
 }
 
+/// Key algorithms of the plain (unmarked) lines that cover `host:port`, in
+/// file order without duplicates. Empty if the file is missing or unreadable
+/// (`check` reports read errors).
+pub fn stored_algorithms(path: &Path, host: &str, port: u16) -> Vec<Algorithm> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let name = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        let mut fields = line.split_whitespace();
+        let (Some(hosts), Some(ty), Some(b64)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if hosts.starts_with('#') || hosts.starts_with('@') || !hosts_match(hosts, &name) {
+            continue;
+        }
+        if let Ok(key) = PublicKey::from_openssh(&format!("{ty} {b64}")) {
+            let alg = key.algorithm();
+            if !out.contains(&alg) {
+                out.push(alg);
+            }
+        }
+    }
+    out
+}
+
+/// Host key algorithms to offer, like OpenSSH's `order_hostkeyalgs`: the
+/// types already stored for the host first, then the rest of `default` in
+/// its order. Without this a host stored only with, say, an ECDSA key (the
+/// default of OpenSSH before 8.5) would negotiate Ed25519 and be reported as
+/// a changed key. A host that really changed its key type still mismatches.
+pub fn host_key_order(stored: &[Algorithm], default: &[Algorithm]) -> Vec<Algorithm> {
+    // A stored "ssh-rsa" key is used with rsa-sha2-512/256 signatures too.
+    let same_type = |a: &Algorithm, b: &Algorithm| {
+        a == b || matches!((a, b), (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }))
+    };
+    let (mut first, rest): (Vec<_>, Vec<_>) = default
+        .iter()
+        .cloned()
+        .partition(|d| stored.iter().any(|s| same_type(s, d)));
+    first.extend(rest);
+    first
+}
+
 /// Append `key` for `host:port` (plain entry; creates the file and parents).
 /// Existing lines stay untouched.
 pub fn add(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<()> {
@@ -228,6 +279,43 @@ mod tests {
         let p = dir.path().join("known_hosts");
         fs::write(&p, content).unwrap();
         (dir, p)
+    }
+
+    #[test]
+    fn stored_types_are_offered_first() {
+        let (_d, p) = file(&format!(
+            "other.org {ED_A}\nexample.org {ECDSA_C}\n@revoked example.org {ED_B}\n"
+        ));
+        let stored = stored_algorithms(&p, "example.org", 22);
+        let p256 = Algorithm::Ecdsa {
+            curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+        };
+        assert_eq!(stored, vec![p256.clone()]);
+        let default = russh::Preferred::DEFAULT.key;
+        assert_eq!(default[0], Algorithm::Ed25519, "test assumes russh's order");
+        let order = host_key_order(&stored, &default);
+        assert_eq!(order[0], p256);
+        // Nothing is dropped: a changed key type still negotiates and mismatches.
+        assert_eq!(order.len(), default.len());
+        assert!(order.contains(&Algorithm::Ed25519));
+        // Unknown host: russh's order unchanged.
+        assert_eq!(host_key_order(&[], &default), default.to_vec());
+    }
+
+    #[test]
+    fn stored_rsa_puts_every_rsa_signature_first() {
+        let default = russh::Preferred::DEFAULT.key;
+        let order = host_key_order(&[Algorithm::Rsa { hash: None }], &default);
+        let rsa = default
+            .iter()
+            .filter(|a| matches!(a, Algorithm::Rsa { .. }))
+            .count();
+        assert!(rsa >= 2);
+        assert!(
+            order[..rsa]
+                .iter()
+                .all(|a| matches!(a, Algorithm::Rsa { .. }))
+        );
     }
 
     #[test]
