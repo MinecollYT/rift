@@ -1,3 +1,7 @@
 _version: 1
 app.window_title: "Rift"
 sidebar.placeholder: "Rift"
+tabs.new_tab: "Neuer Tab"
+tabs.close_tab: "Tab schließen"
+tabs.empty_pane: "Keine Sitzung"
+tabs.no_tabs: "Keine offenen Tabs"

@@ -1,0 +1,406 @@
+//! Keyboard shortcut presets, user overrides and GPUI key binding setup.
+//!
+//! Preset data comes from each origin app's official docs (see
+//! `.superpowers/sdd/PLAN/keymap-data.md`); undocumented actions stay unbound.
+//! Binding strings use GPUI keystroke syntax, multi-key sequences separated by
+//! spaces. `plus` / `minus` name the physical `=`/`+` and `-` keys (Windows
+//! Terminal naming) and are translated for GPUI in [`to_gpui`].
+
+use std::collections::BTreeMap;
+
+use gpui::{App, KeyBinding};
+
+use crate::model::{Action, KeymapPreset, Settings};
+
+/// GPUI action types, one per [`Action`].
+pub mod cmd {
+    gpui::actions!(
+        rift,
+        [
+            NewTab,
+            CloseTab,
+            ClosePane,
+            NextTab,
+            PrevTab,
+            GotoTab1,
+            GotoTab2,
+            GotoTab3,
+            GotoTab4,
+            GotoTab5,
+            GotoTab6,
+            GotoTab7,
+            GotoTab8,
+            GotoTab9,
+            SplitRight,
+            SplitDown,
+            FocusLeft,
+            FocusRight,
+            FocusUp,
+            FocusDown,
+            ResizePaneLeft,
+            ResizePaneRight,
+            ResizePaneUp,
+            ResizePaneDown,
+            Copy,
+            Paste,
+            Find,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset,
+            ScrollUpPage,
+            ScrollDownPage,
+            ToggleFullscreen,
+            OpenSettings,
+            FocusSearch,
+            NewConnection,
+            DuplicateTab,
+        ]
+    );
+}
+
+/// Columns: WindowsTerminal, MobaXterm, RoyalTs, Putty, Tmux. "" = unbound.
+const TABLE: &[(Action, [&str; 5])] = &[
+    (
+        Action::NewTab,
+        ["ctrl-shift-t", "ctrl-alt-t", "", "", "ctrl-b c"],
+    ),
+    (Action::CloseTab, ["", "ctrl-alt-q", "", "", "ctrl-b &"]),
+    (Action::ClosePane, ["ctrl-shift-w", "", "", "", "ctrl-b x"]),
+    (
+        Action::NextTab,
+        [
+            "ctrl-tab",
+            "ctrl-alt-right",
+            "ctrl-shift-pageup",
+            "",
+            "ctrl-b n",
+        ],
+    ),
+    (
+        Action::PrevTab,
+        [
+            "ctrl-shift-tab",
+            "ctrl-alt-left",
+            "ctrl-shift-pagedown",
+            "",
+            "ctrl-b p",
+        ],
+    ),
+    (Action::GotoTab1, ["ctrl-alt-1", "", "", "", "ctrl-b 1"]),
+    (Action::GotoTab2, ["ctrl-alt-2", "", "", "", "ctrl-b 2"]),
+    (Action::GotoTab3, ["ctrl-alt-3", "", "", "", "ctrl-b 3"]),
+    (Action::GotoTab4, ["ctrl-alt-4", "", "", "", "ctrl-b 4"]),
+    (Action::GotoTab5, ["ctrl-alt-5", "", "", "", "ctrl-b 5"]),
+    (Action::GotoTab6, ["ctrl-alt-6", "", "", "", "ctrl-b 6"]),
+    (Action::GotoTab7, ["ctrl-alt-7", "", "", "", "ctrl-b 7"]),
+    (Action::GotoTab8, ["ctrl-alt-8", "", "", "", "ctrl-b 8"]),
+    (Action::GotoTab9, ["", "", "", "", "ctrl-b 9"]),
+    (
+        Action::SplitRight,
+        ["alt-shift-plus", "", "", "", "ctrl-b %"],
+    ),
+    (
+        Action::SplitDown,
+        ["alt-shift-minus", "", "", "", "ctrl-b \""],
+    ),
+    (Action::FocusLeft, ["alt-left", "", "", "", "ctrl-b left"]),
+    (
+        Action::FocusRight,
+        ["alt-right", "", "", "", "ctrl-b right"],
+    ),
+    (Action::FocusUp, ["alt-up", "", "", "", "ctrl-b up"]),
+    (Action::FocusDown, ["alt-down", "", "", "", "ctrl-b down"]),
+    (
+        Action::ResizePaneLeft,
+        ["alt-shift-left", "", "", "", "ctrl-b ctrl-left"],
+    ),
+    (
+        Action::ResizePaneRight,
+        ["alt-shift-right", "", "", "", "ctrl-b ctrl-right"],
+    ),
+    (
+        Action::ResizePaneUp,
+        ["alt-shift-up", "", "", "", "ctrl-b ctrl-up"],
+    ),
+    (
+        Action::ResizePaneDown,
+        ["alt-shift-down", "", "", "", "ctrl-b ctrl-down"],
+    ),
+    (
+        Action::Copy,
+        ["ctrl-shift-c", "", "", "ctrl-insert", "ctrl-b ["],
+    ),
+    (
+        Action::Paste,
+        [
+            "ctrl-shift-v",
+            "shift-insert",
+            "",
+            "shift-insert",
+            "ctrl-b ]",
+        ],
+    ),
+    (
+        Action::Find,
+        ["ctrl-shift-f", "ctrl-shift-f", "", "", "ctrl-b f"],
+    ),
+    (Action::ZoomIn, ["ctrl-plus", "", "", "", ""]),
+    (Action::ZoomOut, ["ctrl-minus", "", "", "", ""]),
+    (Action::ZoomReset, ["ctrl-0", "", "", "", ""]),
+    (
+        Action::ScrollUpPage,
+        ["ctrl-shift-pageup", "shift-pageup", "", "", "ctrl-b pageup"],
+    ),
+    (
+        Action::ScrollDownPage,
+        ["ctrl-shift-pagedown", "shift-pagedown", "", "", ""],
+    ),
+    (Action::ToggleFullscreen, ["f11", "f11", "", "", ""]),
+    (Action::OpenSettings, ["ctrl-,", "", "", "", ""]),
+    (Action::FocusSearch, ["", "", "ctrl-shift-f", "", ""]),
+    (Action::NewConnection, ["", "", "", "", ""]),
+    (Action::DuplicateTab, ["ctrl-shift-d", "", "", "", ""]),
+];
+
+/// Every action with its documented binding in `p`, `None` where the origin
+/// app documents none.
+pub fn preset(p: KeymapPreset) -> BTreeMap<Action, Option<String>> {
+    let col = match p {
+        KeymapPreset::WindowsTerminal => 0,
+        KeymapPreset::MobaXterm => 1,
+        KeymapPreset::RoyalTs => 2,
+        KeymapPreset::Putty => 3,
+        KeymapPreset::Tmux => 4,
+    };
+    TABLE
+        .iter()
+        .map(|(action, keys)| {
+            let k = keys[col];
+            (*action, (!k.is_empty()).then(|| k.to_string()))
+        })
+        .collect()
+}
+
+/// The preset from `settings`, with the user's overrides on top
+/// (an override of `None` unbinds the action).
+pub fn effective(settings: &Settings) -> BTreeMap<Action, Option<String>> {
+    let mut map = preset(settings.keymap_preset);
+    for (action, keys) in &settings.keymap_overrides {
+        map.insert(*action, keys.clone());
+    }
+    map
+}
+
+/// Bindings used by more than one action, as (binding, actions) sorted by
+/// binding. Compared case-insensitively with whitespace collapsed.
+#[allow(dead_code)] // shown by the shortcut editor (Task 11)
+pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Action>)> {
+    let mut by_keys: BTreeMap<String, Vec<Action>> = BTreeMap::new();
+    for (action, keys) in map {
+        let Some(keys) = keys else { continue };
+        let norm = keys
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if !norm.is_empty() {
+            by_keys.entry(norm).or_default().push(*action);
+        }
+    }
+    by_keys
+        .into_iter()
+        .filter(|(_, actions)| actions.len() > 1)
+        .collect()
+}
+
+/// Translates a Rift binding to GPUI syntax. Returns the keystrokes and
+/// whether GPUI should match by physical key (US layout position) instead of
+/// the typed character: `plus` / `minus` mean the physical keys, like in
+/// Windows Terminal; everything else matches the character on the user's layout.
+pub fn to_gpui(binding: &str) -> (String, bool) {
+    let mut physical = false;
+    let strokes: Vec<String> = binding
+        .split_whitespace()
+        .map(|stroke| {
+            let (mods, key) = match stroke.rfind('-') {
+                // A trailing '-' is the minus key itself ("ctrl--").
+                Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
+                _ => ("", stroke),
+            };
+            let key = match key.to_ascii_lowercase().as_str() {
+                "plus" => {
+                    physical = true;
+                    "=".to_string()
+                }
+                "minus" => {
+                    physical = true;
+                    "-".to_string()
+                }
+                _ => key.to_string(),
+            };
+            format!("{mods}{key}")
+        })
+        .collect();
+    (strokes.join(" "), physical)
+}
+
+/// The GPUI action type for `action`.
+pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
+    use cmd::*;
+    match action {
+        Action::NewTab => Box::new(NewTab),
+        Action::CloseTab => Box::new(CloseTab),
+        Action::ClosePane => Box::new(ClosePane),
+        Action::NextTab => Box::new(NextTab),
+        Action::PrevTab => Box::new(PrevTab),
+        Action::GotoTab1 => Box::new(GotoTab1),
+        Action::GotoTab2 => Box::new(GotoTab2),
+        Action::GotoTab3 => Box::new(GotoTab3),
+        Action::GotoTab4 => Box::new(GotoTab4),
+        Action::GotoTab5 => Box::new(GotoTab5),
+        Action::GotoTab6 => Box::new(GotoTab6),
+        Action::GotoTab7 => Box::new(GotoTab7),
+        Action::GotoTab8 => Box::new(GotoTab8),
+        Action::GotoTab9 => Box::new(GotoTab9),
+        Action::SplitRight => Box::new(SplitRight),
+        Action::SplitDown => Box::new(SplitDown),
+        Action::FocusLeft => Box::new(FocusLeft),
+        Action::FocusRight => Box::new(FocusRight),
+        Action::FocusUp => Box::new(FocusUp),
+        Action::FocusDown => Box::new(FocusDown),
+        Action::ResizePaneLeft => Box::new(ResizePaneLeft),
+        Action::ResizePaneRight => Box::new(ResizePaneRight),
+        Action::ResizePaneUp => Box::new(ResizePaneUp),
+        Action::ResizePaneDown => Box::new(ResizePaneDown),
+        Action::Copy => Box::new(Copy),
+        Action::Paste => Box::new(Paste),
+        Action::Find => Box::new(Find),
+        Action::ZoomIn => Box::new(ZoomIn),
+        Action::ZoomOut => Box::new(ZoomOut),
+        Action::ZoomReset => Box::new(ZoomReset),
+        Action::ScrollUpPage => Box::new(ScrollUpPage),
+        Action::ScrollDownPage => Box::new(ScrollDownPage),
+        Action::ToggleFullscreen => Box::new(ToggleFullscreen),
+        Action::OpenSettings => Box::new(OpenSettings),
+        Action::FocusSearch => Box::new(FocusSearch),
+        Action::NewConnection => Box::new(NewConnection),
+        Action::DuplicateTab => Box::new(DuplicateTab),
+    }
+}
+
+/// Registers the effective keymap as global GPUI key bindings. Invalid
+/// bindings (e.g. a hand-edited override) are skipped and logged.
+pub fn bind(settings: &Settings, cx: &mut App) {
+    let mut bindings = Vec::new();
+    for (action, keys) in effective(settings) {
+        let Some(keys) = keys else { continue };
+        let (strokes, physical) = to_gpui(&keys);
+        match KeyBinding::load(&strokes, gpui_action(action), None, physical, None, cx) {
+            Ok(b) => bindings.push(b),
+            Err(e) => eprintln!("skipping key binding {keys:?} for {action:?}: {e}"),
+        }
+    }
+    cx.bind_keys(bindings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Keystroke, OperatingSystem};
+
+    const ALL: [KeymapPreset; 5] = [
+        KeymapPreset::WindowsTerminal,
+        KeymapPreset::MobaXterm,
+        KeymapPreset::RoyalTs,
+        KeymapPreset::Putty,
+        KeymapPreset::Tmux,
+    ];
+
+    fn parse_all(binding: &str) -> Vec<Keystroke> {
+        let (strokes, _) = to_gpui(binding);
+        strokes
+            .split_whitespace()
+            .map(|s| {
+                Keystroke::parse_with_os(s, OperatingSystem::Windows)
+                    .unwrap_or_else(|e| panic!("{binding:?} -> {s:?}: {e}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_terminal_never_binds_plain_ctrl_letter() {
+        let map = preset(KeymapPreset::WindowsTerminal);
+        for (action, keys) in &map {
+            let Some(keys) = keys else { continue };
+            for ks in parse_all(keys) {
+                let m = ks.modifiers;
+                let plain_ctrl = m.control && !m.shift && !m.alt && !m.platform && !m.function;
+                let letter = ks.key.len() == 1 && ks.key.as_bytes()[0].is_ascii_alphabetic();
+                assert!(!(plain_ctrl && letter), "{action:?} binds plain {keys:?}");
+            }
+        }
+        // Spot checks from the docs.
+        assert_eq!(map[&Action::ClosePane].as_deref(), Some("ctrl-shift-w"));
+        assert_eq!(map[&Action::Copy].as_deref(), Some("ctrl-shift-c"));
+        assert_eq!(map[&Action::CloseTab], None);
+    }
+
+    #[test]
+    fn every_preset_covers_all_actions_and_parses() {
+        for p in ALL {
+            let map = preset(p);
+            assert_eq!(map.len(), TABLE.len(), "{p:?}");
+            for keys in map.values().flatten() {
+                parse_all(keys);
+            }
+            assert!(conflicts(&map).is_empty(), "{p:?}: {:?}", conflicts(&map));
+        }
+    }
+
+    #[test]
+    fn overrides_win() {
+        let mut s = Settings {
+            keymap_preset: KeymapPreset::Putty,
+            ..Default::default()
+        };
+        s.keymap_overrides
+            .insert(Action::NewTab, Some("ctrl-alt-n".into()));
+        let map = effective(&s);
+        assert_eq!(map[&Action::NewTab].as_deref(), Some("ctrl-alt-n"));
+        assert_eq!(map[&Action::Paste].as_deref(), Some("shift-insert"));
+    }
+
+    #[test]
+    fn unbind_override_is_none() {
+        let mut s = Settings::default();
+        s.keymap_overrides.insert(Action::ClosePane, None);
+        let map = effective(&s);
+        assert_eq!(map[&Action::ClosePane], None);
+        assert_eq!(map[&Action::NewTab].as_deref(), Some("ctrl-shift-t"));
+    }
+
+    #[test]
+    fn conflicts_detected() {
+        let mut s = Settings::default();
+        s.keymap_overrides
+            .insert(Action::Find, Some("Ctrl-Shift-T".into()));
+        s.keymap_overrides
+            .insert(Action::FocusSearch, Some("ctrl-shift-t".into()));
+        let c = conflicts(&effective(&s));
+        assert_eq!(
+            c,
+            vec![(
+                "ctrl-shift-t".to_string(),
+                vec![Action::NewTab, Action::Find, Action::FocusSearch]
+            )]
+        );
+    }
+
+    #[test]
+    fn plus_minus_map_to_physical_keys() {
+        assert_eq!(to_gpui("alt-shift-plus"), ("alt-shift-=".into(), true));
+        assert_eq!(to_gpui("ctrl-minus"), ("ctrl--".into(), true));
+        assert_eq!(to_gpui("ctrl-b %"), ("ctrl-b %".into(), false));
+        assert_eq!(to_gpui("ctrl--"), ("ctrl--".into(), false));
+    }
+}
