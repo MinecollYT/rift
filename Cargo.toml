@@ -27,6 +27,7 @@ rand = "0.10"
 hmac = "0.13"
 sha1 = "0.11"
 base64 = "0.23"
+alacritty_terminal = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }

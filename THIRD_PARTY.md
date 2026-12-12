@@ -11,6 +11,7 @@ the crates below, each under its own license. No GPL or AGPL code is included.
 | gpui-pre-platform (imported as `gpui_platform`) | 0.3.16 | Apache-2.0 | https://github.com/zed-industries/zed |
 | gpui-component | 0.13.0 | Apache-2.0 | https://github.com/longbridge/gpui-kit |
 | gpui-kit-assets | 0.13.0 | Apache-2.0, bundled Lucide icons under ISC | https://github.com/longbridge/gpui-kit |
+| alacritty_terminal | 0.26.0 | Apache-2.0 | https://github.com/alacritty/alacritty |
 | windows-registry | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | tempfile (tests only) | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 
