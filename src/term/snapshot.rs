@@ -486,4 +486,52 @@ mod tests {
         assert_eq!(p.indexed(255), rgb(0xeeeeee));
         assert_eq!(p.indexed(9), p.ansi[9]);
     }
+
+    /// Not a regression test: parser and snapshot numbers.
+    /// `cargo test --release -- --ignored --nocapture term_timing`
+    #[test]
+    #[ignore = "timing report, run by hand"]
+    fn term_timing() {
+        use std::time::Instant;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let yes = b"y\r\n".repeat(16 << 20);
+        let mut colored = Vec::new();
+        let mut i = 0u32;
+        while colored.len() < 48 << 20 {
+            colored.extend_from_slice(
+                format!(
+                    "\x1b[1;3{}m{i:>8}\x1b[0m drwxr-xr-x  2 user group  4096 Dec 12 \x1b[38;5;{}mfile_{i}.rs\x1b[0m some more text here\r\n",
+                    i % 8,
+                    i % 256
+                )
+                .as_bytes(),
+            );
+            i += 1;
+        }
+        for (name, data) in [("yes", &yes), ("colored", &colored)] {
+            let mut runs = Vec::new();
+            for _ in 0..5 {
+                let mut t = TermCore::new(200, 50, 10_000);
+                let start = Instant::now();
+                for chunk in data.chunks(32 * 1024) {
+                    t.feed(chunk);
+                }
+                runs.push(data.len() as f64 / (1 << 20) as f64 / start.elapsed().as_secs_f64());
+            }
+            println!("TIMING feed {name}: {:.0} MiB/s", median(runs));
+        }
+        let pal = Palette::campbell(true);
+        let mut t = TermCore::new(200, 50, 10_000);
+        t.feed(&colored[..1 << 20]);
+        let mut runs = Vec::new();
+        for _ in 0..2000 {
+            let start = Instant::now();
+            std::hint::black_box(t.snapshot(&pal, true));
+            runs.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!("TIMING snapshot 200x50 colored: {:.0} us", median(runs));
+    }
 }

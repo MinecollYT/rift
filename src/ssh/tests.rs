@@ -64,6 +64,9 @@ struct TestServer {
     silent_shell: bool,
     /// Like OpenSSH < 7.2: does not know rsa-sha2-512.
     reject_rsa_sha512: bool,
+    /// Input `B` makes the shell send this many bytes of `yes`-like output
+    /// (throughput timing); other input is echoed.
+    bulk: usize,
 }
 
 impl server::Server for TestServer {
@@ -214,6 +217,21 @@ impl server::Handler for TestServer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.bulk > 0 && data == b"B" {
+            let (handle, total) = (session.handle(), self.bulk);
+            tokio::spawn(async move {
+                let chunk = b"y\r\n".repeat(32 * 1024 / 3);
+                let mut sent = 0;
+                while sent < total {
+                    let n = chunk.len().min(total - sent);
+                    if handle.data(channel, chunk[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            });
+            return Ok(());
+        }
         self.probe.received.lock().unwrap().extend_from_slice(data);
         session.data(channel, data.to_vec())?;
         Ok(())
@@ -1498,5 +1516,72 @@ async fn connect_timing() {
         ms(a),
         ms(b),
         ms(worst)
+    );
+}
+
+/// Not a regression test: terminal data path numbers (throughput of server
+/// output through session + VT parser, keystroke echo round trip).
+/// `cargo test --release -- --ignored --nocapture data_path_timing`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "timing report, run by hand"]
+async fn data_path_timing() {
+    use crate::term::core::TermCore;
+    const BULK: usize = 50 * 1024 * 1024;
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            bulk: BULK,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (h, mut rx) = connect(conn(srv.port), pw(), (120, 40), opts(&env)).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+
+    // Echo round trip: one key, wait for its echo.
+    let mut rtts = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        h.write(b"k".to_vec());
+        loop {
+            match rx.recv().await {
+                Some(SessionEvent::Output(b)) if b.contains(&b'k') => break,
+                Some(_) => {}
+                None => panic!("closed"),
+            }
+        }
+        rtts.push(t.elapsed());
+    }
+    rtts.sort();
+
+    // Bulk: server output parsed by the terminal, as the view's pump does.
+    let mut term = TermCore::new(120, 40, 10_000);
+    let t = Instant::now();
+    h.write(b"B".to_vec());
+    let (mut got, mut events) = (0, 0usize);
+    while got < BULK {
+        match rx.recv().await {
+            Some(SessionEvent::Output(b)) => {
+                got += b.len();
+                events += 1;
+                term.feed(&b);
+            }
+            Some(_) => {}
+            None => panic!("closed"),
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "TIMING echo rtt median {:.0} us, p95 {:.0} us; bulk {} MiB in {:.2} s = {:.0} MiB/s ({} events)",
+        rtts[rtts.len() / 2].as_secs_f64() * 1e6,
+        rtts[rtts.len() * 95 / 100].as_secs_f64() * 1e6,
+        BULK >> 20,
+        secs,
+        (BULK >> 20) as f64 / secs,
+        events
     );
 }
