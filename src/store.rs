@@ -345,6 +345,7 @@ mod tests {
     fn sample_profile() -> Profile {
         let f1 = Folder {
             name: "prod".into(),
+            icon: Some("rocket".into()),
             ..Default::default()
         };
         let f2 = Folder {
@@ -407,6 +408,7 @@ mod tests {
                 note: "multi\nline \"note\"".into(),
                 startup_command: "tmux a".into(),
                 port: 2200 + i as u16,
+                icon: (i == 0).then(|| "debian".into()),
                 ..Default::default()
             })
             .collect();
@@ -711,6 +713,28 @@ identity = "{shared}"
         let c = load::<Config>(&p).into_value();
         assert_eq!(c.settings.font_size, 15.0);
         assert_eq!(c.settings.scrollback, 10_000);
+    }
+
+    #[test]
+    fn profiles_without_icons_load_and_stay_clean() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("p.toml");
+        let id = Uuid::new_v4();
+        fs::write(
+            &p,
+            format!(
+                "[[folders]]\nid = \"{id}\"\nname = \"old\"\n\n\
+                 [[connections]]\nname = \"a\"\nhost = \"h\"\nfolder = \"{id}\"\n"
+            ),
+        )
+        .unwrap();
+        let prof = load::<Profile>(&p).into_value();
+        assert_eq!(prof.folders[0].icon, None);
+        assert_eq!(prof.connections[0].icon, None);
+        assert_eq!(prof.connections[0].folder, Some(id));
+        // No icon: nothing written, so older Rift versions read it unchanged.
+        let text = toml::to_string_pretty(&prof).unwrap();
+        assert!(!text.contains("icon"), "{text}");
     }
 
     #[test]

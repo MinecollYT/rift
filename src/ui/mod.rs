@@ -3,8 +3,10 @@
 pub mod app;
 pub mod auth_editor;
 pub mod background;
+pub mod conn_icons;
 pub mod connection_editor;
 pub mod dialogs;
+pub mod icon_picker;
 pub mod icons;
 pub mod identities;
 pub mod menu;

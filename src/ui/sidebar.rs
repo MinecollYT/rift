@@ -1,6 +1,6 @@
 //! Connection sidebar: profile switcher, search box and folder tree.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -22,6 +22,8 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use super::app::Workspace;
+use super::conn_icons;
+use super::icon_picker;
 use super::icons::RiftIcon;
 use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use super::tabs::tag_color;
@@ -60,6 +62,7 @@ pub enum Row {
         depth: usize,
         name: String,
         expanded: bool,
+        icon: Option<String>,
     },
     Conn {
         id: Uuid,
@@ -67,6 +70,7 @@ pub enum Row {
         name: String,
         detail: String,
         color: Option<TagColor>,
+        icon: Option<String>,
     },
 }
 
@@ -194,6 +198,7 @@ pub fn build_rows(
                     depth,
                     name: f.name.clone(),
                     expanded,
+                    icon: f.icon.clone(),
                 });
                 if expanded {
                     self.level(Some(f.id), depth + 1);
@@ -206,6 +211,7 @@ pub fn build_rows(
                     name: display_name(c).to_string(),
                     detail: detail(c, self.identities),
                     color: c.color,
+                    icon: c.icon.clone(),
                 });
             }
         }
@@ -529,13 +535,15 @@ impl SidebarView {
         ask_name(
             t!("sidebar.new_folder").to_string(),
             "",
+            Some(None),
             window,
             cx,
-            move |name, window, cx| {
+            move |name, icon, window, cx| {
                 this.update(cx, |this, cx| {
                     let folder = Folder {
                         name,
                         parent,
+                        icon,
                         ..Default::default()
                     };
                     let id = folder.id;
@@ -555,24 +563,48 @@ impl SidebarView {
         let Some(old) = ws.profile.folders.iter().find(|f| f.id == id) else {
             return;
         };
-        let old = old.name.clone();
+        let (old, old_icon) = (old.name.clone(), old.icon.clone());
         let this = cx.entity().downgrade();
         ask_name(
-            t!("sidebar.rename").to_string(),
+            t!("sidebar.edit_folder").to_string(),
             &old,
+            Some(old_icon),
             window,
             cx,
-            move |name, window, cx| {
+            move |name, icon, window, cx| {
                 this.update(cx, |this, cx| {
                     this.edit(window, cx, |p| {
                         if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
                             f.name = name;
+                            f.icon = icon;
                         }
                     });
                 })
                 .ok();
             },
         );
+    }
+
+    /// Opens the icon picker for a folder or connection and saves the choice.
+    fn change_icon(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, kind, current) = match row {
+            Row::Folder { id, icon, .. } => (*id, icon_picker::Kind::Folder, icon.clone()),
+            Row::Conn { id, icon, .. } => (*id, icon_picker::Kind::Connection, icon.clone()),
+        };
+        let this = cx.entity().downgrade();
+        icon_picker::open(window, cx, kind, current, move |icon, window, cx| {
+            this.update(cx, |this, cx| {
+                this.edit(window, cx, |p| {
+                    if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
+                        f.icon = icon.clone();
+                    }
+                    if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                        c.icon = icon;
+                    }
+                });
+            })
+            .ok();
+        });
     }
 
     fn confirm_delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -648,9 +680,10 @@ impl SidebarView {
         ask_name(
             t!("sidebar.new_profile").to_string(),
             "",
+            None,
             window,
             cx,
-            move |name, window, cx| {
+            move |name, _, window, cx| {
                 this.update(cx, |this, cx| {
                     let r = this.workspace.update(cx, |ws, cx| {
                         let r = ws.create_profile(&name);
@@ -796,6 +829,7 @@ impl SidebarView {
                 depth,
                 name,
                 expanded,
+                icon,
                 ..
             } => {
                 let row = row.clone();
@@ -820,13 +854,10 @@ impl SidebarView {
                             ),
                     )
                     .child(
-                        Icon::new(if *expanded {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
-                        })
-                        .small()
-                        .text_color(folder_color(cx)),
+                        conn_icons::folder_icon(icon.as_deref(), *expanded)
+                            .small()
+                            .flex_none()
+                            .text_color(folder_color(cx)),
                     )
                     .child(
                         div()
@@ -844,13 +875,14 @@ impl SidebarView {
                 name,
                 detail,
                 color,
+                icon,
                 ..
             } => {
                 let row = row.clone();
                 base.pl(px(4. + *depth as f32 * INDENT + 16.))
                     .gap_2()
                     .child(
-                        Icon::new(RiftIcon::Server)
+                        conn_icons::connection_icon(icon.as_deref())
                             .size(px(18.))
                             .flex_none()
                             .text_color(color.map_or(muted, tag_color)),
@@ -949,6 +981,17 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
         writable,
         move |s, w, cx| s.rename_folder(id, w, cx),
     ))
+    .item({
+        let row = row.clone();
+        entry(
+            t!("sidebar.change_icon").to_string(),
+            RiftIcon::Shapes,
+            None,
+            this,
+            writable,
+            move |s, w, cx| s.change_icon(&row, w, cx),
+        )
+    })
     .separator()
     .item(entry(
         t!("sidebar.delete").to_string(),
@@ -988,6 +1031,17 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
     ))
+    .item({
+        let row = row.clone();
+        entry(
+            t!("sidebar.change_icon").to_string(),
+            RiftIcon::Shapes,
+            None,
+            this,
+            writable,
+            move |s, w, cx| s.change_icon(&row, w, cx),
+        )
+    })
     .item(entry(
         t!("sidebar.duplicate").to_string(),
         RiftIcon::CopyPlus,
@@ -1042,15 +1096,20 @@ fn dialog_bg(cx: &App) -> gpui::Hsla {
 }
 
 /// Small dialog with one text field. `on_ok` gets the trimmed, non-empty
-/// text; Enter in the field confirms too.
+/// text; Enter in the field confirms too. With `icon` (folders) an icon
+/// button in front of the field opens the picker; `on_ok` gets the chosen
+/// icon (always `None` without `icon`).
 fn ask_name(
     title: String,
     initial: &str,
+    icon: Option<Option<String>>,
     window: &mut Window,
     cx: &mut App,
-    on_ok: impl Fn(String, &mut Window, &mut App) + 'static,
+    on_ok: impl Fn(String, Option<String>, &mut Window, &mut App) + 'static,
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.to_string()));
+    let with_icon = icon.is_some();
+    let icon = Rc::new(RefCell::new(icon.flatten()));
     let on_ok = Rc::new(on_ok);
     // Enter reaches both the input subscription and the dialog's OK action,
     // so `done` makes sure on_ok runs once (else "profile exists" on create).
@@ -1059,6 +1118,7 @@ fn ask_name(
     let submit = {
         let input = input.clone();
         let on_ok = on_ok.clone();
+        let icon = icon.clone();
         Rc::new(move |window: &mut Window, cx: &mut App| {
             if done.get() {
                 return true;
@@ -1068,7 +1128,7 @@ fn ask_name(
                 return false;
             }
             done.set(true);
-            on_ok(name, window, cx);
+            on_ok(name, icon.borrow().clone(), window, cx);
             true
         })
     };
@@ -1093,15 +1153,44 @@ fn ask_name(
             });
         }
         let submit = submit.clone();
+        let field = div()
+            .h_flex()
+            .gap_2()
+            .when(with_icon, |d| d.child(icon_button(&icon, cx)))
+            .child(div().flex_1().child(Input::new(&input)));
         alert
             .confirm()
             .bg(dialog_bg(cx))
             .title(title.clone())
-            .child(Input::new(&input))
+            .child(field)
             .ok_text(t!("sidebar.ok").to_string())
             .cancel_text(t!("sidebar.cancel").to_string())
             .on_ok(move |_, window, cx| submit(window, cx))
     });
+}
+
+/// Button showing the chosen folder icon; opens the picker on click.
+fn icon_button(icon: &Rc<RefCell<Option<String>>>, cx: &App) -> Button {
+    let current = icon.borrow().clone();
+    let icon = icon.clone();
+    let label = t!("icon_picker.choose").to_string();
+    Button::new("folder-icon")
+        .icon(conn_icons::folder_icon(current.as_deref(), false).text_color(folder_color(cx)))
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .on_click(move |_: &ClickEvent, window, cx| {
+            let icon = icon.clone();
+            icon_picker::open(
+                window,
+                cx,
+                icon_picker::Kind::Folder,
+                current.clone(),
+                move |chosen, window, _| {
+                    *icon.borrow_mut() = chosen;
+                    window.refresh();
+                },
+            );
+        })
 }
 
 impl Render for SidebarView {

@@ -355,6 +355,9 @@ pub struct Connection {
     pub startup_command: String,
     /// 0 = off.
     pub keepalive_secs: u32,
+    /// Icon id from `ui::conn_icons`; `None` (or unknown) = the server icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl Default for Connection {
@@ -370,6 +373,7 @@ impl Default for Connection {
             note: String::new(),
             startup_command: String::new(),
             keepalive_secs: 30,
+            icon: None,
         }
     }
 }
@@ -390,6 +394,9 @@ pub struct Folder {
     pub id: Uuid,
     pub name: String,
     pub parent: Option<Uuid>,
+    /// Icon id from `ui::conn_icons`; `None` (or unknown) = the folder icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl Default for Folder {
@@ -398,6 +405,7 @@ impl Default for Folder {
             id: Uuid::new_v4(),
             name: String::new(),
             parent: None,
+            icon: None,
         }
     }
 }
