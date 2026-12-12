@@ -1,6 +1,7 @@
 //! GPUI views.
 
 pub mod app;
+pub mod background;
 pub mod connection_editor;
 pub mod dialogs;
 pub mod icons;

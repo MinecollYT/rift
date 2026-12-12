@@ -39,6 +39,9 @@ serde_json = "1.0.157"
 sha2 = "0.11"
 # Window handle for the Mica light/dark tint (same version gpui uses).
 raw-window-handle = "0.6"
+# Background picture: decode, scale, blur, cache. Already in the tree through
+# gpui (same version), so no new crates; only the formats Rift offers.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # russh runs on tokio; gpui has no tokio runtime, so SSH sessions get their own.
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util"] }
 

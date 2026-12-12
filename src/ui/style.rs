@@ -2,7 +2,7 @@
 //! Windows 11 (Fluent) surfaces. The window background is Mica; everything
 //! drawn on top is translucent so the material still shows.
 
-use gpui::{App, Hsla, IntoElement, ParentElement, Styled, div, hsla, px};
+use gpui::{App, Global, Hsla, IntoElement, ParentElement, Styled, div, hsla, px};
 use gpui_component::{ActiveTheme as _, StyledExt as _};
 
 /// Height of the tab bar and of the sidebar header next to it, so their
@@ -30,14 +30,21 @@ pub struct Surfaces {
     pub selected: Hsla,
 }
 
+/// Set while the window background is a picture: a picture has more
+/// contrast than Mica, so the terminal layer covers it a little more.
+pub struct PictureBackdrop(pub bool);
+
+impl Global for PictureBackdrop {}
+
 pub fn surfaces(cx: &App) -> Surfaces {
     let white = |a: f32| hsla(0., 0., 1., a);
     let black = |a: f32| hsla(0., 0., 0., a);
+    let picture = cx.try_global::<PictureBackdrop>().is_some_and(|p| p.0);
     if cx.theme().is_dark() {
         Surfaces {
             layer: white(0.035),
             layer_border: white(0.07),
-            terminal: black(0.32),
+            terminal: black(if picture { 0.45 } else { 0.32 }),
             card: white(0.045),
             card_border: black(0.25),
             divider: black(0.3),
@@ -48,7 +55,7 @@ pub fn surfaces(cx: &App) -> Surfaces {
         Surfaces {
             layer: white(0.5),
             layer_border: black(0.07),
-            terminal: white(0.72),
+            terminal: white(if picture { 0.8 } else { 0.72 }),
             card: white(0.7),
             card_border: black(0.08),
             divider: black(0.06),
