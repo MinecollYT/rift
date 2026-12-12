@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod platform;
+mod secrets;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
