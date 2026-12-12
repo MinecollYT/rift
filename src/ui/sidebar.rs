@@ -449,6 +449,8 @@ impl SidebarView {
                 }) => self.toggle_folder(id, cx),
                 _ => return,
             },
+            // Same gating as the context menu: no edits on a read-only profile.
+            "delete" | "f2" if !self.workspace.read(cx).profile_writable() => return,
             "delete" => match selected_row {
                 Some(row) => self.confirm_delete(&row, window, cx),
                 None => return,
@@ -464,14 +466,24 @@ impl SidebarView {
     }
 
     /// Applies `f` to the profile and saves; errors go to a notification.
-    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Profile)) {
+    /// Returns whether the change was saved.
+    fn edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Profile),
+    ) -> bool {
         let r = self.workspace.update(cx, |ws, cx| {
             let r = ws.edit_profile(f);
             cx.notify();
             r
         });
-        if let Err(e) = r {
-            window.push_notification(t!("sidebar.save_failed", error = e).to_string(), cx);
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                window.push_notification(t!("sidebar.save_failed", error = e).to_string(), cx);
+                false
+            }
         }
     }
 
@@ -569,12 +581,14 @@ impl SidebarView {
 
     fn delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         match *row {
-            Row::Folder { id, .. } => self.edit(window, cx, |p| delete_folder(p, id)),
+            Row::Folder { id, .. } => {
+                self.edit(window, cx, |p| delete_folder(p, id));
+            }
             Row::Conn { id, .. } => {
-                self.edit(window, cx, |p| p.connections.retain(|c| c.id != id));
-                // The saved password belongs to the connection. Credential
-                // Manager calls are slow, so off the UI thread.
-                if self.workspace.read(cx).profile_writable() {
+                // The saved password belongs to the connection. Only drop it
+                // once the deletion is on disk; Credential Manager calls are
+                // slow, so off the UI thread.
+                if self.edit(window, cx, |p| p.connections.retain(|c| c.id != id)) {
                     cx.background_spawn(async move {
                         if let Err(e) =
                             crate::secrets::delete(id, crate::secrets::SecretKind::Password)

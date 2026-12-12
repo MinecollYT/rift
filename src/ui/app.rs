@@ -185,13 +185,18 @@ impl Workspace {
     }
 
     /// Applies `f` to the profile and saves it. Refused (nothing changes)
-    /// while the profile file is read-only.
+    /// while the profile file is read-only. If the save fails, the change is
+    /// rolled back so memory and disk stay in step.
     pub fn edit_profile<R>(&mut self, f: impl FnOnce(&mut Profile) -> R) -> io::Result<R> {
         if !self.profile_writable() {
             return Err(read_only_error());
         }
+        let before = self.profile.clone();
         let r = f(&mut self.profile);
-        self.save_profile()?;
+        if let Err(e) = self.save_profile() {
+            self.profile = before;
+            return Err(e);
+        }
         Ok(r)
     }
 
@@ -236,6 +241,11 @@ impl Workspace {
                 io::ErrorKind::InvalidInput,
                 t!("app.invalid_profile_name").to_string(),
             ));
+        }
+        // Save the current profile first: if that fails, no orphan file is
+        // left behind and nothing switches.
+        if self.profile_writable() {
+            self.save_profile()?;
         }
         store::create_profile(&self.dir, name)?;
         self.switch_profile(name)
@@ -638,6 +648,30 @@ mod tests {
         ws.edit_profile(|p| p.connections.push(conn("a"))).unwrap();
         let saved = store::load::<Profile>(&store::profile_path(d.path(), "default"));
         assert_eq!(saved.value().connections.len(), 1);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_the_edit() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        ws.edit_profile(|p| p.connections.push(conn("a"))).unwrap();
+        // Make the next save fail: a folder where the file must go.
+        let path = store::profile_path(d.path(), "default");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(ws.profile_writable());
+        assert!(ws.edit_profile(|p| p.connections.clear()).is_err());
+        assert_eq!(ws.profile.connections.len(), 1);
+    }
+
+    #[test]
+    fn create_profile_leaves_no_orphan_when_current_save_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        std::fs::create_dir_all(store::profile_path(d.path(), "default")).unwrap();
+        assert!(ws.create_profile("work").is_err());
+        assert_eq!(ws.profile_name, "default");
+        assert!(!store::profile_path(d.path(), "work").exists());
     }
 
     #[test]
