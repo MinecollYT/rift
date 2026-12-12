@@ -1,8 +1,9 @@
 //! Connection editor: one dialog for creating and editing a connection.
 //!
 //! Entry point: [`ConnectionEditor::open`]. The editor never persists the
-//! profile itself; it hands the finished `Connection` to `on_save`. Only the
-//! optional server password goes straight to `secrets` (Credential Manager).
+//! profile itself; it hands the finished `Connection` to `on_save`. Only after
+//! `on_save` succeeds does the optional server password go to `secrets`
+//! (Credential Manager), so a failed profile save never orphans a secret.
 
 use std::rc::Rc;
 
@@ -126,7 +127,9 @@ pub fn color_key(c: TagColor) -> &'static str {
     }
 }
 
-type OnSave = Rc<dyn Fn(Connection, &mut Window, &mut App)>;
+/// Persists the connection. Must upsert by `Connection::id`: after a secret
+/// error the dialog stays open and Save may call it again for the same id.
+type OnSave = Rc<dyn Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()>>;
 
 pub struct ConnectionEditor {
     original: Connection,
@@ -144,7 +147,8 @@ pub struct ConnectionEditor {
     save_password: bool,
     password: Entity<InputState>,
     errors: Vec<FieldError>,
-    /// Error text from the Credential Manager, shown under the password.
+    /// Error from saving the profile or the Credential Manager, shown at the
+    /// bottom of the form (outside the password block, which may be hidden).
     secret_error: Option<String>,
 }
 
@@ -159,7 +163,7 @@ impl ConnectionEditor {
         conn: Option<Connection>,
         profile: &Profile,
         settings: &Settings,
-        on_save: impl Fn(Connection, &mut Window, &mut App) + 'static,
+        on_save: impl Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()> + 'static,
     ) {
         let is_new = conn.is_none();
         let conn = conn.unwrap_or_else(|| Connection {
@@ -203,10 +207,17 @@ impl ConnectionEditor {
                                 .primary()
                                 .label(t!("common.save").to_string())
                                 .on_click(move |_: &ClickEvent, window, cx| {
-                                    let saved = save_editor.update(cx, |e, cx| e.save(cx));
-                                    if let Some(conn) = saved {
+                                    let Some((conn, password)) =
+                                        save_editor.update(cx, |e, cx| e.save(cx))
+                                    else {
+                                        return;
+                                    };
+                                    let saved = on_save(conn.clone(), window, cx);
+                                    let done = save_editor.update(cx, |e, cx| {
+                                        e.after_profile_saved(conn, saved, &password, cx)
+                                    });
+                                    if done {
                                         window.close_dialog(cx);
-                                        on_save(conn, window, cx);
                                     }
                                 }),
                         ),
@@ -351,9 +362,9 @@ impl ConnectionEditor {
         }
     }
 
-    /// Validates, stores or removes the saved password, and returns the
-    /// connection to hand to `on_save`. `None` keeps the dialog open.
-    fn save(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
+    /// Validates the form. Returns the connection to hand to `on_save` and
+    /// the typed password. `None` keeps the dialog open with errors shown.
+    fn save(&mut self, cx: &mut Context<Self>) -> Option<(Connection, Zeroizing<String>)> {
         self.secret_error = None;
         let conn = match self.collect(cx) {
             Ok(c) => c,
@@ -365,24 +376,50 @@ impl ConnectionEditor {
         };
         self.errors.clear();
         let password = Zeroizing::new(self.password.read(cx).value().to_string());
+        if needs_password(&conn, &self.original, self.is_new, &password) {
+            self.secret_error = Some(t!("editor.error.password_required").to_string());
+            cx.notify();
+            return None;
+        }
+        Some((conn, password))
+    }
+
+    /// Runs after `on_save`: on success stores or removes the saved password.
+    /// Returns true when the dialog can close.
+    fn after_profile_saved(
+        &mut self,
+        conn: Connection,
+        saved: anyhow::Result<()>,
+        password: &Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(e) = saved {
+            self.secret_error = Some(format!("{e:#}"));
+            cx.notify();
+            return false;
+        }
+        let had_secret = self.original.save_password && !self.is_new;
         let result = if conn.save_password {
             if password.is_empty() {
                 Ok(())
             } else {
-                secrets::put(conn.id, SecretKind::Password, &password)
+                secrets::put(conn.id, SecretKind::Password, password)
             }
-        } else if self.original.save_password && !self.is_new {
+        } else if had_secret {
             secrets::delete(conn.id, SecretKind::Password)
         } else {
             Ok(())
         };
+        // The profile now holds `conn`; a retry must treat it as existing.
+        self.original = conn;
+        self.is_new = false;
         if let Err(e) = result {
             // The error text comes from the credential store, never the secret.
             self.secret_error = Some(format!("{e:#}"));
             cx.notify();
-            return None;
+            return false;
         }
-        Some(conn)
+        true
     }
 
     fn error(&self, field: Field) -> Option<String> {
@@ -391,6 +428,12 @@ impl ConnectionEditor {
             .find(|e| e.field == field)
             .map(|e| t!(e.message).to_string())
     }
+}
+
+/// Saving a password needs one typed in, unless one is already stored.
+fn needs_password(conn: &Connection, original: &Connection, is_new: bool, password: &str) -> bool {
+    let had_secret = original.save_password && !is_new;
+    conn.save_password && password.is_empty() && !had_secret
 }
 
 impl Render for ConnectionEditor {
@@ -500,13 +543,13 @@ impl Render for ConnectionEditor {
                 ),
             )
             .when(self.save_password, |form| {
-                form.child(
-                    field()
-                        .label(l("editor.password"))
-                        .child(input("password", &self.password, l("editor.password")))
-                        .children(err(self.secret_error.clone())),
-                )
-            });
+                form.child(field().label(l("editor.password")).child(input(
+                    "password",
+                    &self.password,
+                    l("editor.password"),
+                )))
+            })
+            .children(err(self.secret_error.clone()));
         div()
             .id("editor-scroll")
             .max_h(max_h)
@@ -526,6 +569,24 @@ mod tests {
             port,
             ..Connection::default()
         }
+    }
+
+    #[test]
+    fn password_required_only_without_stored_secret() {
+        let on = Connection {
+            save_password: true,
+            ..Connection::default()
+        };
+        let off = Connection::default();
+        // New connection, switch on, nothing typed: blocked.
+        assert!(needs_password(&on, &off, true, ""));
+        // Edit that turns saving on: blocked until a password is typed.
+        assert!(needs_password(&on, &off, false, ""));
+        assert!(!needs_password(&on, &off, false, "pw"));
+        // Edit with a stored secret: empty keeps it.
+        assert!(!needs_password(&on, &on, false, ""));
+        // Saving off: never required.
+        assert!(!needs_password(&off, &on, false, ""));
     }
 
     #[test]

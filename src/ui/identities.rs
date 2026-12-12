@@ -417,7 +417,10 @@ impl Render for IdentitiesView {
                     ),
             )
             .child(section(t!("identities.paste_title").to_string()))
-            .child(Textarea::new(&self.paste))
+            .child(
+                Textarea::new(&self.paste)
+                    .aria_label(t!("identities.paste_placeholder").to_string()),
+            )
             .child(
                 div().h_flex().child(
                     Button::new("import-paste")

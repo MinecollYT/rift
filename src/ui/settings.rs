@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
@@ -155,6 +156,8 @@ pub struct SettingsModel {
     error: Option<String>,
     invalid: BTreeSet<Action>,
     update: UpdateState,
+    /// Number of open SSH sessions, asked before an update closes Rift.
+    open_sessions: Rc<dyn Fn(&App) -> usize>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsModel {}
@@ -241,15 +244,29 @@ impl SettingsModel {
         self.profile_op(r, cx);
     }
 
+    /// The active profile is listed even before its file exists; write it so
+    /// rename and duplicate have a source file.
+    fn ensure_profile_file(&self, name: &str) -> std::io::Result<()> {
+        if store::profile_path(&self.dir, name).exists() {
+            Ok(())
+        } else {
+            store::create_profile(&self.dir, name)
+        }
+    }
+
     fn rename_profile(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let r = store::rename_profile(&self.dir, from, to);
+        let r = self
+            .ensure_profile_file(from)
+            .and_then(|()| store::rename_profile(&self.dir, from, to));
         if self.profile_op(r, cx) && self.config.active_profile == from {
             self.set_active(to.to_string(), cx);
         }
     }
 
     fn duplicate_profile(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let r = store::duplicate_profile(&self.dir, from, to);
+        let r = self
+            .ensure_profile_file(from)
+            .and_then(|()| store::duplicate_profile(&self.dir, from, to));
         self.profile_op(r, cx);
     }
 
@@ -317,6 +334,21 @@ impl SettingsModel {
         .detach();
     }
 
+    /// Installing exits Rift, so open sessions get the "Close Rift?" prompt
+    /// first (same rule as closing the window).
+    fn request_install(model: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let m = model.read(cx);
+        let open = (m.open_sessions)(cx);
+        if dialogs::should_confirm_close(m.settings(), open) {
+            let model = model.clone();
+            dialogs::confirm_close(window, cx, open, move |_, cx| {
+                model.update(cx, |m, cx| m.install_update(cx))
+            });
+        } else {
+            model.update(cx, |m, cx| m.install_update(cx));
+        }
+    }
+
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let UpdateState::Available(rel) = self.update.clone() else {
             return;
@@ -366,11 +398,14 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 impl SettingsView {
     /// `config_dir` holds config.toml and profiles\. Pass `can_save = false`
     /// when config.toml could not be read (`LoadResult::Unreadable` or
-    /// `QuarantineFailed`), so the page never overwrites it.
+    /// `QuarantineFailed`), so the page never overwrites it. `open_sessions`
+    /// returns the live SSH session count; installing an update asks first
+    /// when it is non-zero.
     pub fn new(
         config: Config,
         config_dir: PathBuf,
         can_save: bool,
+        open_sessions: impl Fn(&App) -> usize + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -381,6 +416,7 @@ impl SettingsView {
             error: None,
             invalid: BTreeSet::new(),
             update: UpdateState::Idle,
+            open_sessions: Rc::new(open_sessions),
         });
         let effective = keymap::effective(model.read(cx).settings());
         let mut subs = Vec::new();
@@ -1103,8 +1139,8 @@ fn updates_page(m: &Entity<SettingsModel>) -> SettingPage {
                             Button::new("install-update")
                                 .primary()
                                 .label(t!("settings.updates.install").to_string())
-                                .on_click(move |_: &ClickEvent, _, cx| {
-                                    m2.update(cx, |m, cx| m.install_update(cx))
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    SettingsModel::request_install(&m2, window, cx)
                                 }),
                         )
                     })
