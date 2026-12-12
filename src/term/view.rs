@@ -160,6 +160,9 @@ impl Geometry {
 /// The terminal state shared by the UI thread and the output pump. The pump
 /// steps back while the UI thread waits, so a flood of output cannot starve
 /// rendering or input (std mutexes are not fair).
+/// Upper bound for `SharedTerm::pump` yielding to the UI thread.
+const PUMP_MAX_YIELDS: u32 = 1000;
+
 struct SharedTerm {
     core: Mutex<TermCore>,
     ui_waiting: AtomicBool,
@@ -186,8 +189,16 @@ impl SharedTerm {
     }
 
     /// Lock for the pump: lets a waiting UI thread go first.
+    ///
+    /// `ui_waiting` is only set while the UI thread blocks on the lock, which
+    /// lasts at most one chunk parse, so the spin is short. It is still bounded
+    /// so a runtime worker never spins indefinitely; after the bound the pump
+    /// just queues on the mutex like anyone else.
     fn pump(&self) -> MutexGuard<'_, TermCore> {
-        while self.ui_waiting.load(Ordering::Acquire) {
+        for _ in 0..PUMP_MAX_YIELDS {
+            if !self.ui_waiting.load(Ordering::Acquire) {
+                break;
+            }
             std::thread::yield_now();
         }
         self.get()
@@ -199,21 +210,30 @@ fn hsla(c: Rgb) -> Hsla {
 }
 
 /// Feeds session output into the terminal on the SSH runtime and forwards
-/// everything else to the view. Ends when the view is gone.
+/// everything else to the view. Ends when the view is gone or `stop` is set
+/// (checked under the terminal lock, so no output is fed after the view set it
+/// while holding that lock, e.g. on reconnect).
 fn spawn_pump(
     mut events: mpsc::Receiver<SessionEvent>,
     term: Arc<SharedTerm>,
     session: SessionHandle,
     dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     ui: mpsc::UnboundedSender<Msg>,
 ) {
     let bell = term.get().bell_signal();
     runtime::get().spawn(async move {
         while let Some(ev) = events.recv().await {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             match ev {
                 SessionEvent::Output(bytes) => {
                     let replies = {
                         let mut t = term.pump();
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         t.feed(&bytes);
                         t.take_replies()
                     };
@@ -264,13 +284,16 @@ pub struct TerminalView {
     bell_flash: bool,
     _blink: Option<Task<()>>,
     _pump: Task<()>,
+    /// Stops the current pump (set on reconnect, under the terminal lock).
+    pump_stop: Arc<AtomicBool>,
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
 
 impl TerminalView {
     /// View for a running session. `title` names the host in the
-    /// "connecting" state.
+    /// "connecting" state. Such a view has no `Target`, so its Closed banner
+    /// shows no Reconnect button; use `connect` for that.
     pub fn new(
         session: SessionHandle,
         events: mpsc::Receiver<SessionEvent>,
@@ -286,7 +309,7 @@ impl TerminalView {
         ));
         let dirty = Arc::new(AtomicBool::new(false));
         let bell = term.get().bell_signal();
-        let pump = Self::attach(&term, &session, &dirty, events, window, cx);
+        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
         let look = Look {
             font_family: settings.font_family.clone().into(),
             font_size: settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
@@ -318,6 +341,7 @@ impl TerminalView {
             bell_flash: false,
             _blink: blink,
             _pump: pump,
+            pump_stop,
             #[cfg(debug_assertions)]
             frames: Rc::new(Cell::new(FrameStats::default())),
         }
@@ -341,7 +365,8 @@ impl TerminalView {
         &self.focus
     }
 
-    /// Wires a session's events to this view; returns the UI side task.
+    /// Wires a session's events to this view; returns the UI side task and
+    /// the pump's stop flag.
     fn attach(
         term: &Arc<SharedTerm>,
         session: &SessionHandle,
@@ -349,10 +374,18 @@ impl TerminalView {
         events: mpsc::Receiver<SessionEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
+    ) -> (Task<()>, Arc<AtomicBool>) {
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-        spawn_pump(events, term.clone(), session.clone(), dirty.clone(), ui_tx);
-        cx.spawn_in(window, async move |this, cx| {
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_pump(
+            events,
+            term.clone(),
+            session.clone(),
+            dirty.clone(),
+            stop.clone(),
+            ui_tx,
+        );
+        let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(msg) = ui_rx.recv().await {
                 if this
                     .update_in(cx, |view, window, cx| view.on_msg(msg, window, cx))
@@ -361,7 +394,8 @@ impl TerminalView {
                     break;
                 }
             }
-        })
+        });
+        (task, stop)
     }
 
     fn blink_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
@@ -480,10 +514,18 @@ impl TerminalView {
             return;
         };
         self.session.close();
-        let size = self.term.ui().size();
+        // Stop the old pump under the lock: late output of the closed session
+        // must not reach the reused screen, nor its replies the old session.
+        let size = {
+            let t = self.term.ui();
+            self.pump_stop.store(true, Ordering::Release);
+            t.size()
+        };
         let (session, events) = target.start(size);
         self.sent_size.set(size);
-        self._pump = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
+        let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
+        self._pump = pump;
+        self.pump_stop = stop;
         self.session = session;
         self.phase = Phase::Connecting;
         self.prompt = None;
@@ -1114,6 +1156,7 @@ impl TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         // Pending prompts drop with the view; the session must not outlive it.
+        self.pump_stop.store(true, Ordering::Release);
         self.session.close();
     }
 }
