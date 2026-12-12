@@ -20,10 +20,11 @@ use anyhow::{Context, Result, bail};
 use russh::keys::ssh_key::{PublicKey, SshSig};
 use sha2::{Digest, Sha256};
 
-/// OpenSSH public key that signs releases. Placeholder until Task 13 fills in
-/// the real key; while it does not parse, `check` and `download_and_install`
-/// refuse to do anything.
-pub const RELEASE_PUBKEY: &str = "PLACEHOLDER-FILLED-IN-TASK-13";
+/// OpenSSH public key that signs releases (private half: `~/.ssh/rift-sign`,
+/// never leaves the release machine). If it ever fails to parse, `check` and
+/// `download_and_install` refuse to do anything.
+pub const RELEASE_PUBKEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGyVDFlLKj21dau2pbulisKJ++8bA2u7zmHySNioaZWA rift-release";
 
 /// SshSig namespace used by `ssh-keygen -Y sign -n rift-release`.
 const NAMESPACE: &str = "rift-release";
@@ -204,8 +205,23 @@ pub async fn download_and_install(rel: Release) -> Result<()> {
     )?;
     verify_release(&installer, &manifest, &sig, RELEASE_PUBKEY, &rel.version)?;
     let path = write_installer(&rel.version, &installer)?;
+    // Silent mode would otherwise block on the per-user/all-users dialog; keep the current mode.
+    let all_users = std::env::current_exe()
+        .map(|e| {
+            let e = e.to_string_lossy().to_lowercase();
+            ["programfiles", "programfiles(x86)"]
+                .iter()
+                .filter_map(|v| std::env::var(v).ok())
+                .any(|pf| e.starts_with(&pf.to_lowercase()))
+        })
+        .unwrap_or(false);
     std::process::Command::new(&path)
         .arg("/SILENT")
+        .arg(if all_users {
+            "/ALLUSERS"
+        } else {
+            "/CURRENTUSER"
+        })
         .spawn()
         .context("could not start installer")?;
     std::process::exit(0);
@@ -327,9 +343,10 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_key_refuses() {
-        assert!(!pubkey_configured());
+    fn release_key_parses_and_garbage_key_refuses() {
+        assert!(pubkey_configured());
         assert!(verify(b"x", "", RELEASE_PUBKEY).is_err());
+        assert!(verify(b"x", "", "PLACEHOLDER").is_err());
     }
 
     #[test]
