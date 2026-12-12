@@ -974,7 +974,7 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
         move |s, w, cx| s.new_folder(Some(id), w, cx),
     ))
     .item(entry(
-        t!("sidebar.rename").to_string(),
+        t!("sidebar.edit").to_string(),
         RiftIcon::Pencil,
         Some("sidebar.key_f2"),
         this,

@@ -13,6 +13,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
+use gpui_component::dialog::Confirm;
 use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
@@ -390,6 +391,13 @@ impl Render for IconPicker {
                     .id("icon-grid")
                     .track_focus(&self.grid_focus)
                     .on_key_down(cx.listener(Self::key_down))
+                    // The dialog binds Enter to Confirm (close); pick instead.
+                    .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                        if let Some(ix) = this.selected {
+                            this.pick(ix, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
                     .h(max_h)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
