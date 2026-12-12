@@ -9,6 +9,8 @@ mod platform;
 mod secrets;
 mod ssh;
 mod store;
+#[allow(dead_code)] // install path is wired up by the settings UI (Task 11)
+mod update;
 
 use gpui::{
     App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
@@ -52,6 +54,31 @@ fn make_theme_translucent(cx: &mut App) {
     theme.tokens.sidebar = sidebar.into();
 }
 
+/// Looks for a newer release 5 s after start, off the startup path and on the
+/// background executor. Respects `settings.check_updates`.
+fn spawn_update_check(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(5))
+            .await;
+        cx.background_executor()
+            .spawn(async {
+                if !update::updates_enabled(&platform::config_dir().join("config.toml")) {
+                    return;
+                }
+                match update::check(env!("CARGO_PKG_VERSION")).await {
+                    // TODO(Task 11): show this in settings/About with an install button
+                    // that calls update::download_and_install.
+                    Ok(Some(rel)) => eprintln!("update available: {}", rel.version),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("update check skipped: {e:#}"),
+                }
+            })
+            .await;
+    })
+    .detach();
+}
+
 fn main() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
@@ -79,5 +106,6 @@ fn main() {
             })
             .detach_and_log_err(cx);
             cx.activate(true);
+            spawn_update_check(cx);
         });
 }
