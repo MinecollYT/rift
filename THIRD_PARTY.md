@@ -40,6 +40,11 @@ dual-licensed Apache-2.0 OR GPL-2.0-only; Rift uses it under Apache-2.0.
 The full list with every license text is generated at release time by
 `scripts/third-party-notices.ps1` and installed as `THIRD_PARTY_LICENSES.txt`
 next to `rift.exe` (together with this file and `LICENSE.txt`).
+19 crates ship no license file in their package (for example `russh`,
+`accesskit`, `taffy`, `lyon_*`, `rust-i18n-*`). For those the generator
+names the copyright holders from the upstream repository's LICENSE,
+COPYRIGHT or AUTHORS file (or the Cargo authors) next to the license id,
+and the standard license text appears in the same file.
 
 ## Copied code
 

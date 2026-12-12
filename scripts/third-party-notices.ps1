@@ -6,7 +6,8 @@
   ship with binaries. Reads `cargo metadata` for the Windows target, walks the
   non-dev dependencies of rift and copies the LICENSE/COPYING/NOTICE files of
   each crate package. Identical texts are written once. Crates that ship no
-  license file are listed with their SPDX expression only.
+  license file get the copyright line from their upstream repository (table
+  $copyright below, checked by hand) or, failing that, their Cargo authors.
   Called by release.ps1; also usable on its own.
 .PARAMETER OutFile
   Path of the text file to write.
@@ -40,6 +41,30 @@ while ($queue.Count -gt 0) {
 }
 [void]$seen.Remove($root)
 
+# Copyright lines for crates whose package has no license file, taken from
+# the LICENSE/COPYRIGHT/AUTHORS files in their upstream repositories
+# (checked 2026-12). Keyed by crate name.
+$copyright = @{
+    'accesskit'            = 'Copyright The AccessKit Authors (Matt Campbell, Arnold Loubriat, Google LLC and others, see AUTHORS in the repository)'
+    'delegate'             = 'Copyright (c) 2018 The Rust Delegate Crate Developers'
+    'lyon_geom'            = 'Copyright (c) 2013 Nicolas Silva'
+    'lyon_path'            = 'Copyright (c) 2013 Nicolas Silva'
+    'profiling'            = 'Copyright (c) 2020 Philip Degarmo and other contributors'
+    'rust-i18n-macro'      = 'Copyright (c) 2021 Longbridge'
+    'rust-i18n-support'    = 'Copyright (c) 2021 Longbridge'
+    'svg_fmt'              = 'Copyright (c) 2019 Nicolas Silva'
+    'taffy'                = 'Copyright (c) 2018 Visly Inc.; Copyright (c) 2026 Taffy Authors'
+    'zune-inflate'         = 'Copyright (c) zune-image developers'
+}
+$copyright['accesskit_consumer'] = $copyright['accesskit']
+$copyright['accesskit_windows'] = $copyright['accesskit']
+$copyright['profiling-procmacros'] = $copyright['profiling']
+# russh, russh-cryptovec, russh-util, pageant: Apache-2.0 text without a
+# copyright line upstream; holders per Cargo authors and README.
+foreach ($n in 'russh', 'russh-cryptovec', 'russh-util', 'pageant') {
+    $copyright[$n] = 'Copyright the russh authors (Pierre-Etienne Meunier, Eugene Pankov and contributors)'
+}
+
 $pattern = '^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)([-_.].*)?$'
 $texts = [ordered]@{}   # normalized text -> list of "name version"
 $rows = @()
@@ -65,7 +90,12 @@ foreach ($id in ($seen | Sort-Object { $packages[$_].name }, { $packages[$_].ver
         $refs += [array]::IndexOf(@($texts.Keys), $text) + 1
     }
     if (-not $refs) { $missing++ }
-    $refText = if ($refs) { 'text ' + (($refs | ForEach-Object { "#$_" }) -join ', ') } else { 'no license file in the crate package' }
+    $refText = if ($refs) { 'text ' + (($refs | ForEach-Object { "#$_" }) -join ', ') } else {
+        $holder = if ($copyright.ContainsKey($p.name)) { $copyright[$p.name] }
+                  elseif ($p.authors) { 'Copyright the ' + $p.name + ' authors: ' + (($p.authors | ForEach-Object { $_ -replace '\s*<[^>]*>', '' }) -join ', ') }
+                  else { 'Copyright the ' + $p.name + ' authors' }
+        "no license file in the crate package; $holder"
+    }
     $rows += "$label  [$license]  $refText  $($p.repository)"
 }
 
@@ -79,7 +109,8 @@ $sb = [Text.StringBuilder]::new()
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine('Crates marked "no license file" did not ship one in their package; they')
 [void]$sb.AppendLine('are used under the standard text of the license named in brackets, which')
-[void]$sb.AppendLine('appears below (MIT, Apache-2.0, Zlib).')
+[void]$sb.AppendLine('appears below (MIT, Apache-2.0, Zlib). Their copyright holders are named')
+[void]$sb.AppendLine('in the same line, taken from the upstream repository or the crate authors.')
 [void]$sb.AppendLine('')
 [void]$sb.AppendLine("Crates ($($rows.Count)):")
 foreach ($r in $rows) { [void]$sb.AppendLine("  $r") }
