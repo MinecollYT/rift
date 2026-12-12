@@ -1,0 +1,4 @@
+# Link the C runtime statically: rift.exe then runs on a clean Windows without
+# the VC++ redistributable (VCRUNTIME140.dll), and startup loads fewer DLLs.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

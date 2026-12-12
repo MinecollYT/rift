@@ -50,7 +50,8 @@ and the standard license text appears in the same file.
 
 | Asset | Version | License | Source |
 |---|---|---|---|
-| Lucide icons in `assets/icons/` (all SVGs except `rift-logo*.svg`) | 1.43.0 | ISC | https://github.com/lucide-icons/lucide |
+| Lucide icons in `assets/icons/` (all SVGs directly in that folder except `rift-logo*.svg`) | 1.43.0 | ISC | https://github.com/lucide-icons/lucide |
+| Simple Icons logos in `assets/icons/brands/` (all except `windows.svg`) | 16.40.0 (npm `simple-icons`) | CC0-1.0, exceptions below | https://github.com/simple-icons/simple-icons |
 
 The SVGs are copied unmodified from the Lucide set that gpui-kit-assets
 bundles and are compiled into `rift.exe`. ISC License, Copyright (c) 2026
@@ -59,6 +60,28 @@ distribute this software for any purpose with or without fee is hereby
 granted, provided that the above copyright notice and this permission notice
 appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR
 DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE.
+
+The Simple Icons SVGs come from the official npm package `simple-icons`
+16.40.0 (`icons/<slug>.svg`); only the `<title>` element and the `role`
+attribute were removed. Simple Icons is released under CC0 1.0 Universal
+(public domain dedication). Its data file names its own license for some
+logos; those are used under that license:
+
+| Logo | License | Source |
+|---|---|---|
+| Debian | CC-BY-SA-3.0 | https://www.debian.org/logos |
+| Rocky Linux | CC-BY-SA-4.0 | https://github.com/rocky-linux/branding (logo/src/icon-black.svg) |
+| NixOS | CC-BY-4.0 | https://brand.nixos.org/logos/ |
+| Gentoo | CC-BY-SA-2.5 | https://wiki.gentoo.org/wiki/Project:Artwork/Artwork |
+| Apache | Apache-2.0 | https://www.apache.org/foundation/press/kit |
+| Forgejo | CC-BY-SA-4.0 | https://codeberg.org/forgejo/meta (branding/logo/forgejo-monochrome.svg) |
+| Jenkins | CC-BY-SA-3.0 | https://get.jenkins.io/art/ |
+
+Logos with a custom license in Simple Icons (Fedora, Keycloak) are not
+bundled. Microsoft and AWS logos are not part of Simple Icons;
+`brands/windows.svg` is Rift's own four-square drawing. All logos are
+trademarks of their owners; Rift shows them only to label a user's own
+connections and implies no endorsement.
 
 ## Copied code
 

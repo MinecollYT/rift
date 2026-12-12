@@ -126,9 +126,8 @@ fn main() {
                 ..TitleBar::window_options()
             };
             cx.open_window(options, move |window, cx| {
-                platform::apply_backdrop(window, backdrop);
                 // Theme setting (System follows Windows, which also tints
-                // Mica) and accent color.
+                // Mica), accent color and backdrop material.
                 ui::app::apply_window_theme(&loaded.value().settings, window, cx);
                 let view = cx.new(|cx| ui::app::RiftApp::new(dir, loaded, window, cx));
                 let focus = view.read(cx).initial_focus(cx);
