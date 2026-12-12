@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+#[allow(dead_code)] // wired up by the settings UI (Task 11)
 mod keymap;
 #[allow(dead_code)] // consumers arrive in later tasks
 mod keys;
