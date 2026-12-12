@@ -32,6 +32,8 @@ struct Probe {
     auth_calls: Arc<AtomicUsize>,
     received: Arc<Mutex<Vec<u8>>>,
     pty: Arc<Mutex<Option<(u32, u32)>>>,
+    /// Public key algorithms of every publickey offer, in order.
+    offered: Arc<Mutex<Vec<String>>>,
 }
 
 impl Probe {
@@ -40,7 +42,7 @@ impl Probe {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct TestServer {
     probe: Probe,
     /// Public key accepted for publickey auth.
@@ -49,6 +51,11 @@ struct TestServer {
     drop_on_shell: bool,
     /// Like `PasswordAuthentication no`: the password only via keyboard-interactive.
     kbd_only: bool,
+    /// Sent right in the shell request, before the reply.
+    greeting: Option<&'static str>,
+    refuse_pty: bool,
+    /// Like OpenSSH < 7.2: does not know rsa-sha2-512.
+    reject_rsa_sha512: bool,
 }
 
 impl server::Server for TestServer {
@@ -112,6 +119,19 @@ impl server::Handler for TestServer {
         offer: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         self.probe.auth_calls.fetch_add(1, Ordering::SeqCst);
+        self.probe
+            .offered
+            .lock()
+            .unwrap()
+            .push(offer.algorithm.to_string());
+        if self.reject_rsa_sha512
+            && *offer.algorithm
+                == (Algorithm::Rsa {
+                    hash: Some(russh::keys::ssh_key::HashAlg::Sha512),
+                })
+        {
+            return Ok(Auth::reject());
+        }
         Ok(self.key_verdict(offer.public_key))
     }
 
@@ -147,6 +167,10 @@ impl server::Handler for TestServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         *self.probe.pty.lock().unwrap() = Some((cols, rows));
+        if self.refuse_pty {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -156,6 +180,9 @@ impl server::Handler for TestServer {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(g) = self.greeting {
+            session.data(channel, g.as_bytes().to_vec())?;
+        }
         session.channel_success(channel)?;
         if self.drop_on_shell {
             session.close(channel)?;
@@ -202,22 +229,33 @@ async fn start_with(
     drop_on_shell: bool,
     kbd_only: bool,
 ) -> Running {
+    let srv = TestServer {
+        client_key,
+        drop_on_shell,
+        kbd_only,
+        ..Default::default()
+    };
+    serve(keys, srv, |_| {}).await
+}
+
+/// Runs `srv` with these host keys; `tweak` adjusts the server config.
+async fn serve(
+    keys: Vec<PrivateKey>,
+    mut srv: TestServer,
+    tweak: impl FnOnce(&mut server::Config),
+) -> Running {
     let host_key = keys[0].public_key().clone();
-    let cfg = Arc::new(server::Config {
+    let mut cfg = server::Config {
         keys,
         auth_rejection_time: Duration::from_millis(1),
         auth_rejection_time_initial: Some(Duration::from_millis(1)),
         ..Default::default()
-    });
+    };
+    tweak(&mut cfg);
+    let cfg = Arc::new(cfg);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let probe = Probe::default();
-    let mut srv = TestServer {
-        probe: probe.clone(),
-        client_key,
-        drop_on_shell,
-        kbd_only,
-    };
+    let probe = srv.probe.clone();
     tokio::spawn(async move {
         let _ = srv.run_on_socket(cfg, &listener).await;
     });
@@ -226,6 +264,10 @@ async fn start_with(
         host_key,
         probe,
     }
+}
+
+fn ed_host() -> PrivateKey {
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
 
 // ---------------------------------------------------------------- client side
@@ -252,6 +294,7 @@ fn opts(env: &Env) -> ConnectOptions {
     ConnectOptions {
         connect_timeout: Duration::from_secs(5),
         known_hosts: env.known_hosts.clone(),
+        remember_unlocked_keys: false,
     }
 }
 
@@ -772,4 +815,510 @@ async fn dropping_receiver_and_handle_ends_session() {
     .await
     .unwrap();
     assert!(ev.is_some());
+}
+
+// ---------------------------------------------------------------- connect speed
+
+/// `localhost` resolves to `::1` first; the server listens on IPv4 only.
+/// Sequential attempts used to cost ~2 s here (Windows SYN retries).
+#[tokio::test(flavor = "multi_thread")]
+async fn localhost_name_with_ipv4_only_server_connects_fast() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, None);
+    known_hosts::add(&env.known_hosts, "localhost", srv.port, &srv.host_key).unwrap();
+    let mut c = conn(srv.port);
+    c.host = "localhost".into();
+    let started = Instant::now();
+    let (_h, mut rx) = connect(c, None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Every address refused: a proper `Closed` reason, within the timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_addresses_refused_closes_with_reason() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let env = env(port, None);
+    let mut c = conn(port);
+    c.host = "localhost".into();
+    let started = Instant::now();
+    let (_h, mut rx) = connect(c, None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    let reason = seen.closed.unwrap();
+    assert!(reason.contains("localhost"), "{reason}");
+    assert!(started.elapsed() < opts(&env).connect_timeout + Duration::from_secs(1));
+}
+
+/// pty-req and shell are pipelined; output sent before the shell reply
+/// must reach the terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_before_shell_reply_is_kept() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            greeting: Some("motd-line"),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| {
+        s.output().contains("motd-line")
+    })
+    .await;
+    assert!(seen.connected, "{seen:?}");
+    assert!(seen.output().contains("motd-line"), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_pty_closes() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            refuse_pty: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    assert_eq!(
+        seen.closed.as_deref(),
+        Some(rust_i18n::t!("ssh.closed.shell_refused").as_ref())
+    );
+}
+
+fn rsa_key() -> PrivateKey {
+    russh::keys::decode_secret_key(include_str!("../../testdata/keys/rsa_pkcs1.pem"), None).unwrap()
+}
+
+fn key_file(env: &Env, name: &str, key: &PrivateKey) -> Identity {
+    let path = env._dir.path().join(name);
+    std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    Identity {
+        kind: IdentityKind::File { path },
+        ..Default::default()
+    }
+}
+
+/// RSA keys go out as rsa-sha2-512 at once, without waiting for EXT_INFO.
+#[tokio::test(flavor = "multi_thread")]
+async fn rsa_key_offers_sha512_first() {
+    let key = rsa_key();
+    let srv = start(Some(key.public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_rsa", &key);
+    let (_h, mut rx) = connect(conn(srv.port), Some(id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &Script::default(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert_eq!(*srv.probe.offered.lock().unwrap(), ["rsa-sha2-512"]);
+}
+
+/// A server without rsa-sha2-512 (OpenSSH < 7.2 style, announces only
+/// rsa-sha2-256): one refused attempt, then the server's hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn rsa_falls_back_to_server_hash() {
+    let key = rsa_key();
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            client_key: Some(key.public_key().clone()),
+            reject_rsa_sha512: true,
+            ..Default::default()
+        },
+        |cfg| {
+            cfg.preferred.key = vec![
+                Algorithm::Ed25519,
+                Algorithm::Rsa {
+                    hash: Some(russh::keys::ssh_key::HashAlg::Sha256),
+                },
+            ]
+            .into();
+        },
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = key_file(&env, "id_rsa", &key);
+    let (_h, mut rx) = connect(conn(srv.port), Some(id), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &Script::default(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert_eq!(seen.password_prompts, 0);
+    assert_eq!(
+        *srv.probe.offered.lock().unwrap(),
+        ["rsa-sha2-512", "rsa-sha2-256"]
+    );
+}
+
+#[test]
+fn kex_order_fast_first_and_keeps_markers() {
+    use super::session::KEX_ORDER;
+    let names: Vec<&str> = KEX_ORDER.iter().map(|n| n.as_ref()).collect();
+    assert_eq!(names[0], "mlkem768x25519-sha256");
+    assert_eq!(names[1], "curve25519-sha256");
+    let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+    assert!(pos("ecdh-sha2-nistp256") < pos("diffie-hellman-group14-sha256"));
+    assert!(pos("diffie-hellman-group14-sha256") < pos("diffie-hellman-group18-sha512"));
+    assert!(names.contains(&"kex-strict-c-v00@openssh.com"));
+    assert!(names.contains(&"ext-info-c"));
+    assert!(!names.iter().any(|n| n.ends_with("sha1")), "{names:?}");
+}
+
+/// Servers without curve25519 (FIPS mode) must still connect; ECDH was not
+/// offered before.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_with_only_ecdh_kex_connects() {
+    for kex in [russh::kex::ECDH_SHA2_NISTP256, russh::kex::DH_G14_SHA256] {
+        let srv = serve(vec![ed_host()], TestServer::default(), |cfg| {
+            cfg.preferred.kex =
+                vec![kex, russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER].into();
+        })
+        .await;
+        let env = env(srv.port, Some(&srv.host_key));
+        let (_h, mut rx) = connect(conn(srv.port), None, (80, 24), opts(&env)).await;
+        let mut seen = Seen::default();
+        pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+        assert!(seen.connected, "{kex:?}: {seen:?}");
+    }
+}
+
+/// Key decryption (bcrypt) runs on the blocking pool: a single-threaded
+/// runtime keeps ticking while an encrypted key is unlocked.
+#[tokio::test(flavor = "current_thread")]
+async fn key_decryption_does_not_block_the_runtime() {
+    let key = client_key();
+    let encrypted = key.encrypt(&mut rand::rng(), "s3cret").unwrap();
+    let text = encrypted.to_openssh(LineEnding::LF).unwrap();
+    let t = Instant::now();
+    russh::keys::decode_secret_key(&text, Some("s3cret")).unwrap();
+    let kdf = t.elapsed();
+
+    let srv = start(Some(key.public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let path = env._dir.path().join("id_enc");
+    std::fs::write(&path, text.as_bytes()).unwrap();
+    let id = Identity {
+        kind: IdentityKind::File { path },
+        ..Default::default()
+    };
+    let (_h, mut rx) = connect(conn(srv.port), Some(id), (80, 24), opts(&env)).await;
+    let script = Script {
+        passphrase: Some("s3cret"),
+        ..Default::default()
+    };
+    let mut seen = Seen::default();
+    let mut worst = Duration::ZERO;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.connected && seen.closed.is_none() && Instant::now() < deadline {
+        let t = Instant::now();
+        match timeout(Duration::from_millis(5), rx.recv()).await {
+            Ok(Some(ev)) => {
+                answer(ev, &script, &mut seen);
+            }
+            Ok(None) => break,
+            Err(_) => worst = worst.max(t.elapsed()),
+        }
+    }
+    assert!(seen.connected, "{seen:?}");
+    assert!(
+        worst < kdf / 2,
+        "runtime stalled {worst:?} while the KDF takes {kdf:?}"
+    );
+}
+
+fn encrypted_key_id(env: &Env, key: &PrivateKey) -> Identity {
+    let encrypted = key.encrypt(&mut rand::rng(), "s3cret").unwrap();
+    let path = env._dir.path().join("id_enc");
+    std::fs::write(
+        &path,
+        encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    Identity {
+        kind: IdentityKind::File { path },
+        ..Default::default()
+    }
+}
+
+/// Logs in with `id` and returns how often the passphrase was asked.
+async fn passphrase_prompts(srv: &Running, env: &Env, id: &Identity, remember: bool) -> usize {
+    let mut o = opts(env);
+    o.remember_unlocked_keys = remember;
+    let (_h, mut rx) = connect(conn(srv.port), Some(id.clone()), (80, 24), o).await;
+    let script = Script {
+        passphrase: Some("s3cret"),
+        ..Default::default()
+    };
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    seen.passphrase_prompts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_cache_off_unlocks_every_time() {
+    let key = client_key();
+    let srv = start(Some(key.public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = encrypted_key_id(&env, &key);
+    assert_eq!(passphrase_prompts(&srv, &env, &id, false).await, 1);
+    assert_eq!(passphrase_prompts(&srv, &env, &id, false).await, 1);
+    assert!(!super::key_cache::contains(id.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_cache_on_reuses_until_turned_off() {
+    let key = client_key();
+    let srv = start(Some(key.public_key().clone()), false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let id = encrypted_key_id(&env, &key);
+    assert_eq!(passphrase_prompts(&srv, &env, &id, true).await, 1);
+    assert!(super::key_cache::contains(id.id));
+    assert_eq!(passphrase_prompts(&srv, &env, &id, true).await, 0);
+
+    // A changed key file is unlocked again, never served from the cache.
+    let edited = encrypted_key_id(&env, &key);
+    let edited = Identity {
+        id: id.id,
+        ..edited
+    };
+    assert_eq!(passphrase_prompts(&srv, &env, &edited, true).await, 1);
+
+    super::key_cache::forget(id.id);
+    assert!(!super::key_cache::contains(id.id));
+    assert_eq!(passphrase_prompts(&srv, &env, &id, true).await, 1);
+
+    super::key_cache::apply_setting(false);
+    assert!(!super::key_cache::contains(id.id));
+    assert_eq!(passphrase_prompts(&srv, &env, &id, true).await, 1);
+
+    // Connecting with the setting off drops a leftover entry too.
+    assert_eq!(passphrase_prompts(&srv, &env, &id, false).await, 1);
+    assert!(!super::key_cache::contains(id.id));
+}
+
+// ---------------------------------------------------------------- timing report
+
+/// TCP relay that delays every chunk by `one_way` in both directions.
+async fn delay_proxy(target: u16, one_way: Duration) -> u16 {
+    async fn pipe(
+        mut r: tokio::net::tcp::OwnedReadHalf,
+        mut w: tokio::net::tcp::OwnedWriteHalf,
+        delay: Duration,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = r.read(&mut buf).await {
+                let _ = tx.send((Instant::now() + delay, buf[..n].to_vec()));
+            }
+        });
+        while let Some((due, data)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            if w.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = w.shutdown().await;
+    }
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = l.accept().await {
+            let _ = client.set_nodelay(true);
+            let server = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let _ = server.set_nodelay(true);
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            tokio::spawn(pipe(cr, sw, one_way));
+            tokio::spawn(pipe(sr, cw, one_way));
+        }
+    });
+    port
+}
+
+/// Median time from `connect` to `Connected` over `runs` logins.
+async fn login_time(
+    host: &str,
+    port: u16,
+    host_key: &PublicKey,
+    identity: Option<&Identity>,
+    script: &Script,
+    runs: usize,
+) -> Duration {
+    let mut times = Vec::new();
+    for _ in 0..runs + 1 {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        known_hosts::add(&kh, host, port, host_key).unwrap();
+        let o = ConnectOptions {
+            connect_timeout: Duration::from_secs(10),
+            known_hosts: kh,
+            remember_unlocked_keys: false,
+        };
+        let mut c = conn(port);
+        c.host = host.into();
+        let t = Instant::now();
+        let (h, mut rx) = connect(c, identity.cloned(), (80, 24), o).await;
+        let mut seen = Seen::default();
+        pump(&mut rx, script, &mut seen, |s| s.connected).await;
+        assert!(seen.connected, "{seen:?}");
+        times.push(t.elapsed());
+        h.close();
+        pump(&mut rx, script, &mut seen, |_| false).await;
+    }
+    times.remove(0); // warm-up
+    times.sort();
+    times[times.len() / 2]
+}
+
+/// Not a regression test: prints the numbers for docs/perf-connect.md.
+/// `cargo test --config 'profile.dev.package."*".opt-level=3' -- --ignored --nocapture connect_timing`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "timing report, run by hand"]
+async fn connect_timing() {
+    let ed = client_key();
+    let rsa = PrivateKey::from_openssh(include_str!("../../testdata/keys/rsa_pkcs1.pem"))
+        .or_else(|_| {
+            russh::keys::decode_secret_key(include_str!("../../testdata/keys/rsa_pkcs1.pem"), None)
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file_id = |name: &str, key: &PrivateKey, pass: Option<&str>| {
+        let path = dir.path().join(name);
+        let key = match pass {
+            Some(p) => key.encrypt(&mut rand::rng(), p).unwrap(),
+            None => key.clone(),
+        };
+        std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        Identity {
+            kind: IdentityKind::File { path },
+            ..Default::default()
+        }
+    };
+    let ed_id = file_id("ed", &ed, None);
+    let rsa_id = file_id("rsa", &rsa, None);
+    let enc_id = file_id("enc", &ed, Some("pw"));
+    let key_script = Script {
+        passphrase: Some("pw"),
+        ..Default::default()
+    };
+
+    let pw_srv = start(None, false).await;
+    let ed_srv = start(Some(ed.public_key().clone()), false).await;
+    let rsa_srv = start(Some(rsa.public_key().clone()), false).await;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    for (label, delay, runs) in [
+        ("localhost", Duration::ZERO, 20),
+        ("50ms RTT", Duration::from_millis(25), 8),
+    ] {
+        let via = |p: u16| async move {
+            if delay.is_zero() {
+                p
+            } else {
+                delay_proxy(p, delay).await
+            }
+        };
+        let (pp, ep, rp) = (
+            via(pw_srv.port).await,
+            via(ed_srv.port).await,
+            via(rsa_srv.port).await,
+        );
+        let host = "127.0.0.1";
+        let pw = login_time(host, pp, &pw_srv.host_key, None, &password_script(), runs).await;
+        let e = login_time(host, ep, &ed_srv.host_key, Some(&ed_id), &key_script, runs).await;
+        let r = login_time(
+            host,
+            rp,
+            &rsa_srv.host_key,
+            Some(&rsa_id),
+            &key_script,
+            runs,
+        )
+        .await;
+        let enc = login_time(host, ep, &ed_srv.host_key, Some(&enc_id), &key_script, runs).await;
+        println!(
+            "TIMING {label}: password {:.1} ms, ed25519 {:.1} ms, rsa-2048 {:.1} ms, ed25519 encrypted {:.1} ms",
+            ms(pw),
+            ms(e),
+            ms(r),
+            ms(enc)
+        );
+    }
+
+    // `localhost` resolves to ::1 first; the server listens on 127.0.0.1 only.
+    let lh = login_time(
+        "localhost",
+        pw_srv.port,
+        &pw_srv.host_key,
+        None,
+        &password_script(),
+        3,
+    )
+    .await;
+    println!(
+        "TIMING localhost by name (IPv4-only server): {:.1} ms",
+        ms(lh)
+    );
+
+    // Worker stall: two encrypted-key logins at once on this 2-worker runtime
+    // while a 1 ms ticker measures how late it gets to run.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut worst = Duration::ZERO;
+            while !stop.load(Ordering::SeqCst) {
+                let t = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                worst = worst.max(t.elapsed());
+            }
+            worst
+        })
+    };
+    let (a, b) = tokio::join!(
+        login_time(
+            "127.0.0.1",
+            ed_srv.port,
+            &ed_srv.host_key,
+            Some(&enc_id),
+            &key_script,
+            2
+        ),
+        login_time(
+            "127.0.0.1",
+            ed_srv.port,
+            &ed_srv.host_key,
+            Some(&enc_id),
+            &key_script,
+            2
+        ),
+    );
+    stop.store(true, Ordering::SeqCst);
+    let worst = ticker.await.unwrap();
+    println!(
+        "TIMING two parallel encrypted-key logins: {:.1} / {:.1} ms, worst 1 ms-tick latency {:.1} ms",
+        ms(a),
+        ms(b),
+        ms(worst)
+    );
 }
