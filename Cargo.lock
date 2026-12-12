@@ -5093,12 +5093,14 @@ dependencies = [
  "gpui-pre-platform",
  "keyring",
  "keyring-core",
+ "rust-i18n",
  "serde",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "uuid",
  "windows 0.101.0",
  "windows-registry 0.101.0",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

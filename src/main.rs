@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
+mod i18n;
 mod platform;
 mod store;
 mod secrets;
@@ -12,9 +13,9 @@ use gpui::{
 };
 use gpui_component::sidebar::{Sidebar, SidebarHeader, SidebarMenu};
 use gpui_component::{Root, StyledExt, Theme, TitleBar};
+use rust_i18n::t;
 
-/// App name. A proper noun, so it is not translated.
-const APP_NAME: &str = "Rift";
+rust_i18n::i18n!("locales", fallback = "en");
 
 /// Main window: title bar on top, connection sidebar on the left.
 struct RiftWindow;
@@ -26,7 +27,7 @@ impl Render for RiftWindow {
             div().h_flex().flex_1().min_h_0().child(
                 Sidebar::<SidebarMenu>::new("connections")
                     .collapsible(false)
-                    .header(SidebarHeader::new().child(APP_NAME))
+                    .header(SidebarHeader::new().child(t!("sidebar.placeholder").to_string()))
                     .child(SidebarMenu::new()),
             ),
         )
@@ -52,13 +53,15 @@ fn main() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx: &mut App| {
+            // TODO(merge): pass the configured Language once settings load (Task 1).
+            i18n::init(None);
             gpui_component::init(cx);
             let options = WindowOptions {
                 // Mica from the first frame avoids an opaque flash at startup.
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
                 window_min_size: Some(size(px(640.), px(400.))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(APP_NAME.into()),
+                    title: Some(t!("app.window_title").to_string().into()),
                     ..TitleBar::title_bar_options()
                 }),
                 ..TitleBar::window_options()
