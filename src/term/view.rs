@@ -23,7 +23,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::ContextMenuExt as _;
+use crate::ui::menu::ContextMenuExt as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use rust_i18n::t;
@@ -1215,8 +1215,16 @@ impl Render for TerminalView {
             let focus = self.focus.clone();
             base.context_menu(move |menu, _, _| {
                 menu.action_context(focus.clone())
-                    .menu(t!("terminal.copy").to_string(), Box::new(cmd::Copy))
-                    .menu(t!("terminal.paste").to_string(), Box::new(cmd::Paste))
+                    .action(
+                        t!("terminal.copy").to_string(),
+                        gpui_component::IconName::Copy,
+                        Box::new(cmd::Copy),
+                    )
+                    .action(
+                        t!("terminal.paste").to_string(),
+                        crate::ui::icons::RiftIcon::ClipboardPaste,
+                        Box::new(cmd::Paste),
+                    )
             })
             .into_any_element()
         } else {

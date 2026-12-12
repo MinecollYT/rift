@@ -13,9 +13,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
-use gpui_component::menu::{
-    ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu,
-};
+use gpui_component::menu::ShowContextMenu;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -25,6 +23,7 @@ use uuid::Uuid;
 
 use super::app::Workspace;
 use super::icons::RiftIcon;
+use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use super::tabs::tag_color;
 use crate::keymap::cmd;
 use crate::model::{Connection, Folder, Profile, TagColor};
@@ -698,8 +697,8 @@ impl SidebarView {
                 for name in names {
                     let this = this.clone();
                     let checked = name == current;
-                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
-                        move |_, window, cx| {
+                    menu = menu.item(MenuItem::new(name.clone()).checked(checked).on_click(
+                        move |window, cx| {
                             let name = name.clone();
                             this.update(cx, |this, cx| this.switch_profile(name, window, cx))
                                 .ok();
@@ -709,21 +708,22 @@ impl SidebarView {
                 let (a, b) = (this.clone(), this.clone());
                 menu.separator()
                     .item(
-                        PopupMenuItem::new(t!("sidebar.new_profile_item").to_string()).on_click(
-                            move |_, window, cx| {
+                        MenuItem::new(t!("sidebar.new_profile_item").to_string())
+                            .icon(IconName::Plus)
+                            .on_click(move |window, cx| {
                                 a.update(cx, |this, cx| this.new_profile(window, cx)).ok();
-                            },
-                        ),
+                            }),
                     )
                     .item(
-                        PopupMenuItem::new(t!("sidebar.manage_profiles").to_string()).on_click(
-                            move |_, _, cx| {
+                        MenuItem::new(t!("sidebar.manage_profiles").to_string())
+                            .icon(IconName::Settings)
+                            .on_click(move |_, cx| {
                                 b.update(cx, |_, cx| cx.emit(SidebarEvent::ManageProfiles))
                                     .ok();
-                            },
-                        ),
+                            }),
                     )
             })
+            .w_full()
     }
 
     fn render_row(
@@ -876,30 +876,34 @@ impl SidebarView {
 /// Menu entry that runs `f` on the sidebar.
 fn entry(
     label: String,
+    icon: impl Into<Icon>,
+    shortcut: Option<&'static str>,
     this: &WeakEntity<SidebarView>,
     enabled: bool,
     f: impl Fn(&mut SidebarView, &mut Window, &mut Context<SidebarView>) + 'static,
-) -> PopupMenuItem {
+) -> MenuItem {
     let this = this.clone();
     let f = Rc::new(f);
-    PopupMenuItem::new(label)
+    let item = MenuItem::new(label)
+        .icon(icon)
         .disabled(!enabled)
-        .on_click(move |_, window, cx| {
+        .on_click(move |window, cx| {
             let f = f.clone();
             this.update(cx, |this, cx| f(this, window, cx)).ok();
-        })
+        });
+    match shortcut {
+        Some(s) => item.shortcut(s),
+        None => item,
+    }
 }
 
-fn folder_menu(
-    menu: PopupMenu,
-    this: &WeakEntity<SidebarView>,
-    row: &Row,
-    writable: bool,
-) -> PopupMenu {
+fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bool) -> Menu {
     let id = row.id();
     let row = row.clone();
     menu.item(entry(
         t!("sidebar.open_all").to_string(),
+        RiftIcon::Folders,
+        None,
         this,
         true,
         move |s, _, cx| {
@@ -912,18 +916,24 @@ fn folder_menu(
     .separator()
     .item(entry(
         t!("sidebar.new_connection").to_string(),
+        IconName::Plus,
+        None,
         this,
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::NewConnection(Some(id))),
     ))
     .item(entry(
         t!("sidebar.new_folder").to_string(),
+        RiftIcon::FolderPlus,
+        None,
         this,
         writable,
         move |s, w, cx| s.new_folder(Some(id), w, cx),
     ))
     .item(entry(
         t!("sidebar.rename").to_string(),
+        RiftIcon::Pencil,
+        Some("F2"),
         this,
         writable,
         move |s, w, cx| s.rename_folder(id, w, cx),
@@ -931,28 +941,29 @@ fn folder_menu(
     .separator()
     .item(entry(
         t!("sidebar.delete").to_string(),
+        RiftIcon::Trash,
+        Some("Del"),
         this,
         writable,
         move |s, w, cx| s.confirm_delete(&row, w, cx),
     ))
 }
 
-fn conn_menu(
-    menu: PopupMenu,
-    this: &WeakEntity<SidebarView>,
-    row: &Row,
-    writable: bool,
-) -> PopupMenu {
+fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bool) -> Menu {
     let id = row.id();
     let row = row.clone();
     menu.item(entry(
         t!("sidebar.open").to_string(),
+        IconName::SquareTerminal,
+        Some("Enter"),
         this,
         true,
         move |s, _, cx| s.open_row(id, false, cx),
     ))
     .item(entry(
         t!("sidebar.open_split").to_string(),
+        RiftIcon::Columns2,
+        Some("Shift+Enter"),
         this,
         true,
         move |s, _, cx| s.open_row(id, true, cx),
@@ -960,12 +971,16 @@ fn conn_menu(
     .separator()
     .item(entry(
         t!("sidebar.edit").to_string(),
+        RiftIcon::SquarePen,
+        Some("F2"),
         this,
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
     ))
     .item(entry(
         t!("sidebar.duplicate").to_string(),
+        RiftIcon::CopyPlus,
+        None,
         this,
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::Duplicate(id)),
@@ -973,6 +988,8 @@ fn conn_menu(
     .separator()
     .item(entry(
         t!("sidebar.delete").to_string(),
+        RiftIcon::Trash,
+        Some("Del"),
         this,
         writable,
         move |s, w, cx| s.confirm_delete(&row, w, cx),
@@ -980,15 +997,19 @@ fn conn_menu(
 }
 
 /// Menu of the empty list area: create at the top level.
-fn root_menu(menu: PopupMenu, this: &WeakEntity<SidebarView>, writable: bool) -> PopupMenu {
+fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu {
     menu.item(entry(
         t!("sidebar.new_connection").to_string(),
+        IconName::Plus,
+        None,
         this,
         writable,
         |_, _, cx| cx.emit(SidebarEvent::NewConnection(None)),
     ))
     .item(entry(
         t!("sidebar.new_folder").to_string(),
+        RiftIcon::FolderPlus,
+        None,
         this,
         writable,
         |s, w, cx| s.new_folder(None, w, cx),

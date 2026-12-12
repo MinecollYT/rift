@@ -5,6 +5,7 @@ pub mod connection_editor;
 pub mod dialogs;
 pub mod icons;
 pub mod identities;
+pub mod menu;
 pub mod panes;
 pub mod settings;
 pub mod sidebar;

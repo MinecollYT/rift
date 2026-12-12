@@ -7,20 +7,26 @@
 //! else is only handed over with the final [`WelcomeOutcome`].
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    StatefulInteractiveElement, Styled, Window, div, img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use russh::keys::ssh_key::PublicKey;
 use rust_i18n::t;
 
+use super::icons::RiftIcon;
+use super::menu::{DropdownMenuExt as _, MenuItem};
+use super::style;
 use crate::model::{
-    Bell, CopyMode, CursorStyle, Identity, KeymapPreset, Language, Rgba, Settings, Theme,
+    Bell, CopyMode, CursorStyle, Identity, IdentityKind, KeymapPreset, Language, Rgba, Settings,
+    Theme,
 };
 use crate::onboarding::{Change, KeyPick, Origin, WelcomeState, discover_keys, pick_from_pub};
 
@@ -49,6 +55,8 @@ type LookFn = Box<dyn Fn(&Settings, &mut Window, &mut App)>;
 const FONTS: [&str; 3] = ["Cascadia Mono", "Consolas", "Courier New"];
 /// Accent swatches; the first entry is Rift purple (`accent = None`).
 const ACCENTS: [u32; 6] = [0x8b5cf6, 0x3b82f6, 0x14b8a6, 0x22c55e, 0xf97316, 0xec4899];
+/// Width of the centered content column.
+const CONTENT_W: f32 = 640.;
 
 pub struct WelcomeView {
     state: WelcomeState,
@@ -167,8 +175,8 @@ impl WelcomeView {
         .detach();
     }
 
-    /// A row of exclusive choices.
-    fn choices<T: Copy + PartialEq + 'static>(
+    /// Dropdown of exclusive choices, like the settings page.
+    fn dropdown<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
         items: Vec<(T, String)>,
@@ -176,37 +184,34 @@ impl WelcomeView {
         set: fn(&mut WelcomeState, T),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(items.into_iter().enumerate().map(|(i, (value, label))| {
-                let b = Button::new((id, i)).small().label(label);
-                let b = if value == current {
-                    b.primary()
-                } else {
-                    b.outline()
-                };
-                b.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    set(&mut this.state, value);
-                    this.look_changed(window, cx);
-                }))
-            }))
-            .into_any_element()
-    }
-
-    fn section(&self, title: String, body: impl IntoElement, cx: &Context<Self>) -> AnyElement {
-        let surf = super::style::surfaces(cx);
-        div()
-            .v_flex()
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(surf.card_border)
-            .bg(surf.card)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(body)
+        let label = items
+            .iter()
+            .find(|(v, _)| *v == current)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_default();
+        let items = Rc::new(items);
+        let this = cx.entity().downgrade();
+        Button::new(id)
+            .outline()
+            .small()
+            .min_w(px(180.))
+            .justify_between()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                items.iter().fold(menu, |menu, (value, label)| {
+                    let (value, this) = (*value, this.clone());
+                    menu.item(MenuItem::new(label.clone()).checked(value == current).on_click(
+                        move |window, cx| {
+                            this.update(cx, |view, cx| {
+                                set(&mut view.state, value);
+                                view.look_changed(window, cx);
+                            })
+                            .ok();
+                        },
+                    ))
+                })
+            })
             .into_any_element()
     }
 
@@ -215,13 +220,23 @@ impl WelcomeView {
             .iter()
             .map(|o| (*o, t!(o.label_key()).to_string()))
             .collect();
-        let body = self.choices("origin", items, self.state.origin, |s, v| s.origin = v, cx);
-        self.section(t!("welcome.origin.title").to_string(), body, cx)
+        let control = self.dropdown("origin", items, self.state.origin, |s, v| s.origin = v, cx);
+        section(
+            t!("welcome.origin.title").to_string(),
+            card(cx).child(row(
+                RiftIcon::Command,
+                t!("welcome.origin.label").to_string(),
+                Some(t!("welcome.origin.desc").to_string()),
+                control,
+                false,
+                cx,
+            )),
+        )
     }
 
     fn look_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.state;
-        let language = self.choices(
+        let language = self.dropdown(
             "lang",
             vec![
                 (Language::System, t!("welcome.value.system").to_string()),
@@ -232,7 +247,7 @@ impl WelcomeView {
             |s, v| s.language = v,
             cx,
         );
-        let theme = self.choices(
+        let theme = self.dropdown(
             "theme",
             vec![
                 (Theme::System, t!("welcome.value.system").to_string()),
@@ -243,7 +258,7 @@ impl WelcomeView {
             |s, v| s.theme = v,
             cx,
         );
-        let font = self.choices(
+        let font = self.dropdown(
             "font",
             FONTS.iter().map(|f| (*f, (*f).to_string())).collect(),
             FONTS
@@ -254,35 +269,32 @@ impl WelcomeView {
             |s, v| s.font_family = v.into(),
             cx,
         );
+        let ring = cx.theme().foreground;
         let accent = div()
             .h_flex()
             .gap_2()
             .children(ACCENTS.iter().enumerate().map(|(i, c)| {
-                let rgba = (i > 0).then(|| Rgba {
-                    r: (c >> 16) as u8,
-                    g: (c >> 8) as u8,
-                    b: *c as u8,
-                    a: 255,
-                });
+                let rgba = (i > 0).then(|| rgba_of(*c));
                 let selected = s.accent == rgba;
-                let ring = cx.theme().foreground;
                 div()
                     .id(("accent", i))
-                    .size(px(24.))
+                    .size(px(26.))
+                    .p(px(2.))
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(rgb(*c))
                     .border_2()
                     .border_color(if selected {
                         ring
                     } else {
                         gpui::transparent_black()
                     })
+                    .child(div().size_full().rounded_full().bg(rgb(*c)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.state.accent = rgba;
                         this.look_changed(window, cx);
                     }))
-            }));
+            }))
+            .into_any_element();
         let size = div()
             .h_flex()
             .gap_2()
@@ -291,24 +303,33 @@ impl WelcomeView {
                 Button::new("font-smaller")
                     .small()
                     .outline()
-                    .label("-")
+                    .icon(IconName::Minus)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.state.font_size = (this.state.font_size - 1.0).max(8.0);
                         this.look_changed(window, cx);
                     })),
             )
-            .child(format!("{} pt", s.font_size))
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_center()
+                    .text_sm()
+                    .child(format!("{} pt", s.font_size)),
+            )
             .child(
                 Button::new("font-bigger")
                     .small()
                     .outline()
-                    .label("+")
+                    .icon(IconName::Plus)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.state.font_size = (this.state.font_size + 1.0).min(32.0);
                         this.look_changed(window, cx);
                     })),
-            );
+            )
+            .into_any_element();
         let preview = div()
+            .m_4()
+            .mt_0()
             .p_3()
             .rounded_md()
             .bg(rgb(0x1e1e2e))
@@ -318,52 +339,67 @@ impl WelcomeView {
             .child("user@host:~$ ls -la")
             .child("drwxr-xr-x  rift  Ä ö ü ß")
             .child("user@host:~$ _");
-        let row = |label: String, body: AnyElement| {
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(body)
-        };
-        let body = div()
-            .v_flex()
-            .gap_3()
-            .child(row(t!("welcome.look.language").to_string(), language))
-            .child(row(t!("welcome.look.theme").to_string(), theme))
+        let body = card(cx)
             .child(row(
+                RiftIcon::Languages,
+                t!("welcome.look.language").to_string(),
+                Some(t!("welcome.look.language_desc").to_string()),
+                language,
+                false,
+                cx,
+            ))
+            .child(row(
+                RiftIcon::SunMoon,
+                t!("welcome.look.theme").to_string(),
+                Some(t!("welcome.look.theme_desc").to_string()),
+                theme,
+                true,
+                cx,
+            ))
+            .child(row(
+                IconName::Palette,
                 t!("welcome.look.accent").to_string(),
-                accent.into_any_element(),
+                Some(t!("welcome.look.accent_desc").to_string()),
+                accent,
+                true,
+                cx,
             ))
-            .child(row(t!("welcome.look.font").to_string(), font))
             .child(row(
+                RiftIcon::Type,
+                t!("welcome.look.font").to_string(),
+                Some(t!("welcome.look.font_desc").to_string()),
+                font,
+                true,
+                cx,
+            ))
+            .child(row(
+                RiftIcon::TextCursor,
                 t!("welcome.look.font_size").to_string(),
-                size.into_any_element(),
+                Some(t!("welcome.look.font_size_desc").to_string()),
+                size,
+                true,
+                cx,
             ))
-            .child(row(
-                t!("welcome.look.preview").to_string(),
-                preview.into_any_element(),
-            ));
-        self.section(t!("welcome.look.title").to_string(), body, cx)
+            .child(preview);
+        section(t!("welcome.look.title").to_string(), body)
     }
 
-    fn key_list(
+    fn key_rows(
         &self,
         group: &'static str,
         keys: &[KeyPick],
         select: fn(&mut WelcomeState) -> &mut Vec<KeyPick>,
+        first: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .v_flex()
-            .gap_1()
-            .children(keys.iter().enumerate().map(|(i, k)| {
-                Checkbox::new((group, i))
-                    .label(k.name.clone())
+    ) -> Vec<AnyElement> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let desc = match &k.kind {
+                    IdentityKind::File { path } => path.display().to_string(),
+                    _ => t!("welcome.keys.from_agent").to_string(),
+                };
+                let check = Checkbox::new((group, i))
                     .checked(k.checked)
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         if let Some(k) = select(&mut this.state).get_mut(i) {
@@ -371,59 +407,58 @@ impl WelcomeView {
                         }
                         cx.notify();
                     }))
-            }))
-            .into_any_element()
+                    .into_any_element();
+                row(
+                    RiftIcon::KeyRound,
+                    k.name.clone(),
+                    Some(desc),
+                    check,
+                    !(first && i == 0),
+                    cx,
+                )
+            })
+            .collect()
     }
 
     fn keys_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let files: AnyElement = if self.state.file_keys.is_empty() {
-            div()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("welcome.keys.none").to_string())
-                .into_any_element()
-        } else {
-            self.key_list("file-key", &self.state.file_keys, |s| &mut s.file_keys, cx)
-        };
-        let agent: AnyElement = if !self.agent_loaded {
-            div()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("welcome.keys.agent_loading").to_string())
-                .into_any_element()
+        let mut rows = self.key_rows(
+            "file-key",
+            &self.state.file_keys,
+            |s| &mut s.file_keys,
+            true,
+            cx,
+        );
+        if self.state.file_keys.is_empty() {
+            rows.push(note_row(t!("welcome.keys.none").to_string(), false, cx));
+        }
+        let files_empty = rows.is_empty();
+        if !self.agent_loaded {
+            rows.push(note_row(
+                t!("welcome.keys.agent_loading").to_string(),
+                !files_empty,
+                cx,
+            ));
         } else if self.state.agent_keys.is_empty() {
-            div()
-                .text_sm()
-                .text_color(muted)
-                .child(t!("welcome.keys.agent_none").to_string())
-                .into_any_element()
+            rows.push(note_row(
+                t!("welcome.keys.agent_none").to_string(),
+                !files_empty,
+                cx,
+            ));
         } else {
-            self.key_list(
+            rows.extend(self.key_rows(
                 "agent-key",
                 &self.state.agent_keys,
                 |s| &mut s.agent_keys,
+                files_empty,
                 cx,
-            )
-        };
-        let body = div()
-            .v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("welcome.keys.files").to_string()),
-            )
-            .child(files)
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("welcome.keys.agent").to_string()),
-            )
-            .child(agent);
-        self.section(t!("welcome.keys.title").to_string(), body, cx)
+            ));
+        }
+        section_with_desc(
+            t!("welcome.keys.title").to_string(),
+            t!("welcome.keys.desc").to_string(),
+            card(cx).children(rows),
+            cx,
+        )
     }
 
     fn storage_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -436,77 +471,218 @@ impl WelcomeView {
             .config_dir
             .clone()
             .unwrap_or_else(crate::platform::config_dir);
-        let body = div()
-            .v_flex()
-            .gap_2()
-            .child(div().text_sm().child(dir.display().to_string()))
-            .when(portable, |d| {
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("welcome.storage.portable").to_string()),
-                )
-            })
-            .when(!portable, |d| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("choose-folder")
-                                .small()
-                                .outline()
-                                .label(t!("welcome.storage.choose").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.choose_folder(cx)
-                                })),
-                        )
-                        .when(self.state.config_dir.is_some(), |d| {
-                            d.child(
-                                Button::new("reset-folder")
-                                    .small()
-                                    .ghost()
-                                    .label(t!("welcome.storage.reset").to_string())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.state.config_dir = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-            });
-        self.section(t!("welcome.storage.title").to_string(), body, cx)
-    }
-
-    fn summary(&self, cx: &Context<Self>) -> AnyElement {
-        let lines: Vec<String> = self.state.changes().iter().map(describe).collect();
-        let body = if lines.is_empty() {
-            div().child(t!("welcome.summary.nothing").to_string())
+        let control = if portable {
+            div().into_any_element()
         } else {
             div()
-                .v_flex()
-                .children(lines.into_iter().map(|l| div().child(format!("- {l}"))))
+                .h_flex()
+                .gap_2()
+                .when(self.state.config_dir.is_some(), |d| {
+                    d.child(
+                        Button::new("reset-folder")
+                            .small()
+                            .ghost()
+                            .label(t!("welcome.storage.reset").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.state.config_dir = None;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("choose-folder")
+                        .small()
+                        .outline()
+                        .label(t!("welcome.storage.choose").to_string())
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)),
+                        ),
+                )
+                .into_any_element()
         };
-        let surf = super::style::surfaces(cx);
-        div()
-            .v_flex()
-            .gap_1()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(surf.card_border)
-            .bg(surf.card)
+        let desc = if portable {
+            t!("welcome.storage.portable").to_string()
+        } else {
+            dir.display().to_string()
+        };
+        section(
+            t!("welcome.storage.title").to_string(),
+            card(cx).child(row(
+                IconName::FolderOpen,
+                t!("welcome.storage.desc").to_string(),
+                Some(desc),
+                control,
+                false,
+                cx,
+            )),
+        )
+    }
+
+    /// What Get started changes, as a card of "Setting: value" rows.
+    fn summary(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        let surf = style::surfaces(cx);
+        let changes = self.state.changes();
+        let header = div()
+            .px_4()
+            .pt_3()
+            .pb_2()
             .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(t!("welcome.summary.title").to_string());
+        let body: Vec<AnyElement> = if changes.is_empty() {
+            vec![
                 div()
-                    .text_color(cx.theme().foreground)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("welcome.summary.title").to_string()),
-            )
-            .child(body)
+                    .px_4()
+                    .pb_3()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t!("welcome.summary.nothing").to_string())
+                    .into_any_element(),
+            ]
+        } else {
+            changes
+                .iter()
+                .map(|c| {
+                    let d = describe(c, self.state.accent);
+                    div()
+                        .h_flex()
+                        .gap_3()
+                        .min_h(px(36.))
+                        .px_4()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(surf.divider)
+                        .text_sm()
+                        .child(Icon::new(d.icon).size(px(16.)).text_color(muted).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_flex()
+                                .gap_1()
+                                .child(div().flex_none().text_color(muted).child(format!(
+                                    "{}:",
+                                    d.label
+                                )))
+                                .when_some(d.swatch, |r, c| {
+                                    r.child(div().flex_none().size(px(12.)).rounded_full().bg(c))
+                                })
+                                .child(div().min_w_0().truncate().text_color(fg).child(d.value)),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+        card(cx)
+            .w_full()
+            .child(header)
+            .children(body)
             .into_any_element()
+    }
+}
+
+/// Card like the settings page: translucent, rounded, bordered.
+fn card(cx: &App) -> Div {
+    let surf = style::surfaces(cx);
+    div()
+        .v_flex()
+        .rounded_lg()
+        .border_1()
+        .border_color(surf.card_border)
+        .bg(surf.card)
+        .overflow_hidden()
+}
+
+fn section(title: String, body: impl IntoElement) -> AnyElement {
+    div()
+        .v_flex()
+        .w_full()
+        .child(style::section_title(title))
+        .child(body)
+        .into_any_element()
+}
+
+fn section_with_desc(title: String, desc: String, body: impl IntoElement, cx: &App) -> AnyElement {
+    div()
+        .v_flex()
+        .w_full()
+        .child(style::section_title(title))
+        .child(
+            div()
+                .px_1()
+                .pb_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(desc),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// Settings-style row: icon, title, description, control at the right.
+fn row(
+    icon: impl Into<Icon>,
+    title: impl Into<SharedString>,
+    desc: Option<String>,
+    control: AnyElement,
+    divider: bool,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .h_flex()
+        .w_full()
+        .min_h(px(64.))
+        .gap_4()
+        .px_4()
+        .py_2p5()
+        .when(divider, |d| {
+            d.border_t_1().border_color(style::surfaces(cx).divider)
+        })
+        .child(
+            div()
+                .flex_none()
+                .w(px(20.))
+                .flex()
+                .justify_center()
+                .child(icon.into().text_color(muted)),
+        )
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().child(title.into()))
+                .when_some(desc, |d, t| {
+                    d.child(div().text_xs().text_color(muted).truncate().child(t))
+                }),
+        )
+        .child(div().flex_none().h_flex().gap_2().child(control))
+        .into_any_element()
+}
+
+fn note_row(text: String, divider: bool, cx: &App) -> AnyElement {
+    div()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .when(divider, |d| {
+            d.border_t_1().border_color(style::surfaces(cx).divider)
+        })
+        .child(text)
+        .into_any_element()
+}
+
+fn rgba_of(c: u32) -> Rgba {
+    Rgba {
+        r: (c >> 16) as u8,
+        g: (c >> 8) as u8,
+        b: c as u8,
+        a: 255,
     }
 }
 
@@ -519,63 +695,104 @@ fn agent_pick(entry: (PublicKey, String)) -> KeyPick {
     };
     KeyPick {
         name,
-        kind: crate::model::IdentityKind::Agent,
+        kind: IdentityKind::Agent,
         public_key: key.to_openssh().unwrap_or_default(),
         checked: true,
     }
 }
 
-fn describe(c: &Change) -> String {
+/// One summary row.
+struct Described {
+    icon: Icon,
+    label: String,
+    value: String,
+    swatch: Option<Hsla>,
+}
+
+fn described(icon: impl Into<Icon>, label_key: &str, value: String) -> Described {
+    Described {
+        icon: icon.into(),
+        label: t!(label_key).to_string(),
+        value,
+        swatch: None,
+    }
+}
+
+fn describe(c: &Change, accent: Option<Rgba>) -> Described {
     match c {
-        Change::Keymap(k) => t!("welcome.change.keymap", name = keymap_name(*k)).to_string(),
-        Change::CopyMode(m) => t!(
+        Change::Keymap(k) => described(RiftIcon::Keyboard, "welcome.change.keymap", keymap_name(*k)),
+        Change::CopyMode(m) => described(
+            RiftIcon::Clipboard,
             "welcome.change.copy_mode",
-            name = match m {
+            match m {
                 CopyMode::WindowsTerminal => t!("welcome.value.copy_wt"),
                 CopyMode::Putty => t!("welcome.value.copy_putty"),
             }
-        )
-        .to_string(),
-        Change::Cursor(s) => t!(
+            .to_string(),
+        ),
+        Change::Cursor(s) => described(
+            RiftIcon::TextCursor,
             "welcome.change.cursor",
-            name = match s {
+            match s {
                 CursorStyle::Bar => t!("welcome.value.bar"),
                 CursorStyle::Block => t!("welcome.value.block"),
                 CursorStyle::Underline => t!("welcome.value.underline"),
             }
-        )
-        .to_string(),
-        Change::Bell(b) => t!(
+            .to_string(),
+        ),
+        Change::Bell(b) => described(
+            IconName::Bell,
             "welcome.change.bell",
-            name = match b {
+            match b {
                 Bell::None => t!("welcome.value.bell_none"),
                 Bell::Visual => t!("welcome.value.bell_visual"),
                 Bell::Sound => t!("welcome.value.bell_sound"),
             }
-        )
-        .to_string(),
-        Change::Language(l) => t!(
+            .to_string(),
+        ),
+        Change::Language(l) => described(
+            RiftIcon::Languages,
             "welcome.change.language",
-            name = match l {
-                Language::System => t!("welcome.value.system"),
+            match l {
+                Language::System => t!("welcome.value.system").to_string(),
                 Language::En => "English".into(),
                 Language::De => "Deutsch".into(),
-            }
-        )
-        .to_string(),
-        Change::Theme(m) => t!(
+            },
+        ),
+        Change::Theme(m) => described(
+            RiftIcon::SunMoon,
             "welcome.change.theme",
-            name = match m {
+            match m {
                 Theme::System => t!("welcome.value.system"),
                 Theme::Light => t!("welcome.value.light"),
                 Theme::Dark => t!("welcome.value.dark"),
             }
-        )
-        .to_string(),
-        Change::Accent => t!("welcome.change.accent").to_string(),
-        Change::Font(f, size) => t!("welcome.change.font", name = f, size = size).to_string(),
-        Change::Identities(n) => t!("welcome.change.identities", count = n).to_string(),
-        Change::ConfigDir(p) => t!("welcome.change.config_dir", path = p.display()).to_string(),
+            .to_string(),
+        ),
+        Change::Accent => {
+            let c = accent.map_or(ACCENTS[0], |a| {
+                (u32::from(a.r) << 16) | (u32::from(a.g) << 8) | u32::from(a.b)
+            });
+            Described {
+                swatch: Some(rgb(c).into()),
+                ..described(IconName::Palette, "welcome.change.accent", format!("#{c:06X}"))
+            }
+        }
+        Change::Font(f, size) => described(
+            RiftIcon::Type,
+            "welcome.change.font",
+            t!("welcome.value.font", name = f, size = size).to_string(),
+        ),
+        Change::Identities(n) => described(
+            RiftIcon::KeyRound,
+            "welcome.change.identities",
+            t!("welcome.value.identities", count = n).to_string(),
+        ),
+        Change::ConfigDir(p) => described(
+            IconName::FolderOpen,
+            "welcome.change.config_dir",
+            p.display().to_string(),
+        ),
     }
 }
 
@@ -597,10 +814,14 @@ impl Focusable for WelcomeView {
 }
 
 impl Render for WelcomeView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let customize = self.customize;
+        let theme = cx.theme();
+        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        // Enter on the page = Get started: show that with a focus ring.
+        let page_focused = self.focus.is_focused(window);
         let toggle = Button::new("customize")
-            .outline()
+            .min_w(px(140.))
             .label(if customize {
                 t!("welcome.hide").to_string()
             } else {
@@ -610,16 +831,50 @@ impl Render for WelcomeView {
                 this.customize = !this.customize;
                 cx.notify();
             }));
-        let start = Button::new("get-started")
-            .primary()
-            .label(t!("welcome.get_started").to_string())
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.finish(window, cx)));
+        let start = div()
+            .p(px(2.))
+            .rounded(px(8.))
+            .border_2()
+            .border_color(if page_focused {
+                fg
+            } else {
+                gpui::transparent_black()
+            })
+            .child(
+                Button::new("get-started")
+                    .primary()
+                    .min_w(px(140.))
+                    .label(t!("welcome.get_started").to_string())
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.finish(window, cx)),
+                    ),
+            );
+        let header = div()
+            .v_flex()
+            .items_center()
+            .gap_2()
+            .child(img(super::icons::LOGO_LARGE).size(px(72.)).flex_none())
+            .child(
+                div()
+                    .pt_2()
+                    .text_3xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_center()
+                    .child(t!("welcome.title").to_string()),
+            )
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_center()
+                    .text_color(muted)
+                    .child(t!("welcome.subtitle").to_string()),
+            );
         div()
             .id("welcome")
             .track_focus(&self.focus)
             .key_context("Welcome")
+            .relative()
             .size_full()
-            .overflow_y_scroll()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     // Only on the page itself: a focused control (Customize,
@@ -629,52 +884,67 @@ impl Render for WelcomeView {
                     _ => {}
                 }
             }))
+            .child(super::menu::area())
             .child(
                 div()
-                    .v_flex()
-                    .gap_4()
-                    .mx_auto()
-                    .max_w(px(680.))
-                    .px_6()
-                    .pb_8()
-                    // Short page: sit a bit above the middle, like a dialog.
-                    .pt(px(if customize { 32. } else { 120. }))
+                    .id("welcome-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
                     .child(
+                        // At least as tall as the window: the column sits in
+                        // the middle, a taller one scrolls from the top.
                         div()
-                            .h_flex()
-                            .gap_5()
-                            .pb_2()
-                            .child(img(super::icons::LOGO_LARGE).size(px(72.)).flex_none())
+                            .min_h_full()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .px_6()
+                            .py_10()
                             .child(
                                 div()
                                     .v_flex()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_6()
+                                    .w_full()
+                                    .max_w(px(CONTENT_W))
+                                    .child(header)
+                                    .when(customize, |d| {
+                                        d.child(
+                                            div()
+                                                .v_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(self.origin_section(cx))
+                                                .child(self.look_section(cx))
+                                                .child(self.keys_section(cx))
+                                                .child(self.storage_section(cx)),
+                                        )
+                                    })
+                                    .child(self.summary(cx))
                                     .child(
                                         div()
-                                            .text_3xl()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(t!("welcome.title").to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t!("welcome.subtitle").to_string()),
+                                            .v_flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .justify_center()
+                                                    .gap_3()
+                                                    .child(start)
+                                                    .child(toggle),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_center()
+                                                    .text_color(muted)
+                                                    .child(t!("welcome.skip_hint").to_string()),
+                                            ),
                                     ),
                             ),
-                    )
-                    .when(customize, |d| {
-                        d.child(self.origin_section(cx))
-                            .child(self.look_section(cx))
-                            .child(self.keys_section(cx))
-                            .child(self.storage_section(cx))
-                    })
-                    .child(self.summary(cx))
-                    .child(div().h_flex().gap_2().child(start).child(toggle))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("welcome.skip_hint").to_string()),
                     ),
             )
     }

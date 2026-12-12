@@ -20,7 +20,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{
@@ -713,17 +713,24 @@ impl SettingsView {
                 );
             }
         }
+        // Menus opened in here keep their margin to this area.
         div()
-            .id("settings-content")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px_8()
-            .pt_6()
-            .pb_10()
-            .child(body)
+            .child(super::menu::area())
+            .child(
+                div()
+                    .id("settings-content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px_8()
+                    .pt_6()
+                    .pb_10()
+                    .child(body),
+            )
             .into_any_element()
     }
 }
@@ -1079,8 +1086,8 @@ fn render_control(
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     labels.iter().enumerate().fold(menu, |menu, (i, l)| {
                         let (m, set) = (m.clone(), set.clone());
-                        menu.item(PopupMenuItem::new(l.clone()).checked(i == ix).on_click(
-                            move |_, _, cx| {
+                        menu.item(MenuItem::new(l.clone()).checked(i == ix).on_click(
+                            move |_, cx| {
                                 let set = set.clone();
                                 m.update(cx, |m, cx| m.edit(|s| set(s, i), cx))
                             },

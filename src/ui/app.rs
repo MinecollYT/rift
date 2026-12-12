@@ -539,6 +539,7 @@ pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App
     platform::apply_backdrop(window, settings.backdrop);
     platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
     crate::make_theme_translucent(cx, settings.backdrop);
+    super::menu::apply_popup_theme(settings.backdrop, cx);
 }
 
 /// Applies the look of `settings` (language, theme, accent) to the app.
@@ -1249,6 +1250,7 @@ impl Render for RiftApp {
             return div()
                 .v_flex()
                 .size_full()
+                .child(super::menu::layer(cx))
                 .child(self.render_title_bar(cx))
                 .child(div().flex_1().min_h_0().child(welcome))
                 .child(probe)
@@ -1259,6 +1261,7 @@ impl Render for RiftApp {
         div()
             .v_flex()
             .size_full()
+            .child(super::menu::layer(cx))
             .key_context("Rift")
             .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
