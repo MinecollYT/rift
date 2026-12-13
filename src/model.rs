@@ -4,7 +4,7 @@
 // Not wired into the UI yet (later tasks consume it).
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -626,6 +626,8 @@ pub enum JumpError {
     Missing,
     /// More than [`MAX_JUMPS`] hops.
     TooLong,
+    /// A hop is an FTP connection (its name): only SSH can tunnel.
+    NotSsh(String),
 }
 
 /// The jump hosts of `conn`, the one Rift connects to directly first.
@@ -634,6 +636,34 @@ pub enum JumpError {
 pub fn jump_chain<'a>(
     conn: &'a Connection,
     conns: &'a [Connection],
+) -> Result<Vec<&'a Connection>, JumpError> {
+    walk_jumps(conn, |id| conns.iter().find(|c| c.id == id))
+}
+
+/// Every SSH connection in `conns` whose jump hosts cannot be used, with
+/// the reason. Nothing is walked for connections without a jump host, so
+/// this stays cheap for the sidebar.
+pub fn jump_problems(conns: &[Connection]) -> HashMap<Uuid, JumpError> {
+    let mut out = HashMap::new();
+    if conns.iter().all(|c| c.jump_host.is_none()) {
+        return out;
+    }
+    let by_id: HashMap<Uuid, &Connection> = conns.iter().map(|c| (c.id, c)).collect();
+    // FTP connections never use their jump host (hand-edited file).
+    for c in conns
+        .iter()
+        .filter(|c| c.jump_host.is_some() && c.protocol.is_ssh())
+    {
+        if let Err(e) = walk_jumps(c, |id| by_id.get(&id).copied()) {
+            out.insert(c.id, e);
+        }
+    }
+    out
+}
+
+fn walk_jumps<'a>(
+    conn: &'a Connection,
+    lookup: impl Fn(Uuid) -> Option<&'a Connection>,
 ) -> Result<Vec<&'a Connection>, JumpError> {
     let name = |c: &Connection| {
         if c.name.trim().is_empty() {
@@ -662,10 +692,12 @@ pub fn jump_chain<'a>(
         if chain.len() == MAX_JUMPS {
             return Err(JumpError::TooLong);
         }
-        let hop = conns
-            .iter()
-            .find(|c| c.id == id && c.id != conn.id)
+        let hop = lookup(id)
+            .filter(|c| c.id != conn.id)
             .ok_or(JumpError::Missing)?;
+        if !hop.protocol.is_ssh() {
+            return Err(JumpError::NotSsh(name(hop)));
+        }
         chain.push(hop);
         next = hop.jump_host;
     }
@@ -1334,6 +1366,66 @@ identity = "99999999-9999-9999-9999-999999999999"
             jump_chain(&conns[MAX_JUMPS], &conns).unwrap().len(),
             MAX_JUMPS
         );
+    }
+
+    #[test]
+    fn jump_chain_rejects_ftp_hops() {
+        let mut files = named("files");
+        files.protocol = Protocol::Ftp;
+        let mut c = named("c");
+        c.jump_host = Some(files.id);
+        assert_eq!(
+            jump_chain(&c, &[files.clone(), c.clone()]),
+            Err(JumpError::NotSsh("files".into()))
+        );
+    }
+
+    #[test]
+    fn jump_problems_lists_only_broken_ssh_connections() {
+        let a = named("a");
+        let mut ok = named("ok");
+        ok.jump_host = Some(a.id);
+        let mut gone = named("gone");
+        gone.jump_host = Some(Uuid::new_v4());
+        let mut x = named("x");
+        let mut y = named("y");
+        x.jump_host = Some(y.id);
+        y.jump_host = Some(x.id);
+        let mut via_x = named("via_x");
+        via_x.jump_host = Some(x.id);
+        let mut ftp = named("ftp");
+        ftp.protocol = Protocol::Ftps;
+        let mut via_ftp = named("via_ftp");
+        via_ftp.jump_host = Some(ftp.id);
+        // An FTP connection with a stale jump host (hand-edited) is ignored.
+        let mut ftp_stale = named("ftp_stale");
+        ftp_stale.protocol = Protocol::Ftp;
+        ftp_stale.jump_host = Some(Uuid::new_v4());
+        let conns = vec![
+            a,
+            ok.clone(),
+            gone.clone(),
+            x.clone(),
+            y.clone(),
+            via_x.clone(),
+            ftp,
+            via_ftp.clone(),
+            ftp_stale,
+        ];
+        let p = jump_problems(&conns);
+        assert_eq!(p.len(), 5, "{p:?}");
+        assert!(!p.contains_key(&ok.id));
+        assert_eq!(p[&gone.id], JumpError::Missing);
+        assert_eq!(
+            p[&x.id],
+            JumpError::Cycle(vec!["x".into(), "y".into(), "x".into()])
+        );
+        assert_eq!(
+            p[&via_x.id],
+            JumpError::Cycle(vec!["via_x".into(), "x".into(), "y".into(), "x".into()])
+        );
+        assert_eq!(p[&via_ftp.id], JumpError::NotSsh("ftp".into()));
+        assert!(jump_problems(&[named("plain")]).is_empty());
     }
 
     #[test]
