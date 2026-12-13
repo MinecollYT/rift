@@ -100,8 +100,12 @@ impl Shell {
         line
     }
 
-    /// The first line Rift types (newline at the end), chosen by the login
-    /// shell. The POSIX one also works when bash or zsh start another shell.
+    /// The first line Rift types, chosen by the login shell. It goes to the
+    /// line editor, so it ends in CR (the Enter key), as raw keys, never as
+    /// a bracketed paste (readline would wait for a real Enter). The answer
+    /// ([`answer`]) ends in LF instead: `head` reads it from the cooked tty,
+    /// where LF ends a line whatever `icrnl` says. The POSIX probe also works
+    /// when bash or zsh start another shell.
     pub fn probe_line(self) -> &'static str {
         match self {
             Shell::Bash | Shell::Zsh => PROBE_POSIX,
@@ -111,10 +115,10 @@ impl Shell {
 }
 
 /// Probe for bash and zsh (and any POSIX shell they hand over to).
-const PROBE_POSIX: &str = " stty -echo; printf '\\033]633;P;RiftReady=%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; eval \"$(head -n1)\"; stty echo\n";
+const PROBE_POSIX: &str = " stty -echo; printf '\\033]633;P;RiftReady=%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; eval \"$(head -n1)\"; stty echo\r";
 
 /// Probe for fish (every 3.x; `$(...)` needs 3.4).
-const PROBE_FISH: &str = " stty -echo; printf '\\e]633;P;RiftReady=,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\n";
+const PROBE_FISH: &str = " stty -echo; printf '\\e]633;P;RiftReady=,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\r";
 
 /// What Rift answers a probe with: the session nonce (an unexported shell
 /// variable; the snippet sends it with each prompt and command line, so
@@ -307,7 +311,9 @@ mod tests {
             assert!(!line.contains('\r'));
             let probe = shell.probe_line();
             assert!(probe.starts_with(' '), "kept out of the history");
-            assert!(probe.ends_with('\n') && probe.matches('\n').count() == 1);
+            // Exactly one Enter key at the end, no paste brackets.
+            assert!(probe.ends_with('\r') && probe.matches('\r').count() == 1);
+            assert!(!probe.contains('\n') && !probe.contains('\x1b'));
             assert!(probe.contains("stty -echo") && probe.contains("stty echo"));
             assert!(probe.contains(READY));
         }

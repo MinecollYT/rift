@@ -254,6 +254,11 @@ impl Blocks {
         std::mem::take(&mut self.properties)
     }
 
+    /// Finished commands or properties are waiting to be taken.
+    pub fn has_events(&self) -> bool {
+        !self.finished.is_empty() || !self.properties.is_empty()
+    }
+
     /// Nonce Rift's own snippet sends; `633;E` and trust need it.
     pub fn set_nonce(&mut self, nonce: String) {
         self.nonce = Some(nonce);
@@ -689,6 +694,13 @@ impl TermCore {
     /// `633;P` properties since the last call.
     pub fn take_properties(&mut self) -> Vec<(String, String)> {
         self.blocks.take_properties()
+    }
+
+    /// The UI has shell events to handle (see [`Blocks::has_events`]). The
+    /// output pump wakes the UI for them even when a redraw is pending:
+    /// the probe's `RiftReady` must be answered now, not at the next output.
+    pub fn has_shell_events(&self) -> bool {
+        self.blocks.has_events()
     }
 
     /// First grid line in view.

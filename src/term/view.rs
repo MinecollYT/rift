@@ -306,7 +306,7 @@ fn spawn_pump(
                 () = tokio::time::sleep_until(sync_deadline.unwrap_or_else(tokio::time::Instant::now)),
                     if sync_deadline.is_some() => None,
             };
-            let replies = {
+            let (replies, events) = {
                 let mut t = term.pump();
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -324,19 +324,29 @@ fn spawn_pump(
                 }
                 sync_deadline = t.sync_deadline().map(tokio::time::Instant::from_std);
                 term.app_cursor.store(t.app_cursor(), Ordering::Relaxed);
-                t.take_replies()
+                (t.take_replies(), t.has_shell_events())
             };
             if !replies.is_empty() {
                 session.write(replies);
             }
-            // One pending redraw is enough, however much output arrives;
-            // a bell always gets through so it is not missed.
-            let wake = !dirty.swap(true, Ordering::AcqRel) || bell.load(Ordering::Acquire);
-            if wake && ui.send(Msg::Redraw).is_err() {
+            let was_dirty = dirty.swap(true, Ordering::AcqRel);
+            if wake_ui(was_dirty, bell.load(Ordering::Acquire), events)
+                && ui.send(Msg::Redraw).is_err()
+            {
                 break;
             }
         }
     });
+}
+
+/// Whether new output must send the UI a `Msg::Redraw`. One pending redraw
+/// is enough for drawing, however much output arrives (`was_dirty`): the
+/// frame takes it. A bell and shell events (finished commands, the
+/// integration probe's `RiftReady`) always get through, as they are only
+/// handled in `on_msg`, never by the frame. Without that the probe's answer
+/// waited for the next output, i.e. until the user pressed Enter.
+fn wake_ui(was_dirty: bool, bell: bool, shell_events: bool) -> bool {
+    !was_dirty || bell || shell_events
 }
 
 /// The tab's running session log, shared with the output pump.
@@ -2273,6 +2283,23 @@ impl FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_events_wake_the_ui_while_a_redraw_is_pending() {
+        // Regression: the probe echo woke the UI, its `RiftReady` came in
+        // the next packet before the frame, and was only answered at the
+        // next output (the user's Enter).
+        let mut core = crate::term::core::TermCore::new(80, 24, 100);
+        core.feed(b" stty -echo; ...\r\n");
+        assert!(!core.has_shell_events());
+        assert!(!wake_ui(true, false, core.has_shell_events()));
+        core.feed(b"\x1b]633;P;RiftReady=5.2.21(1)-release,,\x07");
+        assert!(core.has_shell_events());
+        assert!(wake_ui(true, false, core.has_shell_events()));
+        assert_eq!(core.take_properties().len(), 1);
+        assert!(!core.has_shell_events());
+        assert!(wake_ui(false, false, false) && wake_ui(true, true, false));
+    }
 
     /// Not a regression test: how long the UI thread waits for the terminal
     /// lock while output streams in (what a key press used to wait before
