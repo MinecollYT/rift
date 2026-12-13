@@ -181,6 +181,34 @@ pub(super) fn home_dir() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
+/// PuTTY's saved sessions under HKCU.
+pub(super) const PUTTY_SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
+
+/// Reads the import-relevant values of every session under `HKCU\<key>`.
+/// Only the named values are read, never secrets like `ProxyPassword`.
+/// A missing key means no sessions.
+pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::PuttySession>> {
+    let Ok(root) = windows_registry::CURRENT_USER.open(key) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for name in root.keys()? {
+        let Ok(k) = root.open(&name) else {
+            continue;
+        };
+        let s = |v: &str| k.get_string(v).ok();
+        out.push(crate::import::PuttySession {
+            host: s("HostName"),
+            port: k.get_u32("PortNumber").ok(),
+            user: s("UserName"),
+            protocol: s("Protocol"),
+            key_file: s("PublicKeyFile"),
+            key: name,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +229,32 @@ mod tests {
     fn default_config_dir_ends_in_rift() {
         assert!(default_config_dir().ends_with("Rift"));
         assert!(default_config_dir().is_absolute());
+    }
+
+    #[test]
+    fn putty_sessions_from_test_key() {
+        let key = format!(r"Software\Rift-test-putty-{}", std::process::id());
+        assert!(read_putty_sessions(&key).unwrap().is_empty());
+        let reg = windows_registry::CURRENT_USER;
+        let s = reg.create(format!(r"{key}\My%20Box")).unwrap();
+        s.set_string("HostName", "box.lan").unwrap();
+        s.set_u32("PortNumber", 2222).unwrap();
+        s.set_string("UserName", "alice").unwrap();
+        s.set_string("Protocol", "ssh").unwrap();
+        s.set_string("ProxyPassword", "never-read").unwrap();
+        let read = read_putty_sessions(&key);
+        reg.remove_tree(&key).unwrap();
+        let read = read.unwrap();
+        assert_eq!(
+            read,
+            vec![crate::import::PuttySession {
+                key: "My%20Box".into(),
+                host: Some("box.lan".into()),
+                port: Some(2222),
+                user: Some("alice".into()),
+                protocol: Some("ssh".into()),
+                key_file: None,
+            }]
+        );
     }
 }

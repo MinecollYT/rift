@@ -29,8 +29,10 @@ use super::macros::MacroList;
 use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use super::tabs::tag_color;
 use crate::credentials::username;
+use crate::import::{self, Preview, Source};
 use crate::keymap::cmd;
 use crate::model::{Connection, Folder, Identity, Macro, Profile, TagColor};
+use crate::platform;
 
 /// Ids of the connections whose name, host, user or note contains `query`
 /// (case-insensitive, Unicode aware), in profile order. An empty query
@@ -733,9 +735,97 @@ impl SidebarView {
         );
     }
 
+    /// Reads the import source off the UI thread, then shows the preview.
+    fn start_import(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async move {
+            match source {
+                Source::SshConfig => {
+                    import::ssh_config(&platform::ssh_config_path(), &platform::home_dir())
+                }
+                Source::Putty => platform::putty_sessions().map(import::putty),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let r = read.await;
+            this.update_in(cx, |this, window, cx| match r {
+                Ok(mut preview) => {
+                    import::drop_duplicates(&mut preview, &this.workspace.read(cx).profile);
+                    this.show_import(preview, window, cx);
+                }
+                Err(e) => {
+                    let what = match source {
+                        Source::SshConfig => platform::ssh_config_path().display().to_string(),
+                        Source::Putty => "PuTTY".to_string(),
+                    };
+                    window.push_notification(
+                        t!("import.read_failed", source = what, error = e).to_string(),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Preview of an import; nothing changes until "Import".
+    fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let preview = Rc::new(preview);
+        let title = match preview.source {
+            Source::SshConfig => t!("import.title_ssh_config"),
+            Source::Putty => t!("import.title_putty"),
+        }
+        .to_string();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let has_items = !preview.items.is_empty();
+            let body = import_preview_body(&preview, cx);
+            let (this, preview) = (this.clone(), preview.clone());
+            alert
+                .bg(dialog_bg(cx))
+                .title(title.clone())
+                .w(px(560.))
+                .child(body)
+                .when(has_items, |a| {
+                    a.confirm()
+                        .ok_text(t!("import.ok").to_string())
+                        .cancel_text(t!("sidebar.cancel").to_string())
+                })
+                .when(!has_items, |a| a.ok_text(t!("common.close").to_string()))
+                .on_ok(move |_, window, cx| {
+                    if preview.items.is_empty() {
+                        return true;
+                    }
+                    let preview = preview.clone();
+                    this.update(cx, |this, cx| {
+                        let keepalive = this
+                            .workspace
+                            .read(cx)
+                            .config
+                            .settings
+                            .default_keepalive_secs;
+                        let added = Rc::new(Cell::new(0));
+                        let n = added.clone();
+                        let saved = this.edit(window, cx, move |p| {
+                            n.set(import::apply(p, &preview, keepalive));
+                        });
+                        if saved {
+                            window.push_notification(
+                                t!("import.done", count = added.get()).to_string(),
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
     fn render_profile_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let current = ws.profile_name.clone();
+        let writable = ws.profile_writable();
         let this = cx.entity().downgrade();
         let workspace = self.workspace.downgrade();
         Button::new("profile-switcher")
@@ -776,6 +866,7 @@ impl SidebarView {
                     ));
                 }
                 let (a, b) = (this.clone(), this.clone());
+                let menu = import_items(menu.separator(), &this, writable);
                 menu.separator()
                     .item(
                         MenuItem::new(t!("sidebar.new_profile_item").to_string())
@@ -1089,22 +1180,116 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
 
 /// Menu of the empty list area: create at the top level.
 fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu {
+    let menu = menu
+        .item(entry(
+            t!("sidebar.new_connection").to_string(),
+            IconName::Plus,
+            None,
+            this,
+            writable,
+            |_, _, cx| cx.emit(SidebarEvent::NewConnection(None)),
+        ))
+        .item(entry(
+            t!("sidebar.new_folder").to_string(),
+            RiftIcon::FolderPlus,
+            None,
+            this,
+            writable,
+            |s, w, cx| s.new_folder(None, w, cx),
+        ))
+        .separator();
+    import_items(menu, this, writable)
+}
+
+/// "Import from ..." entries.
+fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu {
     menu.item(entry(
-        t!("sidebar.new_connection").to_string(),
-        IconName::Plus,
+        t!("import.menu_ssh_config").to_string(),
+        RiftIcon::Download,
         None,
         this,
         writable,
-        |_, _, cx| cx.emit(SidebarEvent::NewConnection(None)),
+        |s, w, cx| s.start_import(Source::SshConfig, w, cx),
     ))
     .item(entry(
-        t!("sidebar.new_folder").to_string(),
-        RiftIcon::FolderPlus,
+        t!("import.menu_putty").to_string(),
+        RiftIcon::Download,
         None,
         this,
         writable,
-        |s, w, cx| s.new_folder(None, w, cx),
+        |s, w, cx| s.start_import(Source::Putty, w, cx),
     ))
+}
+
+/// Lists what an import adds and what it skips.
+fn import_preview_body(p: &Preview, cx: &App) -> gpui::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let heading = |text: String| div().pt_2().text_sm().font_semibold().child(text);
+    let mut list = div()
+        .id("import-preview")
+        .max_h(px(380.))
+        .overflow_y_scroll()
+        .v_flex()
+        .gap_1();
+    if p.items.is_empty() {
+        list = list.child(div().text_sm().child(t!("import.nothing").to_string()));
+    } else {
+        list = list.child(heading(
+            t!(
+                "import.will_import",
+                folder = p.source.folder_name(),
+                count = p.items.len()
+            )
+            .to_string(),
+        ));
+        for c in &p.items {
+            let target = if c.user.is_empty() {
+                format!("{}:{}", c.host, c.port)
+            } else {
+                format!("{}@{}:{}", c.user, c.host, c.port)
+            };
+            list =
+                list.child(
+                    div()
+                        .v_flex()
+                        .text_sm()
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .child(c.name.clone())
+                                .child(div().text_color(muted).child(target)),
+                        )
+                        .when_some(c.key_file.as_ref(), |d, k| {
+                            d.child(div().text_xs().text_color(muted).child(
+                                t!("import.key", path = k.display().to_string()).to_string(),
+                            ))
+                        }),
+                );
+        }
+    }
+    if !p.skipped.is_empty() {
+        list = list.child(heading(
+            t!("import.skipped", count = p.skipped.len()).to_string(),
+        ));
+        for s in &p.skipped {
+            list = list.child(
+                div()
+                    .text_sm()
+                    .child(format!("{}: {}", s.name, s.reason.text())),
+            );
+        }
+    }
+    if p.source == Source::Putty {
+        list = list.child(
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(muted)
+                .child(t!("import.putty_host_keys").to_string()),
+        );
+    }
+    list.into_any_element()
 }
 
 /// Folder icons in a warm yellow, like Explorer.

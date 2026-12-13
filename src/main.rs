@@ -3,6 +3,7 @@
 
 mod credentials;
 mod i18n;
+mod import;
 mod keymap;
 mod keys;
 mod macros;
