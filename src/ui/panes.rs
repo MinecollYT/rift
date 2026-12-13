@@ -25,6 +25,54 @@ impl Direction {
     }
 }
 
+/// Where a dragged pane or tab lands on a pane: one of its sides (the pane
+/// is split there) or its middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// Docks to the right of the pane (keeps it simple: no stacking).
+    Center,
+}
+
+impl DropZone {
+    /// Split axis and whether the incoming pane goes first (left/top).
+    pub fn placement(self) -> (Axis, bool) {
+        match self {
+            DropZone::Left => (Axis::Horizontal, true),
+            DropZone::Right | DropZone::Center => (Axis::Horizontal, false),
+            DropZone::Top => (Axis::Vertical, true),
+            DropZone::Bottom => (Axis::Vertical, false),
+        }
+    }
+}
+
+/// Share of a pane's width/height along each side that counts as that side.
+pub const EDGE_BAND: f32 = 0.25;
+
+/// The drop zone under the cursor; `x`, `y` relative to the pane (0..1).
+/// The nearest side wins inside its band, the rest is the middle.
+pub fn drop_zone(x: f32, y: f32) -> DropZone {
+    let sides = [
+        (x, DropZone::Left),
+        (1.0 - x, DropZone::Right),
+        (y, DropZone::Top),
+        (1.0 - y, DropZone::Bottom),
+    ];
+    let (dist, zone) = sides
+        .into_iter()
+        .fold((f32::INFINITY, DropZone::Center), |best, s| {
+            if s.0 < best.0 { s } else { best }
+        });
+    if dist < EDGE_BAND {
+        zone
+    } else {
+        DropZone::Center
+    }
+}
+
 pub const MIN_RATIO: f32 = 0.1;
 pub const MAX_RATIO: f32 = 0.9;
 
@@ -97,20 +145,67 @@ impl PaneNode {
     /// Splits `target` in two: `target` keeps the left/top half, `new` gets the
     /// other. Returns false if `target` is not in this tree.
     pub fn split(&mut self, target: PaneId, axis: Axis, new: PaneId) -> bool {
+        self.insert(target, PaneNode::Leaf(new), axis, false)
+    }
+
+    /// Splits `target` in two halves and puts `node` (a pane or a whole
+    /// layout) into the first (`first`: left/top) or the second one.
+    /// Returns false if `target` is not in this tree.
+    pub fn insert(&mut self, target: PaneId, node: PaneNode, axis: Axis, first: bool) -> bool {
         match self {
             PaneNode::Leaf(id) if *id == target => {
+                let old = Box::new(PaneNode::Leaf(target));
+                let node = Box::new(node);
+                let (a, b) = if first { (node, old) } else { (old, node) };
                 *self = PaneNode::Split {
                     axis,
                     ratio: 0.5,
-                    a: Box::new(PaneNode::Leaf(target)),
-                    b: Box::new(PaneNode::Leaf(new)),
+                    a,
+                    b,
                 };
                 true
             }
             PaneNode::Leaf(_) => false,
             PaneNode::Split { a, b, .. } => {
-                a.split(target, axis, new) || b.split(target, axis, new)
+                // `node` is moved into whichever side holds `target`.
+                if a.contains(target) {
+                    a.insert(target, node, axis, first)
+                } else {
+                    b.insert(target, node, axis, first)
+                }
             }
+        }
+    }
+
+    /// Docks `node` at `zone` of `target`.
+    pub fn dock(&mut self, target: PaneId, node: PaneNode, zone: DropZone) -> bool {
+        let (axis, first) = zone.placement();
+        self.insert(target, node, axis, first)
+    }
+
+    /// Exchanges the places of panes `x` and `y`. False unless both are in
+    /// this tree and differ.
+    pub fn swap(&mut self, x: PaneId, y: PaneId) -> bool {
+        if x == y || !self.contains(x) || !self.contains(y) {
+            return false;
+        }
+        self.remap(&mut |id| {
+            if id == x {
+                y
+            } else if id == y {
+                x
+            } else {
+                id
+            }
+        });
+        true
+    }
+
+    /// Number of panes.
+    pub fn pane_count(&self) -> usize {
+        match self {
+            PaneNode::Leaf(_) => 1,
+            PaneNode::Split { a, b, .. } => a.pane_count() + b.pane_count(),
         }
     }
 
@@ -392,6 +487,96 @@ mod tests {
         // Paths that end at a leaf or run past one.
         assert!(!g.set_ratio(&[false, false], 0.4));
         assert!(!g.set_ratio(&[true, true, true], 0.4));
+    }
+
+    #[test]
+    fn dock_at_each_edge() {
+        let leaf = |n| PaneNode::Leaf(p(n));
+        for (zone, axis, first) in [
+            (DropZone::Left, Axis::Horizontal, true),
+            (DropZone::Right, Axis::Horizontal, false),
+            (DropZone::Center, Axis::Horizontal, false),
+            (DropZone::Top, Axis::Vertical, true),
+            (DropZone::Bottom, Axis::Vertical, false),
+        ] {
+            let mut root = leaf(1);
+            assert!(root.dock(p(1), leaf(9), zone));
+            let (a, b) = if first { (9, 1) } else { (1, 9) };
+            assert_eq!(
+                root,
+                PaneNode::Split {
+                    axis,
+                    ratio: 0.5,
+                    a: Box::new(leaf(a)),
+                    b: Box::new(leaf(b)),
+                },
+                "{zone:?}"
+            );
+        }
+        // Inside a grid only the target's slot changes; a missing target
+        // changes nothing.
+        let mut g = grid();
+        assert!(g.dock(p(4), leaf(9), DropZone::Top));
+        assert_eq!(g.leaves(), vec![p(1), p(3), p(2), p(9), p(4)]);
+        assert_eq!(g.neighbor(p(9), Direction::Down), Some(p(4)));
+        let before = g.clone();
+        assert!(!g.dock(p(42), leaf(8), DropZone::Left));
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn dock_a_whole_layout() {
+        let mut g = grid();
+        let mut other = PaneNode::Leaf(p(7));
+        other.split(p(7), Axis::Vertical, p(8));
+        assert!(g.dock(p(2), other, DropZone::Right));
+        assert_eq!(g.pane_count(), 6);
+        assert_eq!(g.neighbor(p(2), Direction::Right), Some(p(7)));
+        assert_eq!(g.neighbor(p(7), Direction::Down), Some(p(8)));
+    }
+
+    #[test]
+    fn move_pane_between_trees() {
+        let mut from = grid();
+        let mut to = PaneNode::Leaf(p(5));
+        let CloseResult::Remaining(_) = from.close(p(2)) else {
+            panic!("grid keeps panes");
+        };
+        assert!(to.dock(p(5), PaneNode::Leaf(p(2)), DropZone::Left));
+        assert_eq!(from.leaves(), vec![p(1), p(3), p(4)]);
+        assert_eq!(to.leaves(), vec![p(2), p(5)]);
+        // The last pane out leaves an empty tree.
+        let mut lone = PaneNode::Leaf(p(5));
+        assert_eq!(lone.close(p(5)), CloseResult::Empty);
+    }
+
+    #[test]
+    fn swap_exchanges_places() {
+        let mut g = grid();
+        g.set_ratio(&[], 0.3);
+        assert!(g.swap(p(1), p(4)));
+        assert_eq!(g.leaves(), vec![p(4), p(3), p(2), p(1)]);
+        assert_eq!(g.neighbor(p(4), Direction::Right), Some(p(2)));
+        // Layout (ratios) stays.
+        assert!(matches!(g, PaneNode::Split { ratio, .. } if ratio == 0.3));
+        assert!(!g.swap(p(1), p(1)));
+        assert!(!g.swap(p(1), p(99)));
+    }
+
+    #[test]
+    fn drop_zone_hit_testing() {
+        assert_eq!(drop_zone(0.05, 0.5), DropZone::Left);
+        assert_eq!(drop_zone(0.95, 0.5), DropZone::Right);
+        assert_eq!(drop_zone(0.5, 0.1), DropZone::Top);
+        assert_eq!(drop_zone(0.5, 0.9), DropZone::Bottom);
+        assert_eq!(drop_zone(0.5, 0.5), DropZone::Center);
+        assert_eq!(drop_zone(0.3, 0.7), DropZone::Center);
+        // Corners: the nearer side.
+        assert_eq!(drop_zone(0.02, 0.1), DropZone::Left);
+        assert_eq!(drop_zone(0.1, 0.02), DropZone::Top);
+        // Just inside and just outside the band.
+        assert_eq!(drop_zone(EDGE_BAND - 0.01, 0.5), DropZone::Left);
+        assert_eq!(drop_zone(EDGE_BAND + 0.01, 0.5), DropZone::Center);
     }
 
     #[test]
