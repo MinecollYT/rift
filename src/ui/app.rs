@@ -33,7 +33,7 @@ use super::panes::{Axis, Direction};
 use super::quick_connect::{self, QuickConnectEvent, QuickConnectView, SavedMatch};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
-use super::tabs::{TabKind, TabsView};
+use super::tabs::{TabKind, TabsEvent, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
 use crate::keymap::cmd;
@@ -749,7 +749,7 @@ fn files_pending(name: &str, window: &mut Window, cx: &mut App) {
 }
 
 /// Live SSH sessions (connecting or connected) in all tabs.
-fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
+pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
         .views()
         .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
@@ -757,9 +757,9 @@ fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
         .count()
 }
 
-/// Backdrop and dark tint last set on the main window (Rift has one window).
-#[derive(PartialEq)]
-struct AppliedBackdrop(Backdrop, bool);
+/// Backdrop and dark tint last set on each window.
+#[derive(Default)]
+struct AppliedBackdrop(HashMap<gpui::WindowId, (Backdrop, bool)>);
 
 impl gpui::Global for AppliedBackdrop {}
 
@@ -768,11 +768,13 @@ pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App
     settings::apply_theme(settings, Some(window), cx);
     // The DWM backdrop only when it changed: re-applying it on every setting
     // (an accent pick) makes DWM rebuild the window's material.
-    let backdrop = AppliedBackdrop(settings.backdrop, cx.theme().mode.is_dark());
-    if cx.try_global::<AppliedBackdrop>() != Some(&backdrop) {
+    let backdrop = (settings.backdrop, cx.theme().mode.is_dark());
+    let id = window.window_handle().window_id();
+    let applied = &mut cx.default_global::<AppliedBackdrop>().0;
+    if applied.get(&id) != Some(&backdrop) {
+        applied.insert(id, backdrop);
         platform::apply_backdrop(window, settings.backdrop);
-        platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
-        cx.set_global(backdrop);
+        platform::set_dark_backdrop(window, backdrop.1);
     }
     crate::make_theme_translucent(cx, settings.backdrop);
     super::menu::apply_popup_theme(settings.backdrop, cx);
@@ -940,6 +942,26 @@ impl RiftApp {
         // No config.toml at all: first run, show the welcome page.
         let first_run = matches!(config, LoadResult::Missing(_));
         let workspace = cx.new(|_| Workspace::new(dir, config));
+        Self::build(workspace, first_run, true, window, cx)
+    }
+
+    /// Root of another window (a torn-off tab), on the same workspace.
+    /// No update check and no welcome page there.
+    pub fn secondary(
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(workspace, false, false, window, cx)
+    }
+
+    fn build(
+        workspace: Entity<Workspace>,
+        first_run: bool,
+        first_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sidebar = cx.new(|cx| SidebarView::new(workspace.clone(), window, cx));
         let tabs = cx.new(TabsView::new);
         let widgets = cx.new(|cx| WidgetHub::new(workspace.clone(), window, cx));
@@ -973,6 +995,9 @@ impl RiftApp {
             }),
         ];
         sync_macro_keys(&workspace, cx);
+        let mut subs = subs;
+        subs.push(cx.subscribe_in(&tabs, window, Self::on_tabs));
+        super::tab_window::register(window, cx.weak_entity(), &tabs, cx);
         // A settings change right before quitting may still be queued.
         cx.on_app_quit(|app, cx| {
             let write = app.workspace.read(cx).pending_config_write();
@@ -988,8 +1013,15 @@ impl RiftApp {
             this.update(cx, |app, cx| app.should_close(window, cx))
                 .unwrap_or(true)
         });
-        Self::check_for_update(cx);
-        let link_task = Self::listen_for_links(window, cx);
+        if first_window {
+            Self::check_for_update(cx);
+        }
+        // ponytail: only the first window owns the single-instance pipe.
+        let link_task = if first_window {
+            Self::listen_for_links(window, cx)
+        } else {
+            Task::ready(())
+        };
         let link_handler = workspace.read(cx).config.settings.ssh_link_handler;
         let mut app = Self {
             workspace,
@@ -1020,6 +1052,33 @@ impl RiftApp {
             app.open_welcome(true, window, cx);
         }
         app
+    }
+
+    /// The tab bar of this window.
+    pub fn tabs(&self) -> &Entity<TabsView> {
+        &self.tabs
+    }
+
+    /// Whether this window has the settings tab open.
+    pub fn has_settings(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|s| s.upgrade().is_some())
+    }
+
+    fn on_tabs(
+        &mut self,
+        tabs: &Entity<TabsView>,
+        ev: &TabsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            TabsEvent::TearOff { ix, at } => {
+                let ws = self.workspace.clone();
+                super::tab_window::tear_off(ws, tabs, *ix, *at, window, cx);
+            }
+        }
     }
 
     /// Element that keyboard focus starts in.
@@ -1253,12 +1312,25 @@ impl RiftApp {
 
     /// Opens the settings tab (or switches to it if it is open; `page` then
     /// does not change the page shown).
-    fn open_settings(
+    pub(super) fn open_settings(
         &mut self,
         page: Option<SettingsPage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One settings tab for all windows.
+        if !self.has_settings()
+            && let Some((other, app)) =
+                super::tab_window::settings_window(window.window_handle(), cx)
+        {
+            other
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    app.update(cx, |app, cx| app.open_settings(page, window, cx));
+                })
+                .ok();
+            return;
+        }
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
             let any: AnyView = view.clone().into();
             if self
@@ -1271,12 +1343,12 @@ impl RiftApp {
                 return;
             }
         }
-        let tabs = self.tabs.downgrade();
         let workspace = self.workspace.clone();
         let view = cx.new(|cx| {
             let view = SettingsView::new(
                 workspace,
-                move |cx| tabs.upgrade().map_or(0, |t| open_sessions(&t, cx)),
+                // Installing an update ends the sessions of every window.
+                super::tab_window::all_open_sessions,
                 window,
                 cx,
             );
@@ -1313,15 +1385,26 @@ impl RiftApp {
     }
 
     /// Re-applies changed settings: theme and accent, key bindings, and the
-    /// look of open terminals.
+    /// look of open terminals, in every window.
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
-        apply_window_theme(s, window, cx);
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
         crate::hello::apply(s);
         self.sync_link_handler(s.ssh_link_handler, window, cx);
-        self.sync_background(s, false, window, cx);
         let keys = macros::shortcuts(&self.workspace.read(cx).profile);
         crate::keymap::rebind(s, &keys, cx);
+        self.apply_settings_here(s, window, cx);
+        super::tab_window::broadcast_settings(s, window.window_handle(), cx);
+    }
+
+    /// The part of [`Self::apply_settings`] that belongs to this window.
+    pub fn apply_settings_here(
+        &mut self,
+        s: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_window_theme(s, window, cx);
+        self.sync_background(s, false, window, cx);
         // The language may have changed.
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
             let view: AnyView = view.into();
@@ -1678,7 +1761,7 @@ impl RiftApp {
                             .small()
                             .label(t!("settings.updates.install").to_string())
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let n = open_sessions(&this.tabs, cx);
+                                let n = super::tab_window::all_open_sessions(cx);
                                 request_install(&this.workspace, rel.clone(), n, window, cx)
                             })),
                     )
@@ -2071,7 +2154,7 @@ impl Render for RiftApp {
                 .relative()
                 .v_flex()
                 .size_full()
-                .child(super::menu::layer(cx))
+                .child(super::menu::layer(window, cx))
                 .children(self.render_background(cx))
                 .child(self.render_title_bar(cx))
                 .child(div().flex_1().min_h_0().child(welcome))
@@ -2085,7 +2168,7 @@ impl Render for RiftApp {
             .relative()
             .v_flex()
             .size_full()
-            .child(super::menu::layer(cx))
+            .child(super::menu::layer(window, cx))
             .children(self.render_background(cx))
             .key_context("Rift")
             .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use crate::ui::menu::ContextMenuExt as _;
 use gpui::{
-    AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Font, FontStyle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StrikethroughStyle, Styled,
-    Subscription, Task, TextAlign, UTF16Selection, UnderlineStyle, Window, canvas, div, fill,
-    point, prelude::FluentBuilder as _, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, FontStyle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
+    StrikethroughStyle, Styled, Subscription, Task, TextAlign, UTF16Selection, UnderlineStyle,
+    Window, canvas, div, fill, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -364,6 +364,9 @@ pub struct TerminalView {
     blink: Option<Task<()>>,
     /// Focus and window activation observers that start and stop `blink`.
     _blink_watch: [Subscription; 3],
+    /// Window the view is shown in; session events are handled there. A
+    /// tab moved to another window changes it (see `move_to_window`).
+    host: Rc<Cell<AnyWindowHandle>>,
     _pump: Task<()>,
     /// Stops the current pump (set on reconnect, under the terminal lock).
     pump_stop: Arc<AtomicBool>,
@@ -396,14 +399,11 @@ impl TerminalView {
         ));
         let dirty = Arc::new(AtomicBool::new(false));
         let bell = term.get().bell_signal();
-        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
+        let host = Rc::new(Cell::new(window.window_handle()));
+        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, &host, cx);
         let look = Look::from_settings(settings);
         let focus = cx.focus_handle();
-        let blink_watch = [
-            cx.on_focus(&focus, window, Self::sync_blink),
-            cx.on_blur(&focus, window, Self::sync_blink),
-            cx.observe_window_activation(window, Self::sync_blink),
-        ];
+        let blink_watch = Self::blink_watch(&focus, window, cx);
         Self {
             term,
             session,
@@ -430,6 +430,7 @@ impl TerminalView {
             bell_flash: false,
             blink: None,
             _blink_watch: blink_watch,
+            host,
             _pump: pump,
             pump_stop,
             search: None,
@@ -520,14 +521,70 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn blink_watch(
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 3] {
+        [
+            cx.on_focus(focus, window, Self::sync_blink),
+            cx.on_blur(focus, window, Self::sync_blink),
+            cx.observe_window_activation(window, Self::sync_blink),
+        ]
+    }
+
+    /// The tab holding this view moved to `window` (tear-off): the session,
+    /// screen and scrollback stay; what is tied to a window (event handling,
+    /// blink timer and observers, the prompt's input, the search bar) is set
+    /// up again there.
+    pub fn move_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host.set(window.window_handle());
+        self._blink_watch = Self::blink_watch(&self.focus, window, cx);
+        self.blink = None;
+        self.sync_blink(window, cx);
+        // Its input belongs to the old window; the query is lost.
+        self.search = None;
+        *self.highlight.borrow_mut() = None;
+        if let Some(Prompt::Secret {
+            ask, input, _enter, ..
+        }) = &mut self.prompt
+        {
+            let typed = input.read(cx).value().to_string();
+            let masked = *ask != Ask::Username;
+            let new = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).masked(masked);
+                state.set_value(typed, window, cx);
+                state
+            });
+            // Do not keep the typed secret in the old input's buffer.
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+            *_enter = Self::on_prompt_enter(&new, window, cx);
+            *input = new;
+        }
+        cx.notify();
+    }
+
+    fn on_prompt_enter(
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.answer_secret(true, window, cx);
+            }
+        })
+    }
+
     /// Wires a session's events to this view; returns the UI side task and
-    /// the pump's stop flag.
+    /// the pump's stop flag. Events are handled in the window `host` names
+    /// at the time they arrive.
     fn attach(
         term: &Arc<SharedTerm>,
         session: &SessionHandle,
         dirty: &Arc<AtomicBool>,
         events: mpsc::Receiver<SessionEvent>,
-        window: &mut Window,
+        host: &Rc<Cell<AnyWindowHandle>>,
         cx: &mut Context<Self>,
     ) -> (Task<()>, Arc<AtomicBool>) {
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
@@ -540,12 +597,16 @@ impl TerminalView {
             stop.clone(),
             ui_tx,
         );
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let host = host.clone();
+        let task = cx.spawn(async move |this, cx| {
             while let Some(msg) = ui_rx.recv().await {
-                if this
-                    .update_in(cx, |view, window, cx| view.on_msg(msg, window, cx))
-                    .is_err()
-                {
+                let Some(view) = this.upgrade() else {
+                    break;
+                };
+                let handled = cx.update_window(host.get(), |_, window, cx| {
+                    view.update(cx, |view, cx| view.on_msg(msg, window, cx))
+                });
+                if handled.is_err() {
                     break;
                 }
             }
@@ -672,11 +733,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).masked(ask != Ask::Username));
-        let enter = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.answer_secret(true, window, cx);
-            }
-        });
+        let enter = Self::on_prompt_enter(&input, window, cx);
         if self.focus.contains_focused(window, cx) {
             input.update(cx, |state, cx| state.focus(window, cx));
         }
@@ -747,7 +804,7 @@ impl TerminalView {
         };
         let (session, events) = target.start(size);
         self.sent_size.set(size);
-        let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
+        let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, &self.host, cx);
         self._pump = pump;
         self.pump_stop = stop;
         self.session = session;

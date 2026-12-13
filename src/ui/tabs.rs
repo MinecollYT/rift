@@ -4,15 +4,16 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, AnyView, AppContext as _, ClickEvent, Context, DragMoveEvent, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
-    rgb,
+    AnyElement, AnyView, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, EventEmitter,
+    FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, relative, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
+use super::menu::{ContextMenuExt as _, MenuItem};
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
 use crate::keymap::cmd;
 use crate::model::TagColor;
@@ -34,6 +35,87 @@ struct DragGhost;
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+/// Payload of a tab drag: tab `ix` of the tab bar it started in.
+struct TabDrag {
+    ix: usize,
+}
+
+/// What follows the cursor while a tab is dragged: the tab's title.
+struct TabGhost(SharedString);
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let surf = super::style::surfaces(cx);
+        div()
+            .h(px(super::style::BAR_CONTROL_H))
+            .max_w(px(220.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .rounded_lg()
+            .border_1()
+            .border_color(surf.layer_border)
+            .bg(cx.theme().popover)
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .truncate()
+            .child(self.0.clone())
+    }
+}
+
+/// A tab dragged this far (px) away from the tab bar is torn off on release.
+pub const TEAR_OFF: f32 = 32.;
+
+/// Whether a tab released at `pos` (same coordinates as `bar`) leaves the bar.
+pub fn tears_off(bar: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+    let m = px(TEAR_OFF);
+    pos.x < bar.left() - m
+        || pos.x > bar.right() + m
+        || pos.y < bar.top() - m
+        || pos.y > bar.bottom() + m
+}
+
+/// The active index after removing tab `removed` (`len` tabs left).
+fn active_after_remove(active: usize, removed: usize, len: usize) -> usize {
+    if active > removed || active >= len {
+        active.saturating_sub(1)
+    } else {
+        active
+    }
+}
+
+/// Where a dragged tab was released.
+#[derive(Clone, Copy, Debug)]
+pub struct DropAt {
+    /// Screen position of the release.
+    pub screen: Point<Pixels>,
+    /// Where the cursor should land in a new window (window coordinates):
+    /// on its first tab.
+    pub grab: Point<Pixels>,
+}
+
+/// Asks the window to move a tab elsewhere (handled by the window root).
+pub enum TabsEvent {
+    /// Move tab `ix` out: to the Rift window under the drop, or into a new
+    /// window there. `None`: a new window next to this one (context menu).
+    TearOff { ix: usize, at: Option<DropAt> },
+}
+
+/// A tab taken out of its tab bar with the views of its panes, ready to be
+/// inserted into another one (the views and their sessions live on).
+pub struct DetachedTab {
+    tab: Tab,
+    views: Vec<(PaneId, AnyView)>,
+    focus: Vec<(PaneId, FocusHandle)>,
+}
+
+impl DetachedTab {
+    /// Views of the tab's panes.
+    pub fn views(&self) -> impl Iterator<Item = &AnyView> {
+        self.views.iter().map(|(_, v)| v)
     }
 }
 
@@ -79,7 +161,12 @@ pub struct TabsView {
     /// The active pane changed: move keyboard focus on the next render.
     refocus: bool,
     focus: FocusHandle,
+    /// Tab being dragged and the tab bar's bounds, to tell a tear-off on
+    /// release.
+    drag: Option<(usize, Bounds<Pixels>)>,
 }
+
+impl EventEmitter<TabsEvent> for TabsView {}
 
 /// Swatch color of a connection color tag (tab dot, sidebar dot).
 pub fn tag_color(c: TagColor) -> Hsla {
@@ -107,6 +194,7 @@ impl TabsView {
             pane_focus: HashMap::new(),
             refocus: false,
             focus: cx.focus_handle(),
+            drag: None,
         }
     }
 
@@ -200,19 +288,71 @@ impl TabsView {
 
     /// Closes a whole tab and drops the views of all its panes.
     pub fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        drop(self.take_tab(ix, cx));
+    }
+
+    /// Removes tab `ix` and hands it out with its views (to move it to
+    /// another window).
+    pub fn take_tab(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<DetachedTab> {
         if ix >= self.tabs.len() {
-            return;
+            return None;
         }
         let tab = self.tabs.remove(ix);
+        let mut views = Vec::new();
+        let mut focus = Vec::new();
         for pane in tab.root.leaves() {
-            self.contents.remove(&pane);
-            self.pane_focus.remove(&pane);
+            if let Some(v) = self.contents.remove(&pane) {
+                views.push((pane, v));
+            }
+            if let Some(f) = self.pane_focus.remove(&pane) {
+                focus.push((pane, f));
+            }
         }
-        if self.active > ix || self.active >= self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
-        }
+        self.active = active_after_remove(self.active, ix, self.tabs.len());
         self.refocus = true;
         cx.notify();
+        Some(DetachedTab { tab, views, focus })
+    }
+
+    /// Appends and activates a tab taken out of another tab bar. Its panes
+    /// get ids of this one; layout and focused pane stay.
+    pub fn insert_tab(&mut self, detached: DetachedTab, cx: &mut Context<Self>) {
+        let DetachedTab {
+            mut tab,
+            views,
+            focus,
+        } = detached;
+        let mut ids = HashMap::new();
+        tab.root.remap(&mut |old| {
+            let new = PaneId(self.next_pane);
+            self.next_pane += 1;
+            ids.insert(old, new);
+            new
+        });
+        tab.focused = ids.get(&tab.focused).copied().unwrap_or(tab.focused);
+        for (pane, view) in views {
+            if let Some(new) = ids.get(&pane) {
+                self.contents.insert(*new, view);
+            }
+        }
+        for (pane, f) in focus {
+            if let Some(new) = ids.get(&pane) {
+                self.pane_focus.insert(*new, f);
+            }
+        }
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.refocus = true;
+        cx.notify();
+    }
+
+    /// Whether tab `ix` can move to another window: terminal tabs only (a
+    /// terminal view re-binds to its new window, see
+    /// `TerminalView::move_to_window`).
+    pub fn movable(&self, ix: usize) -> bool {
+        self.tabs
+            .get(ix)
+            .is_some_and(|t| t.kind == TabKind::Terminal)
     }
 
     /// Closes the active tab.
@@ -353,9 +493,13 @@ impl TabsView {
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let this = cx.entity().downgrade();
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
+            let movable = self.movable(ix);
             let group: gpui::SharedString = format!("tab-{ix}").into();
+            let title: SharedString = tab.title.clone().into();
+            let menu_tabs = this.clone();
             div()
                 .id(("tab", ix))
                 .group(group.clone())
@@ -383,6 +527,35 @@ impl TabsView {
                     }
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
+                .when(movable, |d| {
+                    d.on_drag(TabDrag { ix }, move |_, _, _, cx| {
+                        let title = title.clone();
+                        cx.new(|_| TabGhost(title))
+                    })
+                })
+                .context_menu(move |menu, _, _| {
+                    let (move_tabs, close_tabs) = (menu_tabs.clone(), menu_tabs.clone());
+                    menu.item(
+                        MenuItem::new(t!("tabs.move_to_new_window").to_string())
+                            .icon(IconName::ExternalLink)
+                            .disabled(!movable)
+                            .on_click(move |_, cx| {
+                                move_tabs
+                                    .update(cx, |_, cx| {
+                                        cx.emit(TabsEvent::TearOff { ix, at: None })
+                                    })
+                                    .ok();
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        MenuItem::new(t!("tabs.close_tab").to_string())
+                            .icon(IconName::Close)
+                            .on_click(move |_, cx| {
+                                close_tabs.update(cx, |t, cx| t.close_tab(ix, cx)).ok();
+                            }),
+                    )
+                })
                 .child(
                     tab.icon
                         .as_deref()
@@ -426,6 +599,33 @@ impl TabsView {
             .gap_1()
             // The first tab starts flush with the content layer below.
             .pr_1p5()
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<TabDrag>, _, cx| {
+                this.drag = Some((ev.drag(cx).ix, ev.bounds));
+            }))
+            // Released away from the bar (also outside the window: the
+            // window keeps the mouse while a button is held): tear off.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let Some((ix, bar)) = this.drag.take() else {
+                        return;
+                    };
+                    // A drag that ended some other way leaves no tear-off.
+                    if cx.has_active_drag() && tears_off(bar, ev.position) {
+                        let at = DropAt {
+                            screen: window.bounds().origin + ev.position,
+                            grab: gpui::point(
+                                bar.left() + px(60.),
+                                bar.top() + bar.size.height / 2.,
+                            ),
+                        };
+                        cx.emit(TabsEvent::TearOff { ix, at: Some(at) });
+                    }
+                }),
+            )
+            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, _| {
+                this.drag = None;
+            }))
             .children(tabs)
             .child(
                 Button::new("new-tab")
@@ -653,5 +853,37 @@ impl Render for TabsView {
                     })
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn tear_off_needs_distance_from_the_bar() {
+        let bar = Bounds::new(point(px(200.), px(0.)), size(px(600.), px(40.)));
+        // On the bar and just next to it: no tear-off.
+        assert!(!tears_off(bar, point(px(300.), px(20.))));
+        assert!(!tears_off(bar, point(px(300.), px(40. + TEAR_OFF - 1.))));
+        assert!(!tears_off(bar, point(px(200. - TEAR_OFF + 1.), px(20.))));
+        // Well below, beside, or outside the window (negative).
+        assert!(tears_off(bar, point(px(300.), px(40. + TEAR_OFF + 1.))));
+        assert!(tears_off(bar, point(px(900.), px(20.))));
+        assert!(tears_off(bar, point(px(300.), px(-80.))));
+    }
+
+    #[test]
+    fn active_tab_follows_removal() {
+        // Removing a tab left of the active one shifts it.
+        assert_eq!(active_after_remove(3, 1, 4), 2);
+        // Removing the active tab keeps the index (the next tab moves in)...
+        assert_eq!(active_after_remove(1, 1, 3), 1);
+        // ...unless it was the last one.
+        assert_eq!(active_after_remove(3, 3, 3), 2);
+        // Right of the active one: unchanged; the last tab: 0.
+        assert_eq!(active_after_remove(0, 2, 2), 0);
+        assert_eq!(active_after_remove(0, 0, 0), 0);
     }
 }

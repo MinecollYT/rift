@@ -184,6 +184,18 @@ impl PaneNode {
         }
     }
 
+    /// Replaces every pane id with `f(id)` (a tab moving to another window
+    /// gets that window's ids; the layout stays).
+    pub fn remap(&mut self, f: &mut impl FnMut(PaneId) -> PaneId) {
+        match self {
+            PaneNode::Leaf(id) => *id = f(*id),
+            PaneNode::Split { a, b, .. } => {
+                a.remap(f);
+                b.remap(f);
+            }
+        }
+    }
+
     fn layout(&self, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
             PaneNode::Leaf(id) => out.push((*id, rect)),
@@ -380,5 +392,17 @@ mod tests {
         // Paths that end at a leaf or run past one.
         assert!(!g.set_ratio(&[false, false], 0.4));
         assert!(!g.set_ratio(&[true, true, true], 0.4));
+    }
+
+    #[test]
+    fn remap_keeps_layout() {
+        let mut g = grid();
+        g.set_ratio(&[], 0.3);
+        let before = g.clone();
+        g.remap(&mut |id| PaneId(id.0 + 10));
+        assert_eq!(g.leaves(), vec![p(11), p(13), p(12), p(14)]);
+        assert_eq!(g.neighbor(p(11), Direction::Right), Some(p(12)));
+        g.remap(&mut |id| PaneId(id.0 - 10));
+        assert_eq!(g, before);
     }
 }

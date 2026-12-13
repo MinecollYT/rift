@@ -20,6 +20,7 @@ pub mod quick_connect;
 pub mod settings;
 pub mod sidebar;
 pub mod style;
+pub mod tab_window;
 pub mod tabs;
 pub mod welcome;
 pub mod widgets;
