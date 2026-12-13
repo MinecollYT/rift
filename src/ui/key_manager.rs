@@ -1505,7 +1505,10 @@ impl Render for KeyManagerView {
                 tags.push(t!("keys.in_agent").to_string());
             }
             if !e.used_by.is_empty() {
-                tags.push(t!("keys.used_by_count", count = e.used_by.len()).to_string());
+                tags.push(match e.used_by.len() {
+                    1 => t!("keys.used_by_one").to_string(),
+                    n => t!("keys.used_by_count", count = n).to_string(),
+                });
             }
             let summary = format!("{} {} · {}", info.kind, info.bits, info.sha256);
             let toggle_fp = fp.clone();

@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, PathPromptOptions, Render, StatefulInteractiveElement as _, Styled, Window, div,
+    App, AppContext as _, ClickEvent, Context, Entity, IntoElement,
+    ParentElement, PathPromptOptions, Render, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -382,6 +382,8 @@ struct PreviewForm {
     /// Keep startup commands, enabled widgets and macro shortcuts. Off by
     /// default: an imported profile runs nothing until the user opts in.
     allow_auto_run: bool,
+    /// Scroll position of the auto-run list.
+    auto_run_scroll: gpui::ScrollHandle,
     error: Option<String>,
 }
 
@@ -522,6 +524,7 @@ impl Render for PreviewForm {
                         t!("share.auto_forward", name = connection, command = spec)
                     }
                     AutoRun::Jump { connection, via } => {
+                        let via = via.clone().unwrap_or_else(|| t!("share.missing_jump").to_string());
                         t!("share.auto_jump", name = connection, via = via)
                     }
                     AutoRun::AgentForward { connection } => {
@@ -532,15 +535,13 @@ impl Render for PreviewForm {
             });
             body = body
                 .child(line(t!("share.warn_auto_run").to_string()))
-                .child(
-                    div()
-                        .id("auto-run")
-                        .max_h(px(160.))
-                        .overflow_y_scroll()
-                        .v_flex()
-                        .gap_0p5()
-                        .children(rows),
-                )
+                .child(super::dialogs::scroll_body(
+                    "auto-run",
+                    &self.auto_run_scroll,
+                    px(160.),
+                    div().v_flex().gap_0p5().children(rows),
+                    cx,
+                ))
                 .child(
                     Checkbox::new("allow-auto-run")
                         .label(t!("share.allow_auto_run").to_string())
@@ -564,6 +565,7 @@ fn preview(ws: Entity<Workspace>, prepared: Prepared, window: &mut Window, cx: &
         prepared: Some(prepared),
         name: cx.new(|cx| InputState::new(window, cx).default_value(initial)),
         allow_auto_run: false,
+        auto_run_scroll: gpui::ScrollHandle::new(),
         error: None,
     });
     let first = Cell::new(true);

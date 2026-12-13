@@ -48,6 +48,13 @@ pub fn config_dir() -> PathBuf {
     )
 }
 
+/// Rift runs in portable mode (`rift.portable` next to the exe). Checked
+/// once; the marker does not come and go while Rift runs.
+pub fn portable_mode() -> bool {
+    static PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PORTABLE.get_or_init(|| exe_dir().is_some_and(|d| is_portable(&d)))
+}
+
 /// Moves the config folder to `new` and remembers it in the registry.
 ///
 /// Copies every file, verifies the copies byte for byte, writes the registry

@@ -34,6 +34,8 @@ pub struct PermsTarget {
     pub can_recurse: bool,
     /// Something selected is a link (it is skipped).
     pub has_link: bool,
+    /// The server reported no permissions for anything selected (FTP).
+    pub unknown: bool,
 }
 
 /// Asks the panel to read the account lists again.
@@ -44,6 +46,9 @@ pub struct PermsEditor {
     state: PermState,
     octal: Entity<InputState>,
     octal_bad: bool,
+    /// Permissions are unknown and nothing was entered yet: the boxes show
+    /// unticked, the first click or typed mode starts from `000`.
+    unknown: bool,
     /// Set while the octal field is filled from the checkboxes.
     syncing: bool,
     accounts: Option<Arc<Accounts>>,
@@ -101,9 +106,14 @@ impl PermsEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = target.state;
+        let placeholder = if target.unknown {
+            t!("files.perms.octal_example")
+        } else {
+            t!("files.perms.octal_mixed")
+        };
         let octal = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t!("files.perms.octal_mixed").to_string())
+                .placeholder(placeholder.to_string())
                 .default_value(state.octal().unwrap_or_default())
         });
         let subs = vec![
@@ -116,6 +126,7 @@ impl PermsEditor {
                     Some(mode) => {
                         this.state = PermState::exact(mode);
                         this.octal_bad = false;
+                        this.unknown = false;
                     }
                     // Empty with mixed bits: nothing decided yet.
                     None => this.octal_bad = !(text.trim().is_empty() && this.state.mixed != 0),
@@ -133,6 +144,7 @@ impl PermsEditor {
         let owner_num = num(window, cx, t!("files.perms.uid_hint").to_string());
         let group_num = num(window, cx, t!("files.perms.gid_hint").to_string());
         Self {
+            unknown: target.unknown,
             target,
             state,
             octal,
@@ -180,6 +192,10 @@ impl PermsEditor {
 
     /// A checkbox changed: the octal field follows.
     fn set_bit(&mut self, bit: u32, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.unknown) {
+            // What the boxes showed (all off) is now the mode.
+            self.state = PermState::exact(0);
+        }
         self.state.set(bit, on);
         self.octal_bad = false;
         let text = self.state.octal().unwrap_or_default();
@@ -242,7 +258,11 @@ impl PermsEditor {
         label: String,
         cx: &mut Context<Self>,
     ) -> Checkbox {
-        let tri = self.state.tri(bit);
+        let tri = if self.unknown {
+            Tri::Off
+        } else {
+            self.state.tri(bit)
+        };
         Checkbox::new(id)
             .accessibility_label(label)
             .checked(tri == Tri::On)
@@ -297,7 +317,7 @@ impl Render for PermsEditor {
                     .label(t!(key).to_string())
             }),
         );
-        let symbolic = self.state.symbolic();
+        let symbolic = (!self.unknown).then(|| self.state.symbolic());
         let octal_row = div()
             .h_flex()
             .gap_3()
@@ -310,13 +330,13 @@ impl Render for PermsEditor {
                         .font_family("Cascadia Mono"),
                 ),
             )
-            .child(
+            .children(symbolic.map(|symbolic| {
                 div()
                     .font_family("Cascadia Mono")
                     .text_sm()
                     .text_color(muted)
-                    .child(symbolic),
-            );
+                    .child(symbolic)
+            }));
         let (no_users, no_groups) = self.lists_empty();
         let owner_field = |label: String,
                            select: &ChoiceSelect<Option<u32>>,
@@ -341,6 +361,14 @@ impl Render for PermsEditor {
             .v_flex()
             .gap_3()
             .child(octal_row)
+            .when(self.unknown, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("files.perms.unknown_note").to_string()),
+                )
+            })
             .children(self.octal_bad.then(|| {
                 div()
                     .text_xs()

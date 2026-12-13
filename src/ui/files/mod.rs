@@ -1196,6 +1196,7 @@ impl FilePanelView {
             can_owner: sftp,
             can_recurse: sftp && sel.iter().any(|e| e.kind == EntryKind::Dir),
             has_link: sel.iter().any(|e| e.kind == EntryKind::Symlink),
+            unknown: sel.iter().all(|e| e.perms.is_none()),
         };
         let title = match sel.as_slice() {
             [one] => t!("files.perms.title_one", name = one.name).to_string(),
@@ -2168,7 +2169,8 @@ impl FilePanelView {
         let perms = e
             .perms
             .map(|p| listing::format_perms(e.kind, p))
-            .unwrap_or_default();
+            // Not reported by the server (many FTP servers): a dash, not a gap.
+            .unwrap_or_else(|| "-".into());
         let kind_label = match e.kind {
             EntryKind::Dir => t!("files.kind_folder"),
             EntryKind::Symlink => t!("files.kind_link"),

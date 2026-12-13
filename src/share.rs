@@ -204,8 +204,12 @@ pub enum AutoRun {
     /// Port forward of connection `connection`, started with the session.
     /// `spec` reads like the ssh flag, e.g. "-R 127.0.0.1:8080 -> db:5432".
     Forward { connection: String, spec: String },
-    /// Connection `connection` is routed through the saved connection `via`.
-    Jump { connection: String, via: String },
+    /// Connection `connection` is routed through the saved connection `via`
+    /// (`None`: the jump host is not in the profile).
+    Jump {
+        connection: String,
+        via: Option<String>,
+    },
     /// Connection `connection` forwards the local SSH agent to its server.
     AgentForward { connection: String },
 }
@@ -825,10 +829,11 @@ fn auto_run(p: &Profile) -> Vec<AutoRun> {
     });
     let jumps = p.connections.iter().filter_map(|c| {
         let id = c.jump_host?;
-        let via = p.connections.iter().find(|j| j.id == id).map_or_else(
-            || id.to_string(),
-            |j| format!("{} ({}:{})", label(j), j.host, j.port),
-        );
+        let via = p
+            .connections
+            .iter()
+            .find(|j| j.id == id)
+            .map(|j| format!("{} ({}:{})", label(j), j.host, j.port));
         Some(AutoRun::Jump {
             connection: label(c),
             via,

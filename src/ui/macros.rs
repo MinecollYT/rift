@@ -1050,8 +1050,8 @@ pub fn confirm_run(
                 )
         });
         alert
+            .close_button(true)
             .confirm()
-            .centered()
             .bg(cx.theme().popover)
             .w(px(560.))
             .title(t!("macros.confirm_run_title", name = name.clone()).to_string())

@@ -2345,8 +2345,12 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
         "settings.storage.folder",
         Control::Element(element(move |_, _| {
             let m = m.clone();
+            // Portable mode keeps the config next to rift.exe; moving is refused.
+            let portable = crate::platform::portable_mode();
             Button::new("move-config")
                 .label(t!("settings.storage.move").to_string())
+                .disabled(portable)
+                .when(portable, |b| b.tooltip(t!("settings.storage.portable").to_string()))
                 .on_click(move |_: &ClickEvent, _, cx| m.update(cx, |m, cx| m.move_config_dir(cx)))
                 .into_any_element()
         })),

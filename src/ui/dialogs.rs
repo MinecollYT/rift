@@ -7,7 +7,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{App, AppContext as _, ClickEvent, Entity, ParentElement, Styled, Window, div, px};
+use gpui::{
+    AnyElement, App, AppContext as _, ClickEvent, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement as _, Styled,
+    Window, canvas, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -28,6 +33,71 @@ pub fn stored_key_text(stored: &StoredKey) -> (String, String) {
             kind.clone(),
         ),
     }
+}
+
+/// Body of a long dialog: scrolls within `max_h`, with a scrollbar that
+/// stays visible while there is more to see, and a divider under the
+/// header / above the footer while content is hidden above / below.
+pub fn scroll_body(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    max_h: Pixels,
+    content: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let edges = |h: &ScrollHandle| {
+        let (offset, max) = (-h.offset().y, h.max_offset().y);
+        (max > px(0.5), offset > px(0.5), offset < max - px(0.5))
+    };
+    let shown = edges(handle);
+    let (overflows, above, below) = shown;
+    let line = |on: bool| {
+        div()
+            .flex_none()
+            .h(px(1.))
+            .when(on, |d| d.bg(cx.theme().border))
+    };
+    let watch = handle.clone();
+    div()
+        .v_flex()
+        .child(line(above))
+        .child(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id(id)
+                        .track_scroll(handle)
+                        .max_h(max_h)
+                        .overflow_y_scroll()
+                        .when(overflows, |d| d.pr_3())
+                        .child(content),
+                )
+                .when(overflows, |d| {
+                    d.child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(handle)
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        ),
+                    )
+                }),
+        )
+        .child(line(below))
+        // The sizes are known only after layout: draw again when they
+        // differ from what this frame was built with (first frame, resize).
+        .child(
+            canvas(
+                move |_, window, _| {
+                    if edges(&watch) != shown {
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .size_0(),
+        )
+        .into_any_element()
 }
 
 /// Close-window confirmation is needed: setting on and at least one session open.
@@ -158,6 +228,7 @@ pub fn confirm(
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let ok = on_confirm.clone();
         alert
+            .close_button(true)
             .bg(cx.theme().popover)
             .title(title.clone())
             .description(body.clone())
