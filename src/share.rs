@@ -201,6 +201,25 @@ pub enum AutoRun {
         keys: String,
         text: String,
     },
+    /// Port forward of connection `connection`, started with the session.
+    /// `spec` reads like the ssh flag, e.g. "-R 127.0.0.1:8080 -> db:5432".
+    Forward { connection: String, spec: String },
+    /// Connection `connection` is routed through the saved connection `via`.
+    Jump { connection: String, via: String },
+}
+
+fn forward_spec(f: &crate::model::Forward) -> String {
+    use crate::model::ForwardKind;
+    let bind = if f.bind_address.is_empty() {
+        crate::model::LOOPBACK
+    } else {
+        f.bind_address.as_str()
+    };
+    match f.kind {
+        ForwardKind::Local => format!("-L {bind}:{} -> {}:{}", f.bind_port, f.host, f.port),
+        ForwardKind::Remote => format!("-R {bind}:{} -> {}:{}", f.bind_port, f.host, f.port),
+        ForwardKind::Dynamic => format!("-D {bind}:{}", f.bind_port),
+    }
 }
 
 /// An import ready to be written: new ids, a free name, the preview.
@@ -768,18 +787,38 @@ fn all_macros(p: &Profile) -> impl Iterator<Item = &Macro> {
 
 /// What `p` runs on connect or on a keypress, with the text it runs.
 fn auto_run(p: &Profile) -> Vec<AutoRun> {
+    let label = |c: &crate::model::Connection| {
+        if c.name.is_empty() {
+            c.host.clone()
+        } else {
+            c.name.clone()
+        }
+    };
     let startup = p
         .connections
         .iter()
         .filter(|c| !c.startup_command.trim().is_empty())
         .map(|c| AutoRun::Startup {
-            connection: if c.name.is_empty() {
-                c.host.clone()
-            } else {
-                c.name.clone()
-            },
+            connection: label(c),
             command: c.startup_command.clone(),
         });
+    let forwards = p.connections.iter().flat_map(|c| {
+        c.forwards.iter().map(move |f| AutoRun::Forward {
+            connection: label(c),
+            spec: forward_spec(f),
+        })
+    });
+    let jumps = p.connections.iter().filter_map(|c| {
+        let id = c.jump_host?;
+        let via = p.connections.iter().find(|j| j.id == id).map_or_else(
+            || id.to_string(),
+            |j| format!("{} ({}:{})", label(j), j.host, j.port),
+        );
+        Some(AutoRun::Jump {
+            connection: label(c),
+            via,
+        })
+    });
     let widgets = p
         .custom_widgets
         .iter()
@@ -795,15 +834,24 @@ fn auto_run(p: &Profile) -> Vec<AutoRun> {
             text: m.text.clone(),
         })
     });
-    startup.chain(widgets).chain(shortcuts).collect()
+    startup
+        .chain(forwards)
+        .chain(jumps)
+        .chain(widgets)
+        .chain(shortcuts)
+        .collect()
 }
 
-/// Imports without the user's opt-in: startup commands are left out,
-/// command widgets switched off, macro shortcuts removed (the macros stay
-/// and can be run from the macro list).
+/// Imports without the user's opt-in: startup commands, port forwards and
+/// jump hosts are left out (a remote forward reaches into this PC's network,
+/// a jump host sees the first connect to a new target), command widgets
+/// switched off, macro shortcuts removed (the macros stay and can be run
+/// from the macro list).
 pub fn disable_auto_run(p: &mut Profile) {
     for c in &mut p.connections {
         c.startup_command.clear();
+        c.forwards.clear();
+        c.jump_host = None;
     }
     for w in &mut p.custom_widgets {
         w.enabled = false;
@@ -1432,7 +1480,8 @@ save_password = true
             allow_public: true,
             ..Default::default()
         });
-        let prep = prepare(
+        p.connections[1].jump_host = Some(p.connections[0].id);
+        let mut prep = prepare(
             Bundle {
                 profile: p,
                 secrets: vec![],
@@ -1441,6 +1490,19 @@ save_password = true
             &[],
         );
         assert!(!prep.profile.connections[0].forwards[0].allow_public);
+        // Both show up in the preview and need the opt-in.
+        let run = &prep.preview.auto_run;
+        assert!(run.iter().any(
+            |a| matches!(a, AutoRun::Forward { spec, .. } if spec.starts_with("-L 0.0.0.0:"))
+        ));
+        assert!(run.iter().any(|a| matches!(a, AutoRun::Jump { .. })));
+        disable_auto_run(&mut prep.profile);
+        assert!(
+            prep.profile
+                .connections
+                .iter()
+                .all(|c| c.forwards.is_empty() && c.jump_host.is_none())
+        );
     }
 
     #[test]

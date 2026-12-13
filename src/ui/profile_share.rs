@@ -518,6 +518,12 @@ impl Render for PreviewForm {
                             command = text
                         )
                     }
+                    AutoRun::Forward { connection, spec } => {
+                        t!("share.auto_forward", name = connection, command = spec)
+                    }
+                    AutoRun::Jump { connection, via } => {
+                        t!("share.auto_jump", name = connection, via = via)
+                    }
                 };
                 item(text.to_string())
             });
