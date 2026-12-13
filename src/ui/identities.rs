@@ -83,6 +83,8 @@ pub struct IdentitiesView {
     workspace: WeakEntity<Workspace>,
     /// Last result: (is_error, message).
     status: Option<(bool, String)>,
+    /// "SSH keys" below the identities.
+    keys: Entity<super::key_manager::KeyManagerView>,
     _observe: Subscription,
 }
 
@@ -93,6 +95,7 @@ impl IdentitiesView {
         Self {
             workspace: workspace.downgrade(),
             status: None,
+            keys: cx.new(|_| super::key_manager::KeyManagerView::new(workspace)),
             _observe: cx.observe(workspace, |_, _, cx| cx.notify()),
         }
     }
@@ -435,6 +438,7 @@ impl Render for IdentitiesView {
                         .child(msg),
                 )
             })
+            .child(self.keys.clone())
     }
 }
 

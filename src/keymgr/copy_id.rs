@@ -11,12 +11,12 @@ use base64::engine::general_purpose::STANDARD as B64;
 use russh::keys::ssh_key::PublicKey;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use tokio::io::{AsyncRead, AsyncSeekExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::ssh::SessionHandle;
 
 /// `authorized_keys` larger than this is not read (and not changed).
-const MAX_AUTHORIZED_KEYS: usize = 1024 * 1024;
+pub(crate) const MAX_AUTHORIZED_KEYS: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installed {
@@ -107,12 +107,12 @@ async fn install_on(sftp: &SftpSession, key: &PublicKey) -> Result<Installed, Co
     }
     let existing = match sftp.metadata(file.as_str()).await {
         Ok(m) => {
-            if m.size.unwrap_or(0) as usize > MAX_AUTHORIZED_KEYS {
-                return Err(CopyError::Failed(format!("{file} is too large")));
-            }
             strip_group_other_write(sftp, &file, &m).await;
-            let bytes = sftp.read(file.as_str()).await.map_err(failed)?;
-            Some((bytes.len() as u64, String::from_utf8_lossy(&bytes).into_owned()))
+            let bytes = read_capped(sftp, &file).await?;
+            Some((
+                bytes.len() as u64,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ))
         }
         Err(_) => None,
     };
@@ -129,13 +129,29 @@ async fn install_on(sftp: &SftpSession, key: &PublicKey) -> Result<Installed, Co
         .await
         .map_err(failed)?;
     // Servers that ignore the append flag still write at the end.
-    f.seek(std::io::SeekFrom::Start(end)).await.map_err(failed)?;
+    f.seek(std::io::SeekFrom::Start(end))
+        .await
+        .map_err(failed)?;
     f.write_all(add.as_bytes()).await.map_err(failed)?;
     f.shutdown().await.map_err(failed)?;
     if existing.is_none() {
         set_mode(sftp, &file, 0o600).await;
     }
     Ok(Installed::Added)
+}
+
+/// Reads `path` in chunks, counting the bytes that really arrive (the
+/// size the server reports is not trusted); more than
+/// [`MAX_AUTHORIZED_KEYS`] aborts.
+async fn read_capped(sftp: &SftpSession, path: &str) -> Result<Vec<u8>, CopyError> {
+    let f = sftp.open(path).await.map_err(failed)?;
+    let mut buf = Vec::new();
+    let mut limited = f.take(MAX_AUTHORIZED_KEYS as u64 + 1);
+    limited.read_to_end(&mut buf).await.map_err(failed)?;
+    if buf.len() > MAX_AUTHORIZED_KEYS {
+        return Err(CopyError::Failed(format!("{path} is too large")));
+    }
+    Ok(buf)
 }
 
 async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) {
@@ -176,7 +192,9 @@ pub fn fallback_result(stdout: &str) -> Result<Installed, CopyError> {
     } else if stdout.contains("RIFT-KEY-PRESENT") {
         Ok(Installed::AlreadyThere)
     } else {
-        Err(CopyError::Failed("the server did not confirm the key".into()))
+        Err(CopyError::Failed(
+            "the server did not confirm the key".into(),
+        ))
     }
 }
 

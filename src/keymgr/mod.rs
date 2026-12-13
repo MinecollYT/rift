@@ -74,10 +74,21 @@ impl KeyKind {
 pub fn generate(kind: KeyKind, comment: &str) -> anyhow::Result<PrivateKey> {
     let mut rng = rand::rng();
     let data = match kind {
-        KeyKind::Ed25519 => return Ok(with_comment(PrivateKey::random(&mut rng, Algorithm::Ed25519)?, comment)),
-        KeyKind::EcdsaP256 => KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP256)?),
-        KeyKind::EcdsaP384 => KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP384)?),
-        KeyKind::EcdsaP521 => KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP521)?),
+        KeyKind::Ed25519 => {
+            return Ok(with_comment(
+                PrivateKey::random(&mut rng, Algorithm::Ed25519)?,
+                comment,
+            ));
+        }
+        KeyKind::EcdsaP256 => {
+            KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP256)?)
+        }
+        KeyKind::EcdsaP384 => {
+            KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP384)?)
+        }
+        KeyKind::EcdsaP521 => {
+            KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP521)?)
+        }
         KeyKind::Rsa2048 => KeypairData::Rsa(RsaKeypair::random(&mut rng, 2048)?),
         KeyKind::Rsa3072 => KeypairData::Rsa(RsaKeypair::random(&mut rng, 3072)?),
         KeyKind::Rsa4096 => KeypairData::Rsa(RsaKeypair::random(&mut rng, 4096)?),
@@ -260,7 +271,9 @@ pub fn encode_private(
     match format {
         OutFormat::OpenSsh => match pass {
             None => Ok(key.to_openssh(LineEnding::LF)?),
-            Some(p) => Ok(key.encrypt(&mut rand::rng(), p)?.to_openssh(LineEnding::LF)?),
+            Some(p) => Ok(key
+                .encrypt(&mut rand::rng(), p)?
+                .to_openssh(LineEnding::LF)?),
         },
         OutFormat::PpkV3 => ppk::encode_v3(key, pass),
     }

@@ -207,14 +207,17 @@ mod tests {
         write_private(&p, b"other", true).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"other");
         // icacls: exactly one entry, not inherited, full control.
-        let out = std::process::Command::new("icacls").arg(&p).output().unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&p)
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        let aces: Vec<&str> = text
-            .lines()
-            .filter(|l| l.contains(":("))
-            .collect();
+        let aces: Vec<&str> = text.lines().filter(|l| l.contains(":(")).collect();
         assert_eq!(aces.len(), 1, "{text}");
-        assert!(aces[0].contains("(F)") && !aces[0].contains("(I)"), "{text}");
+        assert!(
+            aces[0].contains("(F)") && !aces[0].contains("(I)"),
+            "{text}"
+        );
         let user = std::env::var("USERNAME").unwrap().to_lowercase();
         assert!(aces[0].to_lowercase().contains(&user), "{text}");
         // No temp file left over.

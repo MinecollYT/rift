@@ -68,23 +68,16 @@ impl KeyEntry {
     }
 }
 
-/// A local file path Rift may open: on a drive, not a UNC or device path
-/// (opening those makes Windows send the user's NTLM credentials).
-pub fn local_path_ok(path: &Path) -> bool {
-    let s = path.to_string_lossy().replace('/', "\\");
-    match s.strip_prefix("\\\\") {
-        None => true,
-        Some(rest) => {
-            let b = rest.as_bytes();
-            b.len() >= 4 && b[0] == b'?' && b[1] == b'\\' && b[2].is_ascii_alphabetic() && b[3] == b':'
-        }
-    }
+/// Rift may open `path`: local, or network paths allowed by the user
+/// (`Settings::allow_network_key_paths`). See `platform::netpath`.
+pub fn path_ok(path: &Path, allow_network: bool) -> bool {
+    allow_network || !crate::platform::netpath::reaches_network(path)
 }
 
 /// Reads one key file: private (OpenSSH, PPK, PEM) or `.pub`. `None` if it
 /// is no key or its public half is not readable without the passphrase.
-pub fn read_file(path: &Path) -> Option<(PublicKey, FileKind)> {
-    if !local_path_ok(path) {
+pub fn read_file(path: &Path, allow_network: bool) -> Option<(PublicKey, FileKind)> {
+    if !path_ok(path, allow_network) {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
@@ -107,9 +100,10 @@ pub fn read_file(path: &Path) -> Option<(PublicKey, FileKind)> {
             k.public_key().clone()
         }
         PrivateFormat::PpkV2 | PrivateFormat::PpkV3 => ppk::read_public(trimmed).ok()?.0,
-        PrivateFormat::Pem if !encrypted => {
-            super::load_private(trimmed, None).ok()?.public_key().clone()
-        }
+        PrivateFormat::Pem if !encrypted => super::load_private(trimmed, None)
+            .ok()?
+            .public_key()
+            .clone(),
         // Encrypted PEM: the public half needs the `.pub`.
         PrivateFormat::Pem => {
             let p = super::files::pub_path(path);
@@ -121,7 +115,7 @@ pub fn read_file(path: &Path) -> Option<(PublicKey, FileKind)> {
 }
 
 /// Key files in `dir` (not recursive). Skips OpenSSH's other files.
-pub fn scan_dir(dir: &Path) -> Vec<(PathBuf, PublicKey, FileKind)> {
+pub fn scan_dir(dir: &Path, allow_network: bool) -> Vec<(PathBuf, PublicKey, FileKind)> {
     const SKIP: [&str; 6] = [
         "config",
         "known_hosts",
@@ -146,7 +140,7 @@ pub fn scan_dir(dir: &Path) -> Vec<(PathBuf, PublicKey, FileKind)> {
     paths.sort();
     paths
         .into_iter()
-        .filter_map(|p| read_file(&p).map(|(k, kind)| (p, k, kind)))
+        .filter_map(|p| read_file(&p, allow_network).map(|(k, kind)| (p, k, kind)))
         .collect()
 }
 
@@ -158,18 +152,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Merges files, identities and agent keys into one list by public key.
 /// `files` from [`scan_dir`]; identity key files are read here (local paths
-/// only). A `.pub` next to a private file of the same key is folded into it.
+/// passing [`path_ok`] only). A `.pub` next to a private file of the same key is folded into it.
 pub fn build(
     files: Vec<(PathBuf, PublicKey, FileKind)>,
     identities: &[Identity],
     agent: &[PublicKey],
+    allow_network: bool,
 ) -> Vec<KeyEntry> {
     let mut out: Vec<KeyEntry> = Vec::new();
     fn entry<'a>(out: &'a mut Vec<KeyEntry>, k: &PublicKey) -> &'a mut KeyEntry {
-        if let Some(i) = out
-            .iter()
-            .position(|e| e.public.key_data() == k.key_data())
-        {
+        if let Some(i) = out.iter().position(|e| e.public.key_data() == k.key_data()) {
             // Prefer a comment from wherever one exists.
             if out[i].public.comment().is_empty() && !k.comment().is_empty() {
                 out[i].public.set_comment(k.comment().as_str_lossy());
@@ -210,7 +202,7 @@ pub fn build(
                 .map(|e| e.public.clone());
             if let Some(k) = known {
                 key = Some(k);
-            } else if let Some((k, kind)) = read_file(path) {
+            } else if let Some((k, kind)) = read_file(path, allow_network) {
                 add_file(&mut out, path.clone(), &k, kind);
                 key = Some(k);
             }

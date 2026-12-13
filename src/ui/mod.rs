@@ -10,6 +10,7 @@ pub mod forward_list;
 pub mod icon_picker;
 pub mod icons;
 pub mod identities;
+pub mod key_manager;
 pub mod macros;
 pub mod menu;
 pub mod notice;

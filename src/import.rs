@@ -102,8 +102,9 @@ pub enum Reason {
     NoHost,
     /// Port is not 1-65535.
     BadPort(String),
-    /// PuTTY `.ppk` key: imported without key.
-    PpkKey,
+    /// PuTTY `.ppk` key without a converted copy next to it: imported
+    /// without key. The path is offered to the key converter.
+    PpkKey(PathBuf),
     /// Same host, port and user already in the profile.
     Duplicate,
     /// `ProxyJump` (as written) matches no imported or saved connection, or
@@ -121,7 +122,7 @@ impl Reason {
             Reason::Protocol(p) => t!("import.reason.protocol", protocol = p).to_string(),
             Reason::NoHost => t!("import.reason.no_host").to_string(),
             Reason::BadPort(p) => t!("import.reason.bad_port", port = p).to_string(),
-            Reason::PpkKey => t!("import.reason.ppk").to_string(),
+            Reason::PpkKey(_) => t!("import.reason.ppk").to_string(),
             Reason::Duplicate => t!("import.reason.duplicate").to_string(),
             Reason::JumpUnresolved(j) => t!("import.reason.jump_unresolved", jump = j).to_string(),
         }
@@ -632,8 +633,12 @@ pub fn putty(sessions: Vec<PuttySession>) -> Preview {
             .filter(|k| !k.is_empty());
         let key_file = match key_file {
             Some(k) if k.to_ascii_lowercase().ends_with(".ppk") => {
-                p.skip(name.clone(), Reason::PpkKey);
-                None
+                let ppk = PathBuf::from(k);
+                let converted = converted_ppk(&ppk);
+                if converted.is_none() {
+                    p.skip(name.clone(), Reason::PpkKey(ppk));
+                }
+                converted
             }
             k => k.map(PathBuf::from),
         };
@@ -647,6 +652,14 @@ pub fn putty(sessions: Vec<PuttySession>) -> Preview {
         });
     }
     p
+}
+
+/// The OpenSSH copy the key converter writes next to a `.ppk`
+/// (`key.ppk` -> `key`), if it exists. Only local absolute paths are
+/// looked at: checking a network path would already send NTLM credentials.
+fn converted_ppk(ppk: &Path) -> Option<PathBuf> {
+    let p = ppk.with_extension("");
+    (p.is_absolute() && !crate::platform::netpath::reaches_network(&p) && p.is_file()).then_some(p)
 }
 
 /// PuTTY stores session names with `%XX` escapes.
@@ -1385,6 +1398,24 @@ HOST=\"my host\" plain
     }
 
     #[test]
+    fn putty_ppk_uses_the_converted_copy_next_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ppk = dir.path().join("work.ppk");
+        std::fs::write(&ppk, "PuTTY-User-Key-File-3: ssh-ed25519\n").unwrap();
+        let session = PuttySession {
+            key_file: Some(ppk.display().to_string()),
+            ..sess("w", "w.lan")
+        };
+        let p = putty(vec![session.clone()]);
+        assert_eq!(reasons(&p), vec![("w".into(), Reason::PpkKey(ppk.clone()))]);
+        assert_eq!(p.items[0].key_file, None);
+        std::fs::write(dir.path().join("work"), "converted").unwrap();
+        let p = putty(vec![session]);
+        assert!(p.skipped.is_empty());
+        assert_eq!(p.items[0].key_file, Some(dir.path().join("work")));
+    }
+
+    #[test]
     fn putty_sessions_map() {
         let p = putty(vec![
             PuttySession {
@@ -1431,7 +1462,7 @@ HOST=\"my host\" plain
             vec![
                 ("old".into(), Reason::Protocol("telnet".into())),
                 ("nohost".into(), Reason::NoHost),
-                ("ppk".into(), Reason::PpkKey),
+                ("ppk".into(), Reason::PpkKey(r"C:\keys\me.PPK".into())),
                 ("bigport".into(), Reason::BadPort("70000".into())),
             ]
         );
