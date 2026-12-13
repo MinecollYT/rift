@@ -21,6 +21,8 @@ pub use windows::beep;
 #[cfg(windows)]
 pub use windows::font_family_installed;
 #[cfg(windows)]
+pub use windows::local_time;
+#[cfg(windows)]
 pub use windows::process_age;
 #[cfg(windows)]
 pub use windows::set_dark_backdrop;

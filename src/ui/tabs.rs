@@ -4,19 +4,20 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, AnyView, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, EventEmitter,
-    FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    EventEmitter, FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder as _, px, relative, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
-use super::menu::{ContextMenuExt as _, MenuItem};
+use super::menu::{ContextMenuExt as _, Menu, MenuItem};
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
 use crate::keymap::cmd;
 use crate::model::TagColor;
+use crate::term::view::TerminalView;
 
 /// Ratio change per resize shortcut press.
 const RESIZE_STEP: f32 = 0.05;
@@ -169,6 +170,21 @@ pub struct TabsView {
 }
 
 impl EventEmitter<TabsEvent> for TabsView {}
+
+/// Tab context menu entry: start or stop the session log of `term`.
+fn log_menu(menu: Menu, term: &Entity<TerminalView>, cx: &App) -> Menu {
+    let key = if term.read(cx).is_logging() {
+        "log.stop"
+    } else {
+        "log.start"
+    };
+    let term = term.clone();
+    menu.item(
+        MenuItem::new(t!(key).to_string())
+            .icon(super::icons::RiftIcon::ScrollText)
+            .on_click(move |_, cx| term.update(cx, |v, cx| v.toggle_log(cx))),
+    )
+}
 
 /// Swatch color of a connection color tag (tab dot, sidebar dot).
 pub fn tag_color(c: TagColor) -> Hsla {
@@ -489,6 +505,15 @@ impl TabsView {
         false
     }
 
+    /// The terminal in the tab's focused pane, if it shows one.
+    fn terminal_of(&self, tab: &Tab) -> Option<Entity<TerminalView>> {
+        self.contents
+            .get(&tab.focused)?
+            .clone()
+            .downcast::<TerminalView>()
+            .ok()
+    }
+
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.focused != pane
@@ -511,6 +536,7 @@ impl TabsView {
             let group: gpui::SharedString = format!("tab-{ix}").into();
             let title: SharedString = tab.title.clone().into();
             let menu_tabs = this.clone();
+            let log_term = self.terminal_of(tab);
             div()
                 .id(("tab", ix))
                 .group(group.clone())
@@ -544,8 +570,12 @@ impl TabsView {
                         cx.new(|_| TabGhost(title))
                     })
                 })
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     let (move_tabs, close_tabs) = (menu_tabs.clone(), menu_tabs.clone());
+                    let menu = match &log_term {
+                        Some(term) => log_menu(menu, term, cx).separator(),
+                        None => menu,
+                    };
                     menu.item(
                         MenuItem::new(t!("tabs.move_to_new_window").to_string())
                             .icon(IconName::ExternalLink)
