@@ -2150,7 +2150,8 @@ impl RiftApp {
         macros_ui::choose_targets(window, cx, names.clone(), move |chosen, window, cx| {
             let targets: Vec<Entity<TerminalView>> =
                 chosen.iter().map(|i| sessions[*i].clone()).collect();
-            if targets.len() < 2 {
+            // "Ask before running" lists the sessions in its own dialog.
+            if targets.len() < 2 || macros::needs_confirm(&mac, &[]) {
                 deliver(targets, mac.clone(), refocus.clone(), window, cx);
                 return;
             }
@@ -2560,9 +2561,10 @@ fn session_names(sessions: &[Entity<TerminalView>], cx: &App) -> Vec<String> {
         .collect()
 }
 
-/// Asks for the `{input:...}` values (if any), then types `mac` into every
-/// target with its own placeholder values, and gives `refocus` the focus
-/// back (dialogs took it).
+/// Asks for the `{input:...}` values (if any), then, for a macro with
+/// "Ask before running", shows the final text and waits for Run, then types
+/// `mac` into every target with its own placeholder values, and gives
+/// `refocus` the focus back (dialogs took it).
 fn deliver(
     targets: Vec<Entity<TerminalView>>,
     mac: Macro,
@@ -2572,24 +2574,44 @@ fn deliver(
 ) {
     let labels = macros::inputs(&mac.text);
     let title = t!("macros.inputs_title", name = macros_ui::label(&mac)).to_string();
-    let send = move |values: &HashMap<String, String>, window: &mut Window, cx: &mut App| {
-        for t in &targets {
-            t.update(cx, |t, cx| {
-                let text = macros::expand(&mac.text, &t.macro_vars(), values);
-                t.send_macro(macros::to_bytes(&text, mac.enter), cx);
-            });
+    let names = session_names(&targets, cx);
+    // Exactly the bytes computed below are typed, the same ones the
+    // confirmation shows.
+    let send = {
+        let targets = targets.clone();
+        Rc::new(move |sent: &[Vec<u8>], window: &mut Window, cx: &mut App| {
+            for (t, bytes) in targets.iter().zip(sent) {
+                t.update(cx, |t, cx| t.send_macro(bytes.clone(), cx));
+            }
+            if let Some(f) = refocus.clone() {
+                window.defer(cx, move |window, cx| window.focus(&f, cx));
+            }
+        })
+    };
+    let run = move |values: HashMap<String, String>, window: &mut Window, cx: &mut App| {
+        let sent: Vec<Vec<u8>> = targets
+            .iter()
+            .map(|t| macros::sent_bytes(&mac, &t.read(cx).macro_vars(), &values))
+            .collect();
+        if !macros::needs_confirm(&mac, &sent) {
+            send(&sent, window, cx);
+            return;
         }
-        if let Some(f) = refocus.clone() {
-            window.defer(cx, move |window, cx| window.focus(&f, cx));
-        }
+        let list: Vec<(String, Vec<u8>)> = names.iter().cloned().zip(sent.clone()).collect();
+        let send = send.clone();
+        macros_ui::confirm_run(
+            window,
+            cx,
+            macros_ui::label(&mac),
+            macros::preview(&list),
+            move |window, cx| send(&sent, window, cx),
+        );
     };
     if labels.is_empty() {
-        send(&HashMap::new(), window, cx);
+        run(HashMap::new(), window, cx);
         return;
     }
-    macros_ui::ask_inputs(window, cx, title, labels, move |values, window, cx| {
-        send(&values, window, cx)
-    });
+    macros_ui::ask_inputs(window, cx, title, labels, run);
 }
 
 /// Action listener that forwards to the tabs view.

@@ -62,7 +62,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   after login) and keepalive interval.
 - Macros: saved commands per connection, per folder or global, typed into the session from the tab
   bar, the right-click menu, Ctrl+Shift+M or their own shortcut, with placeholders ({host}, {user},
-  {input:...}) and optionally sent to several sessions at once.
+  {input:...}) and optionally sent to several sessions at once. Per macro "Ask before running" shows
+  the final text and the target sessions and waits for Run.
 - The tab opens in the same click and shows "Connecting to ..." until the shell is ready. A dropped
   session shows the reason and a Reconnect button.
 

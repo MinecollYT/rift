@@ -319,6 +319,7 @@ pub struct MacroEditor {
     shortcut: Entity<InputState>,
     recorder: Entity<ShortcutRecorder>,
     enter: bool,
+    confirm: bool,
     icon: Option<String>,
     keymap: Keymap,
     /// The other macros of the same list (shortcut clash check).
@@ -431,6 +432,7 @@ impl MacroEditor {
             shortcut,
             recorder,
             enter: mac.enter,
+            confirm: mac.confirm,
             icon: mac.icon,
             keymap,
             siblings,
@@ -462,6 +464,7 @@ impl MacroEditor {
             enter: self.enter,
             shortcut,
             icon: self.icon.clone(),
+            confirm: self.confirm,
         })
     }
 
@@ -574,6 +577,15 @@ impl Render for MacroEditor {
                     .label(l("macros.enter"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.enter = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Switch::new("macro-confirm")
+                    .checked(self.confirm)
+                    .label(l("macros.confirm"))
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.confirm = *checked;
                         cx.notify();
                     })),
             )
@@ -968,6 +980,110 @@ pub fn ask_inputs(
     });
 }
 
+// ---------------------------------------------------------------- confirm
+
+/// "Ask before running": shows the exact bytes per group of sessions (see
+/// `macros::preview`, `macros::sent_lines`) and runs `on_run` on Run (or
+/// Enter). Escape and Cancel send nothing. Hidden characters show as
+/// highlighted escapes, with a warning.
+pub fn confirm_run(
+    window: &mut Window,
+    cx: &mut App,
+    name: String,
+    groups: Vec<(Vec<String>, Vec<u8>)>,
+    on_run: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let on_run = Rc::new(on_run);
+    let groups: Vec<(String, Vec<macros::Line>)> = groups
+        .into_iter()
+        .map(|(names, bytes)| (names.join(", "), macros::sent_lines(&bytes)))
+        .collect();
+    let hidden = groups.iter().any(|(_, l)| macros::has_hidden(l));
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        let run = on_run.clone();
+        let theme = cx.theme();
+        let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
+        let (border, code_bg) = (theme.border, theme.muted);
+        let (warn, warn_bg) = (theme.warning, theme.warning.opacity(0.18));
+        let max_h =
+            ((window.viewport_size().height - px(280.)) / groups.len().max(1) as f32).max(px(80.));
+        let blocks = groups.iter().enumerate().map(|(i, (names, lines))| {
+            let rows = lines.iter().map(|line| {
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .min_h(px(18.))
+                    .children(line.segs.iter().map(|s| {
+                        // Spaces as no-break spaces so runs keep their width.
+                        let text = s.shown.replace(' ', "\u{00a0}");
+                        div()
+                            .when(s.special, |d| d.text_color(warn).bg(warn_bg))
+                            .child(text)
+                    }))
+                    .when(line.enter, |d| {
+                        d.child(div().text_color(muted).child("\u{23ce}"))
+                    })
+            });
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("macros.confirm_run_targets", list = names).to_string()),
+                )
+                .child(
+                    div()
+                        .id(("macro-preview", i))
+                        .max_h(max_h)
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .bg(code_bg)
+                        .font_family(mono.clone())
+                        .text_sm()
+                        .v_flex()
+                        .children(rows),
+                )
+        });
+        alert
+            .confirm()
+            .centered()
+            .bg(cx.theme().popover)
+            .w(px(560.))
+            .title(t!("macros.confirm_run_title", name = name.clone()).to_string())
+            .child(
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .when(hidden, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(warn)
+                                .child(t!("macros.confirm_run_hidden").to_string()),
+                        )
+                    })
+                    .children(blocks)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("macros.confirm_run_enter").to_string()),
+                    ),
+            )
+            .ok_text(t!("macros.run_button").to_string())
+            .cancel_text(t!("common.cancel").to_string())
+            .on_ok(move |_: &ClickEvent, window, cx| {
+                run(window, cx);
+                true
+            })
+    });
+}
+
 // ---------------------------------------------------------------- targets
 
 /// Checkbox list of the open sessions, all checked at first.
@@ -1118,6 +1234,11 @@ mod tests {
             "macros.error.shortcut",
             "macros.error.empty",
             "macros.run",
+            "macros.confirm",
+            "macros.confirm_run_title",
+            "macros.confirm_run_targets",
+            "macros.confirm_run_enter",
+            "macros.confirm_run_hidden",
             "action.run_macro",
         ] {
             for locale in ["en", "de"] {
