@@ -25,6 +25,23 @@ impl Tour {
         let ids = self.app(cx, seed).unwrap();
         self.wait(cx, 1500).await;
 
+        // ---- connect: unknown host key, trust, shell (frames for a GIF) ----
+        if self.wanted("connect") {
+            forget_demo_host("127.0.0.2");
+            self.open_conn(cx, ids.web1);
+            if self.wait_prompt(cx, 10).await {
+                self.shot(cx, "connect-1").await;
+                self.answer(cx, Some(""));
+            }
+            self.wait(cx, 2500).await;
+            self.shot(cx, "connect-2").await;
+            self.send(cx, b"fastfetch\r");
+            self.wait(cx, 800).await;
+            self.shot(cx, "connect-3").await;
+            self.close_tabs(cx);
+            self.wait(cx, 500).await;
+        }
+
         // ---- hero: three tabs, the first split into terminal + files ----
         self.open_conn(cx, ids.db);
         self.wait(cx, 2500).await;
@@ -250,6 +267,19 @@ fn trust_demo_hosts() {
     let _ = std::fs::write(ssh.join("known_hosts"), lines);
 }
 
+/// Drops `host` from the fake known_hosts, so its next connect asks.
+fn forget_demo_host(host: &str) {
+    let path = platform::home_dir().join(".ssh").join("known_hosts");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let keep: String = s
+            .lines()
+            .filter(|l| l.split(' ').next() != Some(host))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let _ = std::fs::write(path, keep);
+    }
+}
+
 /// A tidy profile: folders with icons and colors, the demo hosts, one
 /// file-only SFTP tab, an RDP desktop and a few example.com hosts that are
 /// only edited, never opened.
@@ -333,7 +363,18 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Demo {
     let nas = Connection {
         color: Some(TagColor::Teal),
         icon: Some("hard-drive".into()),
-        ..c("nas", "127.0.0.5", Protocol::Ssh, lab.id)
+        ..c("backup-nas", "127.0.0.5", Protocol::Ssh, lab.id)
+    };
+    // Only listed, never opened.
+    let home_nas = Connection {
+        color: Some(TagColor::Teal),
+        icon: Some("hard-drive".into()),
+        credentials: Credentials::Own(Login {
+            username: "jonas".into(),
+            auth: Auth::Password { save: false },
+            public_key: None,
+        }),
+        ..c("nas", "nas.home.example.com", Protocol::Ssh, lab.id)
     };
     let files = Connection {
         color: Some(TagColor::Green),
@@ -367,7 +408,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Demo {
         let r = ws.edit_profile(|p| {
             p.folders = vec![prod, web, dbs, lab];
             p.identities = vec![ident];
-            p.connections = vec![bastion, web1, web2, files, db, build, nas, rdp];
+            p.connections = vec![bastion, web1, web2, files, db, build, nas, home_nas, rdp];
             p.macros = vec![
                 Macro {
                     name: "Update packages".into(),
