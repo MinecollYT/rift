@@ -140,12 +140,12 @@ impl RiftApp {
             )
             .icon(gpui_component::IconName::ExternalLink),
         );
-        // Quick connect from the typed text; only with `@` or `ssh://` so
+        // Quick connect from the typed text; only with `@`, `ssh://` or `sftp://` so
         // plain words keep matching commands.
         let quick = this.clone();
         cmds.add_for_query(move |q| {
             let q = q.trim();
-            if !(q.contains('@') || q.starts_with("ssh://")) {
+            if !(q.contains('@') || q.starts_with("ssh://") || q.starts_with("sftp://")) {
                 return Vec::new();
             }
             let Ok(spec) = crate::link::parse(q) else {

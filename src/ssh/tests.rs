@@ -2723,6 +2723,49 @@ async fn sftp_opens_on_the_session() {
     pump(&mut rx, &script, &mut seen, |_| false).await;
 }
 
+/// An SFTP connection logs in without a PTY or shell, never sends the
+/// startup command, and serves SFTP channels on the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_protocol_opens_no_shell() {
+    use crate::transfer::{self, FileTransfer as _};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), b"x").unwrap();
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            sftp_root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let mut c = conn(srv.port);
+    c.protocol = crate::model::Protocol::Sftp;
+    c.startup_command = "echo nope".into();
+    c.forward_agent = true;
+    let (h, mut rx) = connect(c, pw(), (80, 24), opts(&env)).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    let mut sftp = transfer::sftp::open(&h).await.unwrap();
+    let names: Vec<String> = sftp
+        .list("/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+    assert_eq!(*srv.probe.pty.lock().unwrap(), None, "no PTY for SFTP");
+    assert_eq!(srv.probe.agent_requests.load(Ordering::SeqCst), 0);
+    assert!(srv.probe.received().is_empty(), "{}", srv.probe.received());
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert!(seen.closed.is_some());
+}
+
 /// A server without the subsystem refuses it cleanly.
 #[tokio::test(flavor = "multi_thread")]
 async fn sftp_refused_without_subsystem() {

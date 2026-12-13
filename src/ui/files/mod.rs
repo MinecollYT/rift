@@ -1,5 +1,6 @@
 //! File panel: browse, transfer and edit remote files over SFTP (on the
-//! session of an SSH terminal, shown next to it) or FTP/FTPS (its own tab).
+//! session of an SSH terminal, shown next to it, or on the files-only
+//! session of an SFTP connection) or FTP/FTPS (its own tab).
 //!
 //! All network work runs on the SSH runtime; the view only keeps state.
 //! Browsing and transfers use separate connections (a second SFTP channel,
@@ -71,6 +72,9 @@ fn on_runtime<T: Send + 'static>(
 pub enum Source {
     /// SFTP on this terminal's session.
     Ssh(WeakEntity<TerminalView>),
+    /// SFTP connection: its own files-only session, owned by the panel.
+    /// The view draws the login prompts and notices while not connected.
+    Sftp(Entity<TerminalView>),
     /// FTP / FTPS with this connection and its resolved login.
     Ftp {
         conn: Box<Connection>,
@@ -185,6 +189,7 @@ impl FilePanelView {
             name,
             workspace,
             subs,
+            cx.focus_handle(),
             window,
             cx,
         );
@@ -210,6 +215,7 @@ impl FilePanelView {
             name,
             workspace,
             Vec::new(),
+            cx.focus_handle(),
             window,
             cx,
         );
@@ -217,11 +223,70 @@ impl FilePanelView {
         this
     }
 
+    /// Panel for an SFTP connection (its own tab, its own SSH session
+    /// without a shell). Prompts and Reconnect come from the session view.
+    pub fn for_sftp(
+        target: crate::term::view::Target,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = super::sidebar::display_name(&target.conn).to_string();
+        let focus = cx.focus_handle();
+        let settings = workspace.read(cx).config.settings.clone();
+        let session = {
+            let focus = focus.clone();
+            cx.new(|cx| TerminalView::files_only(target, focus, &settings, window, cx))
+        };
+        let subs = vec![
+            cx.subscribe_in(
+                &session,
+                window,
+                |this, _, _: &SessionChanged, window, cx| {
+                    this.reset_connection();
+                    this.connect(window, cx);
+                },
+            ),
+            // Prompts and notices of the session are drawn by this panel.
+            cx.observe(&session, |_, _, cx| cx.notify()),
+        ];
+        let mut this = Self::build(
+            Source::Sftp(session),
+            name,
+            workspace,
+            subs,
+            focus,
+            window,
+            cx,
+        );
+        this.connect(window, cx);
+        this
+    }
+
+    /// The session of an SFTP panel while it is connecting or connected:
+    /// the close confirmation counts it.
+    pub fn session_open(&self, cx: &App) -> bool {
+        match &self.source {
+            Source::Sftp(t) => t.read(cx).is_open(),
+            _ => false,
+        }
+    }
+
+    /// The SFTP session view, while it is not connected (it then shows
+    /// the prompts, the progress or why it ended with Reconnect).
+    fn session_notice(&self, cx: &App) -> Option<Entity<TerminalView>> {
+        match &self.source {
+            Source::Sftp(t) if !t.read(cx).is_connected() => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     fn build(
         source: Source,
         name: String,
         workspace: Entity<Workspace>,
         mut subs: Vec<Subscription>,
+        focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -267,7 +332,7 @@ impl FilePanelView {
             error: None,
             editing_path: false,
             path_input,
-            focus: cx.focus_handle(),
+            focus,
             scroll: UniformListScrollHandle::new(),
             jobs: Vec::new(),
             running: None,
@@ -294,12 +359,13 @@ impl FilePanelView {
     pub fn terminal_id(&self) -> Option<EntityId> {
         match &self.source {
             Source::Ssh(t) => Some(t.entity_id()),
-            Source::Ftp { .. } => None,
+            Source::Sftp(_) | Source::Ftp { .. } => None,
         }
     }
 
-    fn is_ftp(&self) -> bool {
-        matches!(self.source, Source::Ftp { .. })
+    /// Side panel of an SSH terminal (not a tab of its own).
+    fn attached(&self) -> bool {
+        matches!(self.source, Source::Ssh(_))
     }
 
     // ---- connecting -------------------------------------------------
@@ -325,6 +391,14 @@ impl FilePanelView {
                     None => {
                         self.phase = Phase::Failed(t!("files.not_connected").to_string());
                     }
+                }
+            }
+            Source::Sftp(term) => {
+                // Not connected yet (or any more): the session view shows
+                // why; its Connected or Closed brings us back here.
+                let session = term.read(cx).live_session().cloned();
+                if let Some(s) = session {
+                    self.open_with(Opener::Sftp(s), window, cx);
                 }
             }
             Source::Ftp { conn, login } => {
@@ -1601,7 +1675,7 @@ impl FilePanelView {
                 .tooltip(label.clone())
                 .accessibility_label(label)
         };
-        let follow = self.is_ssh() && self.workspace.read(cx).config.settings.follow_terminal_dir;
+        let follow = self.attached() && self.workspace.read(cx).config.settings.follow_terminal_dir;
         div()
             .h_flex()
             .gap_1()
@@ -1690,10 +1764,6 @@ impl FilePanelView {
                     )),
                 )
             })
-    }
-
-    fn is_ssh(&self) -> bool {
-        !self.is_ftp()
     }
 
     fn render_path_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2225,7 +2295,7 @@ impl Render for FilePanelView {
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
         let surf = super::style::surfaces(cx);
-        let follow_hint = self.is_ssh()
+        let follow_hint = self.attached()
             && self.phase == Phase::Ready
             && self.workspace.read(cx).config.settings.follow_terminal_dir
             && self.followed.is_none();
@@ -2235,7 +2305,7 @@ impl Render for FilePanelView {
             .aria_label(t!("files.panel_label", name = self.name.as_str()).to_string())
             .size_full()
             .v_flex()
-            .when(self.is_ftp(), |d| d.bg(surf.layer))
+            .when(!self.attached(), |d| d.bg(surf.layer))
             .child(self.render_toolbar(window, cx))
             .when_some(self.error.clone(), |d, err| {
                 d.child(
@@ -2283,7 +2353,10 @@ impl Render for FilePanelView {
                         ),
                 )
             })
-            .child(self.render_body(window, cx))
+            .child(match self.session_notice(cx) {
+                Some(session) => div().flex_1().min_h_0().child(session).into_any_element(),
+                None => self.render_body(window, cx),
+            })
             .children(self.render_queue(cx))
     }
 }

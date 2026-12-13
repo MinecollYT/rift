@@ -64,7 +64,7 @@ impl FtpTarget {
         pin_mode: PinMode,
     ) -> Option<Self> {
         let security = match conn.protocol {
-            Protocol::Ssh | Protocol::Rdp => return None,
+            Protocol::Ssh | Protocol::Sftp | Protocol::Rdp => return None,
             Protocol::Ftps => Security::Explicit,
             Protocol::FtpsImplicit => Security::Implicit,
             Protocol::Ftp => Security::None,

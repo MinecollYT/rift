@@ -1,5 +1,5 @@
-//! One strict parser for quick connect input (`user@host:port`) and
-//! `ssh://` links (`ssh://[user[;params]@]host[:port]`, RFC 3986 /
+//! One strict parser for quick connect input (`user@host:port`),
+//! `sftp://` (a files-only connection) and `ssh://` links (`ssh://[user[;params]@]host[:port]`, RFC 3986 /
 //! draft-ietf-secsh-scp-sftp-ssh-uri). Link input is untrusted: anything
 //! unusual is rejected rather than guessed. The host only ever goes to the
 //! TCP connect, never to a shell.
@@ -21,6 +21,8 @@ pub struct HostSpec {
     /// Without brackets for IPv6.
     pub host: String,
     pub port: Option<u16>,
+    /// Typed as `sftp://`: a files-only SFTP connection, no terminal.
+    pub sftp: bool,
 }
 
 /// Why an input was rejected.
@@ -74,7 +76,9 @@ pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
         return Err(ParseError::BadChar);
     }
     if is_link(s) {
-        parse_url(s)
+        parse_url(s, 6)
+    } else if is_sftp(s) {
+        parse_url(s, 7).map(|spec| HostSpec { sftp: true, ..spec })
     } else if s.contains("://") {
         Err(ParseError::BadUrl)
     } else {
@@ -82,12 +86,20 @@ pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
     }
 }
 
-/// `ssh://[user[;params]@]host[:port][/]`.
-fn parse_url(s: &str) -> Result<HostSpec, ParseError> {
+/// Whether `s` starts with `sftp://` (case-insensitive). Quick connect
+/// only: Rift registers no `sftp://` handler.
+fn is_sftp(s: &str) -> bool {
+    s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sftp://"))
+}
+
+/// `ssh://[user[;params]@]host[:port][/]` (or `sftp://`); `scheme`: the
+/// length of the `scheme://` prefix already recognised.
+fn parse_url(s: &str, scheme: usize) -> Result<HostSpec, ParseError> {
     let rest = s
-        .get(..6)
-        .filter(|p| p.eq_ignore_ascii_case("ssh://"))
-        .map(|_| &s[6..])
+        .get(..scheme)
+        .filter(|p| p.ends_with("://"))
+        .map(|_| &s[scheme..])
         .ok_or(ParseError::BadUrl)?;
     if rest.contains(['?', '#']) {
         return Err(ParseError::BadUrl);
@@ -138,7 +150,12 @@ fn finish(user: Option<String>, hostport: &str) -> Result<HostSpec, ParseError> 
         return Err(ParseError::BadUser);
     }
     let (host, port) = split_port(hostport)?;
-    Ok(HostSpec { user, host, port })
+    Ok(HostSpec {
+        user,
+        host,
+        port,
+        sftp: false,
+    })
 }
 
 /// Host and optional port; IPv6 needs brackets unless there is no port.
@@ -234,6 +251,9 @@ impl HostSpec {
     /// The typed parts only (`user@host:port`); the history entry.
     pub fn canonical(&self) -> String {
         let mut s = String::new();
+        if self.sftp {
+            s.push_str("sftp://");
+        }
         if let Some(u) = &self.user {
             s.push_str(u);
             s.push('@');
@@ -261,14 +281,15 @@ impl HostSpec {
         let user = self.user_or(settings);
         let host = self.host_display();
         let port = self.port_or(settings);
+        let scheme = if self.sftp { "sftp://" } else { "" };
         if user.is_empty() {
-            format!("{host}:{port}")
+            format!("{scheme}{host}:{port}")
         } else {
-            format!("{user}@{host}:{port}")
+            format!("{scheme}{user}@{host}:{port}")
         }
     }
 
-    /// Saved SSH connections this points to: same host (case-insensitive)
+    /// Saved SSH (or, for `sftp://`, SFTP) connections this points to: same host (case-insensitive)
     /// and port; the same user if one is named (link or default), any user
     /// otherwise.
     pub fn matches<'a>(&self, profile: &'a Profile, settings: &Settings) -> Vec<&'a Connection> {
@@ -277,7 +298,13 @@ impl HostSpec {
         profile
             .connections
             .iter()
-            .filter(|c| c.protocol.is_ssh())
+            .filter(|c| {
+                if self.sftp {
+                    c.protocol.is_sftp()
+                } else {
+                    c.protocol.is_ssh()
+                }
+            })
             .filter(|c| c.port == port && c.host.trim().eq_ignore_ascii_case(&self.host))
             .filter(|c| user.is_empty() || saved_user(c, &profile.identities) == user)
             .collect()
@@ -305,6 +332,7 @@ mod tests {
             user: user.map(str::to_string),
             host: host.into(),
             port,
+            sftp: false,
         }
     }
 
@@ -347,6 +375,58 @@ mod tests {
     }
 
     #[test]
+    fn sftp_forms() {
+        let sftp = |user: Option<&str>, host: &str, port: Option<u16>| HostSpec {
+            sftp: true,
+            ..spec(user, host, port)
+        };
+        assert_eq!(
+            parse("sftp://deploy@Files.LAN:2222"),
+            Ok(sftp(Some("deploy"), "files.lan", Some(2222)))
+        );
+        assert_eq!(parse("SFTP://h/"), Ok(sftp(None, "h", None)));
+        assert_eq!(parse("sftp://[::1]"), Ok(sftp(None, "::1", None)));
+        // ssh:// stays a terminal.
+        assert!(!parse("ssh://h").unwrap().sftp);
+        assert_eq!(parse("sftp://u:pw@h"), Err(ParseError::Password));
+        assert_eq!(parse("sftp://h/etc"), Err(ParseError::BadUrl));
+        assert_eq!(parse("sftp://h?x"), Err(ParseError::BadUrl));
+        assert_eq!(
+            parse("sftp://-oProxyCommand=calc"),
+            Err(ParseError::BadHost)
+        );
+        assert!(parse("sftp:/h").is_err());
+        assert_eq!(parse("ftp://h"), Err(ParseError::BadUrl));
+        // No handler is registered for it: never a start argument.
+        assert!(!is_link("sftp://h"));
+        let s = sftp(Some("u"), "h", Some(2200));
+        assert_eq!(s.canonical(), "sftp://u@h:2200");
+        assert_eq!(parse(&s.canonical()), Ok(s));
+    }
+
+    #[test]
+    fn sftp_matches_only_sftp_connections() {
+        use crate::model::Protocol;
+        let mk = |p: Protocol| Connection {
+            host: "h".into(),
+            port: 22,
+            protocol: p,
+            ..Connection::default()
+        };
+        let profile = Profile {
+            connections: vec![mk(Protocol::Ssh), mk(Protocol::Sftp)],
+            ..Profile::default()
+        };
+        let settings = Settings::default();
+        let ssh = parse("h").unwrap().matches(&profile, &settings);
+        assert_eq!(ssh.len(), 1);
+        assert_eq!(ssh[0].protocol, Protocol::Ssh);
+        let sftp = parse("sftp://h").unwrap().matches(&profile, &settings);
+        assert_eq!(sftp.len(), 1);
+        assert_eq!(sftp[0].protocol, Protocol::Sftp);
+    }
+
+    #[test]
     fn evil_inputs_are_rejected() {
         use ParseError::*;
         let cases: &[(&str, ParseError)] = &[
@@ -372,7 +452,7 @@ mod tests {
             ("ssh://host/path", BadUrl),
             ("ssh://host?x=1", BadUrl),
             ("ssh://host#frag", BadUrl),
-            ("sftp://host", BadUrl),
+            ("scp://host", BadUrl),
             ("ssh:host", BadUrl),
             ("http://host", BadUrl),
             ("a@b@host", BadUser),
