@@ -17,7 +17,7 @@ use gpui_component::{
 use rust_i18n::t;
 
 use super::{Control, Field, Row, Section, SettingsModel, choice, dialogs, element, style};
-use crate::model::{HighlightRule, HlColor, LogFormat};
+use crate::model::{HighlightRule, HlColor, LogFormat, ShellIntegration};
 use crate::term::highlight::{self, MAX_PATTERN, RuleError};
 use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
@@ -58,6 +58,66 @@ fn shade(c: HlColor, cx: &App) -> Hsla {
 fn terminal_bg(cx: &App) -> Hsla {
     let p = crate::term::snapshot::Palette::campbell(cx.theme().is_dark());
     gpui::rgb((u32::from(p.bg.r) << 16) | (u32::from(p.bg.g) << 8) | u32::from(p.bg.b)).into()
+}
+
+const SHELL_INTEGRATIONS: &[(ShellIntegration, &str)] = &[
+    (ShellIntegration::Off, "shell.mode.off"),
+    (ShellIntegration::Automatic, "shell.mode.automatic"),
+    (ShellIntegration::Manual, "shell.mode.manual"),
+];
+
+/// "Shell integration" section: default mode, finish notifications and
+/// the manual setup lines.
+pub(super) fn shell_integration_section(m: &Entity<SettingsModel>) -> Section {
+    let m = m.clone();
+    Section::new()
+        .title("settings.group.shell_integration")
+        .desc("settings.shell_integration_hint")
+        .row(
+            Row::new(
+                "shell-integration",
+                IconName::SquareTerminal,
+                "settings.shell_integration",
+                choice(
+                    SHELL_INTEGRATIONS,
+                    |s| s.shell_integration,
+                    |s, v| s.shell_integration = v,
+                ),
+            )
+            .desc("settings.shell_integration_desc")
+            .field(field!(shell_integration)),
+        )
+        .row(
+            Row::new(
+                "command-notify",
+                IconName::Bell,
+                "settings.command_notify_secs",
+                Control::Number {
+                    range: (0., 86_400., 5.),
+                    get: |s| f64::from(s.command_notify_secs),
+                    set: |s, v| s.command_notify_secs = v as u32,
+                },
+            )
+            .desc("settings.command_notify_secs_desc")
+            .field(field!(command_notify_secs)),
+        )
+        .row(
+            Row::new(
+                "shell-help",
+                IconName::Info,
+                "settings.shell_integration_lines",
+                Control::Element(element(move |_, cx| {
+                    let font = m.read(cx).settings(cx).font_family.clone();
+                    Button::new("shell-help")
+                        .label(t!("settings.shell_integration_lines_button").to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            crate::ui::shell_help::open(font.clone().into(), window, cx)
+                        })
+                        .into_any_element()
+                })),
+            )
+            .desc("settings.shell_integration_lines_desc"),
+        )
 }
 
 /// "Session log" section.

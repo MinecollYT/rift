@@ -60,6 +60,12 @@ pub mod cmd {
             NewLocalTab,
             ToggleFiles,
             TogglePaneZoom,
+            PrevCommand,
+            NextCommand,
+            CopyCommandOutput,
+            CopyCommand,
+            CommandHistory,
+            ShellIntegrationHelp,
         ]
     );
 
@@ -203,6 +209,35 @@ const TABLE: &[(Action, [&str; 5])] = &[
         Action::TogglePaneZoom,
         ["ctrl-shift-z", "", "", "", "ctrl-b z"],
     ),
+    // Rift's own (shell integration), the same in every preset. Without
+    // command blocks the terminal passes Ctrl+Up/Down on to the shell.
+    (
+        Action::PrevCommand,
+        ["ctrl-up", "ctrl-up", "ctrl-up", "ctrl-up", "ctrl-up"],
+    ),
+    (
+        Action::NextCommand,
+        [
+            "ctrl-down",
+            "ctrl-down",
+            "ctrl-down",
+            "ctrl-down",
+            "ctrl-down",
+        ],
+    ),
+    (Action::CopyCommandOutput, ["", "", "", "", ""]),
+    (Action::CopyCommand, ["", "", "", "", ""]),
+    (
+        Action::CommandHistory,
+        [
+            "ctrl-shift-r",
+            "ctrl-shift-r",
+            "ctrl-shift-r",
+            "ctrl-shift-r",
+            "ctrl-shift-r",
+        ],
+    ),
+    (Action::ShellIntegrationHelp, ["", "", "", "", ""]),
 ];
 
 /// Every action with its documented binding in `p`, `None` where the origin
@@ -396,6 +431,12 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::NewLocalTab => Box::new(NewLocalTab),
         Action::ToggleFiles => Box::new(ToggleFiles),
         Action::TogglePaneZoom => Box::new(TogglePaneZoom),
+        Action::PrevCommand => Box::new(PrevCommand),
+        Action::NextCommand => Box::new(NextCommand),
+        Action::CopyCommandOutput => Box::new(CopyCommandOutput),
+        Action::CopyCommand => Box::new(CopyCommand),
+        Action::CommandHistory => Box::new(CommandHistory),
+        Action::ShellIntegrationHelp => Box::new(ShellIntegrationHelp),
     }
 }
 

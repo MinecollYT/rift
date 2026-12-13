@@ -102,8 +102,21 @@ pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> 
         })
     };
     match id {
-        ShellId::Pwsh => builtin(&found.pwsh, &["-NoLogo"]),
-        ShellId::PowerShell => builtin(&found.powershell, &["-NoLogo"]),
+        ShellId::Pwsh | ShellId::PowerShell => {
+            let program = if *id == ShellId::Pwsh {
+                &found.pwsh
+            } else {
+                &found.powershell
+            };
+            let mut l = builtin(program, &["-NoLogo"])?;
+            // Shell integration: a fixed script, passed encoded (no file).
+            if settings.powershell_integration
+                && let Args::Escaped(args) = &mut l.args
+            {
+                args.extend(crate::shell_integration::powershell_args());
+            }
+            Some(l)
+        }
         ShellId::Cmd => builtin(&found.cmd, &[]),
         ShellId::Wsl(name) => {
             if !found.wsl.contains(name) {

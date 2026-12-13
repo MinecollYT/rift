@@ -2365,6 +2365,12 @@ impl Render for RiftApp {
             .on_action(
                 cx.listener(|this, _: &cmd::ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &cmd::ShellIntegrationHelp, window, cx| {
+                    let font = this.workspace.read(cx).config.settings.font_family.clone();
+                    crate::ui::shell_help::open(font.into(), window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)
             }))

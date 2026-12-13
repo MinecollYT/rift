@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::model::{
     Auth, Bell, CopyMode, CursorStyle, Identity, KeySource, KeymapPreset, Language, Login, Rgba,
-    Settings, Theme,
+    Settings, ShellIntegration, Theme,
 };
 
 /// "Where are you coming from?" choices.
@@ -147,6 +147,10 @@ pub struct WelcomeState {
     pub agent_keys: Vec<KeyPick>,
     /// `None` = keep the current config folder.
     pub config_dir: Option<PathBuf>,
+    /// Shell integration for new connections. Preselected: what the
+    /// settings say (Off on a fresh install; Rift types nothing into a
+    /// server unless the user opts in).
+    pub shell_integration: ShellIntegration,
 }
 
 /// What Get started changes, for the summary under the button.
@@ -162,6 +166,7 @@ pub enum Change {
     Font(String, f32),
     Identities(usize),
     ConfigDir(PathBuf),
+    ShellIntegration(ShellIntegration),
 }
 
 impl WelcomeState {
@@ -177,6 +182,7 @@ impl WelcomeState {
             file_keys: Vec::new(),
             agent_keys: Vec::new(),
             config_dir: None,
+            shell_integration: base.shell_integration,
             base,
         }
     }
@@ -195,6 +201,7 @@ impl WelcomeState {
         s.accent = self.accent;
         s.font_family = self.font_family.clone();
         s.font_size = self.font_size;
+        s.shell_integration = self.shell_integration;
         s
     }
 
@@ -247,6 +254,9 @@ impl WelcomeState {
         if n.font_family != b.font_family || n.font_size != b.font_size {
             out.push(Change::Font(n.font_family.clone(), n.font_size));
         }
+        if n.shell_integration != b.shell_integration {
+            out.push(Change::ShellIntegration(n.shell_integration));
+        }
         let ids = self.identities().len();
         if ids > 0 {
             out.push(Change::Identities(ids));
@@ -282,6 +292,19 @@ mod tests {
         apply_origin(Origin::Tmux, &mut s);
         assert_eq!(s.keymap_preset, KeymapPreset::Tmux);
         assert_eq!(s.copy_mode, CopyMode::default());
+    }
+
+    #[test]
+    fn shell_integration_pick_is_applied() {
+        let mut w = WelcomeState::new(Settings::default());
+        // Off preselected: nothing typed into servers without opting in.
+        assert_eq!(w.shell_integration, ShellIntegration::Off);
+        w.shell_integration = ShellIntegration::Automatic;
+        assert_eq!(w.settings().shell_integration, ShellIntegration::Automatic);
+        assert!(
+            w.changes()
+                .contains(&Change::ShellIntegration(ShellIntegration::Automatic))
+        );
     }
 
     #[test]

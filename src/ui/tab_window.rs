@@ -89,6 +89,23 @@ fn entries(cx: &App) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// Brings the window and tab that show `view` to the front and focuses its
+/// pane (a notification was clicked). False if no window shows it.
+pub fn focus_view(view: &gpui::AnyView, cx: &mut App) -> bool {
+    for e in entries(cx) {
+        let Some(tabs) = e.tabs.upgrade() else {
+            continue;
+        };
+        if tabs.update(cx, |t, cx| t.activate_view(view, cx)) {
+            e.window
+                .update(cx, |_, window, _| window.activate_window())
+                .ok();
+            return true;
+        }
+    }
+    false
+}
+
 /// Live sessions in all windows (an update install ends them all).
 pub fn all_open_sessions(cx: &App) -> usize {
     entries(cx)
