@@ -189,7 +189,7 @@ impl ConnectError {
 impl ConnectError {
     /// No TCP connection: DNS, refused, unreachable or timed out, with
     /// every address the race tried.
-    pub(super) fn from_tcp(f: Failure, host: &str, port: u16, timeout: Duration) -> Self {
+    pub(crate) fn from_tcp(f: Failure, host: &str, port: u16, timeout: Duration) -> Self {
         let secs = timeout.as_secs();
         match f {
             Failure::Resolve(e) => Self::new(

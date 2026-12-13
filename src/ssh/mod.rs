@@ -10,12 +10,14 @@ pub mod key_cache;
 pub mod known_hosts;
 pub mod runtime;
 pub mod session;
-mod tcp;
+pub(crate) mod tcp;
 
 pub use error::ConnectError;
 #[allow(unused_imports)]
 // consumed by the terminal view (Task 8) and the main window (Task 10)
-pub use session::{ConnectOptions, ExecError, Hop, SessionEvent, SessionHandle, connect};
+pub use session::{
+    ConnectOptions, ExecError, Hop, SessionEvent, SessionHandle, SftpChannel, connect,
+};
 
 #[cfg(test)]
 mod tests;

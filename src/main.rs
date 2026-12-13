@@ -15,6 +15,7 @@ mod share;
 mod ssh;
 mod store;
 mod term;
+mod transfer;
 mod ui;
 mod update;
 mod widgets;

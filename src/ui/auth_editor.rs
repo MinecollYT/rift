@@ -58,6 +58,8 @@ pub struct AuthEditor {
     passphrase: Entity<InputState>,
     /// Last key action result: (is_error, message).
     status: Option<(bool, String)>,
+    /// Only the password method (FTP logins); the method buttons are hidden.
+    password_only: bool,
 }
 
 impl AuthEditor {
@@ -139,7 +141,17 @@ impl AuthEditor {
             save_passphrase,
             passphrase,
             status: None,
+            password_only: false,
         }
+    }
+
+    /// Restricts the form to a password login (FTP) or lifts that again.
+    pub fn set_password_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.password_only = on;
+        if on {
+            self.kind = Kind::Password;
+        }
+        cx.notify();
     }
 
     /// Whether a secret of `kind` exists for the stored login.
@@ -398,38 +410,40 @@ impl Render for AuthEditor {
                     .description(l("auth.username_hint"))
                     .child(Input::new(&self.username).aria_label(l("editor.user"))),
             )
-            .child(
-                field().label(l("auth.method")).child(
-                    ButtonGroup::new("auth-kind")
-                        .small()
-                        .child(tab(
-                            "auth-password",
-                            "auth.kind.password",
-                            Icon::new(RiftIcon::Lock),
-                            Kind::Password,
-                        ))
-                        .child(tab(
-                            "auth-key",
-                            "auth.kind.key",
-                            Icon::new(RiftIcon::KeyRound),
-                            Kind::Key,
-                        ))
-                        .child(tab(
-                            "auth-agent",
-                            "auth.kind.agent",
-                            Icon::new(IconName::Bot),
-                            Kind::Agent,
-                        ))
-                        .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
-                            let kind = match clicked.first() {
-                                Some(0) => Kind::Password,
-                                Some(1) => Kind::Key,
-                                _ => Kind::Agent,
-                            };
-                            this.set_kind(kind, cx);
-                        })),
-                ),
-            );
+            .when(!self.password_only, |form| {
+                form.child(
+                    field().label(l("auth.method")).child(
+                        ButtonGroup::new("auth-kind")
+                            .small()
+                            .child(tab(
+                                "auth-password",
+                                "auth.kind.password",
+                                Icon::new(RiftIcon::Lock),
+                                Kind::Password,
+                            ))
+                            .child(tab(
+                                "auth-key",
+                                "auth.kind.key",
+                                Icon::new(RiftIcon::KeyRound),
+                                Kind::Key,
+                            ))
+                            .child(tab(
+                                "auth-agent",
+                                "auth.kind.agent",
+                                Icon::new(IconName::Bot),
+                                Kind::Agent,
+                            ))
+                            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                                let kind = match clicked.first() {
+                                    Some(0) => Kind::Password,
+                                    Some(1) => Kind::Key,
+                                    _ => Kind::Agent,
+                                };
+                                this.set_kind(kind, cx);
+                            })),
+                    ),
+                )
+            });
         form = match self.kind {
             Kind::Password => form
                 .child(

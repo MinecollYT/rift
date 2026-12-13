@@ -21,14 +21,14 @@ pub(super) const STAGGER: Duration = Duration::from_millis(250);
 
 /// One address tried: `None` while (or if) it never answered.
 #[derive(Debug)]
-pub(super) struct Attempt {
+pub(crate) struct Attempt {
     pub addr: SocketAddr,
     pub error: Option<io::Error>,
 }
 
 /// Why no TCP connection came up.
 #[derive(Debug)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     /// The name did not resolve (or resolved to nothing).
     Resolve(io::Error),
     /// Resolving took longer than the timeout.
@@ -42,7 +42,7 @@ pub(super) enum Failure {
 
 /// Resolves `host` and connects to the first address that answers, all
 /// within `timeout`. On failure every address tried is reported.
-pub(super) async fn connect(
+pub(crate) async fn connect(
     host: &str,
     port: u16,
     timeout: Duration,

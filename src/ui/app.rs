@@ -3,7 +3,7 @@
 //! they work wherever focus is (sidebar, search box, terminal).
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -670,6 +670,11 @@ impl Workspace {
     }
 }
 
+/// Stand-in until the file panel exists.
+fn files_pending(name: &str, window: &mut Window, cx: &mut App) {
+    window.push_notification(t!("transfer.panel_pending", name = name).to_string(), cx);
+}
+
 /// Live SSH sessions (connecting or connected) in all tabs.
 fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
@@ -788,7 +793,15 @@ pub struct RiftApp {
     /// family is resolved off the UI thread first (see [`Self::sync_term_font`]).
     term_font: String,
     _term_font_task: Option<Task<()>>,
+    /// Plain FTP connections whose cleartext warning was accepted since
+    /// Rift started (asked again after a restart, never stored).
+    plain_ftp_confirmed: HashSet<Uuid>,
     _subs: Vec<Subscription>,
+}
+
+/// Whether opening `conn` must first show the plain FTP warning.
+fn needs_plain_warning(conn: &Connection, confirmed: &HashSet<Uuid>) -> bool {
+    conn.protocol.is_plain() && !confirmed.contains(&conn.id)
 }
 
 /// Waits this long after the last font family change before resolving it,
@@ -894,6 +907,7 @@ impl RiftApp {
             background: Background::default(),
             term_font: String::new(),
             _term_font_task: None,
+            plain_ftp_confirmed: HashSet::new(),
             _subs: subs,
         };
         app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
@@ -1455,6 +1469,10 @@ impl RiftApp {
     /// Opens a session to `target` in a new tab, or next to the focused
     /// pane with `split` (a new tab if none is open).
     fn open(&mut self, target: Target, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if target.conn.protocol.is_ftp() {
+            self.open_files(&target.conn, window, cx);
+            return;
+        }
         let title = display_name(&target.conn).to_string();
         let color = target.conn.color;
         let icon = target.conn.icon.clone();
@@ -1472,6 +1490,31 @@ impl RiftApp {
                 tabs.set_pane_focus(pane, focus);
             }
         });
+    }
+
+    /// A file (FTP/FTPS) connection. Plain FTP asks first, once per run and
+    /// connection. The file panel is not built yet, so this ends in a note.
+    fn open_files(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
+        let name = display_name(conn).to_string();
+        if needs_plain_warning(conn, &self.plain_ftp_confirmed) {
+            let (id, this) = (conn.id, cx.entity().downgrade());
+            let body = t!("transfer.plain_dialog_body", name = name).to_string();
+            dialogs::confirm(
+                window,
+                cx,
+                t!("transfer.plain_dialog_title").to_string(),
+                body,
+                t!("transfer.plain_dialog_ok").to_string(),
+                move |window, cx| {
+                    let name = name.clone();
+                    this.update(cx, |app, _| app.plain_ftp_confirmed.insert(id))
+                        .ok();
+                    files_pending(&name, window, cx);
+                },
+            );
+            return;
+        }
+        files_pending(&name, window, cx);
     }
 
     /// Target of the terminal in the focused pane, if any.
@@ -2524,6 +2567,25 @@ identity = "{shared}"
         let mut ws = workspace(d.path());
         assert!(ws.edit_settings(|s| s.font_size = 17.0).unwrap().is_err());
         assert_eq!(ws.config.settings.font_size, 17.0);
+    }
+
+    #[test]
+    fn plain_ftp_warns_until_confirmed() {
+        use crate::model::Protocol;
+        let mut c = conn("x");
+        let mut confirmed = HashSet::new();
+        assert!(!needs_plain_warning(&c, &confirmed), "SSH never warns");
+        c.protocol = Protocol::Ftps;
+        assert!(!needs_plain_warning(&c, &confirmed), "FTPS is encrypted");
+        c.protocol = Protocol::Ftp;
+        assert!(needs_plain_warning(&c, &confirmed));
+        confirmed.insert(c.id);
+        assert!(!needs_plain_warning(&c, &confirmed));
+        let other = Connection {
+            protocol: Protocol::Ftp,
+            ..conn("y")
+        };
+        assert!(needs_plain_warning(&other, &confirmed), "per connection");
     }
 
     #[test]

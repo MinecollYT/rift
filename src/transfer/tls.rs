@@ -1,0 +1,162 @@
+//! FTPS certificate check: normal WebPKI verification (Mozilla roots,
+//! host name), plus trust on first use for certificates that fail it
+//! (self-signed, private CA). Such a certificate is accepted only when its
+//! SHA-256 fingerprint equals the one pinned on the connection. Anything
+//! else fails the handshake; the verifier remembers what it saw so the
+//! caller can ask the user (no pin) or block (pin differs).
+
+use std::sync::{Arc, Mutex};
+
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+
+/// SHA-256 of the DER certificate as colon-separated upper-case hex, the
+/// form `openssl x509 -fingerprint -sha256` and browsers show.
+pub fn fingerprint(cert: &[u8]) -> String {
+    let digest = Sha256::digest(cert);
+    let mut out = String::with_capacity(digest.len() * 3);
+    for (i, b) in digest.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+/// What the verifier saw on a rejected certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub fingerprint: String,
+    /// Why WebPKI refused it (English, from rustls).
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct PinningVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    pin: Option<String>,
+    rejected: Mutex<Option<Rejected>>,
+}
+
+impl PinningVerifier {
+    /// The certificate of the last failed check, if any.
+    pub fn rejected(&self) -> Option<Rejected> {
+        self.rejected.lock().ok()?.clone()
+    }
+}
+
+impl ServerCertVerifier for PinningVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let fp = fingerprint(end_entity.as_ref());
+                if self
+                    .pin
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&fp))
+                {
+                    return Ok(ServerCertVerified::assertion());
+                }
+                if let Ok(mut slot) = self.rejected.lock() {
+                    *slot = Some(Rejected {
+                        fingerprint: fp,
+                        reason: e.to_string(),
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    // The handshake signature is always checked, pinned or not: it proves
+    // the server holds the certificate's private key.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Mozilla's root store (`webpki-roots`), built on first FTPS connect.
+pub fn default_roots() -> Arc<RootCertStore> {
+    static ROOTS: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            Arc::new(RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+        })
+        .clone()
+}
+
+/// Client config (ring, TLS 1.2 + 1.3) with a [`PinningVerifier`] over
+/// `roots` and `pin`. The verifier is returned too, to read what it rejected.
+/// ring because aws-lc-rs needs NASM; its deprecation only notes the
+/// missing post-quantum key exchange (same choice as the updater).
+#[allow(deprecated)]
+pub fn client_config(
+    roots: Arc<RootCertStore>,
+    pin: Option<String>,
+) -> Result<(Arc<ClientConfig>, Arc<PinningVerifier>), rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+        .build()
+        .map_err(|e| rustls::Error::General(e.to_string()))?;
+    let verifier = Arc::new(PinningVerifier {
+        inner,
+        pin,
+        rejected: Mutex::new(None),
+    });
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    Ok((Arc::new(config), verifier))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_format() {
+        let fp = fingerprint(b"abc");
+        assert_eq!(fp.len(), 32 * 3 - 1);
+        assert!(fp.starts_with("BA:78:16:BF"), "{fp}");
+    }
+}
