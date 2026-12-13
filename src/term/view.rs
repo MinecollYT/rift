@@ -105,6 +105,15 @@ enum Phase {
     Closed { reason: ConnectError },
 }
 
+impl Phase {
+    /// Counts for the close confirmation: an SSH session connecting or
+    /// connected, a local shell starting or running. A closed session or an
+    /// exited shell does not.
+    fn is_open(&self) -> bool {
+        !matches!(self, Phase::Closed { .. })
+    }
+}
+
 /// A question the session waits for. Dropping it (tab closed, session
 /// ended) drops the reply sender, which the session reads as "no".
 /// What a text prompt asks for.
@@ -476,9 +485,10 @@ impl TerminalView {
         (self.connected() && self.local.is_none()).then_some(&self.session)
     }
 
-    /// Whether the session is still connecting or connected.
+    /// Whether the session is still connecting or connected (a local shell:
+    /// starting or running). Close confirmations count these.
     pub fn is_open(&self) -> bool {
-        !matches!(self.phase, Phase::Closed { .. })
+        self.phase.is_open()
     }
 
     /// Whether input reaches the shell (macros are sent only then).
@@ -1849,6 +1859,57 @@ mod tests {
         assert!(is_text_input(&key_down("ctrl-alt-q->@", true)));
         assert!(is_text_input(&key_down("a->a", false)));
         assert!(!is_text_input(&key_down("ctrl-c", false)));
+    }
+
+    #[test]
+    fn close_confirmation_counts_running_sessions_and_shells_only() {
+        assert!(Phase::Connecting.is_open());
+        assert!(Phase::Connected.is_open());
+        assert!(
+            !Phase::Closed {
+                reason: ConnectError::by_user()
+            }
+            .is_open()
+        );
+        // A local shell that exited (any code) no longer counts.
+        let exited = ConnectError::new(
+            crate::ssh::error::ErrorKind::ClosedByServer,
+            "The process exited with code 0.",
+        );
+        assert!(!Phase::Closed { reason: exited }.is_open());
+    }
+
+    /// A real local shell: running counts, exited does not (the view's
+    /// phase follows these events, see `on_event`).
+    #[cfg(windows)]
+    #[test]
+    fn local_shell_counts_until_it_exits() {
+        let found = crate::local::Detected {
+            cmd: std::env::var_os("ComSpec").map(Into::into),
+            ..Default::default()
+        };
+        let launch = crate::local::launch(&crate::local::ShellId::Cmd, &found, &Default::default())
+            .expect("cmd");
+        let (handle, mut rx) = crate::local::pty::start(&launch, (80, 24));
+        let mut phase = Phase::Connecting;
+        assert!(phase.is_open());
+        let mut seen_running = false;
+        handle.write(b"exit 0\r".to_vec());
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                SessionEvent::Connected => {
+                    phase = Phase::Connected;
+                    seen_running = phase.is_open();
+                }
+                SessionEvent::Closed { reason } => {
+                    phase = Phase::Closed { reason };
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen_running);
+        assert!(!phase.is_open());
     }
 
     #[test]

@@ -683,7 +683,8 @@ fn files_pending(name: &str, window: &mut Window, cx: &mut App) {
     window.push_notification(t!("transfer.panel_pending", name = name).to_string(), cx);
 }
 
-/// Live SSH sessions (connecting or connected) in all tabs.
+/// Live SSH sessions (connecting or connected) and running local shells in
+/// all tabs: what the close confirmation counts.
 fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
         .views()
