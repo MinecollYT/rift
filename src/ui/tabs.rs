@@ -740,8 +740,24 @@ impl TabsView {
 
     /// Meta of the active tab's focused pane (what the title bar shows).
     pub fn active_tab(&self) -> Option<&PaneMeta> {
-        let tab = self.tabs.get(self.active)?;
-        self.panes.get(&tab.focused).map(|s| &s.meta)
+        self.tab_meta(self.tabs.get(self.active)?)
+    }
+
+    /// Title and icon of `tab`: its focused pane's, except that a file
+    /// panel next to a terminal (or another pane) does not turn the tab into
+    /// a folder tab; the first other pane speaks for it then.
+    fn tab_meta(&self, tab: &Tab) -> Option<&PaneMeta> {
+        let focused = self.panes.get(&tab.focused).map(|s| &s.meta)?;
+        if focused.kind != PaneKind::Files {
+            return Some(focused);
+        }
+        let other = tab
+            .root
+            .leaves()
+            .into_iter()
+            .filter_map(|id| self.panes.get(&id).map(|s| &s.meta))
+            .find(|m| m.kind != PaneKind::Files);
+        Some(other.unwrap_or(focused))
     }
 
     /// Whether any tab is open.
@@ -1113,18 +1129,22 @@ impl TabsView {
             let movable = self.can_detach(Detach::Tab(ix));
             let group: gpui::SharedString = format!("tab-{ix}").into();
             let meta = self
-                .panes
-                .get(&tab.focused)
-                .map(|s| s.meta.clone())
+                .tab_meta(tab)
+                .cloned()
                 .unwrap_or_else(|| PaneMeta::new(String::new(), PaneKind::Terminal));
             let title: SharedString = meta.title.clone().into();
             let menu_tabs = this.clone();
             let log_term = self.terminal_of(tab);
             let count = tab.root.pane_count();
             let log_file = self.log_file_of(tab.root.leaves(), cx);
+            let tip = title.clone();
             div()
                 .id(("tab", ix))
                 .group(group.clone())
+                // The full title when the tab is too narrow for it.
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
                 .h_flex()
                 .flex_shrink(1.)
                 .min_w(px(96.))
@@ -1693,6 +1713,9 @@ impl Render for TabsView {
                 .items_center()
                 .justify_center()
                 .gap_2()
+                // Text never touches the panel edges in a narrow window.
+                .px_6()
+                .text_center()
                 .child(
                     gpui::img(super::icons::LOGO_LARGE)
                         .size(px(64.))

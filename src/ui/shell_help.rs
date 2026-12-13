@@ -61,10 +61,10 @@ fn block(
                 .font_family(mono)
                 .text_xs()
                 .child(
-                    div()
-                        .v_flex()
-                        .min_w_full()
-                        .children(code.lines().map(|l| div().whitespace_nowrap().child(l.to_string()))),
+                    div().v_flex().min_w_full().children(
+                        code.lines()
+                            .map(|l| div().whitespace_nowrap().child(l.to_string())),
+                    ),
                 ),
         )
 }
@@ -76,15 +76,12 @@ pub fn open(mono: SharedString, window: &mut Window, cx: &mut App) {
         let muted = cx.theme().muted_foreground;
         // Title and padding stay on screen in small windows.
         let max_h = (window.viewport_size().height - px(160.)).clamp(px(160.), px(560.));
-        let mut body = div()
-            .v_flex()
-            .gap_4()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("shell.help.intro").to_string()),
-            );
+        let mut body = div().v_flex().gap_4().child(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(t!("shell.help.intro").to_string()),
+        );
         for (key, shell) in [
             ("copy-bash", Shell::Bash),
             ("copy-zsh", Shell::Zsh),

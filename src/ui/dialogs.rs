@@ -12,10 +12,10 @@ use gpui::{
     IntoElement, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement as _, Styled,
     Window, canvas, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 use zeroize::Zeroizing;

@@ -53,6 +53,7 @@ use crate::transfer::listing::{self, SortKey};
 use crate::transfer::perms::{self, Accounts, PermState};
 use crate::transfer::remote::{AttrChange, Opener, Remote};
 use crate::transfer::{Entry, EntryKind, FileTransfer as _, TransferError, path};
+use crate::ui::notice::{self, Tone};
 
 const ROW_H: f32 = 26.;
 /// How often the queue's progress is redrawn while a job runs.
@@ -658,13 +659,20 @@ impl FilePanelView {
         );
     }
 
+    /// SFTP over a terminal's session. A server without a working SFTP
+    /// subsystem ends in the "no SFTP" notice, never an endless "Connecting".
     fn open_with(&mut self, opener: Opener, window: &mut Window, cx: &mut Context<Self>) {
         let rx = {
             let opener = opener.clone();
             on_runtime(async move {
-                let mut r = opener.open().await?;
-                let home = r.home().await.unwrap_or_else(|_| "/".into());
-                Ok::<_, TransferError>((r, home))
+                let open = async {
+                    let mut r = opener.open().await?;
+                    let home = r.home().await.unwrap_or_else(|_| "/".into());
+                    Ok::<_, TransferError>((r, home))
+                };
+                tokio::time::timeout(crate::ssh::session::EXEC_TIMEOUT * 2, open)
+                    .await
+                    .unwrap_or(Err(TransferError::SftpUnavailable))
             })
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -1853,6 +1861,7 @@ impl FilePanelView {
             label: t!("files.show_hidden").to_string(),
             enabled: true,
             pressed: Some(self.show_hidden),
+            key: None,
             run: |this, _, cx| this.toggle_hidden(cx),
         }];
         if self.can_follow() {
@@ -1862,6 +1871,7 @@ impl FilePanelView {
                 label: t!("files.follow").to_string(),
                 enabled: true,
                 pressed: Some(self.follow),
+                key: None,
                 run: |this, _, cx| this.toggle_follow(cx),
             });
         }
@@ -1872,6 +1882,7 @@ impl FilePanelView {
                 label: t!("files.new_folder").to_string(),
                 enabled: ready,
                 pressed: None,
+                key: Some("F7".into()),
                 run: |this, window, cx| this.new_folder(window, cx),
             },
             Tool {
@@ -1880,6 +1891,7 @@ impl FilePanelView {
                 label: t!("files.upload").to_string(),
                 enabled: ready,
                 pressed: None,
+                key: None,
                 run: |this, window, cx| this.pick_upload(window, cx),
             },
             Tool {
@@ -1888,6 +1900,7 @@ impl FilePanelView {
                 label: t!("files.download").to_string(),
                 enabled: ready && self.selection().iter().any(|e| e.kind != EntryKind::Dir),
                 pressed: None,
+                key: None,
                 run: |this, window, cx| this.download_selected(false, window, cx),
             },
             Tool {
@@ -1896,6 +1909,7 @@ impl FilePanelView {
                 label: t!("files.open_in_editor").to_string(),
                 enabled: ready && one_file,
                 pressed: None,
+                key: None,
                 run: |this, window, cx| this.edit_selected(window, cx),
             },
             Tool {
@@ -1904,6 +1918,7 @@ impl FilePanelView {
                 label: t!("files.chmod").to_string(),
                 enabled: has_sel && self.can_chmod(),
                 pressed: None,
+                key: Some(t!("files.key_chmod").to_string()),
                 run: |this, window, cx| this.chmod_selected(window, cx),
             },
             Tool {
@@ -1912,6 +1927,7 @@ impl FilePanelView {
                 label: t!("files.copy_path").to_string(),
                 enabled: ready && cursor.is_some(),
                 pressed: None,
+                key: None,
                 run: |this, _, cx| this.copy_path(cx),
             },
         ]);
@@ -1982,7 +1998,11 @@ impl FilePanelView {
             .child(self.render_path_bar(window, cx))
             .children(tools.into_iter().take(fit).map(|t| {
                 let run = t.run;
-                tool(t.id, t.icon, t.label)
+                let tip = match &t.key {
+                    Some(k) => format!("{} ({k})", t.label),
+                    None => t.label.clone(),
+                };
+                tool(t.id, t.icon, tip)
                     .disabled(!t.enabled)
                     .when_some(t.pressed, |b, on| b.selected(on))
                     .on_click(
@@ -2012,6 +2032,9 @@ impl FilePanelView {
                                         });
                                     if let Some(on) = t.pressed {
                                         item = item.checked(on);
+                                    }
+                                    if let Some(k) = &t.key {
+                                        item = item.shortcut(k.clone());
                                     }
                                     menu = menu.item(item);
                                 }
@@ -2322,18 +2345,24 @@ impl FilePanelView {
             |this, window, cx| this.download_selected(true, window, cx),
         ))
         .separator()
-        .item(item(
-            t!("files.rename").to_string(),
-            Icon::new(RiftIcon::Pencil),
-            one,
-            |this, window, cx| this.rename_cursor(window, cx),
-        ))
-        .item(item(
-            t!("files.chmod").to_string(),
-            Icon::new(RiftIcon::Lock),
-            !sel.is_empty() && self.can_chmod(),
-            |this, window, cx| this.chmod_selected(window, cx),
-        ))
+        .item(
+            item(
+                t!("files.rename").to_string(),
+                Icon::new(RiftIcon::Pencil),
+                one,
+                |this, window, cx| this.rename_cursor(window, cx),
+            )
+            .shortcut("F2"),
+        )
+        .item(
+            item(
+                t!("files.chmod").to_string(),
+                Icon::new(RiftIcon::Lock),
+                !sel.is_empty() && self.can_chmod(),
+                |this, window, cx| this.chmod_selected(window, cx),
+            )
+            .shortcut(t!("files.key_chmod").to_string()),
+        )
         .item(item(
             t!("files.copy_path").to_string(),
             Icon::new(IconName::Copy),
@@ -2341,12 +2370,15 @@ impl FilePanelView {
             |this, _, cx| this.copy_path(cx),
         ))
         .separator()
-        .item(item(
-            t!("files.delete").to_string(),
-            Icon::new(RiftIcon::Trash),
-            !sel.is_empty(),
-            |this, window, cx| this.delete_selected(window, cx),
-        ))
+        .item(
+            item(
+                t!("files.delete").to_string(),
+                Icon::new(RiftIcon::Trash),
+                !sel.is_empty(),
+                |this, window, cx| this.delete_selected(window, cx),
+            )
+            .shortcut(t!("files.key_delete").to_string()),
+        )
     }
 
     fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2552,7 +2584,7 @@ impl FilePanelView {
                 .text_color(muted)
                 .child(t!("files.connecting", name = self.name.as_str()).to_string())
                 .into_any_element(),
-            // Centered dialog like the login prompts.
+            // The shared notice card, like the terminal's connection errors.
             Phase::Failed(msg) => div()
                 .flex_1()
                 .flex()
@@ -2560,21 +2592,16 @@ impl FilePanelView {
                 .justify_center()
                 .p_4()
                 .child(
-                    div()
-                        .v_flex()
-                        .gap_3()
-                        .p_4()
+                    notice::card(Some(Tone::Danger), cx)
                         .min_w(px(280.))
-                        .max_w(px(520.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(danger)
-                        .bg(theme.popover)
-                        .shadow(super::menu::flyout_shadow(cx))
-                        .text_sm()
-                        .child(div().text_color(danger).child(msg.clone()))
+                        .child(notice::message(
+                            t!("files.failed_title").to_string(),
+                            Some(msg.clone()),
+                            Tone::Danger,
+                            cx,
+                        ))
                         .child(
-                            div().h_flex().justify_end().child(
+                            notice::actions().child(
                                 Button::new("files-retry")
                                     .primary()
                                     .small()
@@ -2709,6 +2736,8 @@ struct Tool {
     enabled: bool,
     /// A toggle and whether it is on.
     pressed: Option<bool>,
+    /// Keyboard shortcut: in the tooltip, and in the menu's shortcut column.
+    key: Option<String>,
     run: fn(&mut FilePanelView, &mut Window, &mut Context<FilePanelView>),
 }
 

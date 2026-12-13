@@ -13,17 +13,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::super::tools::ToolPage;
 use gpui::{
     AsyncWindowContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, PlatformInput, Point, WeakEntity, point, px, size,
 };
-use super::super::tools::ToolPage;
 use uuid::Uuid;
 
 use super::*;
-use crate::model::{
-    Credentials, Folder, Forward, ForwardKind, Login, Protocol, TagColor,
-};
+use crate::model::{Credentials, Folder, Forward, ForwardKind, Login, Protocol, TagColor};
 
 type Cx = AsyncWindowContext;
 
@@ -155,7 +153,9 @@ impl Tour {
     /// window's message queue.
     async fn vk(&self, cx: &mut Cx, vk: u16) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
-        let hwnd = self.win(cx, |window, _| platform::window_handle(window)).unwrap_or(0);
+        let hwnd = self
+            .win(cx, |window, _| platform::window_handle(window))
+            .unwrap_or(0);
         // SAFETY: posting messages to our own live window.
         unsafe {
             PostMessageW(hwnd as _, WM_KEYDOWN, vk as usize, 1);
@@ -348,7 +348,8 @@ impl Tour {
 
     /// The terminal in the focused pane.
     fn term(&self, cx: &mut Cx) -> Option<Entity<TerminalView>> {
-        self.app(cx, |app, _, cx| app.focused_terminal(cx)).flatten()
+        self.app(cx, |app, _, cx| app.focused_terminal(cx))
+            .flatten()
     }
 
     /// Waits up to `secs` for the focused terminal to show a prompt.
@@ -384,15 +385,18 @@ impl Tour {
         self.wait(cx, 1500).await;
         self.resize(cx, 1280., 820.);
         self.wait(cx, 400).await;
-        let ids = self.app(cx, |app, window, cx| seed(app, window, cx)).unwrap();
+        let ids = self.app(cx, seed).unwrap();
         self.wait(cx, 2500).await;
 
         // ---- main window, sidebar and tab bar menus ----
         self.shot(cx, "01_main_window").await;
-        self.menu_at(cx, 130., 210., "02_menu_sidebar_connection").await;
+        self.menu_at(cx, 130., 210., "02_menu_sidebar_connection")
+            .await;
         self.menu_at(cx, 60., 165., "02_menu_sidebar_folder").await;
-        self.dropdown_at(cx, 130., 54., "02_menu_profile_switcher").await;
-        self.dropdown_at(cx, 309., 54., "03_menu_new_tab_dropdown").await;
+        self.dropdown_at(cx, 130., 54., "02_menu_profile_switcher")
+            .await;
+        self.dropdown_at(cx, 309., 54., "03_menu_new_tab_dropdown")
+            .await;
         self.menu_at(cx, 343., 54., "03_menu_tools_button").await;
         self.hover(cx, 240., 209.).await;
         self.shot(cx, "04_tooltip_jump_warning").await;
@@ -474,26 +478,36 @@ impl Tour {
                 self.shot(cx, &format!("{name}_result")).await;
             }
             let t = tools.clone();
-            self.win(cx, move |_, cx| t.update(cx, |t, cx| t.tour_passphrase(true, cx)));
+            self.win(cx, move |_, cx| {
+                t.update(cx, |t, cx| t.tour_passphrase(true, cx))
+            });
             self.shot(cx, "24_tools_passphrase").await;
-            self.win(cx, move |_, cx| tools.update(cx, |t, cx| t.tour_passphrase(false, cx)));
+            self.win(cx, move |_, cx| {
+                tools.update(cx, |t, cx| t.tour_passphrase(false, cx))
+            });
         }
         self.close_tabs(cx);
 
         // ---- palette, quick connect, run macro ----
-        self.win(cx, |window, cx| window.dispatch_action(Box::new(cmd::CommandPalette), cx));
+        self.win(cx, |window, cx| {
+            window.dispatch_action(Box::new(cmd::CommandPalette), cx)
+        });
         self.shot(cx, "30_command_palette").await;
         self.click(cx, 640., 150., MouseButton::Left).await;
         self.type_text(cx, "set").await;
         self.shot(cx, "31_command_palette_filtered").await;
         self.reset(cx).await;
-        self.win(cx, |window, cx| window.dispatch_action(Box::new(cmd::QuickConnect), cx));
+        self.win(cx, |window, cx| {
+            window.dispatch_action(Box::new(cmd::QuickConnect), cx)
+        });
         self.type_text(cx, "deploy@192.0.2.5:2200").await;
         self.shot(cx, "32_quick_connect").await;
         self.app(cx, |app, window, cx| {
             app.workspace.update(cx, |ws, _| {
-                ws.config.quick_connect_history =
-                    vec!["root@192.0.2.7".into(), "admin@router.example.com:2222".into()];
+                ws.config.quick_connect_history = vec![
+                    "root@192.0.2.7".into(),
+                    "admin@router.example.com:2222".into(),
+                ];
             });
             app.quick.update(cx, |q, cx| q.focus(window, cx));
         });
@@ -542,7 +556,8 @@ impl Tour {
         self.shot(cx, "61_welcome_customize").await;
         for i in 1..=5 {
             self.scroll(cx, 0.5, 0.5, -500.);
-            self.shot(cx, &format!("61_welcome_customize_scroll{i}")).await;
+            self.shot(cx, &format!("61_welcome_customize_scroll{i}"))
+                .await;
         }
         self.app(cx, |app, _, cx| {
             app.welcome = None;
@@ -580,7 +595,8 @@ impl Tour {
         self.wait(cx, 2000).await;
         self.shot(cx, "94_narrow_files").await;
         // Overflow menu of the narrow file toolbar.
-        self.dropdown_at(cx, 778., 91., "95_narrow_files_overflow_menu").await;
+        self.dropdown_at(cx, 778., 91., "95_narrow_files_overflow_menu")
+            .await;
         self.close_tabs(cx);
         self.resize(cx, 640., 520.);
         self.wait(cx, 500).await;
@@ -599,12 +615,16 @@ impl Tour {
         // Import previews with fake data.
         if let Some(fx) = self.fixtures.clone() {
             let home = platform::home_dir();
-            let previews: Vec<(&str, Box<dyn FnOnce() -> io::Result<crate::import::Preview>>)> = vec![
+            type MakePreview = Box<dyn FnOnce() -> io::Result<crate::import::Preview>>;
+            let previews: Vec<(&str, MakePreview)> = vec![
                 ("50_import_ssh_config", {
                     let (p, h) = (home.join(".ssh").join("config"), home.clone());
                     Box::new(move || crate::import::ssh_config(&p, &h))
                 }),
-                ("51_import_putty", Box::new(|| Ok(crate::import::putty(fake_putty())))),
+                (
+                    "51_import_putty",
+                    Box::new(|| Ok(crate::import::putty(fake_putty()))),
+                ),
                 ("52_import_mobaxterm", {
                     let (p, h) = (fx.join("MobaXterm.ini"), home.clone());
                     Box::new(move || crate::import::mobaxterm_file(&p, &h))
@@ -693,7 +713,10 @@ impl Tour {
             self.shot(cx, "58_profile_export").await;
             self.reset(cx).await;
             let profile = self.win(cx, |_, cx| ws.read(cx).profile.clone()).unwrap();
-            for (name, pass) in [("58_profile_import_plain", None), ("58_profile_import_encrypted", Some("pw"))] {
+            for (name, pass) in [
+                ("58_profile_import_plain", None),
+                ("58_profile_import_encrypted", Some("pw")),
+            ] {
                 let Ok(bytes) = crate::share::export(&profile, pass, None) else {
                     continue;
                 };
@@ -750,7 +773,9 @@ impl Tour {
         self.shot(cx, "59_plain_ftp_warning").await;
         self.reset(cx).await;
         self.close_tabs(cx);
-        self.win(cx, |window, cx| crate::ui::shell_help::open("consolas".into(), window, cx));
+        self.win(cx, |window, cx| {
+            crate::ui::shell_help::open("consolas".into(), window, cx)
+        });
         self.shot(cx, "59_shell_help").await;
         self.reset(cx).await;
     }
@@ -771,9 +796,29 @@ impl Tour {
         // Shell integration marks, echoed back by the echo server.
         let mut s = Vec::new();
         let cmds: [(&str, &[&str], i32); 4] = [
-            ("ls -la /var/www", &["total 12", "drwxr-xr-x 3 www-data www-data 4096 Dec 13 10:12 .", "drwxr-xr-x 14 root root 4096 Nov  2 08:01 ..", "-rw-r--r-- 1 www-data www-data  612 Dec 13 10:12 index.html"], 0),
-            ("systemctl status nginx", &["nginx.service - A high performance web server", "   Active: active (running) since Fri 2026-12-11"], 0),
-            ("cat /etc/shadow", &["cat: /etc/shadow: Permission denied"], 1),
+            (
+                "ls -la /var/www",
+                &[
+                    "total 12",
+                    "drwxr-xr-x 3 www-data www-data 4096 Dec 13 10:12 .",
+                    "drwxr-xr-x 14 root root 4096 Nov  2 08:01 ..",
+                    "-rw-r--r-- 1 www-data www-data  612 Dec 13 10:12 index.html",
+                ],
+                0,
+            ),
+            (
+                "systemctl status nginx",
+                &[
+                    "nginx.service - A high performance web server",
+                    "   Active: active (running) since Fri 2026-12-11",
+                ],
+                0,
+            ),
+            (
+                "cat /etc/shadow",
+                &["cat: /etc/shadow: Permission denied"],
+                1,
+            ),
             ("journalctl -u nginx -n 40", &[], 0),
         ];
         for (cmd, out, code) in cmds {
@@ -782,7 +827,9 @@ impl Tour {
             s.extend_from_slice(b"\x1b]133;C\x07\r");
             let lines: Vec<String> = if out.is_empty() {
                 (1..=40)
-                    .map(|i| format!("Dec 13 10:{i:02}:00 web-01 nginx[812]: GET /api/v1/items/{i} 200"))
+                    .map(|i| {
+                        format!("Dec 13 10:{i:02}:00 web-01 nginx[812]: GET /api/v1/items/{i} 200")
+                    })
                     .collect()
             } else {
                 out.iter().map(|l| l.to_string()).collect()
@@ -826,20 +873,34 @@ impl Tour {
         self.app(cx, |app, window, cx| app.toggle_files(window, cx));
         self.wait(cx, 1500).await;
         self.shot(cx, "78_term_files_panel_no_sftp").await;
+        // The echo server never answers the subsystem request: the panel
+        // gives up after the exec timeout and shows the "no SFTP" notice.
+        self.wait(cx, 16_500).await;
+        self.shot(cx, "78_term_files_panel_no_sftp_failed").await;
         self.app(cx, |app, window, cx| app.toggle_files(window, cx));
         // Split + zoom.
-        self.app(cx, |app, window, cx| app.open_tools_at(Place::Split(Axis::Horizontal), window, cx));
+        self.app(cx, |app, window, cx| {
+            app.open_tools_at(Place::Split(Axis::Horizontal), window, cx)
+        });
         self.shot(cx, "79_split_term_tools").await;
-        self.app(cx, |app, _, cx| app.tabs.update(cx, |t, cx| t.toggle_zoom(cx)));
+        self.app(cx, |app, _, cx| {
+            app.tabs.update(cx, |t, cx| t.toggle_zoom(cx))
+        });
         self.shot(cx, "79_split_zoomed").await;
-        self.app(cx, |app, _, cx| app.tabs.update(cx, |t, cx| t.toggle_zoom(cx)));
-        // Docking drop zones: drag the tools pane header onto the terminal.
-        self.drag(cx, (290., 87.), (480., 450.), "79_dock_drop_zones").await;
+        self.app(cx, |app, _, cx| {
+            app.tabs.update(cx, |t, cx| t.toggle_zoom(cx))
+        });
+        // Docking drop zones: drag the terminal pane header onto the tools
+        // pane (a pane over itself shows no zones).
+        self.drag(cx, (290., 87.), (1150., 300.), "79_dock_drop_zones")
+            .await;
         self.reset(cx).await;
         // Tab context menu.
         self.menu_at(cx, 330., 54., "79_menu_tab").await;
         // Torn-off window.
-        self.app(cx, |app, _, cx| app.tabs.update(cx, |t, cx| t.tear_off_focused_pane(cx)));
+        self.app(cx, |app, _, cx| {
+            app.tabs.update(cx, |t, cx| t.tear_off_focused_pane(cx))
+        });
         self.shot_others(cx, "79_torn_off_window").await;
         self.close_tabs(cx);
 
@@ -882,7 +943,8 @@ impl Tour {
         self.key(cx, "down");
         self.key(cx, "down");
         self.shot(cx, "86_files_listing_selected").await;
-        self.dropdown_at(cx, 1255., 91., "86_files_overflow_menu").await;
+        self.dropdown_at(cx, 1255., 91., "86_files_overflow_menu")
+            .await;
         self.menu_at(cx, 500., 160., "86_files_context_menu").await;
         self.key(cx, "down");
         self.key(cx, "alt-enter");
@@ -905,8 +967,8 @@ impl Tour {
 }
 
 fn fake_putty() -> Vec<crate::import::PuttySession> {
-    let s = |key: &str, host: &str, port: u32, user: &str, proto: &str| {
-        crate::import::PuttySession {
+    let s =
+        |key: &str, host: &str, port: u32, user: &str, proto: &str| crate::import::PuttySession {
             key: key.into(),
             host: Some(host.into()),
             port: Some(port),
@@ -914,13 +976,18 @@ fn fake_putty() -> Vec<crate::import::PuttySession> {
             protocol: Some(proto.into()),
             key_file: None,
             agent_fwd: None,
-        }
-    };
+        };
     vec![
         s("Default%20Settings", "", 22, "", "ssh"),
         s("web%2001", "web-01.example.com", 22, "deploy", "ssh"),
         s("router", "192.0.2.1", 23, "admin", "telnet"),
-        s("db%20primary%20(prod)", "192.0.2.10", 2222, "postgres", "ssh"),
+        s(
+            "db%20primary%20(prod)",
+            "192.0.2.10",
+            2222,
+            "postgres",
+            "ssh",
+        ),
         s("serial", "COM1", 0, "", "serial"),
     ]
 }
@@ -932,7 +999,17 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
     let ws = app.workspace.read(cx);
     let existing = ws.profile.connections.clone();
     let find = |name: &str| existing.iter().find(|c| c.name == name).map(|c| c.id);
-    if let (Some(db), Some(sftp), Some(ftp), Some(ftps), Some(rdp), Some(echo), Some(mismatch), Some(local_ftp), Some(cancel)) = (
+    if let (
+        Some(db),
+        Some(sftp),
+        Some(ftp),
+        Some(ftps),
+        Some(rdp),
+        Some(echo),
+        Some(mismatch),
+        Some(local_ftp),
+        Some(cancel),
+    ) = (
         find("db-primary"),
         find("files-sftp"),
         find("legacy-ftp"),
@@ -943,7 +1020,17 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
         find("ftp (local)"),
         find("echo cancel"),
     ) {
-        return Ids { db, sftp, ftp, ftps, rdp, echo, mismatch, local_ftp, cancel };
+        return Ids {
+            db,
+            sftp,
+            ftp,
+            ftps,
+            rdp,
+            echo,
+            mismatch,
+            local_ftp,
+            cancel,
+        };
     }
     let prod = Folder {
         id: Uuid::new_v4(),
@@ -985,7 +1072,6 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             },
             public_key: None,
         },
-        ..Default::default()
     };
     let own = |user: &str| {
         Credentials::Own(Login {
@@ -994,19 +1080,26 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             public_key: None,
         })
     };
-    let c = |name: &str, host: &str, port: u16, protocol: Protocol, folder: Option<Uuid>| Connection {
-        name: name.into(),
-        host: host.into(),
-        port,
-        protocol,
-        folder,
-        ..Default::default()
-    };
+    let c =
+        |name: &str, host: &str, port: u16, protocol: Protocol, folder: Option<Uuid>| Connection {
+            name: name.into(),
+            host: host.into(),
+            port,
+            protocol,
+            folder,
+            ..Default::default()
+        };
     let bastion = Connection {
         color: Some(TagColor::Orange),
         icon: Some("shield".into()),
         credentials: Credentials::Identity { id: ident.id },
-        ..c("bastion", "bastion.example.com", 22, Protocol::Ssh, Some(prod.id))
+        ..c(
+            "bastion",
+            "bastion.example.com",
+            22,
+            Protocol::Ssh,
+            Some(prod.id),
+        )
     };
     let db = Connection {
         jump_host: Some(bastion.id),
@@ -1047,12 +1140,24 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
     let web1 = Connection {
         color: Some(TagColor::Green),
         credentials: Credentials::Identity { id: ident.id },
-        ..c("web-01", "web-01.example.com", 22, Protocol::Ssh, Some(web.id))
+        ..c(
+            "web-01",
+            "web-01.example.com",
+            22,
+            Protocol::Ssh,
+            Some(web.id),
+        )
     };
     let web2 = Connection {
         color: Some(TagColor::Green),
         credentials: Credentials::Identity { id: ident.id },
-        ..c("web-02", "web-02.example.com", 22, Protocol::Ssh, Some(web.id))
+        ..c(
+            "web-02",
+            "web-02.example.com",
+            22,
+            Protocol::Ssh,
+            Some(web.id),
+        )
     };
     let long = Connection {
         credentials: own("administrator-with-a-long-name"),
@@ -1081,7 +1186,13 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
     let ftps = Connection {
         credentials: own("ftpuser"),
         tls_pin: Some("SHA256:4f:9a:00:12".into()),
-        ..c("secure-ftps", "ftp.example.com", 990, Protocol::FtpsImplicit, Some(lab.id))
+        ..c(
+            "secure-ftps",
+            "ftp.example.com",
+            990,
+            Protocol::FtpsImplicit,
+            Some(lab.id),
+        )
     };
     let rdp = Connection {
         credentials: own("Administrator"),
@@ -1091,24 +1202,54 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             height: 1080,
             ..Default::default()
         },
-        ..c("win-desktop", "192.0.2.40", 3389, Protocol::Rdp, Some(lab.id))
+        ..c(
+            "win-desktop",
+            "192.0.2.40",
+            3389,
+            Protocol::Rdp,
+            Some(lab.id),
+        )
     };
     let echo = Connection {
         credentials: own("deploy"),
-        ..c("echo (local)", "127.0.0.1", 2222, Protocol::Ssh, Some(test.id))
+        ..c(
+            "echo (local)",
+            "127.0.0.1",
+            2222,
+            Protocol::Ssh,
+            Some(test.id),
+        )
     };
     let mismatch = Connection {
         credentials: own("deploy"),
-        ..c("echo key changed", "127.0.0.1", 2223, Protocol::Ssh, Some(test.id))
+        ..c(
+            "echo key changed",
+            "127.0.0.1",
+            2223,
+            Protocol::Ssh,
+            Some(test.id),
+        )
     };
     let cancel = Connection {
         credentials: own("deploy"),
-        ..c("echo cancel", "127.0.0.1", 2222, Protocol::Ssh, Some(test.id))
+        ..c(
+            "echo cancel",
+            "127.0.0.1",
+            2222,
+            Protocol::Ssh,
+            Some(test.id),
+        )
     };
     let local_ftp = Connection {
         credentials: own("demo"),
         skip_plain_warning: true,
-        ..c("ftp (local)", "127.0.0.1", 2121, Protocol::Ftp, Some(test.id))
+        ..c(
+            "ftp (local)",
+            "127.0.0.1",
+            2121,
+            Protocol::Ftp,
+            Some(test.id),
+        )
     };
     let loose = Connection {
         credentials: own(""),
@@ -1181,7 +1322,11 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         anyhow::ensure!(w > 0 && h > 0, "empty client area");
         let grab = |from_screen: bool| -> Vec<u8> {
-            let src = GetDC(if from_screen { std::ptr::null_mut() } else { hwnd });
+            let src = GetDC(if from_screen {
+                std::ptr::null_mut()
+            } else {
+                hwnd
+            });
             let mdc = CreateCompatibleDC(src);
             let bmp = CreateCompatibleBitmap(src, w, h);
             let old = SelectObject(mdc, bmp);
@@ -1201,18 +1346,38 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
             bi.bmiHeader.biBitCount = 32;
             bi.bmiHeader.biCompression = BI_RGB;
             let mut buf = vec![0u8; (w * h * 4) as usize];
-            GetDIBits(mdc, bmp, 0, h as u32, buf.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS);
+            GetDIBits(
+                mdc,
+                bmp,
+                0,
+                h as u32,
+                buf.as_mut_ptr().cast(),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
             SelectObject(mdc, old);
             DeleteObject(bmp);
             DeleteDC(mdc);
-            ReleaseDC(if from_screen { std::ptr::null_mut() } else { hwnd }, src);
+            ReleaseDC(
+                if from_screen {
+                    std::ptr::null_mut()
+                } else {
+                    hwnd
+                },
+                src,
+            );
             buf
         };
         let mut buf = grab(false);
-        if buf.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0) {
+        if buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+        {
             buf = grab(true);
         }
-        for p in buf.chunks_exact_mut(4) {
+        for p in buf.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
             p[3] = 255;
         }

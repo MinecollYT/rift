@@ -293,8 +293,9 @@ impl ToolsView {
             ToolPage::Ports => {
                 self.scan_host
                     .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
-                self.scan_ports
-                    .update(cx, |s, cx| s.set_value("21,22,80,443,2121,2222,3389", window, cx));
+                self.scan_ports.update(cx, |s, cx| {
+                    s.set_value("21,22,80,443,2121,2222,3389", window, cx)
+                });
                 self.show_closed = true;
                 self.start_scan(window, cx);
             }
@@ -649,6 +650,9 @@ impl ToolsView {
         let has_results = !self.scan.results.is_empty();
         let colors = state_colors(cx);
         let mono = cx.theme().mono_font_family.clone();
+        // As tall as its rows, up to 320 px (then it scrolls), so the card
+        // fits its content like the other tools.
+        let list_h = px((shown.len() as f32 * 22.).min(320.));
         let list = uniform_list("tools-scan-results", shown.len(), {
             let shown = shown.clone();
             let mono = mono.clone();
@@ -674,7 +678,7 @@ impl ToolsView {
                     .collect()
             }
         })
-        .h(px(320.));
+        .h(list_h);
         div()
             .v_flex()
             .gap_3()

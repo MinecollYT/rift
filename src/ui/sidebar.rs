@@ -878,7 +878,12 @@ impl SidebarView {
     }
 
     /// Preview of an import; nothing changes until "Import".
-    pub(crate) fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_import(
+        &mut self,
+        preview: Preview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.entity().downgrade();
         let preview = Rc::new(preview);
         let title = t!(preview.source.title_key()).to_string();
@@ -1450,30 +1455,44 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             }
             // Long names and targets are cut; the tooltip has both in full.
             let tip: SharedString = format!("{}  {target}", c.name).into();
-            list =
-                list.child(
-                    div()
-                        .v_flex()
-                        .min_w_0()
-                        .text_sm()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("import-row-{}", c.name)))
-                                .h_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(div().flex_none().max_w(px(200.)).truncate().child(c.name.clone()))
-                                .child(div().flex_1().min_w_0().truncate().text_color(muted).child(target))
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                                }),
-                        )
-                        .when_some(c.key_file.as_ref(), |d, k| {
-                            d.child(div().text_xs().text_color(muted).child(
+            list = list.child(
+                div()
+                    .v_flex()
+                    .min_w_0()
+                    .text_sm()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("import-row-{}", c.name)))
+                            .h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .child(c.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(target),
+                            )
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            }),
+                    )
+                    .when_some(c.key_file.as_ref(), |d, k| {
+                        d.child(
+                            div().text_xs().text_color(muted).child(
                                 t!("import.key", path = k.display().to_string()).to_string(),
-                            ))
-                        }),
-                );
+                            ),
+                        )
+                    }),
+            );
         }
     }
     if !p.skipped.is_empty() {

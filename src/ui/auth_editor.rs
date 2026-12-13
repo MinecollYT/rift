@@ -446,15 +446,21 @@ impl Render for AuthEditor {
         form = match self.kind {
             Kind::Password => form
                 .child(
-                    field().child(
-                        Switch::new("save-password")
-                            .checked(self.save_password)
-                            .label(l("editor.save_password"))
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.save_password = *checked;
-                                cx.notify();
-                            })),
-                    ),
+                    // The hint sits right under its switch, as a field
+                    // description (not a separate form row with a full gap).
+                    field()
+                        .child(
+                            Switch::new("save-password")
+                                .checked(self.save_password)
+                                .label(l("editor.save_password"))
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.save_password = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!self.save_password, |f| {
+                            f.description(l("auth.password_asked"))
+                        }),
                 )
                 .when(self.save_password, |form| {
                     form.child(
@@ -490,14 +496,6 @@ impl Render for AuthEditor {
                                         )),
                                 ),
                         ),
-                    )
-                })
-                .when(!self.save_password, |form| {
-                    form.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(l("auth.password_asked")),
                     )
                 }),
             Kind::Key => {

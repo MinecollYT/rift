@@ -84,3 +84,36 @@ pub fn section_title(text: impl Into<gpui::SharedString>) -> impl IntoElement {
         .font_semibold()
         .child(text.into())
 }
+
+/// The "add" row at the end of a list, the same in every list (settings
+/// rows like "New profile", macros, identities): a card with a plus icon,
+/// what gets added, and the button that adds it.
+pub fn add_row(
+    text: impl Into<gpui::SharedString>,
+    button: impl IntoElement,
+    cx: &App,
+) -> gpui::Div {
+    let s = surfaces(cx);
+    let muted = cx.theme().muted_foreground;
+    div()
+        .h_flex()
+        .w_full()
+        .min_h(px(64.))
+        .gap_4()
+        .px_4()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(s.card_border)
+        .bg(s.card)
+        .child(
+            div()
+                .flex_none()
+                .w(px(20.))
+                .flex()
+                .justify_center()
+                .child(gpui_component::Icon::new(gpui_component::IconName::Plus).text_color(muted)),
+        )
+        .child(div().flex_1().min_w_0().text_sm().child(text.into()))
+        .child(div().flex_none().child(button))
+}

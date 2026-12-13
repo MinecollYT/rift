@@ -29,7 +29,14 @@ pub async fn open(ssh: &SessionHandle) -> Result<SftpTransfer, TransferError> {
         .await
         .map_err(|_| TransferError::SftpUnavailable)?
         .map_err(|_| TransferError::SftpUnavailable)?;
-    SftpTransfer::over(channel).await
+    // A server that accepts the subsystem but never speaks SFTP would
+    // leave the file panel at "Connecting" forever.
+    tokio::time::timeout(
+        crate::ssh::session::EXEC_TIMEOUT,
+        SftpTransfer::over(channel),
+    )
+    .await
+    .unwrap_or(Err(TransferError::SftpUnavailable))
 }
 
 fn remote(e: SftpError) -> TransferError {

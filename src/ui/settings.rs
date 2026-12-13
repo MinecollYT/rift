@@ -109,7 +109,7 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
 }
 
 /// Named accent choices; `None` = Rift purple.
-const ACCENTS: [(&str, Option<u32>); 7] = [
+pub const ACCENTS: [(&str, Option<u32>); 7] = [
     ("settings.accent.rift", None),
     ("editor.color.blue", Some(0x3b82f6)),
     ("editor.color.teal", Some(0x14b8a6)),
@@ -1307,10 +1307,11 @@ fn render_control(
         Control::Choice { labels, get, set } => {
             let ix = get(m.read(cx).settings(cx));
             let current = labels.get(ix).cloned().unwrap_or_default();
+            // One width for every settings dropdown (longer labels grow it).
             Button::new(id)
                 .outline()
                 .small()
-                .min_w(px(140.))
+                .min_w(px(180.))
                 .justify_between()
                 .label(current.clone())
                 .dropdown_caret(true)
@@ -1463,28 +1464,74 @@ fn choice<T: Copy + PartialEq + 'static>(
     }
 }
 
-/// Accent dropdown: the named colors, plus "Custom" while a color from
-/// config.toml is not one of them.
-fn accent_choice() -> Control {
-    let mut labels: Vec<SharedString> = ACCENTS
+/// Accent row: the same swatches as on the welcome page.
+fn accent_choice(m: &Entity<SettingsModel>) -> Control {
+    let m = m.clone();
+    Control::Element(element(move |_, cx| {
+        let current = m.read(cx).settings(cx).accent;
+        let m = m.clone();
+        accent_swatches(
+            current,
+            Rc::new(move |v, _, cx| m.update(cx, |m, cx| m.edit(|s| s.accent = v, cx))),
+            cx,
+        )
+    }))
+}
+
+/// Picks an accent (`None`: Rift purple).
+pub type PickAccent = Rc<dyn Fn(Option<Rgba>, &mut Window, &mut App)>;
+
+/// The accent picker of Settings and the welcome page: one swatch per
+/// named color, plus the custom color from config.toml while it is none of
+/// them. Each swatch has its name as tooltip and accessible label.
+pub fn accent_swatches(current: Option<Rgba>, pick: PickAccent, cx: &App) -> AnyElement {
+    let ring = cx.theme().foreground;
+    let named = ACCENTS.iter().any(|(_, hex)| hex.map(rgba_of) == current);
+    let custom = (!named)
+        .then_some(current)
+        .flatten()
+        .map(|c| ("settings.accent.custom", Some(c)));
+    let swatches = ACCENTS
         .iter()
-        .map(|(key, _)| t!(*key).to_string().into())
-        .collect();
-    labels.push(t!("settings.accent.custom").to_string().into());
-    Control::Choice {
-        labels,
-        get: Rc::new(|s| {
-            ACCENTS
-                .iter()
-                .position(|(_, hex)| hex.map(rgba_of) == s.accent)
-                .unwrap_or(ACCENTS.len())
-        }),
-        set: Rc::new(|s, ix| {
-            if let Some((_, hex)) = ACCENTS.get(ix) {
-                s.accent = hex.map(rgba_of);
-            }
-        }),
-    }
+        .map(|(key, hex)| (*key, hex.map(rgba_of)))
+        .chain(custom);
+    div()
+        .h_flex()
+        .flex_wrap()
+        .gap_1()
+        .children(swatches.enumerate().map(|(i, (key, value))| {
+            let color: Hsla = match value {
+                None => rgb(RIFT_PURPLE).into(),
+                Some(c) => gpui::Rgba {
+                    r: c.r as f32 / 255.,
+                    g: c.g as f32 / 255.,
+                    b: c.b as f32 / 255.,
+                    a: 1.,
+                }
+                .into(),
+            };
+            let name: SharedString = t!(key).to_string().into();
+            let pick = pick.clone();
+            let tip = name.clone();
+            div()
+                .id(("accent", i))
+                .size(px(28.))
+                .p(px(3.))
+                .rounded_full()
+                .cursor_pointer()
+                .border_2()
+                .border_color(if value == current {
+                    ring
+                } else {
+                    gpui::transparent_black()
+                })
+                .child(div().size_full().rounded_full().bg(color))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(move |_: &ClickEvent, window, cx| pick(value, window, cx))
+        }))
+        .into_any_element()
 }
 
 fn element(f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> ElementFn {
@@ -1650,7 +1697,7 @@ fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                     "accent",
                     IconName::Palette,
                     "settings.accent.label",
-                    accent_choice(),
+                    accent_choice(m),
                 )
                 .desc("settings.accent.desc")
                 .field(field!(accent)),
@@ -2204,6 +2251,16 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
             let btn = |id: &'static str, key: &str| {
                 Button::new((id, ix)).small().label(t!(key).to_string())
             };
+            // Same icon buttons as the other lists (identities, macros).
+            let icon_btn = |id: &'static str, icon: Icon, key: &str| {
+                let text = t!(key).to_string();
+                Button::new((id, ix))
+                    .small()
+                    .ghost()
+                    .icon(icon)
+                    .tooltip(text.clone())
+                    .accessibility_label(text)
+            };
             let (m1, m2, m3, m4) = (m.clone(), m.clone(), m.clone(), m.clone());
             let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
             let (m5, n5) = (m.clone(), name.clone());
@@ -2257,8 +2314,13 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                         },
                     ))
                 })
-                .child(btn("rename", "settings.profiles.rename").ghost().on_click(
-                    move |_: &ClickEvent, window, cx| {
+                .child(
+                    icon_btn(
+                        "rename",
+                        Icon::new(RiftIcon::Pencil),
+                        "settings.profiles.rename",
+                    )
+                    .on_click(move |_: &ClickEvent, window, cx| {
                         let (m, from) = (m2.clone(), n2.clone());
                         ask_profile_name(
                             window,
@@ -2271,32 +2333,37 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                                 })
                             },
                         );
-                    },
-                ))
-                .child(
-                    btn("duplicate", "settings.profiles.duplicate")
-                        .ghost()
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            let (m, from) = (m3.clone(), n3.clone());
-                            ask_profile_name(
-                                window,
-                                cx,
-                                t!("settings.profiles.duplicate").to_string(),
-                                format!("{from} 2"),
-                                move |to, cx| {
-                                    m.update(cx, |m, cx| {
-                                        m.profile_op(|ws| ws.duplicate_profile(&from, &to), cx)
-                                    })
-                                },
-                            );
-                        }),
+                    }),
                 )
-                .child(btn("export", "share.export").ghost().on_click(
-                    move |_: &ClickEvent, window, cx| {
-                        let ws = m5.read(cx).workspace.clone();
-                        profile_share::export(ws, n5.clone(), window, cx);
-                    },
-                ))
+                .child(
+                    icon_btn(
+                        "duplicate",
+                        Icon::new(RiftIcon::CopyPlus),
+                        "settings.profiles.duplicate",
+                    )
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let (m, from) = (m3.clone(), n3.clone());
+                        ask_profile_name(
+                            window,
+                            cx,
+                            t!("settings.profiles.duplicate").to_string(),
+                            format!("{from} 2"),
+                            move |to, cx| {
+                                m.update(cx, |m, cx| {
+                                    m.profile_op(|ws| ws.duplicate_profile(&from, &to), cx)
+                                })
+                            },
+                        );
+                    }),
+                )
+                .child(
+                    icon_btn("export", Icon::new(RiftIcon::Download), "share.export").on_click(
+                        move |_: &ClickEvent, window, cx| {
+                            let ws = m5.read(cx).workspace.clone();
+                            profile_share::export(ws, n5.clone(), window, cx);
+                        },
+                    ),
+                )
                 .child(
                     Button::new(("delete", ix))
                         .small()
@@ -2350,7 +2417,9 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
             Button::new("move-config")
                 .label(t!("settings.storage.move").to_string())
                 .disabled(portable)
-                .when(portable, |b| b.tooltip(t!("settings.storage.portable").to_string()))
+                .when(portable, |b| {
+                    b.tooltip(t!("settings.storage.portable").to_string())
+                })
                 .on_click(move |_: &ClickEvent, _, cx| m.update(cx, |m, cx| m.move_config_dir(cx)))
                 .into_any_element()
         })),

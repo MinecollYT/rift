@@ -1567,23 +1567,6 @@ impl TerminalView {
             theme.muted_foreground,
             theme.danger,
         );
-        let shadow = crate::ui::menu::flyout_shadow(cx);
-        // Shrinks with a narrow pane (long fingerprints wrap) instead of
-        // being clipped by it.
-        let card = || {
-            div()
-                .v_flex()
-                .gap_3()
-                .p_4()
-                .w_full()
-                .min_w_0()
-                .max_w(px(520.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(border)
-                .bg(popover)
-                .shadow(shadow.clone())
-        };
         let centered = |child: gpui::AnyElement| {
             div()
                 .absolute()
@@ -1622,7 +1605,7 @@ impl TerminalView {
                 _ => None,
             };
             return Some(centered(
-                card()
+                notice::card(None, cx)
                     .border_color(danger)
                     .child(
                         div()
@@ -1676,7 +1659,7 @@ impl TerminalView {
         match (&self.prompt, &self.phase) {
             (Some(Prompt::HostKey { fingerprint, .. }), _) => {
                 Some(centered(
-                    card()
+                    notice::card(None, cx)
                         .child(
                             div()
                                 .font_semibold()
@@ -1746,7 +1729,7 @@ impl TerminalView {
                     }
                 };
                 Some(centered(
-                    card()
+                    notice::card(None, cx)
                         .min_w(px(320.))
                         .when_some(fallback.as_ref(), |d, why| {
                             d.child(notice::notice(
@@ -1828,9 +1811,8 @@ impl TerminalView {
                 // connection) is a centered dialog like the prompts; a normal
                 // end stays a bar so the output below remains readable.
                 let frame = if failure {
-                    card()
+                    notice::card(Some(Tone::Danger), cx)
                         .min_w(px(320.))
-                        .border_color(danger)
                         .child(notice.w_full())
                 } else {
                     div()

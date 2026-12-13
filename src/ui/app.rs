@@ -1838,7 +1838,10 @@ impl RiftApp {
             top += px(20. + 20. * issues as f32);
         }
         if cx.theme().notification.margins.top != top {
-            gpui_component::Theme::global_mut(cx).notification.margins.top = top;
+            gpui_component::Theme::global_mut(cx)
+                .notification
+                .margins
+                .top = top;
         }
     }
 

@@ -56,8 +56,6 @@ type LookFn = Box<dyn Fn(&Settings, &mut Window, &mut App)>;
 
 /// Font families that ship with Windows 11.
 const FONTS: [&str; 3] = ["Cascadia Mono", "Consolas", "Courier New"];
-/// Accent swatches; the first entry is Rift purple (`accent = None`).
-const ACCENTS: [u32; 6] = [0x8b5cf6, 0x3b82f6, 0x14b8a6, 0x22c55e, 0xf97316, 0xec4899];
 /// Width of the centered content column.
 const CONTENT_W: f32 = 640.;
 
@@ -317,32 +315,19 @@ impl WelcomeView {
             |s, v| s.font_family = v.into(),
             cx,
         );
-        let ring = cx.theme().foreground;
-        let accent = div()
-            .h_flex()
-            .gap_2()
-            .children(ACCENTS.iter().enumerate().map(|(i, c)| {
-                let rgba = (i > 0).then(|| rgba_of(*c));
-                let selected = s.accent == rgba;
-                div()
-                    .id(("accent", i))
-                    .size(px(26.))
-                    .p(px(2.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .border_2()
-                    .border_color(if selected {
-                        ring
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .child(div().size_full().rounded_full().bg(rgb(*c)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.state.accent = rgba;
-                        this.look_changed(window, cx);
-                    }))
-            }))
-            .into_any_element();
+        // The same picker as Settings > Appearance.
+        let this = cx.entity().downgrade();
+        let accent = super::settings::accent_swatches(
+            s.accent,
+            std::rc::Rc::new(move |v, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.state.accent = v;
+                    this.look_changed(window, cx);
+                })
+                .ok();
+            }),
+            cx,
+        );
         let size = div()
             .h_flex()
             .gap_2()
@@ -751,8 +736,10 @@ fn row(
 }
 
 fn note_row(text: String, divider: bool, cx: &App) -> AnyElement {
+    // Lines up with the titles of the icon rows above (px_4 + icon + gap_4).
     div()
-        .px_4()
+        .pl(px(52.))
+        .pr_4()
         .py_3()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
@@ -761,15 +748,6 @@ fn note_row(text: String, divider: bool, cx: &App) -> AnyElement {
         })
         .child(text)
         .into_any_element()
-}
-
-fn rgba_of(c: u32) -> Rgba {
-    Rgba {
-        r: (c >> 16) as u8,
-        g: (c >> 8) as u8,
-        b: c as u8,
-        a: 255,
-    }
 }
 
 fn agent_pick(entry: (PublicKey, String)) -> KeyPick {
@@ -858,7 +836,7 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
             .to_string(),
         ),
         Change::Accent => {
-            let c = accent.map_or(ACCENTS[0], |a| {
+            let c = accent.map_or(super::settings::RIFT_PURPLE, |a| {
                 (u32::from(a.r) << 16) | (u32::from(a.g) << 8) | u32::from(a.b)
             });
             Described {

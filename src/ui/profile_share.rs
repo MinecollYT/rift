@@ -10,9 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, IntoElement,
-    ParentElement, PathPromptOptions, Render, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement,
+    PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -524,7 +523,9 @@ impl Render for PreviewForm {
                         t!("share.auto_forward", name = connection, command = spec)
                     }
                     AutoRun::Jump { connection, via } => {
-                        let via = via.clone().unwrap_or_else(|| t!("share.missing_jump").to_string());
+                        let via = via
+                            .clone()
+                            .unwrap_or_else(|| t!("share.missing_jump").to_string());
                         t!("share.auto_jump", name = connection, via = via)
                     }
                     AutoRun::AgentForward { connection } => {

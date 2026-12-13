@@ -752,8 +752,11 @@ impl PassphraseForm {
 
     fn render_fields(&self, cx: &App) -> gpui::AnyElement {
         let theme = cx.theme();
-        let s = keymgr::strength(&self.pass.read(cx).value());
-        let warn = s <= Strength::Weak;
+        let typed = self.pass.read(cx).value();
+        let s = keymgr::strength(&typed);
+        // A hint, not an error: neutral until something is typed, then a
+        // weak passphrase gets the warning color.
+        let warn = !typed.is_empty() && s <= Strength::Weak;
         div()
             .v_flex()
             .gap_2()
@@ -774,7 +777,7 @@ impl PassphraseForm {
                 div()
                     .text_xs()
                     .text_color(if warn {
-                        theme.danger
+                        theme.warning
                     } else {
                         theme.muted_foreground
                     })
@@ -1608,61 +1611,57 @@ impl Render for KeyManagerView {
             .w_full()
             .gap_2()
             .pt_4()
+            // Title with the refresh button, the description at full width
+            // and the actions on their own row, so none squeezes the other.
             .child(
                 div()
                     .h_flex()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
-                            .v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_semibold()
-                                    .child(t!("keys.title").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(t!("keys.intro").to_string()),
-                            ),
+                            .text_base()
+                            .font_semibold()
+                            .child(t!("keys.title").to_string()),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("keys-refresh")
-                                    .ghost()
-                                    .icon(IconName::RefreshCw)
-                                    .tooltip(t!("keys.refresh").to_string())
-                                    .accessibility_label(t!("keys.refresh").to_string())
-                                    .on_click(
-                                        cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("keys-convert")
-                                    .label(t!("keys.convert").to_string())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        let done = Self::done_callback(cx);
-                                        let allow = this.allow_network(cx);
-                                        pick_and_convert(allow, window, cx, done);
-                                    })),
-                            )
-                            .child(
-                                Button::new("keys-generate")
-                                    .primary()
-                                    .icon(IconName::Plus)
-                                    .label(t!("keys.generate").to_string())
-                                    .on_click(move |_: &ClickEvent, window, cx| {
-                                        generate_dialog(view.clone(), workspace.clone(), window, cx)
-                                    }),
-                            ),
+                        Button::new("keys-refresh")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(t!("keys.refresh").to_string())
+                            .accessibility_label(t!("keys.refresh").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(t!("keys.intro").to_string()),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("keys-generate")
+                            .icon(IconName::Plus)
+                            .label(t!("keys.generate").to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                generate_dialog(view.clone(), workspace.clone(), window, cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("keys-convert")
+                            .label(t!("keys.convert").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let done = Self::done_callback(cx);
+                                let allow = this.allow_network(cx);
+                                pick_and_convert(allow, window, cx, done);
+                            })),
                     ),
             )
             .child(
