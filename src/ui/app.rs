@@ -47,6 +47,8 @@ use crate::term::view::{EditConnection, Target, TerminalView};
 use crate::widgets::config::WidgetPlace;
 use crate::{i18n, platform, update};
 
+mod local_tabs;
+
 /// Why a file is shown in a banner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Issue {
@@ -931,6 +933,7 @@ impl RiftApp {
         app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
         let settings = app.workspace.read(cx).config.settings.clone();
         app.sync_background(&settings, true, window, cx);
+        app.init_local_shells(cx);
         if first_run {
             app.open_welcome(true, window, cx);
         }
@@ -1573,6 +1576,10 @@ impl RiftApp {
     }
 
     fn duplicate_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(launch) = self.focused_local(cx) {
+            self.open_local(launch, None, window, cx);
+            return;
+        }
         if let Some(target) = self.focused_target(cx) {
             self.open(target, false, window, cx);
         }
@@ -1581,6 +1588,10 @@ impl RiftApp {
     /// Splits the focused pane; a terminal pane gets a new session to the
     /// same host, like Windows Terminal duplicating the profile.
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(launch) = self.focused_local(cx) {
+            self.open_local(launch, Some(axis), window, cx);
+            return;
+        }
         let Some(target) = self.focused_target(cx) else {
             self.tabs.update(cx, |tabs, cx| {
                 tabs.split_focused(axis, None, cx);
@@ -1887,6 +1898,13 @@ impl Render for RiftApp {
             .on_action(
                 cx.listener(|this, _: &cmd::RunMacro, window, cx| this.run_macro_popup(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &cmd::NewLocalTab, window, cx| {
+                this.open_local_shell(None, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &cmd::OpenLocalShell, window, cx| {
+                let id = crate::local::ShellId::parse(&a.id);
+                this.open_local_shell(id, None, window, cx)
+            }))
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)
             }))

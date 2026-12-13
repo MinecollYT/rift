@@ -192,6 +192,8 @@ pub enum Action {
     DuplicateTab,
     /// Opens the macro list ("Run macro...").
     RunMacro,
+    /// Opens the default local shell in a new tab.
+    NewLocalTab,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -271,6 +273,9 @@ pub struct Settings {
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
     /// Server widgets (sidebar area, status bar).
     pub widgets: WidgetSettings,
+    /// Local shell tabs: default shell and user profiles. Boxed to keep
+    /// `Settings` small (it travels in events by value).
+    pub local_shells: Box<crate::local::LocalShellSettings>,
 }
 
 impl Default for Settings {
@@ -305,6 +310,7 @@ impl Default for Settings {
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
+            local_shells: Default::default(),
         }
     }
 }

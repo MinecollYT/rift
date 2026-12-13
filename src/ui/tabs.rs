@@ -69,7 +69,13 @@ pub struct Tab {
     pub focused: PaneId,
 }
 
+/// Builds the local shell dropdown next to the "+" button.
+pub type LocalMenu =
+    std::rc::Rc<dyn Fn(super::menu::Menu, &mut Window, &mut gpui::App) -> super::menu::Menu>;
+
 pub struct TabsView {
+    /// Local shell list of the "+" dropdown (set by the window).
+    local_menu: Option<LocalMenu>,
     tabs: Vec<Tab>,
     active: usize,
     next_pane: u64,
@@ -100,6 +106,7 @@ pub fn tag_color(c: TagColor) -> Hsla {
 impl TabsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            local_menu: None,
             tabs: Vec::new(),
             active: 0,
             next_pane: 1,
@@ -108,6 +115,10 @@ impl TabsView {
             refocus: false,
             focus: cx.focus_handle(),
         }
+    }
+
+    pub fn set_local_menu(&mut self, menu: LocalMenu) {
+        self.local_menu = Some(menu);
     }
 
     fn alloc_pane(&mut self) -> PaneId {
@@ -439,6 +450,19 @@ impl TabsView {
                         window.dispatch_action(Box::new(cmd::NewTab), cx);
                     }),
             )
+            .when_some(self.local_menu.clone(), |d, menu| {
+                use super::menu::DropdownMenuExt as _;
+                d.child(
+                    Button::new("new-local-tab")
+                        .ghost()
+                        .small()
+                        .size(px(super::style::BAR_CONTROL_H))
+                        .icon(IconName::ChevronDown)
+                        .tooltip(t!("local.new_tab_menu").to_string())
+                        .accessibility_label(t!("local.new_tab_menu").to_string())
+                        .dropdown_menu(move |m, window, cx| menu(m, window, cx)),
+                )
+            })
             .child(div().flex_1())
             .child(
                 Button::new("run-macro")

@@ -44,6 +44,7 @@ use crate::model::{
 };
 use crate::{i18n, platform, store, update};
 
+mod local_page;
 mod widgets_page;
 
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
@@ -417,6 +418,7 @@ impl SettingsModel {
 pub enum SettingsPage {
     Appearance,
     Terminal,
+    LocalShells,
     Connections,
     Widgets,
     Identities,
@@ -429,9 +431,10 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 11] = [
+    const ALL: [SettingsPage; 12] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
+        SettingsPage::LocalShells,
         SettingsPage::Connections,
         SettingsPage::Widgets,
         SettingsPage::Identities,
@@ -447,6 +450,7 @@ impl SettingsPage {
         t!(match self {
             SettingsPage::Appearance => "settings.page.appearance",
             SettingsPage::Terminal => "settings.page.terminal",
+            SettingsPage::LocalShells => "settings.page.local_shells",
             SettingsPage::Connections => "settings.page.connections",
             SettingsPage::Widgets => "settings.page.widgets",
             SettingsPage::Identities => "settings.page.identities",
@@ -464,6 +468,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => Icon::new(IconName::Palette),
             SettingsPage::Terminal => Icon::new(IconName::SquareTerminal),
+            SettingsPage::LocalShells => Icon::new(RiftIcon::Monitor),
             SettingsPage::Connections => Icon::new(IconName::Network),
             SettingsPage::Widgets => Icon::new(RiftIcon::Gauge),
             SettingsPage::Identities => Icon::new(RiftIcon::KeyRound),
@@ -646,6 +651,7 @@ impl SettingsView {
         match page {
             SettingsPage::Appearance => appearance_page(m, cx),
             SettingsPage::Terminal => terminal_page(m),
+            SettingsPage::LocalShells => local_page::local_page(m),
             SettingsPage::Connections => connections_page(m),
             SettingsPage::Widgets => widgets_page::widgets_page(m),
             SettingsPage::Identities => identities_page(&self.identities),

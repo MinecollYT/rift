@@ -6,6 +6,7 @@ mod i18n;
 mod import;
 mod keymap;
 mod keys;
+mod local;
 mod macros;
 mod model;
 mod onboarding;

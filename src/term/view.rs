@@ -326,6 +326,8 @@ pub struct TerminalView {
     details_open: bool,
     /// Known when opened through `connect`; enables Reconnect.
     target: Option<Target>,
+    /// Set for a local shell tab (`TerminalView::local`); enables Restart.
+    local: Option<crate::local::Launch>,
     /// User name typed into the prompt of a login without one.
     asked_user: Option<String>,
     /// `host:port` the prompts name: the target, or the jump host the
@@ -402,6 +404,7 @@ impl TerminalView {
             blocked: None,
             details_open: false,
             target: None,
+            local: None,
             asked_user: None,
             title: title.into(),
             hop_user: None,
@@ -440,6 +443,24 @@ impl TerminalView {
         view
     }
 
+    /// Starts a local shell and a view for it (with Restart).
+    pub fn local(
+        launch: crate::local::Launch,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (session, events) = crate::local::pty::start(&launch, INITIAL_SIZE);
+        let mut view = Self::new(session, events, launch.title.clone(), settings, window, cx);
+        view.local = Some(launch);
+        view
+    }
+
+    /// The local shell this view runs (set when opened through `local`).
+    pub fn local_launch(&self) -> Option<&crate::local::Launch> {
+        self.local.as_ref()
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -449,9 +470,10 @@ impl TerminalView {
         self.target.as_ref()
     }
 
-    /// The session while it is connected (for extra exec channels).
+    /// The session while it is connected (for extra exec channels; a
+    /// local shell has none).
     pub fn live_session(&self) -> Option<&SessionHandle> {
-        self.connected().then_some(&self.session)
+        (self.connected() && self.local.is_none()).then_some(&self.session)
     }
 
     /// Whether the session is still connecting or connected.
@@ -721,9 +743,9 @@ impl TerminalView {
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.target.clone() else {
+        if self.target.is_none() && self.local.is_none() {
             return;
-        };
+        }
         self.session.close();
         // Stop the old pump under the lock: late output of the closed session
         // must not reach the reused screen, nor its replies the old session.
@@ -732,7 +754,11 @@ impl TerminalView {
             self.pump_stop.store(true, Ordering::Release);
             t.size()
         };
-        let (session, events) = target.start(size);
+        let (session, events) = match (&self.target, &self.local) {
+            (Some(target), _) => target.start(size),
+            (None, Some(launch)) => crate::local::pty::start(launch, size),
+            (None, None) => return,
+        };
         self.sent_size.set(size);
         let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
         self._pump = pump;
@@ -742,7 +768,11 @@ impl TerminalView {
         self.prompt = None;
         self.blocked = None;
         self.details_open = false;
-        self.title = target_title(&target.conn);
+        self.title = match (&self.target, &self.local) {
+            (Some(target), _) => target_title(&target.conn),
+            (None, Some(launch)) => launch.title.clone(),
+            (None, None) => String::new(),
+        };
         self.hop_user = None;
         self.forward_errors.clear();
         cx.emit(SessionChanged);
@@ -1411,7 +1441,11 @@ impl TerminalView {
                     .text_sm()
                     .text_color(muted)
                     .child(Spinner::new())
-                    .child(t!("terminal.connecting", host = self.title).to_string())
+                    .child(if self.local.is_some() {
+                        t!("local.starting", shell = self.title).to_string()
+                    } else {
+                        t!("terminal.connecting", host = self.title).to_string()
+                    })
                     .into_any_element(),
             )),
             (None, Phase::Closed { reason }) => {
@@ -1470,12 +1504,17 @@ impl TerminalView {
                                             }),
                                     )
                                 })
-                                .when(self.target.is_some(), |d| {
+                                .when(self.target.is_some() || self.local.is_some(), |d| {
+                                    let label = if self.local.is_some() {
+                                        t!("local.restart")
+                                    } else {
+                                        t!("terminal.reconnect")
+                                    };
                                     d.child(
                                         Button::new("reconnect")
                                             .primary()
                                             .small()
-                                            .label(t!("terminal.reconnect").to_string())
+                                            .label(label.to_string())
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
                                                     this.reconnect(window, cx)
