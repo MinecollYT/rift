@@ -1610,36 +1610,36 @@ impl Render for KeyManagerView {
             .v_flex()
             .w_full()
             .gap_2()
-            .pt_4()
-            // Title with the refresh button, the description at full width
-            // and the actions on their own row, so none squeezes the other.
+            .pt_2()
+            // Title with the refresh button (a settings section title), the
+            // description at full width and the actions on their own row, so
+            // none squeezes the other.
             .child(
                 div()
-                    .h_flex()
-                    .gap_2()
+                    .v_flex()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_base()
-                            .font_semibold()
-                            .child(t!("keys.title").to_string()),
+                            .h_flex()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(super::style::section_title(
+                                    t!("keys.title").to_string(),
+                                )),
+                            )
+                            .child(
+                                Button::new("keys-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip(t!("keys.refresh").to_string())
+                                    .accessibility_label(t!("keys.refresh").to_string())
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx)),
+                                    ),
+                            ),
                     )
-                    .child(
-                        Button::new("keys-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .tooltip(t!("keys.refresh").to_string())
-                            .accessibility_label(t!("keys.refresh").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("keys.intro").to_string()),
+                    .child(super::style::section_desc(t!("keys.intro").to_string(), cx).pb_0()),
             )
             .child(
                 div()

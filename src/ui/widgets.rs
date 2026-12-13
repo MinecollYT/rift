@@ -195,6 +195,14 @@ impl WidgetHub {
         });
     }
 
+    /// Screenshot tour only: the echo server never answers the reads, so
+    /// pretend two came back empty ("—" with its tooltip).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_no_data(&mut self, cx: &mut Context<Self>) {
+        self.data.reads = 2;
+        cx.notify();
+    }
+
     /// Takes a poll result; redraws only when something changed.
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         let d = &mut self.data;
@@ -376,7 +384,7 @@ fn fmt_uptime(secs: u64) -> String {
 }
 
 fn sep() -> String {
-    t!("widgets.decimal_sep").to_string()
+    crate::i18n::decimal_sep().to_string()
 }
 
 fn percent(v: f32) -> String {

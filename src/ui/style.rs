@@ -85,6 +85,16 @@ pub fn section_title(text: impl Into<gpui::SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
+/// Description under a page or section title, above its cards.
+pub fn section_desc(text: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
+    div()
+        .px_1()
+        .pb_2()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
 /// The "add" row at the end of a list, the same in every list (settings
 /// rows like "New profile", macros, identities): a card with a plus icon,
 /// what gets added, and the button that adds it.

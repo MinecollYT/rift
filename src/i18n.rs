@@ -56,6 +56,24 @@ pub fn init(override_code: Option<&str>) {
     rust_i18n::set_locale(code);
 }
 
+/// Decimal separator of the UI language ("," in German).
+pub fn decimal_sep() -> &'static str {
+    if rust_i18n::locale().starts_with("de") {
+        ","
+    } else {
+        "."
+    }
+}
+
+/// `v` with `places` decimals in the UI language ("4,0" in German).
+pub fn decimal(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    match decimal_sep() {
+        "." => s,
+        sep => s.replace('.', sep),
+    }
+}
+
 /// Maps the configured language to the `init` argument (`System` -> `None`).
 pub fn code_for(language: crate::model::Language) -> Option<&'static str> {
     use crate::model::Language;

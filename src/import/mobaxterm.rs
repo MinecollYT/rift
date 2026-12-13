@@ -454,7 +454,7 @@ mod tests {
             item(&p, "inner").jump,
             Some(JumpRef::Import(item(&p, "bastion").key().to_string()))
         );
-        apply(&mut profile, &p, 0);
+        apply(&mut profile, &p, 0, false);
         let by = |n: &str| profile.connections.iter().find(|c| c.name == n).unwrap();
         let chain: Vec<_> = crate::model::jump_chain(by("deep"), &profile.connections)
             .unwrap()
@@ -486,7 +486,7 @@ mod tests {
         let mut p = mobaxterm(&ini, HOME, "C:");
         prepare(&mut p, &profile);
         assert!(reasons(&p).contains(&("bastion.example.com".into(), Reason::Duplicate)));
-        apply(&mut profile, &p, 0);
+        apply(&mut profile, &p, 0, false);
         assert_eq!(profile.connections.len(), 2);
         let inner = profile
             .connections
@@ -507,7 +507,7 @@ mod tests {
         let mut p = mobaxterm(&ini, HOME, "C:");
         let mut profile = Profile::default();
         prepare(&mut p, &profile);
-        assert_eq!(apply(&mut profile, &p, 0), 3);
+        assert_eq!(apply(&mut profile, &p, 0, false), 3);
         // Imported (MobaXterm), A, B.
         assert_eq!(profile.folders.len(), 3);
         let b = profile.folders.iter().find(|f| f.name == "B").unwrap();
@@ -520,7 +520,7 @@ mod tests {
             .count();
         assert_eq!(in_b, 2);
         // Again: nothing new, no new folders.
-        assert_eq!(apply(&mut profile, &p, 0), 0);
+        assert_eq!(apply(&mut profile, &p, 0, false), 0);
         assert_eq!(profile.folders.len(), 3);
     }
 

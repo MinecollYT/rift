@@ -10,7 +10,9 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+};
 use rust_i18n::t;
 use uuid::Uuid;
 
@@ -88,6 +90,19 @@ impl Render for QuickConnectView {
                         .prefix(Icon::new(RiftIcon::Zap).small().text_color(muted)),
                 ),
             )
+            // The slot is always there (disabled without history), so the
+            // field does not jump when the first entry arrives.
+            .when(history.is_empty(), |d| {
+                d.child(
+                    Button::new("quick-history")
+                        .ghost()
+                        .small()
+                        .icon(RiftIcon::Clock)
+                        .disabled(true)
+                        .tooltip(t!("quick.history_empty").to_string())
+                        .accessibility_label(t!("quick.history").to_string()),
+                )
+            })
             .when(!history.is_empty(), |d| {
                 let history = Rc::new(history);
                 d.child(

@@ -1645,7 +1645,6 @@ impl TerminalView {
                     .child(
                         div().h_flex().justify_end().child(
                             Button::new("host-key-close")
-                                .danger()
                                 .label(t!("terminal.close").to_string())
                                 .on_click(|_: &ClickEvent, window, cx| {
                                     window.dispatch_action(Box::new(cmd::ClosePane), cx)
@@ -1807,6 +1806,13 @@ impl TerminalView {
                     cx,
                 );
                 let failure = reason.is_failure();
+                // Buttons in a dialog card have the dialogs' size; a bar
+                // keeps them small.
+                let size = if failure {
+                    gpui_component::Size::Medium
+                } else {
+                    gpui_component::Size::Small
+                };
                 // A failure (login cancelled or refused, connect error, lost
                 // connection) is a centered dialog like the prompts; a normal
                 // end stays a bar so the output below remains readable.
@@ -1840,7 +1846,7 @@ impl TerminalView {
                             .when(failure, |d| {
                                 d.child(
                                     Button::new("closed-close")
-                                        .small()
+                                        .with_size(size)
                                         .label(t!("terminal.close").to_string())
                                         .on_click(|_: &ClickEvent, window, cx| {
                                             window.dispatch_action(Box::new(cmd::ClosePane), cx)
@@ -1850,7 +1856,7 @@ impl TerminalView {
                             .when_some(edit, |d, id| {
                                 d.child(
                                     Button::new("edit-connection")
-                                        .small()
+                                        .with_size(size)
                                         .outline()
                                         .label(t!("terminal.edit_connection").to_string())
                                         .on_click(move |_: &ClickEvent, window, cx| {
@@ -1870,7 +1876,7 @@ impl TerminalView {
                                 d.child(
                                     Button::new("reconnect")
                                         .primary()
-                                        .small()
+                                        .with_size(size)
                                         .label(label.to_string())
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {

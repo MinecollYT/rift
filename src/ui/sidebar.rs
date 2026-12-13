@@ -894,6 +894,9 @@ impl SidebarView {
             .settings
             .allow_network_key_paths;
         let scroll = gpui::ScrollHandle::new();
+        // Port forwards start with every connect: off unless the user opts in.
+        let with_forwards = Rc::new(Cell::new(false));
+        let forward_count: usize = preview.items.iter().map(|c| c.forwards.len()).sum();
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let has_items = !preview.items.is_empty();
             let body = super::dialogs::scroll_body(
@@ -903,13 +906,31 @@ impl SidebarView {
                 import_preview_body(&preview, allow_network, cx),
                 cx,
             );
-            let (this, preview) = (this.clone(), preview.clone());
+            let opt_in = (forward_count > 0).then(|| {
+                let state = with_forwards.clone();
+                div().pt_3().child(
+                    gpui_component::checkbox::Checkbox::new("import-forwards")
+                        .checked(with_forwards.get())
+                        .label(if forward_count == 1 {
+                            t!("import.forwards_opt_in_one").to_string()
+                        } else {
+                            t!("import.forwards_opt_in", count = forward_count).to_string()
+                        })
+                        .on_click(move |on: &bool, window, _| {
+                            state.set(*on);
+                            window.refresh();
+                        }),
+                )
+            });
+            let (this, preview, with_forwards) =
+                (this.clone(), preview.clone(), with_forwards.clone());
             alert
                 .close_button(true)
                 .bg(dialog_bg(cx))
                 .title(title.clone())
                 .w(px(560.))
                 .child(body)
+                .children(opt_in)
                 .when(has_items, |a| {
                     a.confirm()
                         .ok_text(t!("import.ok").to_string())
@@ -930,8 +951,9 @@ impl SidebarView {
                             .default_keepalive_secs;
                         let added = Rc::new(Cell::new(0));
                         let n = added.clone();
+                        let forwards = with_forwards.get();
                         let saved = this.edit(window, cx, move |p| {
-                            n.set(import::apply(p, &preview, keepalive));
+                            n.set(import::apply(p, &preview, keepalive, forwards));
                         });
                         if saved {
                             window.push_notification(
@@ -1491,7 +1513,13 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
                                 t!("import.key", path = k.display().to_string()).to_string(),
                             ),
                         )
-                    }),
+                    })
+                    .children(c.forwards.iter().map(|f| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("import.forward", forward = f.summary()).to_string())
+                    })),
             );
         }
     }

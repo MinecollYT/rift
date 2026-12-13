@@ -99,11 +99,18 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         c.button_primary_foreground = gpui::white();
         c.ring = accent;
         // Text fields and selects: gpui-component draws their 1 px outline in
-        // `input`, whose default almost vanishes on Mica. Win11-like contrast.
+        // `input`, whose default almost vanishes on Mica. At least 3:1 against
+        // the cards (WCAG 1.4.11): about #8A8A8A on light, #6B6B6B on dark.
         c.input = if dark {
-            gpui::hsla(0., 0., 1., 0.22)
+            gpui::hsla(0., 0., 1., 0.36)
         } else {
-            gpui::hsla(0., 0., 0., 0.25)
+            gpui::hsla(0., 0., 0., 0.46)
+        };
+        // Off switch track: same rule, the thumb (white) stays readable on it.
+        c.switch = if dark {
+            gpui::rgb(0x6b6b6b).into()
+        } else {
+            gpui::rgb(0x8a8a8a).into()
         };
     });
 }
@@ -1122,7 +1129,6 @@ fn render_section(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
     let has_rows = !section.rows.is_empty();
     let card = |d: gpui::Div| {
         d.v_flex()
@@ -1145,7 +1151,7 @@ fn render_section(
         .pb_2()
         .when_some(section.title, |d, t| d.child(style::section_title(t)))
         .when_some(section.description, |d, t| {
-            d.child(div().px_1().pb_2().text_xs().text_color(muted).child(t))
+            d.child(style::section_desc(t, cx))
         })
         .when(has_rows, |d| d.child(card(div()).children(rows)))
         .when_some(section.wide, |d, wide| {
@@ -1231,6 +1237,25 @@ fn render_row(
         .into_any_element()
 }
 
+/// Width of every settings dropdown, and about how many characters fit.
+const SELECT_W: f32 = 180.;
+const SELECT_CHARS: usize = 20;
+
+/// The button of a settings dropdown: one fixed width for all of them, a
+/// longer label is cut with an ellipsis and shown in full as tooltip.
+pub(super) fn select_button(id: impl Into<gpui::ElementId>, current: &str) -> Button {
+    Button::new(id)
+        .outline()
+        .small()
+        .w(px(SELECT_W))
+        .justify_between()
+        .label(current.to_string())
+        .when(current.chars().count() > SELECT_CHARS, |b| {
+            b.tooltip(current.to_string())
+        })
+        .dropdown_caret(true)
+}
+
 /// Input state of a number or text row, kept across renders by row id.
 struct FieldInput {
     input: Entity<InputState>,
@@ -1307,14 +1332,7 @@ fn render_control(
         Control::Choice { labels, get, set } => {
             let ix = get(m.read(cx).settings(cx));
             let current = labels.get(ix).cloned().unwrap_or_default();
-            // One width for every settings dropdown (longer labels grow it).
-            Button::new(id)
-                .outline()
-                .small()
-                .min_w(px(180.))
-                .justify_between()
-                .label(current.clone())
-                .dropdown_caret(true)
+            select_button(id, &current)
                 .accessibility_label(format!("{label}: {current}"))
                 .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                     labels.iter().enumerate().fold(menu, |menu, (i, l)| {

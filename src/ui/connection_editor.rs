@@ -469,7 +469,14 @@ impl ConnectionEditor {
         let port = text(conn.port.to_string(), window, cx);
         let note = text(conn.note.clone(), window, cx);
         let startup_command = text(conn.startup_command.clone(), window, cx);
-        let keepalive = text(conn.keepalive_secs.to_string(), window, cx);
+        // A stepper like the settings' default keepalive (same range).
+        let keepalive = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(conn.keepalive_secs.to_string())
+                .min(0.)
+                .max(3600.)
+                .step(5.)
+        });
         let choices = credential_choices(&profile.identities, conn.protocol);
         let ix = choices
             .iter()
@@ -1005,7 +1012,14 @@ impl Render for ConnectionEditor {
             .child(
                 field()
                     .label(l("transfer.protocol.label"))
-                    .description(l("transfer.protocol.hint"))
+                    .description(l(match protocol {
+                        Protocol::Ssh => "transfer.protocol.hint_ssh",
+                        Protocol::Sftp => "transfer.protocol.hint_sftp",
+                        Protocol::Ftp | Protocol::Ftps | Protocol::FtpsImplicit => {
+                            "transfer.protocol.hint_ftp"
+                        }
+                        Protocol::Rdp => "transfer.protocol.hint_rdp",
+                    }))
                     .child(
                         Select::new(&self.protocol)
                             .id("protocol")
@@ -1139,12 +1153,14 @@ impl Render for ConnectionEditor {
                         .description(l("rdp.domain_hint"))
                         .child(input("rdp-domain", &self.rdp_domain, l("rdp.domain"))),
                 )
+                // Same 3-column grid as folder / color / icon below.
                 .child(
                     div()
-                        .h_flex()
+                        .grid()
+                        .grid_cols(3)
                         .gap_3()
                         .child(
-                            div().flex_1().child(
+                            div().min_w_0().child(
                                 field().label(l("rdp.size")).child(
                                     Select::new(&self.rdp_size)
                                         .id("rdp-size")
@@ -1153,7 +1169,7 @@ impl Render for ConnectionEditor {
                             ),
                         )
                         .child(
-                            div().flex_1().child(
+                            div().min_w_0().child(
                                 field().label(l("rdp.depth")).child(
                                     Select::new(&self.rdp_depth)
                                         .id("rdp-depth")
@@ -1176,10 +1192,11 @@ impl Render for ConnectionEditor {
             })
             .child(
                 div()
-                    .h_flex()
+                    .grid()
+                    .grid_cols(3)
                     .gap_3()
                     .child(
-                        div().flex_1().child(
+                        div().min_w_0().child(
                             field().label(l("editor.folder")).child(
                                 Select::new(&self.folder)
                                     .id("folder")
@@ -1188,7 +1205,7 @@ impl Render for ConnectionEditor {
                         ),
                     )
                     .child(
-                        div().flex_1().child(
+                        div().min_w_0().child(
                             field().label(l("editor.color.label")).child(
                                 Select::new(&self.color)
                                     .id("color")
@@ -1197,9 +1214,11 @@ impl Render for ConnectionEditor {
                         ),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .child(field().label(l("editor.icon")).child(self.icon_button(cx))),
+                        div().min_w_0().child(
+                            field()
+                                .label(l("editor.icon"))
+                                .child(self.icon_button(cx).w_full().justify_start()),
+                        ),
                     ),
             )
             // SSH login settings: jump host (SSH, SFTP).
@@ -1277,7 +1296,11 @@ impl Render for ConnectionEditor {
                     field()
                         .label(l("editor.keepalive"))
                         .description(l("editor.keepalive_hint"))
-                        .child(input("keepalive", &self.keepalive, l("editor.keepalive")))
+                        .child(
+                            gpui_component::input::NumberInput::new(&self.keepalive)
+                                .w(px(140.))
+                                .accessibility_label(l("editor.keepalive")),
+                        )
                         .children(err(self.error(Field::Keepalive))),
                 )
             })

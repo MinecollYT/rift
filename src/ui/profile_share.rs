@@ -381,8 +381,8 @@ struct PreviewForm {
     /// Keep startup commands, enabled widgets and macro shortcuts. Off by
     /// default: an imported profile runs nothing until the user opts in.
     allow_auto_run: bool,
-    /// Scroll position of the auto-run list.
-    auto_run_scroll: gpui::ScrollHandle,
+    /// Scroll position of the details list.
+    scroll: gpui::ScrollHandle,
     error: Option<String>,
 }
 
@@ -435,19 +435,22 @@ impl PreviewForm {
 }
 
 impl Render for PreviewForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, warning, danger) = (theme.muted_foreground, theme.warning, theme.danger);
         let label = t!("share.preview_name").to_string();
-        let mut body = div().v_flex().gap_3().child(
+        let outer = div().v_flex().gap_3().child(
             field()
                 .label(label.clone())
                 .child(Input::new(&self.name).aria_label(label)),
         );
         let Some(prepared) = &self.prepared else {
-            return body;
+            return outer;
         };
         let v = &prepared.preview;
+        // Everything the profile holds scrolls as one list; name field and
+        // the opt-in box stay in view.
+        let mut body = div().v_flex().gap_3();
         body = body.child(
             div().text_sm().child(
                 t!(
@@ -536,14 +539,21 @@ impl Render for PreviewForm {
             });
             body = body
                 .child(line(t!("share.warn_auto_run").to_string()))
-                .child(super::dialogs::scroll_body(
-                    "auto-run",
-                    &self.auto_run_scroll,
-                    px(160.),
-                    div().v_flex().gap_0p5().children(rows),
-                    cx,
-                ))
-                .child(
+                .child(div().v_flex().gap_0p5().children(rows));
+        }
+        // Title, name field, opt-in and buttons stay on screen.
+        let max_h = (window.viewport_size().height - px(360.)).clamp(px(120.), px(420.));
+        let has_auto_run = !v.auto_run.is_empty();
+        outer
+            .child(super::dialogs::scroll_body(
+                "import-details",
+                &self.scroll,
+                max_h,
+                body,
+                cx,
+            ))
+            .when(has_auto_run, |d| {
+                d.child(
                     Checkbox::new("allow-auto-run")
                         .label(t!("share.allow_auto_run").to_string())
                         .checked(self.allow_auto_run)
@@ -551,11 +561,11 @@ impl Render for PreviewForm {
                             this.allow_auto_run = *on;
                             cx.notify();
                         })),
-                );
-        }
-        body.when_some(self.error.clone(), |d, e| {
-            d.child(div().text_sm().text_color(danger).child(e))
-        })
+                )
+            })
+            .when_some(self.error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(danger).child(e))
+            })
     }
 }
 
@@ -566,7 +576,7 @@ fn preview(ws: Entity<Workspace>, prepared: Prepared, window: &mut Window, cx: &
         prepared: Some(prepared),
         name: cx.new(|cx| InputState::new(window, cx).default_value(initial)),
         allow_auto_run: false,
-        auto_run_scroll: gpui::ScrollHandle::new(),
+        scroll: gpui::ScrollHandle::new(),
         error: None,
     });
     let first = Cell::new(true);

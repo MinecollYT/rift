@@ -624,6 +624,9 @@ fn apply_status_colors(theme: &mut Theme, is_dark: bool) {
         // On white / the #f3f3f3 window: 6.0:1 / 5.4:1 and 6.4:1 / 5.8:1.
         set!(warning, gpui::rgb(0x8a5d00).into());
         set!(danger, gpui::rgb(0xb91c1c).into());
+        // Success as text (port "open", reachability, exit 0): green-500 is
+        // about 2.2:1 on white, green-700 5.0:1 / 4.5:1.
+        set!(success, gpui::rgb(0x15803d).into());
     }
 }
 

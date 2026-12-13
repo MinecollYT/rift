@@ -23,10 +23,24 @@ use russh::{Channel, ChannelId, Pty};
 
 const HOST_KEY: &str = include_str!("../testdata/keys/ed25519_plain");
 
+/// Where the input is inside an escape sequence.
+#[derive(Clone, Copy, Default)]
+enum Esc {
+    #[default]
+    None,
+    /// After ESC.
+    Start,
+    /// In a CSI sequence (`ESC [` up to its final byte).
+    Csi,
+    /// After `ESC O`: one more byte.
+    Ss3,
+}
+
 #[derive(Clone, Default)]
 struct Echo {
     /// Bytes typed since the last Enter.
     line: Vec<u8>,
+    esc: Esc,
     /// In the `fullscreen` demo.
     alt: bool,
     size: (u32, u32),
@@ -175,6 +189,33 @@ impl server::Handler for Echo {
         }
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
+            // Key sequences (arrows, Ctrl+End, ...) are not echoed: like a
+            // shell's line editor, and echoed back they would move the
+            // cursor. Other escapes (OSC marks the tour sends) pass.
+            match (self.esc, b) {
+                (Esc::None, 0x1b) => {
+                    self.esc = Esc::Start;
+                    continue;
+                }
+                (Esc::Start, b'[') => {
+                    self.esc = Esc::Csi;
+                    continue;
+                }
+                (Esc::Start, b'O') => {
+                    self.esc = Esc::Ss3;
+                    continue;
+                }
+                (Esc::Start, _) => {
+                    self.esc = Esc::None;
+                    out.push(0x1b);
+                }
+                (Esc::Csi, 0x40..=0x7e) | (Esc::Ss3, _) => {
+                    self.esc = Esc::None;
+                    continue;
+                }
+                (Esc::Csi, _) => continue,
+                (Esc::None, _) => {}
+            }
             out.push(b);
             if b == b'\r' {
                 out.push(b'\n');
