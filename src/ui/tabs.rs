@@ -403,15 +403,25 @@ fn log_menu(menu: Menu, term: &Entity<TerminalView>, cx: &App) -> Menu {
     )
 }
 
+/// Color of the recording dot: theme danger (darker red in light), at
+/// least 3:1 on the window.
+fn log_dot_color(cx: &App) -> Hsla {
+    super::style::with_contrast(
+        cx.theme().danger,
+        super::style::window_bg(cx.theme().is_dark()),
+        3.,
+    )
+}
+
 /// Red "recording" dot for a tab or pane whose terminal writes a session
 /// log to `file`. `pulse`: fades in and out once a second (static with
 /// reduced motion, see `App::reduce_motion`).
-fn log_dot(id: gpui::ElementId, file: &std::path::Path, pulse: bool) -> AnyElement {
+fn log_dot(id: gpui::ElementId, file: &std::path::Path, pulse: bool, color: Hsla) -> AnyElement {
     use gpui::{Animation, AnimationExt as _};
     let tip: SharedString = t!("log.indicator", file = file.display())
         .to_string()
         .into();
-    let dot = div().size(px(7.)).rounded_full().bg(rgb(0xef4444));
+    let dot = div().size(px(7.)).rounded_full().bg(color);
     let dot = if pulse {
         dot.with_animation(
             id.clone(),
@@ -419,8 +429,9 @@ fn log_dot(id: gpui::ElementId, file: &std::path::Path, pulse: bool) -> AnyEleme
                 .repeat()
                 // A slow pulse needs few frames; keeps the window redraws cheap.
                 .with_max_fps(20.),
-            // Full at t = 0 (the static frame), dimmest halfway.
-            |d, t| d.opacity(0.65 + 0.35 * (t * std::f32::consts::TAU).cos()),
+            // Full at t = 0 (the static frame), dimmest halfway; the dim
+            // point stays opaque enough for 3:1.
+            |d, t| d.opacity(0.85 + 0.15 * (t * std::f32::consts::TAU).cos()),
         )
         .into_any_element()
     } else {
@@ -432,9 +443,7 @@ fn log_dot(id: gpui::ElementId, file: &std::path::Path, pulse: bool) -> AnyEleme
         .p_0p5()
         .role(gpui::Role::Image)
         .aria_label(tip.clone())
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-        })
+        .tooltip(move |window, cx| crate::ui::menu::tip(tip.clone())(window, cx))
         .child(dot)
         .into_any_element()
 }
@@ -1137,14 +1146,13 @@ impl TabsView {
             let log_term = self.terminal_of(tab);
             let count = tab.root.pane_count();
             let log_file = self.log_file_of(tab.root.leaves(), cx);
+            let dot_color = log_dot_color(cx);
             let tip = title.clone();
             div()
                 .id(("tab", ix))
                 .group(group.clone())
                 // The full title when the tab is too narrow for it.
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
+                .tooltip(move |window, cx| crate::ui::menu::tip(tip.clone())(window, cx))
                 .h_flex()
                 .flex_shrink(1.)
                 .min_w(px(96.))
@@ -1230,7 +1238,7 @@ impl TabsView {
                 )
                 // Any pane of the tab writes a session log.
                 .when_some(log_file, |d, file| {
-                    d.child(log_dot(("tab-log", ix).into(), &file, true))
+                    d.child(log_dot(("tab-log", ix).into(), &file, true, dot_color))
                 })
                 // A split tab says how many panes it holds.
                 .when(count > 1, |d| {
@@ -1489,6 +1497,7 @@ impl TabsView {
         .to_string();
         let grip_tip = t!("tabs.pane_drag").to_string();
         let log_file = self.log_file_of([pane], cx);
+        let dot_color = log_dot_color(cx);
         div()
             .id(("pane-head", pane.0))
             .h_flex()
@@ -1514,16 +1523,19 @@ impl TabsView {
                 div()
                     .id(("pane-grip", pane.0))
                     .flex_none()
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(grip_tip.clone()).build(window, cx)
-                    })
+                    .tooltip(move |window, cx| crate::ui::menu::tip(grip_tip.clone())(window, cx))
                     .child(Icon::new(RiftIcon::GripVertical).xsmall().text_color(muted)),
             )
             .child(meta.icon_element().xsmall().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(title))
             // Static: the tab already pulses.
             .when_some(log_file, |d, file| {
-                d.child(log_dot(("pane-log", pane.0).into(), &file, false))
+                d.child(log_dot(
+                    ("pane-log", pane.0).into(),
+                    &file,
+                    false,
+                    dot_color,
+                ))
             })
             .child(
                 Button::new(("pane-zoom", pane.0))
@@ -1618,6 +1630,9 @@ impl TabsView {
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
         let (accent, muted) = (theme.primary, theme.muted_foreground);
+        // Opaque, at least 3:1 on the window (WCAG 1.4.11).
+        let focus_ring =
+            super::style::with_contrast(accent, super::style::window_bg(theme.is_dark()), 3.);
         let slot = self.panes.get(&pane);
         let session = slot.is_some_and(|s| s.meta.kind.is_session());
         let head = match (header, slot) {
@@ -1646,7 +1661,7 @@ impl TabsView {
                     .overflow_hidden()
                     .border_1()
                     .border_color(if focused {
-                        accent.opacity(0.7)
+                        focus_ring
                     } else {
                         surf.layer_border
                     })

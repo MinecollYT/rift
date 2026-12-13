@@ -17,10 +17,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Action, AnyElement, App, Bounds, BoxShadow, ClickEvent, Div, FocusHandle, Font, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, SharedString, Size, StatefulInteractiveElement, Styled, TextRun, Window,
-    WindowId, anchored, canvas, deferred, div, hsla, point, prelude::FluentBuilder as _, px, size,
+    Action, AnyElement, App, AppContext as _, Bounds, BoxShadow, ClickEvent, Div, FocusHandle,
+    Font, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement, Styled,
+    TextRun, Window, WindowId, anchored, canvas, deferred, div, hsla, point,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::Button;
 use gpui_component::menu::ShowContextMenu;
@@ -273,6 +274,37 @@ fn state(cx: &mut App) -> &mut MenuLayer {
     cx.default_global::<MenuLayer>()
 }
 
+/// Whether a menu is open (in any window).
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<MenuLayer>()
+        .is_some_and(|s| s.open.is_some())
+}
+
+/// Shown instead of a tooltip while a menu is open.
+struct NoTip;
+
+impl Render for NoTip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Tooltip builder for `.tooltip(...)`: nothing while a menu is open. A
+/// tooltip whose delay started before the menu opened (right-click on a
+/// hovered tab) would otherwise show over the menu.
+pub fn tip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |window, cx| {
+        if is_open(cx) {
+            cx.new(|_| NoTip).into()
+        } else {
+            gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+        }
+    }
+}
+
 /// Draws the open menu and starts each frame's area list. Put it as the
 /// first child of the window's root view (it takes no space).
 pub fn layer(window: &Window, cx: &App) -> AnyElement {
@@ -434,12 +466,62 @@ fn key_label(m: &gpui::Modifiers, key: &str) -> String {
     if m.platform {
         parts.push("Win".into());
     }
+    parts.push(key_name(key));
+    parts.join("+")
+}
+
+/// A key's name as printed on the keyboard, in the UI language.
+fn key_name(key: &str) -> String {
+    let named = match key {
+        "space" => Some(t!("menu.key_space")),
+        "enter" => Some(t!("menu.key_enter")),
+        "delete" => Some(t!("menu.key_delete")),
+        "backspace" => Some(t!("menu.key_backspace")),
+        "insert" => Some(t!("menu.key_insert")),
+        "home" => Some(t!("menu.key_home")),
+        "end" => Some(t!("menu.key_end")),
+        "pageup" => Some(t!("menu.key_pageup")),
+        "pagedown" => Some(t!("menu.key_pagedown")),
+        "escape" => Some("Esc".into()),
+        "left" => Some("←".into()),
+        "right" => Some("→".into()),
+        "up" => Some("↑".into()),
+        "down" => Some("↓".into()),
+        _ => None,
+    };
+    if let Some(n) = named {
+        return n.to_string();
+    }
     let mut chars = key.chars();
-    parts.push(match chars.next() {
+    match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
-    });
-    parts.join("+")
+    }
+}
+
+/// A binding in Rift's syntax ("ctrl-shift-t", chords "ctrl-b c") as the
+/// menus show it ("Strg+Umschalt+T", "Strg+B C"). Unparsable strokes stay
+/// as written.
+pub fn binding_label(binding: &str) -> String {
+    binding
+        .split_whitespace()
+        .map(|stroke| {
+            let (mods, key) = crate::keymap::split_stroke(stroke);
+            let mut m = gpui::Modifiers::default();
+            for w in mods.split('-').filter(|w| !w.is_empty()) {
+                match w.to_lowercase().as_str() {
+                    "ctrl" => m.control = true,
+                    "alt" => m.alt = true,
+                    "shift" => m.shift = true,
+                    "win" | "cmd" | "super" => m.platform = true,
+                    "fn" => m.function = true,
+                    _ => return stroke.to_string(),
+                }
+            }
+            key_label(&m, key)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn text_width(text: &str, size: f32, font: &Font, window: &Window) -> Pixels {
@@ -876,9 +958,7 @@ fn render_open(o: &Open, viewport: Size<Pixels>, cx: &App) -> AnyElement {
                         .text_color(muted)
                         .hover(move |d| d.bg(hover).text_color(fg))
                         .when(picked, |d| d.border_1().border_color(fg).text_color(fg))
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
+                        .tooltip(move |window, cx| self::tip(tip.clone())(window, cx))
                         .on_click(move |_: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             close(window, cx);

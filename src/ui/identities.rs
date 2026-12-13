@@ -153,6 +153,24 @@ impl IdentitiesView {
         });
     }
 
+    /// Opens the editor of the first identity (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_edit_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).profile.identities.first().cloned());
+        if let Some(ident) = first {
+            self.open_editor(ident, false, window, cx);
+        }
+    }
+
+    /// The SSH key list (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_keys(&self) -> Entity<super::key_manager::KeyManagerView> {
+        self.keys.clone()
+    }
+
     fn new_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let username = self
             .workspace
@@ -219,12 +237,12 @@ impl IdentitiesView {
         let body = if users == 0 {
             t!("identities.delete_body", name = ident.name).to_string()
         } else {
-            t!(
-                "identities.delete_body_used",
-                name = ident.name,
-                count = users
-            )
-            .to_string()
+            let key = if users == 1 {
+                "identities.delete_body_used_one"
+            } else {
+                "identities.delete_body_used"
+            };
+            t!(key, name = ident.name, count = users).to_string()
         };
         let this = cx.entity().downgrade();
         dialogs::confirm(

@@ -74,6 +74,71 @@ pub fn decimal(v: f64, places: usize) -> String {
     }
 }
 
+/// Thousands separator of the UI language ("." in German).
+pub fn group_sep() -> &'static str {
+    if decimal_sep() == "," { "." } else { "," }
+}
+
+/// Whole number with thousands separators ("10.000" in German).
+pub fn integer(v: i64) -> String {
+    integer_with(v, group_sep())
+}
+
+fn integer_with(v: i64, sep: &str) -> String {
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if v < 0 {
+        out.push('-');
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `v` for a number field: `places` decimals in the UI language, whole
+/// numbers with thousands separators.
+pub fn number(v: f64, places: usize) -> String {
+    if places == 0 {
+        integer(v.round() as i64)
+    } else {
+        decimal(v, places)
+    }
+}
+
+/// Parses what the user typed into a number field. Both separators work in
+/// every language ("1,2" and "1.2"). With `places == 0` (a whole-number
+/// field) "." "," and spaces are thousands separators ("10.000").
+pub fn parse_number(text: &str, places: usize) -> Option<f64> {
+    let t: String = text
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '\''))
+        .collect();
+    if t.is_empty() {
+        return None;
+    }
+    let t = if places == 0 {
+        t.replace(['.', ','], "")
+    } else {
+        // The last separator is the decimal one, earlier ones group.
+        match t.rfind(['.', ',']) {
+            Some(i) => format!("{}.{}", t[..i].replace(['.', ','], ""), &t[i + 1..]),
+            None => t,
+        }
+    };
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Decimals to show for a number field stepping by `step` (0.1 -> 1).
+pub fn places_for_step(step: f64) -> usize {
+    let s = step.to_string();
+    s.split('.').nth(1).map_or(0, str::len)
+}
+
 /// Maps the configured language to the `init` argument (`System` -> `None`).
 pub fn code_for(language: crate::model::Language) -> Option<&'static str> {
     use crate::model::Language;
@@ -95,6 +160,22 @@ mod tests {
         assert_eq!(code_for(Language::System), None);
         assert_eq!(code_for(Language::En), Some("en"));
         assert_eq!(code_for(Language::De), Some("de"));
+    }
+
+    #[test]
+    fn numbers_parse_with_either_separator() {
+        assert_eq!(parse_number("1,2", 1), Some(1.2));
+        assert_eq!(parse_number(" 1.2 ", 1), Some(1.2));
+        assert_eq!(parse_number("10.000", 0), Some(10000.));
+        assert_eq!(parse_number("10,000", 0), Some(10000.));
+        assert_eq!(parse_number("1.000,5", 1), Some(1000.5));
+        assert_eq!(parse_number("", 0), None);
+        assert_eq!(parse_number("abc", 1), None);
+        assert_eq!(places_for_step(0.1), 1);
+        assert_eq!(places_for_step(1000.), 0);
+        assert_eq!(integer_with(10000, "."), "10.000");
+        assert_eq!(integer_with(-1234567, ","), "-1,234,567");
+        assert_eq!(integer_with(999, "."), "999");
     }
 
     #[test]

@@ -219,7 +219,13 @@ fn item(cmd: &PaletteCommand) -> CommandItem {
                 })
                 .when(detail.is_empty(), |d| d.child(div().flex_1()))
                 .when_some(keys.clone(), |d, k| {
-                    d.child(div().flex_none().text_xs().text_color(muted).child(k))
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(super::menu::binding_label(&k)),
+                    )
                 })
         })
 }

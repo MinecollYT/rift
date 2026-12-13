@@ -65,6 +65,12 @@ impl Reachability {
         }
     }
 
+    /// The first round has finished (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_ready(&self) -> bool {
+        !self.status.is_empty()
+    }
+
     /// `Some(true)` reachable, `Some(false)` not, `None` unknown or off.
     pub fn status(&self, id: Uuid) -> Option<bool> {
         self.status.get(&id).copied()

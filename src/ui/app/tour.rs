@@ -387,6 +387,14 @@ impl Tour {
         self.wait(cx, 400).await;
         let ids = self.app(cx, seed).unwrap();
         self.wait(cx, 2500).await;
+        // Reachability dots: the first round starts a tick after launch.
+        for _ in 0..60 {
+            let ready = self.app(cx, |app, _, cx| app.sidebar.read(cx).tour_reach_ready(cx));
+            if ready != Some(false) {
+                break;
+            }
+            self.wait(cx, 250).await;
+        }
 
         // ---- main window, sidebar and tab bar menus ----
         self.shot(cx, "01_main_window").await;
@@ -435,23 +443,47 @@ impl Tour {
                 self.shot(cx, &format!("{name}_scroll{s}")).await;
             }
             match page {
+                // Through the views, not click positions: rows move with
+                // the language and the window size.
                 SettingsPage::Keyboard => {
                     self.scroll(cx, 0.7, 0.6, 5000.);
                     self.wait(cx, 300).await;
-                    // Record button of the first shortcut.
-                    self.click(cx, 1178., 360., MouseButton::Left).await;
+                    self.app(cx, |app, window, cx| {
+                        let rec = app
+                            .settings
+                            .as_ref()
+                            .and_then(WeakEntity::upgrade)
+                            .and_then(|v| v.read(cx).tour_first_recorder());
+                        if let Some(rec) = rec {
+                            rec.update(cx, |r, cx| r.tour_start(window, cx));
+                        }
+                    });
                     self.shot(cx, "11_shortcut_recorder").await;
                     self.vk(cx, 0x1B).await;
                 }
                 SettingsPage::Identities => {
-                    self.scroll(cx, 0.7, 0.6, 5000.);
-                    self.wait(cx, 300).await;
-                    self.click(cx, 1209., 503., MouseButton::Left).await;
-                    self.shot(cx, "12_keys_details_open").await;
-                    self.click(cx, 1209., 503., MouseButton::Left).await;
-                    self.click(cx, 1130., 229., MouseButton::Left).await;
-                    self.shot(cx, "12_identity_editor").await;
-                    self.reset(cx).await;
+                    let ident = self.app(cx, |app, _, cx| {
+                        app.settings
+                            .as_ref()
+                            .and_then(WeakEntity::upgrade)
+                            .map(|v| v.read(cx).tour_identities())
+                    });
+                    if let Some(ident) = ident.flatten() {
+                        // The key list loads in the background.
+                        self.wait(cx, 1500).await;
+                        let i = ident.clone();
+                        self.win(cx, move |_, cx| {
+                            let keys = i.read(cx).tour_keys();
+                            keys.update(cx, |k, cx| k.tour_expand_first(cx));
+                        });
+                        self.scroll(cx, 0.7, 0.6, 5000.);
+                        self.shot(cx, "12_keys_details_open").await;
+                        self.win(cx, move |window, cx| {
+                            ident.update(cx, |v, cx| v.tour_edit_first(window, cx))
+                        });
+                        self.shot(cx, "12_identity_editor").await;
+                        self.reset(cx).await;
+                    }
                 }
                 _ => {}
             }
@@ -509,9 +541,14 @@ impl Tour {
                     "admin@router.example.com:2222".into(),
                 ];
             });
-            app.quick.update(cx, |q, cx| q.focus(window, cx));
+            let _ = window;
+            app.quick.update(cx, |_, cx| cx.notify());
         });
-        self.vk(cx, 0x28).await; // VK_DOWN: history
+        self.reset(cx).await;
+        self.wait(cx, 300).await;
+        // The history button right of the quick connect field (the sidebar
+        // layout is the same in every language).
+        self.click(cx, 239., 99., MouseButton::Left).await;
         self.shot(cx, "33_quick_connect_history").await;
         self.reset(cx).await;
         self.app(cx, |app, window, cx| {
@@ -727,11 +764,21 @@ impl Tour {
             self.shot(cx, "58_profile_export").await;
             self.reset(cx).await;
             let profile = self.win(cx, |_, cx| ws.read(cx).profile.clone()).unwrap();
-            for (name, pass) in [
-                ("58_profile_import_plain", None),
-                ("58_profile_import_encrypted", Some("pw")),
+            // The plain file holds a smaller profile than the encrypted
+            // one, so the two previews differ.
+            let mut small = profile.clone();
+            small.connections.truncate(3);
+            small.macros.clear();
+            for (name, pass, src, file) in [
+                ("58_profile_import_plain", None, &small, "lab-servers"),
+                (
+                    "58_profile_import_encrypted",
+                    Some("pw"),
+                    &profile,
+                    "team-servers",
+                ),
             ] {
-                let Ok(bytes) = crate::share::export(&profile, pass, None) else {
+                let Ok(bytes) = crate::share::export(src, pass, None) else {
                     continue;
                 };
                 let Ok(kind) = crate::share::kind(&bytes) else {
@@ -741,7 +788,7 @@ impl Tour {
                 self.win(cx, move |window, cx| {
                     crate::ui::profile_share::open(
                         w,
-                        "team-servers".into(),
+                        file.into(),
                         std::sync::Arc::new(bytes),
                         kind,
                         window,
@@ -1328,7 +1375,11 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
                 },
             ];
         });
-        if let Some(Ok(w)) = ws.edit_settings(|s| s.tools.reachability = true) {
+        // Blink off: every terminal shot shows the cursor.
+        if let Some(Ok(w)) = ws.edit_settings(|s| {
+            s.tools.reachability = true;
+            s.cursor_blink = false;
+        }) {
             let _ = w.run();
         }
         cx.notify();

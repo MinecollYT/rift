@@ -87,16 +87,34 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
     Theme::update(cx, |theme| {
         let dark = theme.mode.is_dark();
         let c = &mut theme.colors;
+        // Opaque fills (a translucent accent over the light window dropped
+        // white text to about 3.6:1); hover and pressed are a shade darker,
+        // or lighter when the text on the accent is black (orange, green).
+        let fg = super::style::text_on(accent);
+        let toward = if fg == gpui::white() { -1. } else { 1. };
+        let shade = |d: f32| gpui::Hsla {
+            l: (accent.l + toward * d).clamp(0., 1.),
+            a: 1.,
+            ..accent
+        };
+        let (hover, active) = (shade(0.05), shade(0.1));
         c.primary = accent;
-        c.primary_hover = accent.opacity(0.9);
-        c.primary_active = accent.opacity(0.8);
+        c.primary_hover = hover;
+        c.primary_active = active;
         c.button_primary = accent;
-        c.button_primary_hover = accent.opacity(0.9);
-        c.button_primary_active = accent.opacity(0.8);
-        // The accents are mid-tone: white text reads on all of them (the dark
-        // theme's default would be near-black on purple).
-        c.primary_foreground = gpui::white();
-        c.button_primary_foreground = gpui::white();
+        c.button_primary_hover = hover;
+        c.button_primary_active = active;
+        c.primary_foreground = fg;
+        c.button_primary_foreground = fg;
+        // Secondary text (descriptions, subtitles, placeholders): at least
+        // 4.5:1 on every surface, also on the hover/selected fills (#E5E5E5
+        // light, #434343 dark inputs). gpui-component's #737373 / #A3A3A3
+        // were 4.27:1 / 3.9:1 there.
+        c.muted_foreground = if dark {
+            gpui::rgb(0xb4b4b4).into()
+        } else {
+            gpui::rgb(0x616161).into()
+        };
         c.ring = accent;
         // Text fields and selects: gpui-component draws their 1 px outline in
         // `input`, whose default almost vanishes on Mica. At least 3:1 against
@@ -108,7 +126,7 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
         };
         // Off switch track: same rule, the thumb (white) stays readable on it.
         c.switch = if dark {
-            gpui::rgb(0x6b6b6b).into()
+            gpui::rgb(0x808080).into()
         } else {
             gpui::rgb(0x8a8a8a).into()
         };
@@ -167,7 +185,7 @@ pub fn altgr_note(binding: &str) -> Option<String> {
     Some(
         t!(
             "settings.shortcut_altgr",
-            keys = stroke,
+            keys = super::menu::binding_label(stroke),
             char = c.to_string()
         )
         .to_string(),
@@ -527,6 +545,18 @@ pub struct SettingsView {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
+    /// The identities page (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_identities(&self) -> Entity<IdentitiesView> {
+        self.identities.clone()
+    }
+
+    /// The recorder of the first shortcut row (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_first_recorder(&self) -> Option<Entity<ShortcutRecorder>> {
+        self.bindings.values().next().cloned()
+    }
+
     /// Settings of `workspace` (config, profiles, identities of the active
     /// profile). `open_sessions` returns the live SSH session count;
     /// installing an update asks first when it is non-zero.
@@ -1271,15 +1301,14 @@ fn field_input(
     value: &SharedString,
     window: &mut Window,
     cx: &mut App,
-    configure: impl FnOnce(InputState) -> InputState,
+    make: impl FnOnce(&SharedString, &mut Window, &mut App) -> Entity<InputState>,
     commit: impl Fn(&str, &mut App) + 'static,
 ) -> Entity<InputState> {
     let state = window.use_keyed_state(
         SharedString::from(format!("settings-input-{id}")),
         cx,
         |window, cx| {
-            let input =
-                cx.new(|cx| configure(InputState::new(window, cx).default_value(value.clone())));
+            let input = make(value, window, cx);
             let _sub = cx.subscribe(&input, move |_, input, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
@@ -1349,23 +1378,28 @@ fn render_control(
         }
         Control::Number { range, get, set } => {
             let (min, max, step) = range;
-            let value: SharedString = get(m.read(cx).settings(cx)).to_string().into();
+            let spec = super::number::Spec::new(min, max, step);
+            let value: SharedString = spec.format(get(m.read(cx).settings(cx))).into();
             let state = field_input(
                 id,
                 &value,
                 window,
                 cx,
-                |i| i.min(min).max(max).step(step),
+                move |v, window, cx| {
+                    let v = spec.parse(v).unwrap_or(min);
+                    super::number::state(v, spec, window, cx)
+                },
                 move |text, cx| {
-                    if let Ok(v) = text.parse::<f64>() {
-                        let v = v.clamp(min, max);
+                    if let Some(v) = spec.parse(text) {
                         m.update(cx, |m, cx| m.edit(|s| set(s, v), cx));
                     }
                 },
             );
+            // Dropdowns, number and text fields share one width, so their
+            // rows move the control below the label at the same width.
             NumberInput::new(&state)
                 .small()
-                .w(px(140.))
+                .w(px(SELECT_W))
                 .accessibility_label(label.clone())
                 .into_any_element()
         }
@@ -1376,7 +1410,7 @@ fn render_control(
                 &value,
                 window,
                 cx,
-                |i| i,
+                |v, window, cx| cx.new(|cx| InputState::new(window, cx).default_value(v.clone())),
                 move |text, cx| {
                     let text = text.to_string();
                     m.update(cx, |m, cx| m.edit(|s| set(s, text), cx));
@@ -1384,7 +1418,7 @@ fn render_control(
             );
             Input::new(&state)
                 .small()
-                .w(px(240.))
+                .w(px(SELECT_W))
                 .aria_label(label.clone())
                 .into_any_element()
         }
@@ -1544,9 +1578,7 @@ pub fn accent_swatches(current: Option<Rgba>, pick: PickAccent, cx: &App) -> Any
                     gpui::transparent_black()
                 })
                 .child(div().size_full().rounded_full().bg(color))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
+                .tooltip(move |window, cx| crate::ui::menu::tip(tip.clone())(window, cx))
                 .on_click(move |_: &ClickEvent, window, cx| pick(value, window, cx))
         }))
         .into_any_element()
@@ -2113,7 +2145,7 @@ fn keyboard_page(
         let (recorder, reset_model, aria) = (recorder.clone(), m.clone(), label.clone());
         let mut row = Row::new(
             "binding",
-            RiftIcon::Command,
+            RiftIcon::Keyboard,
             &action_key(action),
             Control::Element(element(move |_, _| {
                 let reset_model = reset_model.clone();
@@ -2305,7 +2337,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                         .truncate()
                         .text_sm()
                         .when(is_active, |d| d.font_semibold())
-                        .child(name.clone()),
+                        .child(crate::store::profile_label(&name)),
                 )
                 .when(is_active, |d| {
                     d.child(

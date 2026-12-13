@@ -1951,6 +1951,7 @@ impl FilePanelView {
         let more: Vec<Tool> = tools[fit..].to_vec();
         let width = self.toolbar_w.clone();
         let this = cx.entity().downgrade();
+        let measured = this.clone();
         div()
             .relative()
             .h_flex()
@@ -1960,10 +1961,13 @@ impl FilePanelView {
             .child(
                 // Measures the toolbar: how many tools fit next frame.
                 canvas(
-                    move |bounds, window, _| {
+                    move |bounds, _, cx| {
                         if width.get() != bounds.size.width {
                             width.set(bounds.size.width);
-                            window.refresh();
+                            // Notify, not refresh: a cached view would keep
+                            // the header's stale columns while rows (laid
+                            // out later in this frame) already use the new ones.
+                            let _ = measured.update(cx, |_, cx| cx.notify());
                         }
                     },
                     |_, _, _, _| {},
@@ -2103,8 +2107,16 @@ impl FilePanelView {
             .into_any_element()
     }
 
+    /// Which optional columns fit the panel: the name column keeps at
+    /// least [`NAME_MIN_W`]; owner/group give way first, then
+    /// permissions, then the date.
+    fn columns(&self) -> Columns {
+        columns_for(f32::from(self.toolbar_w.get()), self.has_owners())
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let cols = self.columns();
         let col = |id: &'static str, key: SortKey, label: String| {
             let active = self.sort.0 == key;
             let arrow = if self.sort.1 {
@@ -2138,25 +2150,32 @@ impl FilePanelView {
             .child(
                 col("col-size", SortKey::Size, t!("files.col_size").to_string())
                     .w(px(70.))
+                    .flex_none()
                     .justify_end(),
             )
-            .child(
-                col(
-                    "col-modified",
-                    SortKey::Modified,
-                    t!("files.col_modified").to_string(),
+            .when(cols.modified, |d| {
+                d.child(
+                    col(
+                        "col-modified",
+                        SortKey::Modified,
+                        t!("files.col_modified").to_string(),
+                    )
+                    .w(px(120.))
+                    .flex_none(),
                 )
-                .w(px(120.)),
-            )
-            .child(
-                col(
-                    "col-perms",
-                    SortKey::Perms,
-                    t!("files.col_perms").to_string(),
+            })
+            .when(cols.perms, |d| {
+                d.child(
+                    col(
+                        "col-perms",
+                        SortKey::Perms,
+                        t!("files.col_perms").to_string(),
+                    )
+                    .w(px(84.))
+                    .flex_none(),
                 )
-                .w(px(84.)),
-            )
-            .when(self.has_owners(), |d| {
+            })
+            .when(cols.owners, |d| {
                 d.child(
                     div()
                         .id("col-owner")
@@ -2202,6 +2221,7 @@ impl FilePanelView {
             _ => t!("files.kind_file"),
         };
         let owners = self.has_owners().then(|| self.owner_texts(e));
+        let cols = self.columns();
         let aria = match &owners {
             Some((o, g)) => format!("{}, {kind_label}, {size}, {modified}, {o}:{g}", e.name),
             None => format!("{}, {kind_label}, {size}, {modified}", e.name),
@@ -2221,11 +2241,12 @@ impl FilePanelView {
             .text_sm()
             .text_color(fg)
             .map(|d| {
+                // Accent-tinted, so a selection reads apart from hover.
                 if selected {
                     d.bg(if focused {
-                        surf.selected
+                        theme.primary.opacity(0.2)
                     } else {
-                        surf.selected.opacity(0.6)
+                        theme.primary.opacity(0.12)
                     })
                 } else {
                     d.hover(|s| s.bg(surf.hover))
@@ -2275,24 +2296,28 @@ impl FilePanelView {
                     .text_color(muted)
                     .child(size),
             )
-            .child(
-                div()
-                    .w(px(120.))
-                    .flex_none()
-                    .truncate()
-                    .text_color(muted)
-                    .child(modified),
-            )
-            .child(
-                div()
-                    .w(px(84.))
-                    .flex_none()
-                    .font_family("Cascadia Mono")
-                    .text_xs()
-                    .text_color(muted)
-                    .child(perms),
-            )
-            .when_some(owners, |d, (owner, group)| {
+            .when(cols.modified, |d| {
+                d.child(
+                    div()
+                        .w(px(120.))
+                        .flex_none()
+                        .truncate()
+                        .text_color(muted)
+                        .child(modified),
+                )
+            })
+            .when(cols.perms, |d| {
+                d.child(
+                    div()
+                        .w(px(84.))
+                        .flex_none()
+                        .font_family("Cascadia Mono")
+                        .text_xs()
+                        .text_color(muted)
+                        .child(perms),
+                )
+            })
+            .when_some(owners.filter(|_| cols.owners), |d, (owner, group)| {
                 let cell = |text: String| {
                     div()
                         .w(px(80.))
@@ -2604,7 +2629,7 @@ impl FilePanelView {
                         .min_w(px(280.))
                         .child(notice::message(
                             t!("files.failed_title").to_string(),
-                            Some(msg.clone()),
+                            Some(notice::sentence(msg)),
                             Tone::Danger,
                             cx,
                         ))
@@ -2749,6 +2774,35 @@ struct Tool {
 }
 
 /// How many of `n` tools fit next to up, refresh and the path bar in a
+/// Narrowest the name column gets before other columns hide.
+const NAME_MIN_W: f32 = 180.;
+
+/// Optional columns of the file list shown at the current width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    modified: bool,
+    perms: bool,
+    owners: bool,
+}
+
+/// Columns for a panel `width` wide (0 = not measured yet: all).
+fn columns_for(width: f32, has_owners: bool) -> Columns {
+    // Row padding, scrollbar, name, size; each column adds its width + gap.
+    let mut need = 16. + 12. + NAME_MIN_W + 78.;
+    let fits = |need: f32| width <= 0. || need <= width;
+    need += 128.;
+    let modified = fits(need);
+    need += 92.;
+    let perms = modified && fits(need);
+    need += 176.;
+    let owners = has_owners && perms && fits(need);
+    Columns {
+        modified,
+        perms,
+        owners,
+    }
+}
+
 /// toolbar `width` wide; the rest go into the "more" menu (which takes a
 /// slot itself).
 fn tools_that_fit(width: f32, n: usize) -> usize {
@@ -2980,6 +3034,19 @@ fn downloads_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_lists_hide_columns_before_the_name_shrinks() {
+        let all = columns_for(1200., true);
+        assert!(all.modified && all.perms && all.owners);
+        let mid = columns_for(560., true);
+        assert!(mid.modified && mid.perms && !mid.owners);
+        let narrow = columns_for(450., true);
+        assert!(narrow.modified && !narrow.perms);
+        let tiny = columns_for(300., true);
+        assert!(!tiny.modified && !tiny.perms && !tiny.owners);
+        assert!(columns_for(0., false).perms);
+    }
 
     #[test]
     fn narrow_toolbars_move_tools_into_the_menu() {

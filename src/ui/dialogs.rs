@@ -320,7 +320,11 @@ pub fn confirm_close(
         window,
         cx,
         t!("dialog.close_title").to_string(),
-        t!("dialog.close_body", count = open_sessions).to_string(),
+        if open_sessions == 1 {
+            t!("dialog.close_body_one").to_string()
+        } else {
+            t!("dialog.close_body", count = open_sessions).to_string()
+        },
         t!("dialog.close_ok").to_string(),
         on_confirm,
     );

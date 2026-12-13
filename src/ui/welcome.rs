@@ -297,7 +297,7 @@ impl WelcomeView {
             t!("welcome.origin.title").to_string(),
             card(cx)
                 .child(row(
-                    RiftIcon::Command,
+                    RiftIcon::Keyboard,
                     t!("welcome.origin.label").to_string(),
                     Some(t!("welcome.origin.desc").to_string()),
                     control,

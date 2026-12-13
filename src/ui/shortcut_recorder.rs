@@ -130,6 +130,12 @@ impl ShortcutRecorder {
         &self.input
     }
 
+    /// Starts recording as the Record button does (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start(window, cx);
+    }
+
     pub fn is_recording(&self) -> bool {
         self.capture.is_some()
     }

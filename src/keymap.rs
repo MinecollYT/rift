@@ -411,7 +411,7 @@ pub fn is_valid_binding(binding: &str) -> bool {
 
 /// Splits one keystroke into its modifier part (with the trailing `-`) and
 /// its key. A trailing `-` is the minus key itself (`ctrl--`).
-fn split_stroke(stroke: &str) -> (&str, &str) {
+pub(crate) fn split_stroke(stroke: &str) -> (&str, &str) {
     match stroke.rfind('-') {
         Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
         Some(i) if i > 0 && stroke[..i].ends_with('-') => stroke.split_at(i),

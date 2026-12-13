@@ -38,6 +38,7 @@ rift_icons! {
     CloudUpload => "cloud-upload.svg",
     Columns2 => "columns-2.svg",
     CopyPlus => "copy-plus.svg",
+    CornerDownLeft => "corner-down-left.svg",
     Cpu => "cpu.svg",
     Crosshair => "crosshair.svg",
     Command => "command.svg",

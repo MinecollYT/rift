@@ -445,7 +445,10 @@ impl RiftApp {
         cmds.add(
             PaletteCommand::new(
                 "profile-export",
-                t!("palette.export_profile", name = name),
+                t!(
+                    "palette.export_profile",
+                    name = crate::store::profile_label(&name)
+                ),
                 move |window, cx| {
                     profile_share::export(workspace.clone(), name.clone(), window, cx)
                 },
@@ -462,7 +465,10 @@ impl RiftApp {
             cmds.add(
                 PaletteCommand::new(
                     format!("profile:{name}"),
-                    t!("palette.switch_profile", name = name),
+                    t!(
+                        "palette.switch_profile",
+                        name = crate::store::profile_label(&name)
+                    ),
                     move |window, cx| {
                         let name = name.clone();
                         sidebar

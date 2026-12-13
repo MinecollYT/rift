@@ -127,3 +127,95 @@ pub fn add_row(
         .child(div().flex_1().min_w_0().text_sm().child(text.into()))
         .child(div().flex_none().child(button))
 }
+
+/// WCAG relative luminance of an opaque color.
+pub fn luminance(c: Hsla) -> f32 {
+    let c = c.to_rgb();
+    let lin = |v: f32| {
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio of two opaque colors (1 to 21).
+pub fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// White or near-black, whichever reads better on `bg` (text on an accent
+/// fill: white on Rift purple, black on orange or green).
+pub fn text_on(bg: Hsla) -> Hsla {
+    let white: Hsla = gpui::white();
+    let black: Hsla = gpui::rgb(0x111111).into();
+    if contrast(white, bg) >= 4.5 || contrast(white, bg) >= contrast(black, bg) {
+        white
+    } else {
+        black
+    }
+}
+
+/// `c` darkened (light theme) or lightened (dark theme) in small steps until
+/// it reaches `min` contrast against `bg`. Keeps the hue.
+pub fn with_contrast(c: Hsla, bg: Hsla, min: f32) -> Hsla {
+    let mut c = Hsla { a: 1., ..c };
+    let darken = luminance(bg) > 0.18;
+    for _ in 0..40 {
+        if contrast(c, bg) >= min {
+            break;
+        }
+        c.l = if darken {
+            (c.l - 0.02).max(0.)
+        } else {
+            (c.l + 0.02).min(1.)
+        };
+    }
+    c
+}
+
+/// Opaque window color the UI's text and borders sit on (Mica's Windows 11
+/// base: #F3F3F3 light, #202020 dark), for contrast math.
+pub fn window_bg(dark: bool) -> Hsla {
+    if dark {
+        gpui::rgb(0x202020).into()
+    } else {
+        gpui::rgb(0xf3f3f3).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_matches_wcag() {
+        let (w, b): (Hsla, Hsla) = (gpui::white(), gpui::black());
+        assert!((contrast(w, b) - 21.).abs() < 0.1);
+        let grey: Hsla = gpui::rgb(0x767676).into();
+        assert!((contrast(grey, w) - 4.54).abs() < 0.05);
+    }
+
+    #[test]
+    fn text_on_accents_is_readable() {
+        for hex in [
+            0x8344ff, 0x3b82f6, 0x14b8a6, 0x22c55e, 0xf97316, 0xec4899, 0xef4444, 0xffff00,
+        ] {
+            let bg: Hsla = gpui::rgb(hex).into();
+            assert!(contrast(text_on(bg), bg) >= 4.5, "{hex:06x}");
+        }
+    }
+
+    #[test]
+    fn with_contrast_reaches_target() {
+        let bg = window_bg(false);
+        let c = with_contrast(gpui::rgb(0x22c55e).into(), bg, 3.);
+        assert!(contrast(c, bg) >= 3.);
+        let bg = window_bg(true);
+        let c = with_contrast(gpui::rgb(0x1e3a8a).into(), bg, 3.);
+        assert!(contrast(c, bg) >= 3.);
+    }
+}

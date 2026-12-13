@@ -131,11 +131,13 @@ pub fn format_time(t: SystemTime) -> String {
     let local = secs + local_offset_secs(secs);
     let (days, rem) = (local.div_euclid(86_400), local.rem_euclid(86_400));
     let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
-        rem / 3600,
-        rem % 3600 / 60
-    )
+    let (h, min) = (rem / 3600, rem % 3600 / 60);
+    // German: 13.12.2026 22:29; otherwise ISO (unambiguous in English).
+    if crate::i18n::decimal_sep() == "," {
+        format!("{d:02}.{m:02}.{y:04} {h:02}:{min:02}")
+    } else {
+        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
+    }
 }
 
 /// Date of a day count since 1970-01-01 (Howard Hinnant's algorithm).
@@ -293,6 +295,10 @@ mod tests {
         }
         let s = format_time(UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000));
         assert_eq!(s.len(), 16, "{s}");
-        assert!(s.starts_with("2027-01-15"), "{s}");
+        // The UI language picks the order (tests may run in either).
+        assert!(
+            s.starts_with("2027-01-15") || s.starts_with("15.01.2027"),
+            "{s}"
+        );
     }
 }

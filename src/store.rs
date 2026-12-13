@@ -178,6 +178,16 @@ pub fn list_profiles(dir: &Path) -> Vec<String> {
     names
 }
 
+/// A profile's name as shown: the built-in "default" profile in the UI
+/// language ("Standard"); its folder keeps the name.
+pub fn profile_label(name: &str) -> String {
+    if name == "default" {
+        rust_i18n::t!("sidebar.default_profile").to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 pub fn validate_profile_name(name: &str) -> bool {
     let len = name.chars().count();
     if !(1..=64).contains(&len) || name.contains("..") {

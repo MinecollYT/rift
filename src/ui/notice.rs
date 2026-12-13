@@ -73,9 +73,54 @@ pub fn message(title: String, body: Option<String>, tone: Tone, cx: &App) -> Div
         })
 }
 
+/// The question of a prompt card ("Password for user@host").
+pub fn prompt_label(text: String) -> Div {
+    div().text_sm().child(text)
+}
+
+/// A labeled field on a prompt card.
+pub fn field(label: String, input: impl gpui::IntoElement) -> Div {
+    div()
+        .v_flex()
+        .gap_1()
+        .child(div().text_sm().child(label))
+        .child(input)
+}
+
+/// `text` as a sentence under a headline: with a closing period when it
+/// ends in a letter or digit (error messages double as short titles).
+pub fn sentence(text: &str) -> String {
+    let t = text.trim_end();
+    if t.chars().next_back().is_some_and(char::is_alphanumeric) {
+        format!("{t}.")
+    } else {
+        t.to_string()
+    }
+}
+
 /// The buttons row at the bottom of a [`card`], right aligned.
 pub fn actions() -> Div {
     div().h_flex().flex_wrap().justify_end().gap_2()
+}
+
+/// "Close" on a failure card: closes the pane. Same look on every card.
+pub fn close_button(id: &'static str) -> Button {
+    Button::new(id)
+        .label(t!("terminal.close").to_string())
+        .on_click(|_: &ClickEvent, window, cx| {
+            window.dispatch_action(Box::new(crate::keymap::cmd::ClosePane), cx)
+        })
+}
+
+/// "Edit connection" on a failure card: opens the connection editor.
+/// Outline on every card (terminal, files, RDP).
+pub fn edit_button(id: &'static str, conn: uuid::Uuid) -> Button {
+    Button::new(id)
+        .outline()
+        .label(t!("terminal.edit_connection").to_string())
+        .on_click(move |_: &ClickEvent, window, cx| {
+            window.dispatch_action(Box::new(crate::term::view::EditConnection { id: conn }), cx)
+        })
 }
 
 /// Headline, hint and details of `err`. `id` keeps the buttons' element ids
