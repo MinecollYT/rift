@@ -596,6 +596,8 @@ pub struct PuttySession {
     pub user: Option<String>,
     pub protocol: Option<String>,
     pub key_file: Option<String>,
+    /// `AgentFwd` (1 = agent forwarding on). Only reported, never taken over.
+    pub agent_fwd: Option<u32>,
 }
 
 /// Maps PuTTY sessions to an import preview.
@@ -645,6 +647,9 @@ pub fn putty(sessions: Vec<PuttySession>) -> Preview {
             }
             k => k.map(PathBuf::from),
         };
+        if s.agent_fwd == Some(1) {
+            p.skip(name.clone(), Reason::AgentForwardOff);
+        }
         p.items.push(Candidate {
             name,
             host,
@@ -1436,9 +1441,20 @@ HOST=\"my host\" plain
                 protocol: None,
                 ..sess("noproto", "n.lan")
             },
+            PuttySession {
+                agent_fwd: Some(1),
+                ..sess("fwd", "f.lan")
+            },
+            PuttySession {
+                agent_fwd: Some(0),
+                ..sess("nofwd", "g.lan")
+            },
         ]);
         let names: Vec<_> = p.items.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["My Server ä", "at", "ppk", "noproto"]);
+        assert_eq!(
+            names,
+            ["My Server ä", "at", "ppk", "noproto", "fwd", "nofwd"]
+        );
         let s = &p.items[0];
         assert_eq!(
             (s.host.as_str(), s.port, s.user.as_str()),
@@ -1457,8 +1473,13 @@ HOST=\"my host\" plain
                 ("nohost".into(), Reason::NoHost),
                 ("ppk".into(), Reason::PpkKey),
                 ("bigport".into(), Reason::BadPort("70000".into())),
+                ("fwd".into(), Reason::AgentForwardOff),
             ]
         );
+        // Imported, but forwarding stays off (Candidate has no such field).
+        let mut profile = Profile::default();
+        apply(&mut profile, &p, 0);
+        assert!(profile.connections.iter().all(|c| !c.forward_agent));
     }
 
     #[test]

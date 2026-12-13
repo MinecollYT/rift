@@ -1,6 +1,6 @@
 //! SSH agent forwarding (`ssh -A`): every `auth-agent@openssh.com` channel
-//! the server opens is relayed byte for byte to a fresh connection to the
-//! local agent (see `agent::connect_one`).
+//! the server opens is relayed to a fresh connection to the local agent
+//! (see `agent::connect_one`), filtered to listing keys and signing.
 //!
 //! Only the target session of a connection with `forward_agent` on gets an
 //! [`AgentForward`]; jump hosts and everything else refuse agent channels.
@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use russh::client;
 use russh::keys::agent::AgentSessionBinding;
 use rust_i18n::t;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::agent;
@@ -95,44 +95,157 @@ impl AgentForward {
     }
 }
 
-/// Copies bytes both ways until one side ends, then closes both.
+/// Longest agent message accepted in either direction (as OpenSSH's agent).
+const MAX_MESSAGE: usize = 256 * 1024;
+/// SSH_AGENTC_REQUEST_IDENTITIES.
+const REQUEST_IDENTITIES: u8 = 11;
+/// SSH_AGENTC_SIGN_REQUEST.
+const SIGN_REQUEST: u8 = 13;
+/// SSH_AGENT_FAILURE as a whole frame.
+const FAILURE: [u8; 5] = [0, 0, 0, 1, 5];
+
+/// Reads one length-prefixed agent message (type byte first). `None` at
+/// EOF, on a read error, an empty or an oversized message.
+async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await.ok()?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_MESSAGE {
+        return None;
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).await.ok()?;
+    Some(body)
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) -> std::io::Result<()> {
+    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    w.write_all(body).await?;
+    w.flush().await
+}
+
+/// Relays the server's agent requests one at a time. Only listing keys and
+/// signing reach the agent; everything else (adding or removing keys,
+/// lock/unlock, extensions such as a server-sent `session-bind`) is answered
+/// with FAILURE here. Returns (closing both sides) on EOF or garbage.
 async fn relay<C, A>(mut channel: C, mut agent: A)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     A: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = tokio::io::copy_bidirectional(&mut channel, &mut agent).await;
+    while let Some(request) = read_message(&mut channel).await {
+        let sent = if matches!(request[0], REQUEST_IDENTITIES | SIGN_REQUEST) {
+            if write_message(&mut agent, &request).await.is_err() {
+                break;
+            }
+            let Some(answer) = read_message(&mut agent).await else {
+                break;
+            };
+            write_message(&mut channel, &answer).await
+        } else {
+            channel.write_all(&FAILURE).await
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+    let _ = channel.shutdown().await;
+    let _ = agent.shutdown().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The relay passes frames through unchanged in both directions and
-    /// ends when the server side closes.
+    const NO_KEYS: [u8; 9] = [0, 0, 0, 5, 12, 0, 0, 0, 0];
+
+    /// Server side, fake agent side, and the relay task between them.
+    fn setup() -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (server, channel) = tokio::io::duplex(1024);
+        let (agent_end, fake_agent) = tokio::io::duplex(1024);
+        (server, fake_agent, tokio::spawn(relay(channel, agent_end)))
+    }
+
     #[tokio::test]
-    async fn relay_is_byte_for_byte() {
-        let (mut server, channel) = tokio::io::duplex(64);
-        let (agent_end, mut fake_agent) = tokio::io::duplex(64);
-        let task = tokio::spawn(relay(channel, agent_end));
-
-        // REQUEST_IDENTITIES in, IDENTITIES_ANSWER (no keys) out.
-        server.write_all(&[0, 0, 0, 1, 11]).await.unwrap();
-        let mut req = [0u8; 5];
-        fake_agent.read_exact(&mut req).await.unwrap();
-        assert_eq!(req, [0, 0, 0, 1, 11]);
-        let answer = [0, 0, 0, 5, 12, 0, 0, 0, 0];
-        fake_agent.write_all(&answer).await.unwrap();
-        let mut got = [0u8; 9];
-        server.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, answer);
-
+    async fn listing_and_signing_reach_the_agent() {
+        let (mut server, mut agent, task) = setup();
+        for request in [vec![0, 0, 0, 1, 11], vec![0, 0, 0, 3, 13, 1, 2]] {
+            server.write_all(&request).await.unwrap();
+            let mut got = vec![0u8; request.len()];
+            agent.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, request);
+            agent.write_all(&NO_KEYS).await.unwrap();
+            let mut answer = [0u8; 9];
+            server.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer, NO_KEYS);
+        }
         drop(server);
         let mut rest = Vec::new();
-        fake_agent.read_to_end(&mut rest).await.unwrap();
+        agent.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
-        drop(fake_agent);
+        task.await.unwrap();
+    }
+
+    /// Add, remove, lock, unlock and extensions (incl. session-bind) get
+    /// FAILURE without the agent seeing a byte.
+    #[tokio::test]
+    async fn other_requests_fail_locally() {
+        let (mut server, mut agent, task) = setup();
+        for kind in [17u8, 18, 19, 22, 23, 25, 27] {
+            server.write_all(&[0, 0, 0, 2, kind, 0]).await.unwrap();
+            let mut answer = [0u8; 5];
+            server.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer, FAILURE, "type {kind}");
+        }
+        drop(server);
+        let mut seen = Vec::new();
+        agent.read_to_end(&mut seen).await.unwrap();
+        assert!(seen.is_empty(), "agent got {seen:?}");
+        task.await.unwrap();
+    }
+
+    /// Oversized or empty messages close the channel.
+    #[tokio::test]
+    async fn garbage_closes_the_channel() {
+        for header in [((MAX_MESSAGE + 1) as u32).to_be_bytes(), [0; 4]] {
+            let (mut server, mut agent, task) = setup();
+            server.write_all(&header).await.unwrap();
+            let mut rest = Vec::new();
+            server.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            let mut seen = Vec::new();
+            agent.read_to_end(&mut seen).await.unwrap();
+            assert!(seen.is_empty());
+            task.await.unwrap();
+        }
+    }
+
+    /// A message split over several reads is put together first.
+    #[tokio::test]
+    async fn split_message_is_reassembled() {
+        let (mut server, mut agent, task) = setup();
+        let request = [0u8, 0, 0, 4, 13, 9, 8, 7];
+        for part in [&request[..2], &request[2..5], &request[5..]] {
+            server.write_all(part).await.unwrap();
+            server.flush().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let mut got = [0u8; 8];
+        agent.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, request);
+        // The answer may come back in pieces too.
+        agent.write_all(&NO_KEYS[..3]).await.unwrap();
+        tokio::task::yield_now().await;
+        agent.write_all(&NO_KEYS[3..]).await.unwrap();
+        let mut answer = [0u8; 9];
+        server.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, NO_KEYS);
+        drop(server);
+        drop(agent);
         task.await.unwrap();
     }
 }

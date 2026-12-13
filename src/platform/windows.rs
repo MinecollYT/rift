@@ -203,6 +203,7 @@ pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::Pu
             user: s("UserName"),
             protocol: s("Protocol"),
             key_file: s("PublicKeyFile"),
+            agent_fwd: k.get_u32("AgentFwd").ok(),
             key: name,
         });
     }
@@ -241,6 +242,7 @@ mod tests {
         s.set_u32("PortNumber", 2222).unwrap();
         s.set_string("UserName", "alice").unwrap();
         s.set_string("Protocol", "ssh").unwrap();
+        s.set_u32("AgentFwd", 1).unwrap();
         s.set_string("ProxyPassword", "never-read").unwrap();
         let read = read_putty_sessions(&key);
         reg.remove_tree(&key).unwrap();
@@ -254,6 +256,7 @@ mod tests {
                 user: Some("alice".into()),
                 protocol: Some("ssh".into()),
                 key_file: None,
+                agent_fwd: Some(1),
             }]
         );
     }
