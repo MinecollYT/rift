@@ -1,0 +1,1056 @@
+//! An RDP tab: login prompt, certificate trust, the remote desktop and its
+//! input. The session (`crate::rdp`) decodes into a shared frame; this view
+//! copies changed 256 px tiles out of it into GPUI images and draws them
+//! scaled to the pane. Keys come from a low-level hook (`rdp::keys::hook`)
+//! while the view has the focus; mouse and wheel from GPUI.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use gpui::{
+    AnyWindowHandle, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corners, Entity,
+    FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, ParentElement, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Size, Styled, Subscription, Task, Window, canvas, div, point,
+    prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::spinner::Spinner;
+use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _};
+use ironrdp_input::{MousePosition, Operation, WheelRotations};
+use rust_i18n::t;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use super::app::Workspace;
+use crate::credentials::Resolved;
+use crate::model::{Auth, Connection};
+use crate::rdp::frame::{self, TILE};
+use crate::rdp::keys::{self, Keyboard, RawKey};
+use crate::rdp::{self, CertProblem, Closed, Command, Event, Handle};
+use crate::secrets::{self, SecretKind};
+use crate::term::view::EditConnection;
+
+/// Wait after the last pane size change before asking for a new desktop size.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Unique per view: who holds the keyboard hook.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+
+enum State {
+    /// Reading the saved password.
+    Loading,
+    /// User name and/or password to type.
+    Login {
+        user: Entity<InputState>,
+        pass: Entity<InputState>,
+        _subs: Vec<Subscription>,
+    },
+    /// Credentials ready, waiting for the pane's size.
+    Ready(Zeroizing<String>),
+    Connecting(Handle),
+    Connected(Handle),
+    /// The certificate failed the check (unknown, or a pin mismatch).
+    Certificate(CertProblem),
+    Closed(Closed),
+}
+
+/// Where the desktop sits in the pane (window pixels) and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Placement {
+    origin: Point<Pixels>,
+    size: Size<Pixels>,
+    desktop: (u16, u16),
+}
+
+/// Fits a `desktop` (device pixels) into `pane` (window pixels at `scale`):
+/// 1:1 when it fits, else shrunk keeping the aspect ratio; centered.
+fn place(pane: Bounds<Pixels>, scale: f32, desktop: (u16, u16)) -> Placement {
+    let (dw, dh) = (f32::from(desktop.0.max(1)), f32::from(desktop.1.max(1)));
+    let (pw, ph) = (pane.size.width.as_f32(), pane.size.height.as_f32());
+    let natural = (dw / scale, dh / scale);
+    let k = (pw / natural.0).min(ph / natural.1).clamp(0.0, 1.0);
+    let (w, h) = (natural.0 * k, natural.1 * k);
+    Placement {
+        origin: point(
+            pane.origin.x + px(((pw - w) / 2.).floor()),
+            pane.origin.y + px(((ph - h) / 2.).floor()),
+        ),
+        size: size(px(w), px(h)),
+        desktop,
+    }
+}
+
+/// The desktop pixel under window point `p`, clamped to the desktop.
+fn to_desktop(p: Point<Pixels>, at: Placement) -> MousePosition {
+    let map = |v: Pixels, o: Pixels, len: Pixels, max: u16| {
+        let len = len.as_f32().max(1.);
+        let rel = ((v - o).as_f32() / len).clamp(0., 1.);
+        ((rel * f32::from(max)) as u16).min(max.saturating_sub(1))
+    };
+    MousePosition {
+        x: map(p.x, at.origin.x, at.size.width, at.desktop.0),
+        y: map(p.y, at.origin.y, at.size.height, at.desktop.1),
+    }
+}
+
+/// Wheel rotation units (120 per notch) for a GPUI scroll. GPUI reports
+/// notches times the system's lines per notch (3 by default) and turns
+/// Shift+wheel into a horizontal scroll; the server gets Shift itself.
+fn wheel(delta: ScrollDelta, shift: bool) -> Option<WheelRotations> {
+    let (x, y) = match delta {
+        ScrollDelta::Lines(p) => (p.x * 40., p.y * 40.),
+        ScrollDelta::Pixels(p) => (p.x.as_f32() * 2., p.y.as_f32() * 2.),
+    };
+    let (is_vertical, v) = if shift || y == 0. {
+        (shift, if shift { x } else { -x })
+    } else {
+        (true, y)
+    };
+    let units = v.round().clamp(-255., 255.) as i16;
+    (units != 0).then_some(WheelRotations {
+        is_vertical,
+        rotation_units: units,
+    })
+}
+
+fn rdp_button(b: MouseButton) -> Option<ironrdp_input::MouseButton> {
+    use ironrdp_input::MouseButton as R;
+    Some(match b {
+        MouseButton::Left => R::Left,
+        MouseButton::Right => R::Right,
+        MouseButton::Middle => R::Middle,
+        MouseButton::Navigate(NavigationDirection::Back) => R::X1,
+        MouseButton::Navigate(NavigationDirection::Forward) => R::X2,
+    })
+}
+
+/// The GPUI images of the desktop, one per tile, row by row.
+#[derive(Default)]
+struct Tiles {
+    generation: u64,
+    cols: u16,
+    images: Vec<Option<Arc<RenderImage>>>,
+}
+
+impl Tiles {
+    /// Copies the changed tiles out of `frame` and returns the images they
+    /// replace (to drop from the atlas).
+    fn update(&mut self, f: &mut frame::Frame) -> Vec<Arc<RenderImage>> {
+        let (w, h) = (f.width(), f.height());
+        let cols = w.div_ceil(TILE);
+        let rows = h.div_ceil(TILE);
+        let mut todo = BTreeSet::new();
+        let mut old = Vec::new();
+        if f.generation != self.generation || self.cols != cols {
+            old.extend(self.images.drain(..).flatten());
+            self.images = vec![None; usize::from(cols) * usize::from(rows)];
+            self.generation = f.generation;
+            self.cols = cols;
+            f.dirty.clear();
+            f.dirty.push(f.full());
+        }
+        for r in f.dirty.drain(..) {
+            todo.extend(frame::tiles_of(r));
+        }
+        let stride = f.image.stride();
+        let data = f.image.data();
+        for (col, row) in todo {
+            let ix = usize::from(row) * usize::from(cols) + usize::from(col);
+            let Some(slot) = self.images.get_mut(ix) else {
+                continue;
+            };
+            let (tw, th, px) = frame::copy_tile(data, stride, w, h, col, row);
+            let Some(buf) = image::RgbaImage::from_raw(tw, th, px) else {
+                continue;
+            };
+            let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+            old.extend(slot.replace(img));
+        }
+        old
+    }
+
+    fn take_all(&mut self) -> Vec<Arc<RenderImage>> {
+        self.generation = u64::MAX;
+        self.images.drain(..).flatten().collect()
+    }
+}
+
+pub struct RdpView {
+    conn: Connection,
+    login: Resolved,
+    workspace: Entity<Workspace>,
+    title: String,
+    focus: FocusHandle,
+    state: State,
+    keyboard: Keyboard,
+    owner: u64,
+    /// The window the view is drawn in (changes when the tab moves).
+    host: Rc<Cell<AnyWindowHandle>>,
+    /// Keys from the hook while captured.
+    keys_tx: mpsc::UnboundedSender<RawKey>,
+    captured: bool,
+    tiles: Rc<RefCell<Tiles>>,
+    /// Last pane bounds and scale, from the canvas.
+    pane: Rc<Cell<(Bounds<Pixels>, f32)>>,
+    placement: Placement,
+    /// Desktop size last asked for (fit mode), in device pixels.
+    asked: (u32, u32),
+    resizable: bool,
+    resize_task: Option<Task<()>>,
+    /// Text last exchanged with the server's clipboard (no echo).
+    clip_seen: Option<String>,
+    details_open: bool,
+    _pump: Option<Task<()>>,
+    /// Reads the saved password.
+    _load: Option<Task<()>>,
+    _keys: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+impl RdpView {
+    pub fn new(
+        conn: Connection,
+        login: Resolved,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let host = Rc::new(Cell::new(window.window_handle()));
+        let (keys_tx, keys_rx) = mpsc::unbounded_channel();
+        let subs = vec![
+            cx.on_focus(&focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.on_blur(&focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
+        ];
+        cx.on_release(|v: &mut Self, cx| {
+            keys_release(v.owner);
+            if let Some(h) = v.handle() {
+                h.close();
+            }
+            for img in v.tiles.borrow_mut().take_all() {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
+        let keys = Self::pump_keys(keys_rx, host.clone(), cx);
+        let title = format!("{}:{}", conn.host.trim(), conn.port);
+        let mut v = Self {
+            conn,
+            login,
+            workspace,
+            title,
+            focus,
+            state: State::Loading,
+            keyboard: Keyboard::default(),
+            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            host,
+            keys_tx,
+            captured: false,
+            tiles: Rc::default(),
+            pane: Rc::new(Cell::new((Bounds::default(), 1.))),
+            placement: Placement::default(),
+            asked: (0, 0),
+            resizable: true,
+            resize_task: None,
+            clip_seen: None,
+            details_open: false,
+            _pump: None,
+            _load: None,
+            _keys: keys,
+            _subs: subs,
+        };
+        v.load_password(window, cx);
+        v
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// Connecting or connected: counts for the close confirmation.
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.state,
+            State::Connecting(_) | State::Connected(_) | State::Ready(_) | State::Loading
+        )
+    }
+
+    fn handle(&self) -> Option<&Handle> {
+        match &self.state {
+            State::Connecting(h) | State::Connected(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// The tab moved to another window: images and the key hook follow.
+    pub fn move_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_keys();
+        self.host.set(window.window_handle());
+        for img in self.tiles.borrow_mut().take_all() {
+            cx.drop_image(img, None);
+        }
+        self._subs = vec![
+            cx.on_focus(&self.focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.on_blur(&self.focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
+        ];
+        cx.notify();
+    }
+
+    /// Saved password (off the UI thread, Windows Hello gated) or the login
+    /// prompt.
+    fn load_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let user_known = !self.login.login.username.trim().is_empty();
+        let saved = matches!(self.login.login.auth, Auth::Password { save: true });
+        if !(user_known && saved) {
+            self.ask_login(window, cx);
+            return;
+        }
+        self.state = State::Loading;
+        let owner = self.login.owner;
+        let host = self.host.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { secrets::get(owner, SecretKind::Password) });
+        self._load = Some(cx.spawn(async move |this, cx| {
+            let got = read.await;
+            let _ = cx.update_window(host.get(), |_, window, cx| {
+                this.update(cx, |v, cx| match got {
+                    Ok(Some(pw)) => {
+                        v.state = State::Ready(pw);
+                        v.try_start(cx);
+                    }
+                    Ok(None) => v.ask_login(window, cx),
+                    Err(e) => {
+                        v.state = State::Closed(Closed::Failed {
+                            key: "rdp.error.secret",
+                            details: format!("{e:#}"),
+                        })
+                    }
+                })
+            });
+        }));
+        cx.notify();
+    }
+
+    fn ask_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let username = self.login.login.username.clone();
+        let user = cx.new(|cx| InputState::new(window, cx).default_value(username));
+        let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let enter = |v: &mut Self,
+                     _: &Entity<InputState>,
+                     ev: &InputEvent,
+                     w: &mut Window,
+                     cx: &mut Context<Self>| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                v.submit_login(w, cx);
+            }
+        };
+        let subs = vec![
+            cx.subscribe_in(&user, window, enter),
+            cx.subscribe_in(&pass, window, enter),
+        ];
+        let first = if self.login.login.username.trim().is_empty() {
+            &user
+        } else {
+            &pass
+        };
+        first.update(cx, |i, cx| i.focus(window, cx));
+        self.state = State::Login {
+            user,
+            pass,
+            _subs: subs,
+        };
+        cx.notify();
+    }
+
+    fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Login { user, pass, .. } = &self.state else {
+            return;
+        };
+        let name = user.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let pw = Zeroizing::new(pass.read(cx).value().to_string());
+        // The typed password lives on in the session only.
+        pass.update(cx, |i, cx| i.set_value("", window, cx));
+        self.login.login.username = name;
+        self.state = State::Ready(pw);
+        window.focus(&self.focus, cx);
+        self.try_start(cx);
+    }
+
+    /// Starts the session once the pane has a size.
+    fn try_start(&mut self, cx: &mut Context<Self>) {
+        let (pane, scale) = self.pane.get();
+        if pane.size.width <= px(0.) {
+            cx.notify();
+            return;
+        }
+        let State::Ready(pw) = std::mem::replace(&mut self.state, State::Loading) else {
+            return;
+        };
+        let opts = &self.conn.rdp;
+        let size = opts
+            .fixed_size()
+            .unwrap_or_else(|| device_size(pane, scale));
+        let (username, domain) = rdp::split_user(&self.login.login.username, &opts.domain);
+        let (handle, events) = rdp::start(rdp::Params {
+            host: self.conn.host.trim().to_string(),
+            port: self.conn.port,
+            username,
+            domain: domain.unwrap_or_default(),
+            password: pw,
+            size,
+            color_depth: opts.color_depth(),
+            pin: self.conn.tls_pin.clone(),
+            clipboard: opts.clipboard,
+        });
+        self.asked = (u32::from(size.0), u32::from(size.1));
+        self.resizable = true;
+        self.state = State::Connecting(handle);
+        self._pump = Some(Self::pump(events, self.host.clone(), cx));
+        cx.notify();
+    }
+
+    fn pump(
+        mut events: mpsc::UnboundedReceiver<Event>,
+        host: Rc<Cell<AnyWindowHandle>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = events.recv().await {
+                let alive = cx.update_window(host.get(), |_, window, cx| {
+                    this.update(cx, |v, cx| v.on_event(ev, window, cx)).is_ok()
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn pump_keys(
+        mut keys: mpsc::UnboundedReceiver<RawKey>,
+        host: Rc<Cell<AnyWindowHandle>>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Some(k) = keys.recv().await {
+                let alive = cx.update_window(host.get(), |_, window, cx| {
+                    this.update(cx, |v, cx| v.on_key(k, window, cx)).is_ok()
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            Event::Redraw => {}
+            Event::Connected { width, height } => {
+                if let State::Connecting(h) = &self.state {
+                    self.state = State::Connected(h.clone());
+                }
+                self.asked = (width.into(), height.into());
+                self.sync_capture(window, cx);
+                // The pane may have changed while logging in.
+                self.layout_changed(cx);
+            }
+            Event::Resized { width, height } => self.asked = (width.into(), height.into()),
+            Event::ResizeUnsupported => self.resizable = false,
+            Event::RemoteText(text) => {
+                self.clip_seen = Some(text.clone());
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Event::Certificate(problem) => {
+                self.release_keys();
+                self.state = State::Certificate(problem);
+            }
+            Event::Closed(how) => {
+                self.release_keys();
+                self.state = State::Closed(how);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, k: RawKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(h) = self.handle().cloned() else {
+            return;
+        };
+        let Some(key) = keys::translate(k, keys::vk_to_scan) else {
+            return;
+        };
+        if !k.is_up() && self.keyboard.is_release_combo(key) {
+            // Ctrl+Alt+Home: the keyboard goes back to Rift.
+            h.input(self.keyboard.release_all());
+            window.blur(cx);
+            return;
+        }
+        h.input(self.keyboard.key(key, k.is_up()));
+    }
+
+    /// Takes the keyboard while focused in the active window, connected.
+    fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let want = matches!(self.state, State::Connected(_))
+            && self.focus.is_focused(window)
+            && window.is_window_active();
+        if want == self.captured {
+            return;
+        }
+        if !want {
+            self.release_keys();
+            return;
+        }
+        let hwnd = crate::platform::window_handle(window);
+        self.captured = keys_capture(self.owner, hwnd, self.keys_tx.clone());
+        if let Some(h) = self.handle().cloned() {
+            let (caps, num, scroll) = keys::local_locks();
+            h.input(vec![keys::sync_event(caps, num, scroll)]);
+            // Text copied here since the last look goes to the server.
+            if self.conn.rdp.clipboard
+                && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                && self.clip_seen.as_ref() != Some(&text)
+            {
+                self.clip_seen = Some(text.clone());
+                h.send(Command::CopyText(text));
+            }
+        }
+        cx.notify();
+    }
+
+    fn release_keys(&mut self) {
+        if !self.captured {
+            return;
+        }
+        self.captured = false;
+        keys_release(self.owner);
+        if let Some(h) = self.handle().cloned() {
+            h.input(self.keyboard.release_all());
+        }
+    }
+
+    /// The pane changed size (from the canvas).
+    fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        match &self.state {
+            State::Ready(_) => self.try_start(cx),
+            State::Connected(_) if self.resizable && self.conn.rdp.fixed_size().is_none() => {
+                let (pane, scale) = self.pane.get();
+                let (w, h) = device_size(pane, scale);
+                let (w, h) = rdp::clamp_size(w.into(), h.into());
+                let want = (u32::from(w), u32::from(h));
+                if want == self.asked {
+                    return;
+                }
+                self.resize_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(RESIZE_DEBOUNCE).await;
+                    let _ = this.update(cx, |v, _| {
+                        if let Some(h) = v.handle().cloned() {
+                            v.asked = want;
+                            h.send(Command::Resize(want.0, want.1));
+                        }
+                    });
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The old session's last events must not land on the new state.
+        self._pump = None;
+        if let Some(h) = self.handle() {
+            h.close();
+        }
+        self.details_open = false;
+        self.keyboard = Keyboard::default();
+        // Picks up edits (pin, options) made since.
+        if let Some(c) = self
+            .workspace
+            .read(cx)
+            .profile
+            .connections
+            .iter()
+            .find(|c| c.id == self.conn.id)
+        {
+            self.conn = c.clone();
+        }
+        self.load_password(window, cx);
+        window.focus(&self.focus, cx);
+    }
+
+    /// Pins the presented certificate in the profile and connects again.
+    fn trust(&mut self, fingerprint: String, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.conn.id;
+        let fp = fingerprint.clone();
+        let saved = self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_profile(|p| {
+                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                    c.tls_pin = Some(fp);
+                }
+            });
+            cx.notify();
+            r
+        });
+        if let Err(e) = saved {
+            window.push_notification(e.to_string(), cx);
+            return;
+        }
+        self.conn.tls_pin = Some(fingerprint);
+        self.reconnect(window, cx);
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.release_keys();
+        if let Some(h) = self.handle() {
+            h.close();
+        }
+        self.state = State::Closed(Closed::User);
+        cx.notify();
+    }
+
+    fn mouse(&mut self, ops: Vec<Operation>) {
+        if let (Some(h), State::Connected(_)) = (self.handle().cloned(), &self.state) {
+            h.input(self.keyboard.database().apply(ops).into_vec());
+        }
+    }
+
+    fn render_desktop(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame = self.handle().map(|h| (h.frame().clone(), h.clone()));
+        let tiles = self.tiles.clone();
+        let pane = self.pane.clone();
+        let this = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, cx| {
+                let scale = window.scale_factor();
+                if pane.get() != (bounds, scale) {
+                    pane.set((bounds, scale));
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |v, cx| v.layout_changed(cx));
+                    });
+                }
+            },
+            move |bounds, (), window, cx| {
+                let Some((shared, handle)) = frame else {
+                    return;
+                };
+                let (dropped, desktop) = {
+                    let mut f = frame::lock(&shared);
+                    let d = tiles.borrow_mut().update(&mut f);
+                    (d, (f.width(), f.height()))
+                };
+                handle.redraw_done();
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+                let at = place(bounds, window.scale_factor(), desktop);
+                let k = at.size.width.as_f32() / f32::from(desktop.0.max(1));
+                let tiles = tiles.borrow();
+                for (ix, img) in tiles.images.iter().enumerate() {
+                    let Some(img) = img else { continue };
+                    let cols = usize::from(tiles.cols.max(1));
+                    let (col, row) = ((ix % cols) as f32, (ix / cols) as f32);
+                    let s = img.size(0);
+                    let t = f32::from(TILE) * k;
+                    let b = Bounds::new(
+                        point(at.origin.x + px(col * t), at.origin.y + px(row * t)),
+                        size(px(s.width.0 as f32 * k), px(s.height.0 as f32 * k)),
+                    );
+                    let _ = window.paint_image(b, b, Corners::default(), img.clone(), 0, false);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = cx.theme();
+        let (popover, border, muted, danger, warning) = (
+            theme.popover,
+            theme.border,
+            theme.muted_foreground,
+            theme.danger,
+            theme.warning,
+        );
+        let shadow = crate::ui::menu::flyout_shadow(cx);
+        let card = || {
+            div()
+                .v_flex()
+                .gap_3()
+                .p_4()
+                .w_full()
+                .min_w_0()
+                .max_w(px(520.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(popover)
+                .shadow(shadow.clone())
+        };
+        let mono = |text: String| div().font_family("Consolas").text_sm().child(text);
+        let title = |text: String, color| {
+            div()
+                .text_base()
+                .font_semibold()
+                .text_color(color)
+                .child(text)
+        };
+        let body = |text: String| div().text_sm().text_color(muted).child(text);
+        let el = match &self.state {
+            State::Connected(_) => return None,
+            State::Loading | State::Ready(_) | State::Connecting(_) => div()
+                .h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(muted)
+                .child(Spinner::new().small())
+                .child(t!("rdp.connecting", host = self.title).to_string())
+                .into_any_element(),
+            State::Login { user, pass, .. } => card()
+                .child(title(t!("rdp.login_title").to_string(), theme.foreground))
+                .child(body(t!("rdp.login_body", host = self.title).to_string()))
+                .child(Input::new(user).small())
+                .child(Input::new(pass).small().mask_toggle())
+                .child(
+                    div().h_flex().justify_end().child(
+                        Button::new("rdp-login")
+                            .primary()
+                            .small()
+                            .label(t!("rdp.connect").to_string())
+                            .on_click(
+                                cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
+                            ),
+                    ),
+                )
+                .into_any_element(),
+            State::Certificate(CertProblem::Unknown {
+                fingerprint,
+                reason,
+            }) => {
+                let fp = fingerprint.clone();
+                card()
+                    .child(title(t!("rdp.cert.unknown_title").to_string(), warning))
+                    .child(body(
+                        t!("rdp.cert.unknown_body", host = self.title).to_string(),
+                    ))
+                    .child(body(t!("rdp.cert.reason", reason = reason).to_string()))
+                    .child(body(t!("terminal.host_key.fingerprint").to_string()))
+                    .child(mono(fingerprint.clone()))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("rdp-cert-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(t!("rdp.cancel").to_string())
+                                    .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                        v.state = State::Closed(Closed::User);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("rdp-cert-trust")
+                                    .primary()
+                                    .small()
+                                    .label(t!("terminal.host_key.trust").to_string())
+                                    .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
+                                        v.trust(fp.clone(), w, cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            State::Certificate(CertProblem::Changed { pinned, presented }) => card()
+                .child(title(t!("rdp.cert.changed_title").to_string(), danger))
+                .child(body(
+                    t!("rdp.cert.changed_body", host = self.title).to_string(),
+                ))
+                .child(body(t!("rdp.cert.pinned").to_string()))
+                .child(mono(pinned.clone()))
+                .child(body(t!("rdp.cert.presented").to_string()))
+                .child(mono(presented.clone()))
+                .child(div().h_flex().justify_end().child(self.edit_button()))
+                .into_any_element(),
+            State::Closed(how) => {
+                let (headline, details, tone) = match how {
+                    Closed::User => (t!("rdp.closed.user").to_string(), None, theme.foreground),
+                    Closed::Server(reason) => (
+                        t!("rdp.closed.server").to_string(),
+                        Some(reason.clone()),
+                        theme.foreground,
+                    ),
+                    Closed::Failed { key, details } => {
+                        (t!(*key).to_string(), Some(details.clone()), danger)
+                    }
+                };
+                let open = self.details_open;
+                let this = cx.entity().downgrade();
+                card()
+                    .child(title(headline, tone))
+                    .when_some(details.filter(|d| !d.is_empty()), |c, d| {
+                        c.child(crate::ui::notice::details(
+                            "rdp",
+                            d.clone(),
+                            d,
+                            open,
+                            "Consolas".into(),
+                            move |_, cx| {
+                                let _ = this.update(cx, |v, cx| {
+                                    v.details_open = !v.details_open;
+                                    cx.notify();
+                                });
+                            },
+                            cx,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(self.edit_button())
+                            .child(
+                                Button::new("rdp-reconnect")
+                                    .primary()
+                                    .small()
+                                    .label(t!("terminal.reconnect").to_string())
+                                    .on_click(
+                                        cx.listener(|v, _: &ClickEvent, w, cx| v.reconnect(w, cx)),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(el)
+                .into_any_element(),
+        )
+    }
+
+    fn edit_button(&self) -> Button {
+        let id = self.conn.id;
+        Button::new("rdp-edit")
+            .ghost()
+            .small()
+            .label(t!("terminal.edit_connection").to_string())
+            .on_click(move |_: &ClickEvent, window, cx| {
+                window.dispatch_action(Box::new(EditConnection { id }), cx)
+            })
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let hint = if self.captured {
+            t!("rdp.keys_captured")
+        } else {
+            t!("rdp.keys_click")
+        };
+        div()
+            .h_flex()
+            .flex_none()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(muted)
+            .child(div().flex_1().min_w_0().truncate().child(hint.to_string()))
+            .child(
+                Button::new("rdp-cad")
+                    .ghost()
+                    .xsmall()
+                    .label(t!("rdp.ctrl_alt_del").to_string())
+                    .on_click(cx.listener(|v, _: &ClickEvent, _, _| {
+                        if let Some(h) = v.handle().cloned() {
+                            h.input(v.keyboard.ctrl_alt_del());
+                        }
+                    })),
+            )
+            .child(
+                Button::new("rdp-disconnect")
+                    .ghost()
+                    .xsmall()
+                    .label(t!("rdp.disconnect").to_string())
+                    .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.disconnect(cx))),
+            )
+    }
+}
+
+/// Size of `pane` in device pixels, as RDP takes it.
+fn device_size(pane: Bounds<Pixels>, scale: f32) -> (u16, u16) {
+    let d = |v: Pixels| (v.as_f32() * scale).round().clamp(0., f32::from(u16::MAX)) as u16;
+    (d(pane.size.width), d(pane.size.height))
+}
+
+#[cfg(windows)]
+fn keys_capture(owner: u64, hwnd: isize, tx: mpsc::UnboundedSender<RawKey>) -> bool {
+    keys::hook::capture(owner, hwnd, tx)
+}
+
+#[cfg(not(windows))]
+fn keys_capture(_: u64, _: isize, _: mpsc::UnboundedSender<RawKey>) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn keys_release(owner: u64) {
+    keys::hook::release(owner);
+}
+
+#[cfg(not(windows))]
+fn keys_release(_: u64) {}
+
+impl gpui::Focusable for RdpView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for RdpView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let connected = matches!(self.state, State::Connected(_));
+        if connected && let Some(h) = self.handle() {
+            let desktop = {
+                let f = frame::lock(h.frame());
+                (f.width(), f.height())
+            };
+            let (pane, scale) = self.pane.get();
+            self.placement = place(pane, scale.max(0.1), desktop);
+        }
+        let _ = window;
+        let overlay = self.render_overlay(cx);
+        div()
+            .v_flex()
+            .size_full()
+            .when(connected, |d| d.child(self.render_toolbar(cx)))
+            .child(
+                div()
+                    .id("rdp-desktop")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .track_focus(&self.focus)
+                    .child(self.render_desktop(cx))
+                    .children(overlay)
+                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, _| {
+                        let p = to_desktop(e.position, v.placement);
+                        let mut ops = vec![Operation::MouseMove(p)];
+                        // Released outside the desktop: let go there too.
+                        if e.pressed_button.is_none() {
+                            use ironrdp_input::MouseButton as B;
+                            let db = v.keyboard.database();
+                            ops.extend(
+                                [B::Left, B::Right, B::Middle]
+                                    .into_iter()
+                                    .filter(|b| db.is_mouse_button_pressed(*b))
+                                    .map(Operation::MouseButtonReleased),
+                            );
+                        }
+                        v.mouse(ops);
+                    }))
+                    .on_any_mouse_down(cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                        if !matches!(v.state, State::Connected(_)) {
+                            return;
+                        }
+                        w.focus(&v.focus, cx);
+                        if let Some(b) = rdp_button(e.button) {
+                            let p = to_desktop(e.position, v.placement);
+                            v.mouse(vec![
+                                Operation::MouseMove(p),
+                                Operation::MouseButtonPressed(b),
+                            ]);
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(|v, e: &MouseUpEvent, _, _| {
+                        if let Some(b) = rdp_button(e.button) {
+                            let p = to_desktop(e.position, v.placement);
+                            v.mouse(vec![
+                                Operation::MouseMove(p),
+                                Operation::MouseButtonReleased(b),
+                            ]);
+                        }
+                    }))
+                    .on_scroll(cx.listener(|v, e: &ScrollEvent, _, _| {
+                        if let Some(r) = wheel(e.delta, e.modifiers.shift) {
+                            v.mouse(vec![Operation::WheelRotations(r)]);
+                        }
+                    })),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(10.), px(20.)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn desktop_fits_the_pane() {
+        // 1:1 at 100 %: centered.
+        let at = place(pane(1000., 800.), 1., (800, 600));
+        assert_eq!(at.size, size(px(800.), px(600.)));
+        assert_eq!(at.origin, point(px(110.), px(120.)));
+        // 150 % display: a fitting desktop fills the pane exactly.
+        let at = place(pane(1000., 800.), 1.5, (1500, 1200));
+        assert_eq!(at.size, size(px(1000.), px(800.)));
+        // Too big: shrunk keeping the ratio.
+        let at = place(pane(500., 800.), 1., (1000, 500));
+        assert_eq!(at.size, size(px(500.), px(250.)));
+    }
+
+    #[test]
+    fn mouse_maps_into_the_desktop() {
+        let at = place(pane(500., 800.), 1., (1000, 500));
+        let p = to_desktop(point(px(10. + 250.), at.origin.y + px(125.)), at);
+        assert_eq!((p.x, p.y), (500, 250));
+        // Outside: clamped to the edge.
+        let p = to_desktop(point(px(-50.), px(5000.)), at);
+        assert_eq!((p.x, p.y), (0, 499));
+    }
+
+    #[test]
+    fn wheel_notches() {
+        let up = wheel(ScrollDelta::Lines(point(0., 3.)), false).unwrap();
+        assert!(up.is_vertical);
+        assert_eq!(up.rotation_units, 120);
+        // Shift+wheel comes as x from GPUI and stays vertical.
+        let s = wheel(ScrollDelta::Lines(point(-3., 0.)), true).unwrap();
+        assert!(s.is_vertical);
+        assert_eq!(s.rotation_units, -120);
+        assert!(wheel(ScrollDelta::Lines(point(0., 0.)), false).is_none());
+        let h = wheel(ScrollDelta::Lines(point(3., 0.)), false).unwrap();
+        assert!(!h.is_vertical);
+        assert_eq!(h.rotation_units, -120);
+    }
+
+    #[test]
+    fn device_size_rounds() {
+        assert_eq!(device_size(pane(100.5, 50.), 2.), (201, 100));
+    }
+}

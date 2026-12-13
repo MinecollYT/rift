@@ -114,8 +114,8 @@ pub fn jump_problem_text(e: &JumpError) -> String {
 /// `user@host[:port]`, the second line of a list entry.
 fn detail(c: &Connection, identities: &[Identity]) -> String {
     let mut s = String::new();
-    // File connections say what they are; SSH stays as it always looked.
-    if c.protocol.is_ftp() {
+    // File and RDP connections say what they are; SSH stays as it always looked.
+    if !c.protocol.is_ssh() {
         s.push_str(c.protocol.scheme());
         s.push_str("://");
     }

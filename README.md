@@ -153,6 +153,18 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - Optional: the file panel follows the shell's current folder (OSC 7; Rift shows the line to add to
   your shell, it never changes the server).
 
+### Remote desktop (RDP)
+
+- RDP connections open as tabs, with Rift's own client (IronRDP): TLS and NLA/CredSSP, user, password
+  and domain from identities or own credentials, fit to the tab (the remote desktop follows the tab
+  size) or a fixed size.
+- The server certificate is checked like an SSH host key: unknown asks with its fingerprint, a
+  changed one blocks.
+- Keyboard (including Win key and AltGr) and mouse go to the remote desktop while it has focus;
+  Ctrl+Alt+Home gives the keyboard back to Rift, Ctrl+Alt+Del is a button. Text clipboard both
+  ways. RDP tabs can move to their own window.
+- Not yet: audio, drive redirection, RD Gateway, Kerberos. The local mouse cursor is still shown on
+  top of the remote one.
 ### Keys and tools
 
 - Key manager (Settings > Identities): every key in `~/.ssh`, in identities and in the agent, with
@@ -362,7 +374,7 @@ Limits:
 - Built but not yet clicked through by hand in the running app: everything added on 2026-12-13
   (palette, quick connect, windows, local shells, file panel, key manager, tools, logging,
   highlighting, agent forwarding, Windows Hello). Automated tests cover their logic.
-- File panel: no folder upload/download yet. RDP is planned (own client on IronRDP).
+- File panel: no folder upload/download yet. RDP: not yet tested by hand against a Windows host with NLA.
 - Import from XPipe, MobaXterm, Royal TS, mRemoteNG: not yet. No cloud sync (by design).
 
 ## Building from source

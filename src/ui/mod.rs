@@ -19,6 +19,7 @@ pub mod palette;
 pub mod panes;
 pub mod profile_share;
 pub mod quick_connect;
+pub mod rdp_view;
 pub mod reach;
 pub mod settings;
 pub mod sidebar;
