@@ -13,8 +13,8 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Entity,
     FocusHandle, Focusable as _, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement, Render, RenderImage, Styled, StyledImage as _, Subscription, WeakEntity, Window,
-    canvas, div, img, prelude::FluentBuilder as _, px,
+    ParentElement, Render, RenderImage, Styled, StyledImage as _, Subscription, Task, WeakEntity,
+    Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
@@ -740,7 +740,31 @@ pub struct RiftApp {
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
     background: Background,
+    /// Terminal font family the open terminals draw with. A newly typed
+    /// family is resolved off the UI thread first (see [`Self::sync_term_font`]).
+    term_font: String,
+    _term_font_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
+}
+
+/// Waits this long after the last font family change before resolving it,
+/// so typing a name does not look up every partial name.
+const FONT_SETTLE: Duration = Duration::from_millis(150);
+
+/// Loads `family` in the variants the terminal grid draws (regular, bold,
+/// italic, bold italic) into GPUI's font cache. A family that is not
+/// installed makes DirectWrite rescan the system fonts once per variant,
+/// hundreds of milliseconds each, so this runs on a background thread.
+fn resolve_term_font(text_system: &gpui::TextSystem, family: &str) {
+    for weight in [gpui::FontWeight::NORMAL, gpui::FontWeight::BOLD] {
+        for style in [gpui::FontStyle::Normal, gpui::FontStyle::Italic] {
+            text_system.resolve_font(&gpui::Font {
+                weight,
+                style,
+                ..gpui::font(family.to_owned())
+            });
+        }
+    }
 }
 
 /// The background picture as drawn (Backdrop::Image).
@@ -824,8 +848,11 @@ impl RiftApp {
             update: None,
             painted: Rc::new(Cell::new(false)),
             background: Background::default(),
+            term_font: String::new(),
+            _term_font_task: None,
             _subs: subs,
         };
+        app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
         let settings = app.workspace.read(cx).config.settings.clone();
         app.sync_background(&settings, true, window, cx);
         if first_run {
@@ -1010,6 +1037,21 @@ impl RiftApp {
                 tabs.set_view_title(&view, t!("app.settings").to_string(), cx)
             });
         }
+        self.sync_term_font(s, window, cx);
+        self.apply_terminal_settings(s, window, cx);
+    }
+
+    /// `s` with the font family the terminals can draw without a lookup on
+    /// the UI thread.
+    fn terminal_settings(&self, s: &Settings) -> Settings {
+        Settings {
+            font_family: self.term_font.clone(),
+            ..s.clone()
+        }
+    }
+
+    fn apply_terminal_settings(&self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.terminal_settings(s);
         let terminals: Vec<Entity<TerminalView>> = self
             .tabs
             .read(cx)
@@ -1017,8 +1059,36 @@ impl RiftApp {
             .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
             .collect();
         for t in terminals {
-            t.update(cx, |t, cx| t.apply_settings(s, window, cx));
+            t.update(cx, |t, cx| t.apply_settings(&s, window, cx));
         }
+    }
+
+    /// A new terminal font family reaches the terminals only after it was
+    /// resolved on a background thread: a family that is not installed
+    /// (every partial name while typing one) costs DirectWrite a full font
+    /// rescan, which on the UI thread froze the window.
+    fn sync_term_font(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        if s.font_family == self.term_font {
+            // Typed back to the current family: drop a pending lookup.
+            self._term_font_task = None;
+            return;
+        }
+        let family = s.font_family.clone();
+        let text_system = cx.text_system().clone();
+        // Replacing the task cancels the lookup of the previous keystroke.
+        self._term_font_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(FONT_SETTLE).await;
+            let name = family.clone();
+            cx.background_executor()
+                .spawn(async move { resolve_term_font(&text_system, &name) })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.term_font = family;
+                let s = app.workspace.read(cx).config.settings.clone();
+                app.apply_terminal_settings(&s, window, cx);
+            })
+            .ok();
+        }));
     }
 
     /// Loads or rebuilds the background picture when the picture or its blur
@@ -1332,7 +1402,7 @@ impl RiftApp {
         let title = display_name(&target.conn).to_string();
         let color = target.conn.color;
         let icon = target.conn.icon.clone();
-        let settings = self.workspace.read(cx).config.settings.clone();
+        let settings = self.terminal_settings(&self.workspace.read(cx).config.settings);
         let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
         let focus = view.read(cx).focus_handle().clone();
         let view: AnyView = view.into();
@@ -1380,7 +1450,7 @@ impl RiftApp {
             });
             return;
         };
-        let settings = self.workspace.read(cx).config.settings.clone();
+        let settings = self.terminal_settings(&self.workspace.read(cx).config.settings);
         let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
         let focus = view.read(cx).focus_handle().clone();
         self.tabs.update(cx, |tabs, cx| {
