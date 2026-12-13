@@ -36,6 +36,7 @@ use super::icons::{self, RiftIcon};
 use super::identities::IdentitiesView;
 use super::macros::MacroList;
 use super::profile_share;
+use super::shortcut_recorder::{Recorded, ShortcutField, ShortcutRecorder};
 use super::style;
 use crate::keymap;
 use crate::model::{
@@ -137,9 +138,10 @@ pub fn action_key(action: Action) -> String {
 }
 
 /// What the user typed into a shortcut field, as an override:
-/// `Ok(None)` = unbound, `Err(())` = not a valid key sequence.
+/// `Ok(None)` = unbound, `Err(())` = not a valid key sequence. Spellings
+/// like `Strg+Alt+D` are rewritten to Rift's syntax (`ctrl-alt-d`).
 pub fn parse_binding_input(text: &str) -> Result<Option<String>, ()> {
-    let norm = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = keymap::normalize_input(text);
     if norm.is_empty() {
         Ok(None)
     } else if keymap::is_valid_binding(&norm) {
@@ -147,6 +149,22 @@ pub fn parse_binding_input(text: &str) -> Result<Option<String>, ()> {
     } else {
         Err(())
     }
+}
+
+/// Warning for a shortcut whose Ctrl+Alt strokes type a character on the
+/// current keyboard layout (AltGr), where that character wins over the
+/// shortcut in the terminal and in text fields. `None` if none does.
+pub fn altgr_note(binding: &str) -> Option<String> {
+    let hits = keymap::altgr_chars(binding, keymap::layout_altgr_char);
+    let (stroke, c) = hits.first()?;
+    Some(
+        t!(
+            "settings.shortcut_altgr",
+            keys = stroke,
+            char = c.to_string()
+        )
+        .to_string(),
+    )
 }
 
 /// Stores `value` as `action`'s override, or drops the override if `value`
@@ -490,7 +508,7 @@ pub struct SettingsView {
     /// The profile's global macros.
     macros: Entity<MacroList>,
     page: SettingsPage,
-    bindings: BTreeMap<Action, Entity<InputState>>,
+    bindings: BTreeMap<Action, Entity<ShortcutRecorder>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
     /// UI language the search placeholder was last set in.
@@ -554,7 +572,12 @@ impl SettingsView {
                     }
                 }),
             );
-            bindings.insert(action, input);
+            let recorder = cx.new(|cx| ShortcutRecorder::new(input, window, cx));
+            subs.push(cx.subscribe(&recorder, move |this, r, _: &Recorded, cx| {
+                let text = r.read(cx).input().read(cx).value().to_string();
+                this.commit_binding(action, &text, cx);
+            }));
+            bindings.insert(action, recorder);
         }
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("settings.search_placeholder").to_string())
@@ -637,8 +660,15 @@ impl SettingsView {
         let model = self.model.read(cx);
         let effective = keymap::effective(model.settings(cx));
         let invalid = model.invalid.clone();
-        for (action, input) in &self.bindings {
-            if invalid.contains(action) || input.read(cx).focus_handle(cx).is_focused(window) {
+        for (action, recorder) in &self.bindings {
+            let (input, recording) = {
+                let r = recorder.read(cx);
+                (r.input().clone(), r.is_recording())
+            };
+            if invalid.contains(action)
+                || recording
+                || input.read(cx).focus_handle(cx).is_focused(window)
+            {
                 continue;
             }
             let want = effective.get(action).cloned().flatten().unwrap_or_default();
@@ -1973,7 +2003,7 @@ fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
 
 fn keyboard_page(
     m: &Entity<SettingsModel>,
-    bindings: &BTreeMap<Action, Entity<InputState>>,
+    bindings: &BTreeMap<Action, Entity<ShortcutRecorder>>,
     cx: &App,
 ) -> Page {
     let model = m.read(cx);
@@ -1984,11 +2014,16 @@ fn keyboard_page(
     let mut shortcuts = Section::new()
         .title("settings.group.shortcuts")
         .desc("settings.shortcuts_hint");
-    for (action, input) in bindings {
+    for (action, recorder) in bindings {
         let action = *action;
         let overridden = settings.keymap_overrides.contains_key(&action);
         let invalid = model.invalid.contains(&action);
         let clashes = keymap::clashes_with(&effective, action);
+        let altgr = effective
+            .get(&action)
+            .cloned()
+            .flatten()
+            .and_then(|k| altgr_note(&k));
         let note = if invalid {
             Some((t!("settings.shortcut_invalid").to_string(), danger))
         } else if !clashes.is_empty() {
@@ -2000,13 +2035,15 @@ fn keyboard_page(
                 t!("settings.shortcut_clash", actions = names.join(", ")).to_string(),
                 warning,
             ))
+        } else if let Some(text) = altgr {
+            Some((text, warning))
         } else if overridden {
             Some((t!("settings.shortcut_custom").to_string(), muted))
         } else {
             None
         };
         let label = t!(action_key(action)).to_string();
-        let (input, reset_model, aria) = (input.clone(), m.clone(), label.clone());
+        let (recorder, reset_model, aria) = (recorder.clone(), m.clone(), label.clone());
         let mut row = Row::new(
             "binding",
             RiftIcon::Command,
@@ -2017,12 +2054,9 @@ fn keyboard_page(
                     .h_flex()
                     .gap_2()
                     .child(
-                        div().w(px(200.)).child(
-                            Input::new(&input)
-                                .small()
-                                .aria_label(aria.clone())
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(232.))
+                            .child(ShortcutField::new(&recorder, aria.clone()).small()),
                     )
                     .child(
                         Button::new(("reset-binding", action as usize))
