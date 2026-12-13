@@ -35,6 +35,7 @@ use super::dialogs;
 use super::icons::{self, RiftIcon};
 use super::identities::IdentitiesView;
 use super::macros::MacroList;
+use super::profile_share;
 use super::style;
 use crate::keymap;
 use crate::model::{
@@ -1939,6 +1940,7 @@ fn keyboard_page(
 fn profiles_page(m: &Entity<SettingsModel>) -> Page {
     let list = m.clone();
     let new = m.clone();
+    let import = m.clone();
     let mut section = Section::new().desc("settings.profiles.hint");
     section.wide = Some(element(move |_, cx| profile_list(&list, cx)));
     section.bare = true;
@@ -1969,6 +1971,24 @@ fn profiles_page(m: &Entity<SettingsModel>) -> Page {
                     .into_any_element()
             })),
         )),
+        Section::new().row(
+            Row::new(
+                "import-profile",
+                IconName::Inbox,
+                "share.import",
+                Control::Element(element(move |_, _| {
+                    let m = import.clone();
+                    Button::new("import-profile")
+                        .label(t!("share.import_button").to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            let ws = m.read(cx).workspace.clone();
+                            profile_share::import(ws, window, cx);
+                        })
+                        .into_any_element()
+                })),
+            )
+            .desc("share.import_desc"),
+        ),
     ])
 }
 
@@ -2020,6 +2040,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
             };
             let (m1, m2, m3, m4) = (m.clone(), m.clone(), m.clone(), m.clone());
             let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
+            let (m5, n5) = (m.clone(), name.clone());
             // Name and badge on the left; the actions wrap below them (and
             // among themselves) when the card gets narrow.
             let title = div()
@@ -2104,6 +2125,12 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                             );
                         }),
                 )
+                .child(btn("export", "share.export").ghost().on_click(
+                    move |_: &ClickEvent, window, cx| {
+                        let ws = m5.read(cx).workspace.clone();
+                        profile_share::export(ws, n5.clone(), window, cx);
+                    },
+                ))
                 .child(
                     Button::new(("delete", ix))
                         .small()

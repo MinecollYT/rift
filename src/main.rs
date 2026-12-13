@@ -11,6 +11,7 @@ mod model;
 mod onboarding;
 mod platform;
 mod secrets;
+mod share;
 mod ssh;
 mod store;
 mod term;

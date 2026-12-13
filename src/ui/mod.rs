@@ -13,6 +13,7 @@ pub mod macros;
 pub mod menu;
 pub mod notice;
 pub mod panes;
+pub mod profile_share;
 pub mod settings;
 pub mod sidebar;
 pub mod style;

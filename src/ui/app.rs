@@ -452,6 +452,38 @@ impl Workspace {
         }
     }
 
+    /// Profile `name` as an export starts from: the active one from memory
+    /// (what the user sees), any other from its file.
+    pub fn export_source(&self, name: &str) -> io::Result<Profile> {
+        if name == self.profile_name {
+            Ok(self.profile.clone())
+        } else {
+            store::read_profile(&self.dir, name)
+        }
+    }
+
+    /// Creates profile `name` from a prepared import (never over an
+    /// existing file) and stores the secrets that came with it. Does not
+    /// switch to it. `Ok(Some(error))`: the profile was created, but a
+    /// secret could not be stored (every one is tried, the last error is
+    /// returned).
+    pub fn import_profile(
+        &mut self,
+        name: &str,
+        profile: &Profile,
+        secrets: &[crate::share::SharedSecret],
+    ) -> io::Result<Option<String>> {
+        self.refuse_active_name(name)?;
+        store::create_profile_with(&self.dir, name, profile)?;
+        let mut failed = None;
+        for s in secrets {
+            if let Err(e) = crate::secrets::put(s.owner, s.kind, &s.value) {
+                failed = Some(format!("{e:#}"));
+            }
+        }
+        Ok(failed)
+    }
+
     fn save_profile(&self) -> io::Result<()> {
         if !self.profile_writable() {
             return Err(read_only_error());

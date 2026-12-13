@@ -139,6 +139,11 @@ pub fn to_text<T: Serialize>(value: &T) -> io::Result<String> {
 
 /// [`save`] for text that is already serialized.
 pub fn save_text(path: &Path, text: &str) -> io::Result<()> {
+    save_bytes(path, text.as_bytes())
+}
+
+/// Atomic write of raw bytes (`<file>.tmp`, flush, rename).
+pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -146,7 +151,7 @@ pub fn save_text(path: &Path, text: &str) -> io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let mut f = fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
+    f.write_all(bytes)?;
     f.flush()?;
     f.sync_all()?;
     drop(f);
@@ -212,10 +217,16 @@ fn already_exists(name: &str) -> io::Error {
 
 /// Create an empty profile. Fails if it exists.
 pub fn create_profile(dir: &Path, name: &str) -> io::Result<()> {
+    create_profile_with(dir, name, &Profile::default())
+}
+
+/// Create profile `name` with `profile` as content (imports). Fails if it
+/// exists, so nothing is ever overwritten.
+pub fn create_profile_with(dir: &Path, name: &str, profile: &Profile) -> io::Result<()> {
     if !validate_profile_name(name) {
         return Err(invalid_name(name));
     }
-    let text = toml::to_string_pretty(&Profile::default()).map_err(io::Error::other)?;
+    let text = toml::to_string_pretty(profile).map_err(io::Error::other)?;
     let path = profile_path(dir, name);
     fs::create_dir_all(dir.join("profiles"))?;
     let mut f = fs::OpenOptions::new()
@@ -260,7 +271,7 @@ pub fn rename_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
 }
 
 /// Reads a profile file without quarantining it on errors (unlike [`load`]).
-fn read_profile(dir: &Path, name: &str) -> io::Result<Profile> {
+pub fn read_profile(dir: &Path, name: &str) -> io::Result<Profile> {
     let bytes = fs::read(profile_path(dir, name))?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let text =
@@ -625,6 +636,21 @@ identity = "{shared}"
         ] {
             assert!(validate_profile_name(good), "{good:?} should be valid");
         }
+    }
+
+    #[test]
+    fn create_profile_with_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = Profile::default();
+        p.connections.push(Connection {
+            host: "a.example".into(),
+            ..Connection::default()
+        });
+        create_profile_with(d.path(), "work", &p).unwrap();
+        let err = create_profile_with(d.path(), "work", &Profile::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read_profile(d.path(), "work").unwrap().connections.len(), 1);
+        assert!(create_profile_with(d.path(), "a/b", &p).is_err());
     }
 
     #[test]
