@@ -24,6 +24,7 @@ use rust_i18n::t;
 use super::icons::RiftIcon;
 use super::menu::{DropdownMenuExt as _, MenuItem};
 use super::style;
+use crate::import::Source;
 use crate::model::{
     Bell, CopyMode, CursorStyle, Identity, KeymapPreset, Language, Rgba, Settings, Theme,
 };
@@ -45,6 +46,8 @@ pub struct Finished {
     pub identities: Vec<Identity>,
     /// Move the config folder here (`platform::set_config_dir`) before saving.
     pub config_dir: Option<PathBuf>,
+    /// Open the import preview for this source afterwards.
+    pub import: Option<Source>,
 }
 
 type DoneFn = Box<dyn Fn(WelcomeOutcome, &mut Window, &mut App)>;
@@ -62,6 +65,10 @@ pub struct WelcomeView {
     customize: bool,
     done: bool,
     agent_loaded: bool,
+    /// Import sources with data on this PC (found in the background).
+    found: Vec<Source>,
+    /// The "import connections" box for the picked origin.
+    import_checked: bool,
     focus: FocusHandle,
     on_look: LookFn,
     on_done: DoneFn,
@@ -86,6 +93,8 @@ impl WelcomeView {
             customize: false,
             done: false,
             agent_loaded: false,
+            found: Vec::new(),
+            import_checked: true,
             focus,
             on_look: Box::new(on_look),
             on_done: Box::new(on_done),
@@ -114,6 +123,14 @@ impl WelcomeView {
                 view.state.file_keys = files;
                 cx.notify();
             });
+            let found = cx
+                .background_executor()
+                .spawn(async { crate::platform::import_sources_found() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.found = found;
+                cx.notify();
+            });
             let agent = cx
                 .background_executor()
                 .spawn(async {
@@ -129,6 +146,15 @@ impl WelcomeView {
         .detach();
     }
 
+    /// The import offered for the picked origin, if that app's data was
+    /// found on this PC.
+    fn import_offer(&self) -> Option<Source> {
+        self.state
+            .origin
+            .import_source()
+            .filter(|s| self.found.contains(s))
+    }
+
     fn look_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.on_look)(&self.state.settings(), window, cx);
         cx.notify();
@@ -142,6 +168,7 @@ impl WelcomeView {
             settings: self.state.settings(),
             identities: self.state.identities(),
             config_dir: self.state.config_dir.clone(),
+            import: self.import_offer().filter(|_| self.import_checked),
         };
         (self.on_done)(WelcomeOutcome::Finished(Box::new(out)), window, cx);
     }
@@ -222,16 +249,35 @@ impl WelcomeView {
             .map(|o| (*o, t!(o.label_key()).to_string()))
             .collect();
         let control = self.dropdown("origin", items, self.state.origin, |s, v| s.origin = v, cx);
+        let import = self.import_offer().map(|source| {
+            let check = Checkbox::new("import-origin")
+                .checked(self.import_checked)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.import_checked = *checked;
+                    cx.notify();
+                }))
+                .into_any_element();
+            row(
+                RiftIcon::Download,
+                t!("welcome.origin.import", app = source.app_name()).to_string(),
+                Some(t!("welcome.origin.import_desc").to_string()),
+                check,
+                true,
+                cx,
+            )
+        });
         section(
             t!("welcome.origin.title").to_string(),
-            card(cx).child(row(
-                RiftIcon::Command,
-                t!("welcome.origin.label").to_string(),
-                Some(t!("welcome.origin.desc").to_string()),
-                control,
-                false,
-                cx,
-            )),
+            card(cx)
+                .child(row(
+                    RiftIcon::Command,
+                    t!("welcome.origin.label").to_string(),
+                    Some(t!("welcome.origin.desc").to_string()),
+                    control,
+                    false,
+                    cx,
+                ))
+                .children(import),
         )
     }
 

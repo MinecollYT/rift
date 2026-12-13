@@ -189,6 +189,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 - Import from `~/.ssh/config` (with Include, Host patterns, ProxyJump) and from PuTTY sessions, with
   a preview of what is imported and what is skipped and why.
+- Import straight from installed MobaXterm, WinSCP and XPipe (no export file): SSH, SFTP, RDP, FTP
+  and FTPS sessions with their folders, key files and jump hosts (gateways, tunnels). Passwords are
+  never read; Rift asks on the first connect. The menu entries only show when the app's data is found.
 - Export a profile to a file to share it, optionally encrypted with a password (Argon2id +
   XChaCha20-Poly1305) and optionally with saved secrets. Importing shows what would run on its own
   (startup commands, port forwards, jump hosts, agent forwarding) and turns it off unless you allow
@@ -338,8 +341,9 @@ is the update check against GitHub Releases, which can be turned off in Settings
 <details>
 <summary><b>Can I import my sessions from PuTTY, MobaXterm or Windows Terminal?</b></summary>
 
-Not yet. The welcome page takes over the keyboard preset and copy behavior of the tool you come from,
-and it can pick up existing keys from `%USERPROFILE%\.ssh`. Connections have to be added by hand.
+Yes: PuTTY, MobaXterm, WinSCP, XPipe and `~/.ssh/config` (the sidebar's profile menu or the command
+palette, "Import from ..."). The welcome page offers it for the tool you come from when it finds
+that tool's sessions. A preview shows what is imported and what is skipped; passwords are not taken over.
 
 </details>
 
@@ -384,7 +388,7 @@ Limits:
   (palette, quick connect, windows, local shells, file panel, key manager, tools, logging,
   highlighting, agent forwarding, Windows Hello). Automated tests cover their logic.
 - File panel: no folder upload/download yet. RDP: not yet tested by hand against a Windows host with NLA.
-- Import from XPipe, MobaXterm, Royal TS, mRemoteNG: not yet. No cloud sync (by design).
+- Import from Royal TS and mRemoteNG: not yet (they need export files). No cloud sync (by design).
 
 ## Building from source
 

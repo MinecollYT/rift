@@ -1,6 +1,8 @@
-//! Import connections from OpenSSH's `~/.ssh/config` and PuTTY saved
-//! sessions. Only parsing and mapping live here; reading the registry is in
-//! `platform`. Nothing secret is read: no passwords, no private key content.
+//! Import connections from OpenSSH's `~/.ssh/config`, PuTTY saved sessions
+//! and the stores of installed apps (MobaXterm, WinSCP, XPipe). Only parsing
+//! and mapping live here; reading the registry and finding the apps' files
+//! is in `platform`. Nothing secret is read: no passwords, no private key
+//! content.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -10,31 +12,85 @@ use rust_i18n::t;
 
 use uuid::Uuid;
 
-use crate::model::{Auth, Connection, Credentials, Folder, KeySource, Login, Profile};
+use crate::model::{
+    Auth, Connection, Credentials, Folder, KeySource, Login, Profile, Protocol, TagColor,
+};
+
+mod mobaxterm;
+mod winscp;
+mod xpipe;
+
+pub use mobaxterm::mobaxterm_file;
+pub use winscp::{Value as WinscpValue, WinscpSession, winscp, winscp_ini};
+pub use xpipe::xpipe;
 
 /// Where an import comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     SshConfig,
     Putty,
+    MobaXterm,
+    WinScp,
+    XPipe,
 }
 
 impl Source {
+    /// The sources that read another app's store; their menu entries only
+    /// show when [`crate::platform::import_apps_found`] finds data.
+    pub const APPS: [Source; 3] = [Source::MobaXterm, Source::WinScp, Source::XPipe];
+
+    fn folder_key(self) -> &'static str {
+        match self {
+            Source::SshConfig => "import.folder_ssh_config",
+            Source::Putty => "import.folder_putty",
+            Source::MobaXterm => "import.folder_mobaxterm",
+            Source::WinScp => "import.folder_winscp",
+            Source::XPipe => "import.folder_xpipe",
+        }
+    }
+
+    /// Locale key of the "Import from ..." menu entry.
+    pub fn menu_key(self) -> &'static str {
+        match self {
+            Source::SshConfig => "import.menu_ssh_config",
+            Source::Putty => "import.menu_putty",
+            Source::MobaXterm => "import.menu_mobaxterm",
+            Source::WinScp => "import.menu_winscp",
+            Source::XPipe => "import.menu_xpipe",
+        }
+    }
+
+    /// Locale key of the preview dialog's title.
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Source::SshConfig => "import.title_ssh_config",
+            Source::Putty => "import.title_putty",
+            Source::MobaXterm => "import.title_mobaxterm",
+            Source::WinScp => "import.title_winscp",
+            Source::XPipe => "import.title_xpipe",
+        }
+    }
+
+    /// Product name for messages.
+    pub fn app_name(self) -> &'static str {
+        match self {
+            Source::SshConfig => "~/.ssh/config",
+            Source::Putty => "PuTTY",
+            Source::MobaXterm => "MobaXterm",
+            Source::WinScp => "WinSCP",
+            Source::XPipe => "XPipe",
+        }
+    }
+
     /// Name of the folder the connections land in.
     pub fn folder_name(self) -> String {
-        match self {
-            Source::SshConfig => t!("import.folder_ssh_config").to_string(),
-            Source::Putty => t!("import.folder_putty").to_string(),
-        }
+        t!(self.folder_key()).to_string()
     }
 
     /// The folder name in every UI language, so a re-import after a language
     /// switch reuses the existing folder instead of making a second one.
     fn folder_names(self) -> Vec<String> {
-        let key = match self {
-            Source::SshConfig => "import.folder_ssh_config",
-            Source::Putty => "import.folder_putty",
-        };
+        let key = self.folder_key();
         // ponytail: matches the two shipped locales; add here when a language is added
         ["en", "de"]
             .into_iter()
@@ -52,6 +108,14 @@ pub struct Candidate {
     /// Empty: asked on connect.
     pub user: String,
     pub key_file: Option<PathBuf>,
+    /// SSH unless the source says otherwise (RDP, FTP, FTPS).
+    pub protocol: Protocol,
+    /// Folder path below the source's folder (the app's own folders).
+    pub folder: Vec<String>,
+    pub color: Option<TagColor>,
+    /// Unique key within the import when names may repeat (app imports);
+    /// empty: the name is unique (ssh config, PuTTY).
+    pub uid: String,
     /// `ProxyJump` as written; `None` = connects directly.
     pub proxy_jump: Option<String>,
     /// The hops of `proxy_jump`, outermost first. Empty while
@@ -59,6 +123,17 @@ pub struct Candidate {
     pub hops: Vec<Hop>,
     /// Jump host the connection gets, set by [`prepare`].
     pub jump: Option<JumpRef>,
+}
+
+impl Candidate {
+    /// Unique key within the import (see `uid`).
+    pub fn key(&self) -> &str {
+        if self.uid.is_empty() {
+            &self.name
+        } else {
+            &self.uid
+        }
+    }
 }
 
 /// One `ProxyJump` hop: `[user@]host[:port]`, a Host alias already
@@ -79,7 +154,7 @@ pub struct Hop {
 /// What a jump host reference points to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JumpRef {
-    /// Another candidate of the same import, by name.
+    /// Another candidate of the same import, by [`Candidate::key`].
     Import(String),
     /// A connection already in the profile.
     Existing(Uuid),
@@ -113,6 +188,12 @@ pub enum Reason {
     /// `ForwardAgent` is on in the config. Never taken over: the user turns
     /// it on per connection after deciding to trust that server's root.
     AgentForwardOff,
+    /// App session of a kind Rift has no connection type for (Telnet, VNC,
+    /// S3, docker, ...). App imports only.
+    Kind(String),
+    /// Key file path that is not an absolute local path (network share,
+    /// relative): imported without key, so nothing reaches another host.
+    KeyPath(PathBuf),
 }
 
 impl Reason {
@@ -129,6 +210,10 @@ impl Reason {
             Reason::Duplicate => t!("import.reason.duplicate").to_string(),
             Reason::JumpUnresolved(j) => t!("import.reason.jump_unresolved", jump = j).to_string(),
             Reason::AgentForwardOff => t!("import.reason.agent_forward_off").to_string(),
+            Reason::Kind(k) => t!("import.reason.kind", kind = k).to_string(),
+            Reason::KeyPath(p) => {
+                t!("import.reason.key_path", path = p.display().to_string()).to_string()
+            }
         }
     }
 }
@@ -697,6 +782,124 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ------------------------------------------------------- shared by app imports
+
+/// The key file an app session names, as Rift will use it. `.ppk`: the
+/// converted copy next to it, else none and [`Reason::PpkKey`]. Anything
+/// else must be an absolute local path, else none and [`Reason::KeyPath`].
+/// The path is only classified, never opened.
+fn app_key(p: &mut Preview, name: &str, path: &str) -> Option<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    let local = is_local_absolute(&path) && !crate::platform::netpath::is_network_path(&path);
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ppk"))
+    {
+        let converted = if local { converted_ppk(&path) } else { None };
+        if converted.is_none() {
+            p.skip(name, Reason::PpkKey(path));
+        }
+        return converted;
+    }
+    if local {
+        Some(path)
+    } else {
+        p.skip(name, Reason::KeyPath(path));
+        None
+    }
+}
+
+/// `C:\...` (or `C:/...`).
+fn is_local_absolute(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// A jump host as an app stores it (MobaXterm gateway, WinSCP tunnel,
+/// XPipe proxy).
+#[derive(Debug, Clone, Default)]
+struct Gateway {
+    host: String,
+    port: u16,
+    /// Empty: any user / asked on connect.
+    user: String,
+    key_file: Option<PathBuf>,
+}
+
+/// Sends the candidate at `idx` through `gws` (outermost first). A gateway
+/// that no SSH candidate of the import matches (host, port, user) is added
+/// as a connection of its own, in the same folder, so [`prepare`] can link
+/// it (or drop it as a duplicate of a saved connection and link that).
+fn set_gateways(p: &mut Preview, idx: usize, gws: Vec<Gateway>) {
+    if gws.is_empty() {
+        return;
+    }
+    let folder = p.items[idx].folder.clone();
+    let mut hops = Vec::new();
+    let mut spec = Vec::new();
+    for g in gws {
+        let user = (!g.user.is_empty()).then(|| g.user.clone());
+        let fits = |c: &Candidate| {
+            c.protocol.is_ssh()
+                && c.host.eq_ignore_ascii_case(&g.host)
+                && c.port == g.port
+                && user.as_deref().is_none_or(|u| u == c.user)
+        };
+        if !p.items.iter().any(fits) {
+            let name = if g.port == 22 {
+                g.host.clone()
+            } else {
+                format!("{}:{}", g.host, g.port)
+            };
+            p.items.push(Candidate {
+                uid: format!("gateway:{}@{}:{}", g.user, g.host.to_lowercase(), g.port),
+                name,
+                host: g.host.clone(),
+                port: g.port,
+                user: g.user.clone(),
+                key_file: g.key_file.clone(),
+                folder: folder.clone(),
+                ..Default::default()
+            });
+        }
+        spec.push(match &user {
+            Some(u) => format!("{u}@{}:{}", g.host, g.port),
+            None => format!("{}:{}", g.host, g.port),
+        });
+        hops.push(Hop {
+            name: g.host.clone(),
+            host: g.host,
+            port: g.port,
+            user,
+            explicit: true,
+        });
+    }
+    let c = &mut p.items[idx];
+    c.proxy_jump = Some(spec.join(","));
+    c.hops = hops;
+}
+
+/// Port of an app session: `None`/empty = `default`, else 1-65535 or the
+/// session is skipped with [`Reason::BadPort`] (returns `None`).
+fn app_port(p: &mut Preview, name: &str, raw: Option<&str>, default: u16) -> Option<u16> {
+    let raw = raw.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return Some(default);
+    }
+    match raw.parse::<u16>() {
+        Ok(n) if n > 0 => Some(n),
+        _ => {
+            p.skip(name, Reason::BadPort(raw.to_string()));
+            None
+        }
+    }
+}
+
 // -------------------------------------------------------------------- apply
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -769,27 +972,59 @@ pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> u
     let ids: HashMap<String, Uuid> = p
         .items
         .iter()
-        .map(|c| (c.name.clone(), Uuid::new_v4()))
+        .map(|c| (c.key().to_string(), Uuid::new_v4()))
         .collect();
     for c in p.items {
         let credentials = credentials_for(&c, profile);
-        let jump_host = c.jump.map(|j| match j {
-            JumpRef::Import(name) => ids[&name],
-            JumpRef::Existing(id) => id,
+        let jump_host = c.jump.as_ref().map(|j| match j {
+            JumpRef::Import(key) => ids[key],
+            JumpRef::Existing(id) => *id,
         });
+        let folder = subfolder(profile, folder, &c.folder);
         profile.connections.push(Connection {
-            id: ids[&c.name],
+            id: ids[c.key()],
             name: c.name,
             host: c.host,
             port: c.port,
+            protocol: c.protocol,
             credentials,
             folder: Some(folder),
+            color: c.color,
             keepalive_secs,
             jump_host,
             ..Default::default()
         });
     }
     n
+}
+
+/// The folder `path` below `parent`, each level reused by name or created.
+fn subfolder(profile: &mut Profile, parent: Uuid, path: &[String]) -> Uuid {
+    let mut at = parent;
+    for name in path {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        at = match profile
+            .folders
+            .iter()
+            .find(|f| f.parent == Some(at) && f.name == name)
+        {
+            Some(f) => f.id,
+            None => {
+                let f = Folder {
+                    name: name.to_string(),
+                    parent: Some(at),
+                    ..Default::default()
+                };
+                let id = f.id;
+                profile.folders.push(f);
+                id
+            }
+        };
+    }
+    at
 }
 
 /// Sets `jump` of every candidate with a `ProxyJump`. A hop matches, in
@@ -809,12 +1044,13 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
     let mut known: Vec<Known> = p
         .items
         .iter()
+        .filter(|c| c.protocol.is_ssh())
         .map(|c| Known {
             name: c.name.to_lowercase(),
             host: c.host.to_lowercase(),
             port: c.port,
             user: &c.user,
-            r: JumpRef::Import(c.name.clone()),
+            r: JumpRef::Import(c.key().to_string()),
         })
         .collect();
     let imported = known.len();
@@ -863,14 +1099,18 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
                 return Some(Vec::new());
             }
             let refs: Option<Vec<JumpRef>> = c.hops.iter().map(&find).collect();
-            refs.filter(|r| !r.is_empty() && !r.contains(&JumpRef::Import(c.name.clone())))
+            refs.filter(|r| {
+                !r.is_empty()
+                    && c.protocol.is_ssh()
+                    && !r.contains(&JumpRef::Import(c.key().to_string()))
+            })
         })
         .collect();
     let index: HashMap<&str, usize> = p
         .items
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.name.as_str(), i))
+        .map(|(i, c)| (c.key(), i))
         .collect();
     let existing_jump = |id: Uuid| {
         profile
@@ -940,6 +1180,7 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
                 id: *id,
                 name: c.name.clone(),
                 host: c.host.clone(),
+                protocol: c.protocol,
                 jump_host: j.as_ref().map(|j| match j {
                     JumpRef::Import(n) => ids[index[n.as_str()]],
                     JumpRef::Existing(e) => *e,
@@ -991,6 +1232,102 @@ fn credentials_for(c: &Candidate, profile: &Profile) -> Credentials {
             },
             public_key: None,
         }),
+    }
+}
+
+/// Manual check against the apps installed on this PC: detection and
+/// parsing only (nothing is written), prints counts and reason kinds, never
+/// names, hosts or paths. `cargo test real_app_counts -- --ignored --nocapture`
+#[cfg(all(test, windows))]
+mod real {
+    use super::*;
+
+    fn kind(r: &Reason) -> String {
+        match r {
+            Reason::Kind(k) => format!("type {k}"),
+            Reason::Unsupported(o) => format!("partly: {o}"),
+            Reason::Protocol(p) => format!("protocol {p}"),
+            r => format!("{r:?}")
+                .split(['(', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the real apps of this PC"]
+    fn real_app_counts() {
+        let found = crate::platform::import_sources_found();
+        let home = crate::platform::home_dir();
+        for source in Source::APPS {
+            if !found.contains(&source) {
+                println!("{}: not found", source.app_name());
+                continue;
+            }
+            let read = match source {
+                Source::MobaXterm => crate::platform::mobaxterm_ini()
+                    .ok_or(io::ErrorKind::NotFound.into())
+                    .and_then(|p| mobaxterm_file(&p, &home)),
+                Source::WinScp => crate::platform::winscp_sessions().map(winscp),
+                _ => crate::platform::xpipe_storage()
+                    .ok_or(io::ErrorKind::NotFound.into())
+                    .and_then(|d| xpipe(&d)),
+            };
+            let mut p = match read {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{}: read error {:?}", source.app_name(), e.kind());
+                    continue;
+                }
+            };
+            prepare(&mut p, &Profile::default());
+            let gateways = p
+                .items
+                .iter()
+                .filter(|c| c.uid.starts_with("gateway:"))
+                .count();
+            let mut protos: HashMap<&str, usize> = HashMap::new();
+            for c in &p.items {
+                *protos.entry(c.protocol.scheme()).or_default() += 1;
+            }
+            let jumps = p.items.iter().filter(|c| c.jump.is_some()).count();
+            let keys = p.items.iter().filter(|c| c.key_file.is_some()).count();
+            let folders: HashSet<_> = p.items.iter().map(|c| c.folder.clone()).collect();
+            let skipped_names: HashSet<_> = p
+                .skipped
+                .iter()
+                .filter(|s| !matches!(s.reason, Reason::Kind(_)))
+                .map(|s| s.name.clone())
+                .collect();
+            let mut reasons: HashMap<String, usize> = HashMap::new();
+            for s in &p.skipped {
+                *reasons.entry(kind(&s.reason)).or_default() += 1;
+            }
+            if source == Source::XPipe {
+                // These names are "<type> (<count>)", never an entry name.
+                let other: Vec<_> = p
+                    .skipped
+                    .iter()
+                    .filter(|s| matches!(s.reason, Reason::Kind(_)))
+                    .map(|s| s.name.as_str())
+                    .collect();
+                println!("XPipe other types: {other:?}");
+            }
+            println!(
+                "{}: {} importable ({} added gateways), by protocol {:?}, {} with jump host, {} with key file, {} folder paths; {} skip/partial notes on {} sessions: {:?}",
+                source.app_name(),
+                p.items.len(),
+                gateways,
+                protos,
+                jumps,
+                keys,
+                folders.len(),
+                p.skipped.len(),
+                skipped_names.len(),
+                reasons
+            );
+        }
     }
 }
 

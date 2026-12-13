@@ -363,6 +363,9 @@ pub struct SidebarView {
     quick: Option<AnyView>,
     /// Reachability dots (tools setting, off by default).
     reach: Option<Entity<super::reach::Reachability>>,
+    /// Import sources with data on this PC, found in the background after
+    /// start; app imports are only offered when listed here.
+    found_sources: Vec<Source>,
     _subs: Vec<Subscription>,
 }
 
@@ -408,10 +411,37 @@ impl SidebarView {
             widgets: None,
             quick: None,
             reach: None,
+            found_sources: Vec::new(),
             _subs: subs,
         };
         this.rebuild(cx);
+        this.detect_sources(cx);
         this
+    }
+
+    /// Looks for importable apps a few seconds after start, off the UI
+    /// thread and off the startup path.
+    fn detect_sources(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let found = cx
+                .background_executor()
+                .spawn(async { platform::import_sources_found() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.found_sources = found;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Import sources found on this PC (empty until detection ran).
+    pub fn found_sources(&self) -> &[Source] {
+        &self.found_sources
     }
 
     /// Puts the server widget area at the bottom of the sidebar.
@@ -808,11 +838,19 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         let read = cx.background_spawn(async move {
+            let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
             match source {
                 Source::SshConfig => {
                     import::ssh_config(&platform::ssh_config_path(), &platform::home_dir())
                 }
                 Source::Putty => platform::putty_sessions().map(import::putty),
+                Source::MobaXterm => platform::mobaxterm_ini()
+                    .ok_or_else(missing)
+                    .and_then(|p| import::mobaxterm_file(&p, &platform::home_dir())),
+                Source::WinScp => platform::winscp_sessions().map(import::winscp),
+                Source::XPipe => platform::xpipe_storage()
+                    .ok_or_else(missing)
+                    .and_then(|d| import::xpipe(&d)),
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -825,7 +863,7 @@ impl SidebarView {
                 Err(e) => {
                     let what = match source {
                         Source::SshConfig => platform::ssh_config_path().display().to_string(),
-                        Source::Putty => "PuTTY".to_string(),
+                        s => s.app_name().to_string(),
                     };
                     window.push_notification(
                         t!("import.read_failed", source = what, error = e).to_string(),
@@ -842,11 +880,7 @@ impl SidebarView {
     fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let preview = Rc::new(preview);
-        let title = match preview.source {
-            Source::SshConfig => t!("import.title_ssh_config"),
-            Source::Putty => t!("import.title_putty"),
-        }
-        .to_string();
+        let title = t!(preview.source.title_key()).to_string();
         let allow_network = self
             .workspace
             .read(cx)
@@ -942,7 +976,7 @@ impl SidebarView {
                     ));
                 }
                 let (a, b) = (this.clone(), this.clone());
-                let menu = import_items(menu.separator(), &this, writable);
+                let menu = import_items(menu.separator(), &this, writable, cx);
                 menu.separator()
                     .item(
                         MenuItem::new(t!("sidebar.new_profile_item").to_string())
@@ -1328,7 +1362,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
 }
 
 /// Menu of the empty list area: create at the top level.
-fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu {
+fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool, cx: &App) -> Menu {
     let menu = menu
         .item(entry(
             t!("sidebar.new_connection").to_string(),
@@ -1347,27 +1381,29 @@ fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu
             |s, w, cx| s.new_folder(None, w, cx),
         ))
         .separator();
-    import_items(menu, this, writable)
+    import_items(menu, this, writable, cx)
 }
 
-/// "Import from ..." entries.
-fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> Menu {
-    menu.item(entry(
-        t!("import.menu_ssh_config").to_string(),
-        RiftIcon::Download,
-        None,
-        this,
-        writable,
-        |s, w, cx| s.start_import(Source::SshConfig, w, cx),
-    ))
-    .item(entry(
-        t!("import.menu_putty").to_string(),
-        RiftIcon::Download,
-        None,
-        this,
-        writable,
-        |s, w, cx| s.start_import(Source::Putty, w, cx),
-    ))
+/// "Import from ..." entries: ssh config and PuTTY always, the apps only
+/// when their data was found.
+fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool, cx: &App) -> Menu {
+    let found = this
+        .upgrade()
+        .map(|s| s.read(cx).found_sources.clone())
+        .unwrap_or_default();
+    [Source::SshConfig, Source::Putty]
+        .into_iter()
+        .chain(Source::APPS.into_iter().filter(|s| found.contains(s)))
+        .fold(menu, |menu, source| {
+            menu.item(entry(
+                t!(source.menu_key()).to_string(),
+                RiftIcon::Download,
+                None,
+                this,
+                writable,
+                move |s, w, cx| s.start_import(source, w, cx),
+            ))
+        })
 }
 
 /// Lists what an import adds and what it skips.
@@ -1392,11 +1428,22 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             .to_string(),
         ));
         for c in &p.items {
-            let target = if c.user.is_empty() {
-                format!("{}:{}", c.host, c.port)
+            let host = if c.host.contains(':') {
+                format!("[{}]", c.host)
             } else {
-                format!("{}@{}:{}", c.user, c.host, c.port)
+                c.host.clone()
             };
+            let mut target = if c.user.is_empty() {
+                format!("{host}:{}", c.port)
+            } else {
+                format!("{}@{host}:{}", c.user, c.port)
+            };
+            if !c.protocol.is_ssh() {
+                target = format!("{}://{target}", c.protocol.scheme());
+            }
+            if !c.folder.is_empty() {
+                target = format!("{target}  ({})", c.folder.join(" / "));
+            }
             list =
                 list.child(
                     div()
@@ -1457,13 +1504,19 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             );
         }
     }
-    if p.source == Source::Putty {
+    let notes: &[&str] = match p.source {
+        Source::SshConfig => &[],
+        Source::Putty => &["import.putty_host_keys"],
+        Source::MobaXterm | Source::WinScp => &["import.no_passwords"],
+        Source::XPipe => &["import.no_passwords", "import.xpipe_vault"],
+    };
+    for key in notes {
         list = list.child(
             div()
                 .pt_2()
                 .text_xs()
                 .text_color(muted)
-                .child(t!("import.putty_host_keys").to_string()),
+                .child(t!(*key).to_string()),
         );
     }
     list.into_any_element()
@@ -1766,7 +1819,7 @@ impl Render for SidebarView {
                                 Some(row @ Row::Conn { .. }) => {
                                     conn_menu(menu, &this, &row, writable)
                                 }
-                                None => root_menu(menu, &this, writable),
+                                None => root_menu(menu, &this, writable, cx),
                             }
                         }
                     }),

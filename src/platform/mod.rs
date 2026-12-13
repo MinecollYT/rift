@@ -83,6 +83,98 @@ pub fn putty_sessions() -> io::Result<Vec<crate::import::PuttySession>> {
     sys::read_putty_sessions(sys::PUTTY_SESSIONS_KEY)
 }
 
+/// The user's `MobaXterm.ini`: the one MobaXterm last used (registry
+/// `LastIniPath`, also portable installs), else `%APPDATA%\MobaXterm` or
+/// `Documents\MobaXterm`. Only local paths are looked at.
+pub fn mobaxterm_ini() -> Option<PathBuf> {
+    let home = sys::home_dir();
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    sys::read_registry_path(sys::MOBAXTERM_KEY, "LastIniPath")
+        .into_iter()
+        .chain(appdata.map(|a| a.join("MobaXterm").join("MobaXterm.ini")))
+        .chain([home
+            .join("Documents")
+            .join("MobaXterm")
+            .join("MobaXterm.ini")])
+        .find(|p| p.is_absolute() && !netpath::is_network_path(p) && p.is_file())
+}
+
+/// WinSCP stored sessions (import-relevant values only): the registry, or
+/// if that has none, a `WinSCP.ini` in `%APPDATA%` or next to an installed
+/// `WinSCP.exe`.
+pub fn winscp_sessions() -> io::Result<Vec<crate::import::WinscpSession>> {
+    let reg = sys::read_winscp_sessions(sys::WINSCP_SESSIONS_KEY)?;
+    if reg.iter().any(|s| s.key != "Default%20Settings") {
+        return Ok(reg);
+    }
+    match winscp_ini() {
+        Some(p) => Ok(crate::import::winscp_ini(&fs::read_to_string(p)?)),
+        None => Ok(reg),
+    }
+}
+
+fn winscp_ini() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Some(v) = std::env::var_os(var) {
+            let v = PathBuf::from(v);
+            dirs.push(match var {
+                "APPDATA" => v,
+                "LOCALAPPDATA" => v.join("Programs").join("WinSCP"),
+                _ => v.join("WinSCP"),
+            });
+        }
+    }
+    dirs.into_iter()
+        .map(|d| d.join("WinSCP.ini"))
+        .find(|p| !netpath::is_network_path(p) && p.is_file())
+}
+
+/// XPipe's storage folder: `storageDirectory` from its settings if that is
+/// a local absolute path, else `%USERPROFILE%\.xpipe\storage`. `None` if
+/// it has no `stores` folder.
+pub fn xpipe_storage() -> Option<PathBuf> {
+    let base = sys::home_dir().join(".xpipe");
+    let custom = fs::read_to_string(base.join("settings").join("preferences.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["storageDirectory"].as_str().map(PathBuf::from))
+        .filter(|p| p.is_absolute() && !netpath::is_network_path(p));
+    custom
+        .into_iter()
+        .chain([base.join("storage")])
+        .find(|p| p.join("stores").is_dir())
+}
+
+/// Import sources that have data on this PC: `~/.ssh/config`, PuTTY,
+/// MobaXterm, WinSCP, XPipe. File and registry checks only; never call on
+/// the UI thread.
+pub fn import_sources_found() -> Vec<crate::import::Source> {
+    use crate::import::Source;
+    let mut out = Vec::new();
+    if ssh_config_path().is_file() {
+        out.push(Source::SshConfig);
+    }
+    if putty_sessions().is_ok_and(|s| s.iter().any(|s| s.key != "Default%20Settings")) {
+        out.push(Source::Putty);
+    }
+    if mobaxterm_ini().is_some() {
+        out.push(Source::MobaXterm);
+    }
+    if winscp_sessions().is_ok_and(|s| s.iter().any(|s| s.key != "Default%20Settings")) {
+        out.push(Source::WinScp);
+    }
+    if xpipe_storage().is_some() {
+        out.push(Source::XPipe);
+    }
+    out
+}
+
 /// `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH.
 pub fn known_hosts_path() -> PathBuf {
     sys::home_dir().join(".ssh").join("known_hosts")
