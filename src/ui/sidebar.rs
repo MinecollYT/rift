@@ -27,7 +27,8 @@ use super::icon_picker;
 use super::icons::RiftIcon;
 use super::macros::MacroList;
 use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
-use super::tabs::tag_color;
+use super::panes::Axis;
+use super::tabs::{Place, tag_color};
 use crate::credentials::username;
 use crate::import::{self, Preview, Source};
 use crate::keymap::cmd;
@@ -323,11 +324,11 @@ const INDENT: f32 = 14.;
 
 /// What the sidebar asks the window to do.
 pub enum SidebarEvent {
-    /// Open these connections, each in its own tab, or (with `split`) next
-    /// to the focused pane.
+    /// Open these connections at `place` (each in its own tab, or next to
+    /// the focused pane).
     Open {
         ids: Vec<Uuid>,
-        split: bool,
+        place: Place,
     },
     Edit(Uuid),
     /// Open the editor on a copy of this connection.
@@ -376,7 +377,7 @@ impl SidebarView {
                 match ev {
                     InputEvent::Change => this.rebuild(cx),
                     // Enter in the search box opens the selected (first) match.
-                    InputEvent::PressEnter { .. } => this.open_selected(false, window, cx),
+                    InputEvent::PressEnter { .. } => this.open_selected(Place::Tab, window, cx),
                     _ => {}
                 }
             }),
@@ -490,20 +491,20 @@ impl SidebarView {
         self.rebuild(cx);
     }
 
-    fn open_row(&mut self, id: Uuid, split: bool, cx: &mut Context<Self>) {
+    fn open_row(&mut self, id: Uuid, place: Place, cx: &mut Context<Self>) {
         match self.rows.iter().find(|r| r.id() == id) {
             Some(Row::Folder { .. }) => self.toggle_folder(id, cx),
             Some(Row::Conn { .. }) => cx.emit(SidebarEvent::Open {
                 ids: vec![id],
-                split,
+                place,
             }),
             None => {}
         }
     }
 
-    fn open_selected(&mut self, split: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, place: Place, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected {
-            self.open_row(id, split, cx);
+            self.open_row(id, place, cx);
         }
     }
 
@@ -541,7 +542,14 @@ impl SidebarView {
             "end" => self.move_selection(isize::MAX / 2, cx),
             "pagedown" => self.move_selection(10, cx),
             "pageup" => self.move_selection(-10, cx),
-            "enter" => self.open_selected(m.shift, window, cx),
+            "enter" => {
+                let place = if m.shift {
+                    Place::Split(Axis::Horizontal)
+                } else {
+                    Place::Tab
+                };
+                self.open_selected(place, window, cx)
+            }
             "right" => match selected_row {
                 Some(Row::Folder {
                     id,
@@ -1006,7 +1014,7 @@ impl SidebarView {
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() == 2 {
-                    this.open_row(id, false, cx);
+                    this.open_row(id, Place::Tab, cx);
                 }
             }));
         match row {
@@ -1191,7 +1199,10 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
         move |s, _, cx| {
             let ids = folder_connections(&s.workspace.read(cx).profile, id);
             if !ids.is_empty() {
-                cx.emit(SidebarEvent::Open { ids, split: false });
+                cx.emit(SidebarEvent::Open {
+                    ids,
+                    place: Place::Tab,
+                });
             }
         },
     ))
@@ -1251,7 +1262,7 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
         Some("sidebar.key_enter"),
         this,
         true,
-        move |s, _, cx| s.open_row(id, false, cx),
+        move |s, _, cx| s.open_row(id, Place::Tab, cx),
     ))
     .item(entry(
         t!("sidebar.open_split").to_string(),
@@ -1259,7 +1270,15 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
         Some("sidebar.key_shift_enter"),
         this,
         true,
-        move |s, _, cx| s.open_row(id, true, cx),
+        move |s, _, cx| s.open_row(id, Place::Split(Axis::Horizontal), cx),
+    ))
+    .item(entry(
+        t!("sidebar.open_split_down").to_string(),
+        RiftIcon::Rows2,
+        None,
+        this,
+        true,
+        move |s, _, cx| s.open_row(id, Place::Split(Axis::Vertical), cx),
     ))
     .separator()
     .item(entry(

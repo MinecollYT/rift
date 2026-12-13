@@ -21,9 +21,11 @@ use crate::palette::Recent;
 use crate::ui::conn_icons;
 use crate::ui::icons::RiftIcon;
 use crate::ui::palette::{self, PaletteCommand, PaletteCommands};
+use crate::ui::panes::{Axis, Direction};
 use crate::ui::profile_share;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::sidebar::display_name;
+use crate::ui::tabs::Place;
 
 /// Shortcut actions offered in the palette, in this order. Tab numbers,
 /// pane focus/resize and page scrolling are left out (shortcut-only).
@@ -36,6 +38,7 @@ const ACTIONS: &[Action] = &[
     Action::PrevTab,
     Action::SplitRight,
     Action::SplitDown,
+    Action::TogglePaneZoom,
     Action::NewConnection,
     Action::NewLocalTab,
     Action::FocusSearch,
@@ -53,6 +56,13 @@ const TERMINAL_ACTIONS: &[Action] = &[
     Action::ZoomIn,
     Action::ZoomOut,
     Action::ZoomReset,
+];
+
+/// Where connections, shells and the tools can open from the palette.
+const PLACES: [Place; 3] = [
+    Place::Tab,
+    Place::Split(Axis::Horizontal),
+    Place::Split(Axis::Vertical),
 ];
 
 /// Palette commands run during this app run, shared by every opening.
@@ -98,16 +108,27 @@ impl RiftApp {
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
-        cmds.add(
-            PaletteCommand::new(
-                "tools",
-                t!("palette.open_tools"),
-                on_app(&this, |app, window, cx| {
-                    app.open_tools(window, cx);
-                }),
-            )
-            .icon(gpui_component::IconName::Settings2),
-        );
+        for place in PLACES {
+            let (key, label) = match place {
+                Place::Tab => ("tools", t!("palette.open_tools")),
+                Place::Split(Axis::Horizontal) => ("tools-split", t!("palette.tools_split")),
+                Place::Split(Axis::Vertical) => {
+                    ("tools-split-down", t!("palette.tools_split_down"))
+                }
+            };
+            cmds.add(
+                PaletteCommand::new(
+                    key,
+                    label,
+                    on_app(&this, move |app, window, cx| {
+                        app.open_tools_at(place, window, cx);
+                    }),
+                )
+                .icon(gpui_component::IconName::Settings2),
+            );
+        }
+        self.local_commands(&mut cmds, &this, cx);
+        self.pane_commands(&mut cmds, cx);
         let tabs = self.tabs.downgrade();
         cmds.add(
             PaletteCommand::new(
@@ -161,24 +182,25 @@ impl RiftApp {
                 c.host.clone()
             }
         };
-        for split in [false, true] {
+        for place in PLACES {
             for c in conns {
-                if split && !c.protocol.is_ssh() {
-                    continue;
-                }
                 let (id, name) = (c.id, display_name(c));
-                let (key, label) = if split {
-                    (
+                let (key, label, icon) = match place {
+                    Place::Tab => (
+                        format!("conn:{id}"),
+                        t!("palette.connect", name = name),
+                        conn_icons::connection_icon(c.icon.as_deref()),
+                    ),
+                    Place::Split(Axis::Horizontal) => (
                         format!("conn-split:{id}"),
                         t!("palette.connect_split", name = name),
-                    )
-                } else {
-                    (format!("conn:{id}"), t!("palette.connect", name = name))
-                };
-                let icon = if split {
-                    RiftIcon::Columns2.into()
-                } else {
-                    conn_icons::connection_icon(c.icon.as_deref())
+                        RiftIcon::Columns2.into(),
+                    ),
+                    Place::Split(Axis::Vertical) => (
+                        format!("conn-split-down:{id}"),
+                        t!("palette.connect_split_down", name = name),
+                        RiftIcon::Rows2.into(),
+                    ),
                 };
                 cmds.add(
                     PaletteCommand::new(
@@ -186,7 +208,7 @@ impl RiftApp {
                         label,
                         on_app(this, move |app, window, cx| {
                             if let Some(target) = app.workspace.read(cx).target(id) {
-                                app.open(target, split, window, cx);
+                                app.open(target, place, window, cx);
                             }
                         }),
                     )
@@ -195,6 +217,90 @@ impl RiftApp {
                 );
             }
         }
+    }
+
+    /// Detected local shells: new tab, split right, split down. Nothing
+    /// before detection finished (never started from here: startup budget).
+    fn local_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
+        let Some(found) = crate::local::detected(cx) else {
+            return;
+        };
+        let shells = &self.workspace.read(cx).config.settings.local_shells;
+        let detail = t!("palette.detail.local").to_string();
+        for place in PLACES {
+            for (id, name) in crate::local::entries(&found, shells) {
+                let (key, label) = match place {
+                    Place::Tab => ("local", t!("palette.local_shell", name = name)),
+                    Place::Split(Axis::Horizontal) => {
+                        ("local-split", t!("palette.local_shell_split", name = name))
+                    }
+                    Place::Split(Axis::Vertical) => (
+                        "local-split-down",
+                        t!("palette.local_shell_split_down", name = name),
+                    ),
+                };
+                let split = match place {
+                    Place::Tab => None,
+                    Place::Split(axis) => Some(axis),
+                };
+                let key = format!("{key}:{id}");
+                cmds.add(
+                    PaletteCommand::new(
+                        key,
+                        label,
+                        on_app(this, move |app, window, cx| {
+                            app.open_local_shell(Some(id.clone()), split, window, cx)
+                        }),
+                    )
+                    .detail(detail.clone())
+                    .icon(gpui_component::IconName::SquareTerminal),
+                );
+            }
+        }
+    }
+
+    /// Pane commands of the active tab: swap, move to a new tab or window.
+    /// Only while it has more than one pane.
+    fn pane_commands(&self, cmds: &mut PaletteCommands, cx: &App) {
+        if !self.tabs.read(cx).active_is_split() {
+            return;
+        }
+        let detail = t!("palette.detail.pane").to_string();
+        for (dir, key) in [
+            (Direction::Left, "tabs.swap_left"),
+            (Direction::Right, "tabs.swap_right"),
+            (Direction::Up, "tabs.swap_up"),
+            (Direction::Down, "tabs.swap_down"),
+        ] {
+            let tabs = self.tabs.downgrade();
+            cmds.add(
+                PaletteCommand::new(format!("pane:{key}"), t!(key), move |_, cx| {
+                    tabs.update(cx, |t, cx| t.swap(dir, cx)).ok();
+                })
+                .detail(detail.clone())
+                .icon(RiftIcon::Columns2),
+            );
+        }
+        let tabs = self.tabs.downgrade();
+        cmds.add(
+            PaletteCommand::new("pane:new-tab", t!("tabs.pane_to_new_tab"), move |_, cx| {
+                tabs.update(cx, |t, cx| t.focused_pane_to_new_tab(cx)).ok();
+            })
+            .detail(detail.clone())
+            .icon(gpui_component::IconName::Plus),
+        );
+        let tabs = self.tabs.downgrade();
+        cmds.add(
+            PaletteCommand::new(
+                "pane:new-window",
+                t!("tabs.pane_to_new_window"),
+                move |_, cx| {
+                    tabs.update(cx, |t, cx| t.tear_off_focused_pane(cx)).ok();
+                },
+            )
+            .detail(detail)
+            .icon(gpui_component::IconName::ExternalLink),
+        );
     }
 
     /// The focused session's macros (or the global ones), run like Enter in

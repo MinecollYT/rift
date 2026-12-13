@@ -144,6 +144,7 @@ impl PaneNode {
 
     /// Splits `target` in two: `target` keeps the left/top half, `new` gets the
     /// other. Returns false if `target` is not in this tree.
+    #[cfg(test)]
     pub fn split(&mut self, target: PaneId, axis: Axis, new: PaneId) -> bool {
         self.insert(target, PaneNode::Leaf(new), axis, false)
     }

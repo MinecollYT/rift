@@ -211,11 +211,11 @@ impl PaneMeta {
 }
 
 /// A view to put into a pane, with its meta and the focus target that takes
-/// the keys when the pane is focused.
+/// the keys when the pane is focused (`None`: the tab bar keeps them).
 pub struct PaneContent {
     pub meta: PaneMeta,
     pub view: AnyView,
-    pub focus: FocusHandle,
+    pub focus: Option<FocusHandle>,
 }
 
 /// Where new content opens.
@@ -448,7 +448,7 @@ impl TabsView {
         let slot = Slot {
             meta: content.meta,
             view: Some(content.view),
-            focus: Some(content.focus),
+            focus: content.focus,
         };
         let pane = self.alloc_pane();
         self.panes.insert(pane, slot);
@@ -1145,7 +1145,13 @@ impl TabsView {
                     )
                 })
                 .child(meta.icon_element().small().flex_none())
-                .child(div().flex_1().min_w_0().truncate().child(meta.title.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(meta.title.clone()),
+                )
                 // A split tab says how many panes it holds.
                 .when(count > 1, |d| {
                     d.child(
@@ -1401,11 +1407,7 @@ impl TabsView {
                     .tooltip(move |window, cx| {
                         gpui_component::tooltip::Tooltip::new(grip_tip.clone()).build(window, cx)
                     })
-                    .child(
-                        Icon::new(RiftIcon::GripVertical)
-                            .xsmall()
-                            .text_color(muted),
-                    ),
+                    .child(Icon::new(RiftIcon::GripVertical).xsmall().text_color(muted)),
             )
             .child(meta.icon_element().xsmall().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(title))
@@ -1455,9 +1457,7 @@ impl TabsView {
             return None;
         }
         let accent = cx.theme().primary;
-        let zone = self
-            .drop_target
-            .and_then(|(p, z)| (p == pane).then_some(z));
+        let zone = self.drop_target.and_then(|(p, z)| (p == pane).then_some(z));
         let highlight = zone.map(|z| {
             let half = div()
                 .absolute()
@@ -1547,9 +1547,11 @@ impl TabsView {
                     this.track_drop(pane, ev.bounds, ev.event.position, cx)
                 }),
             )
-            .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<TabDrag>, _, cx| {
-                this.track_drop(pane, ev.bounds, ev.event.position, cx)
-            }))
+            .on_drag_move(
+                cx.listener(move |this, ev: &DragMoveEvent<TabDrag>, _, cx| {
+                    this.track_drop(pane, ev.bounds, ev.event.position, cx)
+                }),
+            )
             .children(head)
             .child(body)
             .children(self.render_drop_overlay(pane, cx))
@@ -1579,10 +1581,7 @@ impl Render for TabsView {
         });
         let header = tab.is_some_and(|t| t.root.pane_count() > 1);
         let session = match &shown {
-            Some(PaneNode::Leaf(p)) => self
-                .panes
-                .get(p)
-                .is_some_and(|s| s.meta.kind.is_session()),
+            Some(PaneNode::Leaf(p)) => self.panes.get(p).is_some_and(|s| s.meta.kind.is_session()),
             _ => false,
         };
         let split = matches!(shown, Some(PaneNode::Split { .. }));
@@ -1641,8 +1640,7 @@ impl Render for TabsView {
                     let Some((src, root)) = this.drag.take() else {
                         return;
                     };
-                    if !cx.has_active_drag()
-                        || !outside_window(window.viewport_size(), ev.position)
+                    if !cx.has_active_drag() || !outside_window(window.viewport_size(), ev.position)
                     {
                         return;
                     }
