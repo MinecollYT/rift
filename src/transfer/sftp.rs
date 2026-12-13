@@ -63,6 +63,10 @@ fn entry(name: String, attrs: &FileAttributes) -> Entry {
         size: attrs.len(),
         modified: attrs.modified().ok(),
         perms: attrs.permissions.map(|p| p & 0o7777),
+        uid: attrs.uid,
+        gid: attrs.gid,
+        owner: None,
+        group: None,
     }
 }
 
@@ -83,15 +87,56 @@ impl SftpTransfer {
         self.session.canonicalize(".").await.map_err(remote)
     }
 
-    /// Sets the permission bits of `path` (`chmod`).
-    pub async fn chmod(&mut self, path: &str, mode: u32) -> Result<(), TransferError> {
+    /// Sets permissions and/or owner (`mode`, `owner` as uid and gid) of
+    /// `path`, but only while it is still the object `expect` describes
+    /// (see [`super::perms::same_object`]): checked with `lstat` right
+    /// before, and for a file again on an open handle, whose attributes
+    /// are then set (`FSETSTAT`), so a link swapped in meanwhile is never
+    /// followed. Folders (no handle for them in SFTP v3) and unreadable
+    /// files are set by path after the `lstat` check. `false`: the entry
+    /// changed under us and was left alone.
+    ///
+    /// ponytail: `lsetstat@openssh.com` would also close the last window
+    /// for folders, but russh-sftp's `SftpSession` exposes neither the
+    /// server's extension list nor raw extended requests.
+    pub async fn set_attrs_checked(
+        &mut self,
+        path: &str,
+        expect: &Entry,
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<bool, TransferError> {
+        let path = checked(path)?;
         let attrs = FileAttributes {
-            permissions: Some(mode & 0o7777),
+            permissions: mode.map(|m| m & 0o7777),
+            uid: owner.map(|o| o.0),
+            gid: owner.map(|o| o.1),
             ..FileAttributes::empty()
         };
+        let now = self.lstat(path).await?;
+        if !super::perms::same_object(expect, &now) {
+            return Ok(false);
+        }
+        if now.kind == EntryKind::File
+            && let Ok(mut file) = self.session.open(path).await
+        {
+            let name = path::remote_file_name(path).to_string();
+            let same = match file.metadata().await {
+                Ok(m) => super::perms::same_object(expect, &entry(name, &m)),
+                Err(_) => false,
+            };
+            let result = if same {
+                file.set_metadata(attrs).await.map(|_| true).map_err(remote)
+            } else {
+                Ok(false)
+            };
+            let _ = file.shutdown().await;
+            return result;
+        }
         self.session
-            .set_metadata(checked(path)?, attrs)
+            .set_metadata(path, attrs)
             .await
+            .map(|_| true)
             .map_err(remote)
     }
 

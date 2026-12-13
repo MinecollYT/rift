@@ -304,9 +304,10 @@ async fn run(
 ) -> ConnectError {
     // Remote forwards the target's server accepted (filled by `forward::run`).
     let remote = Arc::new(Remote::default());
+    // SFTP connections: login only, no PTY, shell, forwards or agent.
+    let files_only = conn.protocol.is_sftp();
     // Agent forwarding, only when the user turned it on (target only).
-    let agent = conn
-        .forward_agent
+    let agent = (conn.forward_agent && !files_only)
         .then(|| AgentForward::new(opts.agent_pipe.clone(), events.clone()));
     // Connect and log in, while still honouring Close and remembering resizes.
     let established = {
@@ -352,7 +353,7 @@ async fn run(
         return ConnectError::by_user();
     }
     // Aborted when the session ends: closes every listener and connection.
-    let forwards = (!conn.forwards.is_empty()).then(|| {
+    let forwards = (!conn.forwards.is_empty() && !files_only).then(|| {
         AbortOnDrop(tokio::spawn(forward::run(
             handle.clone(),
             conn.forwards.clone(),
@@ -363,25 +364,36 @@ async fn run(
     });
     // Aborted with the session, so a late notice never follows `Closed`.
     let _agent_probe = agent.clone().map(|a| AbortOnDrop(tokio::spawn(a.probe())));
-    if size != opened_size {
-        let _ = channel
-            .window_change(u32::from(size.0), u32::from(size.1), 0, 0)
-            .await;
-    }
-    if !conn.startup_command.trim().is_empty() {
-        let line = format!("{}\n", conn.startup_command.trim_end());
-        if let Err(e) = channel.data(line.as_bytes()).await {
-            drop(forwards);
-            hang_up(&handle).await;
-            return ConnectError::lost(&e);
+    if let Some(channel) = &channel {
+        if size != opened_size {
+            let _ = channel
+                .window_change(u32::from(size.0), u32::from(size.1), 0, 0)
+                .await;
+        }
+        if !conn.startup_command.trim().is_empty() {
+            let line = format!("{}\n", conn.startup_command.trim_end());
+            if let Err(e) = channel.data(line.as_bytes()).await {
+                drop(forwards);
+                hang_up(&handle).await;
+                return ConnectError::lost(&e);
+            }
         }
     }
 
     let since = Instant::now();
     let mut exit_status = None;
+    // Without a shell channel nothing reports a dropped connection: look.
+    let mut alive = tokio::time::interval(LIVENESS_CHECK);
     let reason = loop {
         tokio::select! {
-            msg = channel.wait() => match msg {
+            _ = alive.tick(), if channel.is_none() => {
+                if handle.is_closed() {
+                    break ConnectError::new(ErrorKind::ConnectionLost, t!("ssh.err.lost"))
+                        .hint(t!("ssh.hint.lost"))
+                        .detail(t!("ssh.detail.connected_for"), duration_text(since.elapsed()));
+                }
+            }
+            msg = shell_msg(&mut channel) => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if events.send(SessionEvent::Output(data.to_vec())).await.is_err() {
                         break ConnectError::by_user();
@@ -407,13 +419,16 @@ async fn run(
             },
             cmd = cmds.recv() => match cmd {
                 Some(Command::Write(bytes)) => {
+                    let Some(channel) = &channel else { continue };
                     if let Err(e) = channel.data(&bytes[..]).await {
                         break ConnectError::lost(&e)
                             .detail(t!("ssh.detail.connected_for"), duration_text(since.elapsed()));
                     }
                 }
                 Some(Command::Resize(c, r)) => {
-                    let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
+                    if let Some(channel) = &channel {
+                        let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
+                    }
                 }
                 Some(Command::Exec(command, reply)) => {
                     let handle = handle.clone();
@@ -440,6 +455,17 @@ async fn run(
     drop(forwards);
     hang_up(&handle).await;
     reason
+}
+
+/// How often a files-only session checks that its connection still lives.
+const LIVENESS_CHECK: Duration = Duration::from_secs(1);
+
+/// Next message of the shell channel; never resolves without one.
+async fn shell_msg(channel: &mut Option<russh::Channel<client::Msg>>) -> Option<ChannelMsg> {
+    match channel {
+        Some(ch) => ch.wait().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Aborts a task when dropped.
@@ -550,7 +576,8 @@ async fn run_exec(
 
 type Established = (
     Handle<ClientHandler>,
-    russh::Channel<client::Msg>,
+    // The shell; `None` for a files-only (SFTP) session.
+    Option<russh::Channel<client::Msg>>,
     (u16, u16),
     // Shell output that arrived before the shell request was confirmed.
     Vec<u8>,
@@ -656,6 +683,10 @@ async fn establish(
         }
     }
     let handle = chain.pop().expect("the target is always a hop");
+    if conn.protocol.is_sftp() {
+        // Files only: SFTP channels are opened on demand, no shell.
+        return Ok((handle, None, size, Vec::new(), chain));
+    }
     let hang_up = async |handle: &Handle<ClientHandler>| {
         disconnect(handle).await;
         for jump in chain.iter().rev() {
@@ -719,7 +750,7 @@ async fn establish(
         )
     });
     match opened {
-        Ok((ch, early)) => Ok((handle, ch, size, early, chain)),
+        Ok((ch, early)) => Ok((handle, Some(ch), size, early, chain)),
         Err(reason) => {
             hang_up(&handle).await;
             Err(reason.with_server(&server))

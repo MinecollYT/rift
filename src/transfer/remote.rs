@@ -1,13 +1,17 @@
 //! One type over both backends, so the file panel drives SFTP and FTP the
 //! same way, plus the panel actions built from [`FileTransfer`] calls
-//! (recursive delete).
+//! (recursive delete, permissions and owners, the server's accounts).
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use rust_i18n::t;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroizing;
 
 use super::ftp::{self, FtpTarget, FtpTransfer};
+use super::perms::{self, Accounts, PermState, Recurse};
 use super::sftp::{self, SftpTransfer};
 use super::{Entry, EntryKind, FileTransfer, Progress, TransferError, path};
 use crate::ssh::SessionHandle;
@@ -48,9 +52,18 @@ impl Opener {
         }
     }
 
-    /// Whether chmod is offered (SFTP only).
-    pub fn can_chmod(&self) -> bool {
+    /// Owner and group changes and recursive changes: SFTP only (FTP has
+    /// no chown, and its listings cannot be trusted to show links).
+    pub fn is_sftp(&self) -> bool {
         matches!(self, Self::Sftp(_))
+    }
+
+    /// The SSH session, for `getent` when the account files are unreadable.
+    pub fn session(&self) -> Option<&SessionHandle> {
+        match self {
+            Self::Sftp(s) => Some(s),
+            Self::Ftp { .. } => None,
+        }
     }
 }
 
@@ -63,11 +76,54 @@ impl Remote {
         }
     }
 
-    /// `chmod`; FTP has no portable way, so it is refused there.
-    pub async fn chmod(&mut self, path: &str, mode: u32) -> Result<(), TransferError> {
+    /// Applies `change` to `target` (as `listed`, the panel's entry) and,
+    /// with [`AttrChange::recurse`], to what is inside a folder. Links are
+    /// never changed or followed; entries that changed between listing and
+    /// change are skipped (see [`SftpTransfer::set_attrs_checked`]).
+    pub async fn apply_attrs(
+        &mut self,
+        target: &str,
+        listed: &Entry,
+        change: &AttrChange,
+    ) -> Result<Applied, TransferError> {
         match self {
-            Self::Sftp(s) => s.chmod(path, mode).await,
-            Self::Ftp(_) => Err(TransferError::Remote("chmod".into())),
+            Self::Sftp(s) => {
+                let e = s.lstat(target).await?;
+                if e.kind == EntryKind::Symlink {
+                    return Ok(Applied::default());
+                }
+                let (mut n, now) = apply_one(s, target, &e, change, None).await?;
+                if e.kind == EntryKind::Dir
+                    && n.skipped == 0
+                    && let Some(rule) = change.recurse
+                {
+                    n += Box::pin(apply_tree(s, target.to_string(), &now, change, rule, 0)).await?;
+                }
+                Ok(n)
+            }
+            Self::Ftp(f) => {
+                if change.uid.is_some() || change.gid.is_some() || change.recurse.is_some() {
+                    return Err(TransferError::Remote(t!("files.ftp_no_owner").into()));
+                }
+                let Some(state) = &change.perms else {
+                    return Ok(Applied::default());
+                };
+                if listed.kind == EntryKind::Symlink {
+                    return Ok(Applied::default());
+                }
+                let mode = match listed.perms {
+                    Some(old) => state.apply(old),
+                    None if state.mixed == 0 => state.on,
+                    None => return Err(unknown_perms(target)),
+                };
+                if listed.perms == Some(mode) {
+                    return Ok(Applied::default());
+                }
+                f.chmod(target, mode).await.map(|_| Applied {
+                    changed: 1,
+                    skipped: 0,
+                })
+            }
         }
     }
 
@@ -167,6 +223,204 @@ impl FileTransfer for Remote {
             Self::Sftp(s) => s.write_from(path, source, progress).await,
             Self::Ftp(f) => f.write_from(path, source, progress).await,
         }
+    }
+}
+
+/// A change from the permissions dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttrChange {
+    /// New permission bits (mixed bits stay); `None`: unchanged.
+    pub perms: Option<PermState>,
+    /// New owner / group; `None`: unchanged.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Also inside the selected folders.
+    pub recurse: Option<Recurse>,
+}
+
+fn unknown_perms(path: &str) -> TransferError {
+    TransferError::Remote(t!("files.perms_unknown", path = path).into())
+}
+
+/// What a permissions change did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub changed: usize,
+    /// Entries that were no longer what the listing showed (a link
+    /// swapped in, replaced files): left alone, never followed.
+    pub skipped: usize,
+}
+
+impl std::ops::AddAssign for Applied {
+    fn add_assign(&mut self, o: Self) {
+        self.changed += o.changed;
+        self.skipped += o.skipped;
+    }
+}
+
+/// Changes one entry, `e` as listed: `inside` is the recursion rule for
+/// an entry inside a selected folder (`None`: a selected entry). Also
+/// returns the entry as it should be now (for the check before a folder
+/// is entered).
+async fn apply_one(
+    s: &mut SftpTransfer,
+    path: &str,
+    e: &Entry,
+    change: &AttrChange,
+    inside: Option<Recurse>,
+) -> Result<(Applied, Entry), TransferError> {
+    let same = || Ok((Applied::default(), e.clone()));
+    if let Some(rule) = inside
+        && !rule.touches(e.kind)
+    {
+        return same();
+    }
+    let mut mode = None;
+    if let Some(state) = &change.perms {
+        mode = match (e.perms, inside) {
+            (Some(old), Some(rule)) => rule.apply(state, e.kind, old),
+            (Some(old), None) => Some(state.apply(old)),
+            (None, _) if state.mixed == 0 => Some(state.on),
+            (None, _) => return Err(unknown_perms(path)),
+        }
+        .filter(|m| e.perms != Some(*m));
+    }
+    let mut owner = None;
+    if change.uid.is_some() || change.gid.is_some() {
+        let (Some(uid), Some(gid)) = (change.uid.or(e.uid), change.gid.or(e.gid)) else {
+            return Err(TransferError::Remote(
+                t!("files.owner_unknown", path = path).into(),
+            ));
+        };
+        owner = ((Some(uid), Some(gid)) != (e.uid, e.gid)).then_some((uid, gid));
+    }
+    if mode.is_none() && owner.is_none() {
+        return same();
+    }
+    if !s.set_attrs_checked(path, e, mode, owner).await? {
+        let skipped = Applied {
+            changed: 0,
+            skipped: 1,
+        };
+        return Ok((skipped, e.clone()));
+    }
+    let mut now = e.clone();
+    now.perms = mode.or(now.perms);
+    if let Some((uid, gid)) = owner {
+        (now.uid, now.gid) = (Some(uid), Some(gid));
+    }
+    let changed = Applied {
+        changed: 1,
+        skipped: 0,
+    };
+    Ok((changed, now))
+}
+
+/// What is inside `dir`, depth first. SFTP listings report links as links,
+/// and every folder is checked again (`lstat`) right before it is listed,
+/// so the walk never enters a link, also not one swapped in meanwhile.
+async fn apply_tree(
+    s: &mut SftpTransfer,
+    dir: String,
+    listed: &Entry,
+    change: &AttrChange,
+    rule: Recurse,
+    depth: usize,
+) -> Result<Applied, TransferError> {
+    if depth > MAX_DEPTH {
+        return Err(too_deep(&dir));
+    }
+    let now = s.lstat(&dir).await?;
+    if !perms::same_object(listed, &now) {
+        return Ok(Applied {
+            changed: 0,
+            skipped: 1,
+        });
+    }
+    let mut n = Applied::default();
+    for e in s.list(&dir).await? {
+        let child = path::remote_join(&dir, &e.name)
+            .ok_or_else(|| TransferError::BadRemotePath(e.name.clone()))?;
+        let (done, now) = apply_one(s, &child, &e, change, Some(rule)).await?;
+        n += done;
+        // A skipped folder is not entered: it is not what was listed.
+        if e.kind == EntryKind::Dir && done.skipped == 0 {
+            n += Box::pin(apply_tree(s, child, &now, change, rule, depth + 1)).await?;
+        }
+    }
+    Ok(n)
+}
+
+/// Users and groups of the server: `/etc/passwd` and `/etc/group` over
+/// SFTP, else `getent` on the SSH session. Empty when neither works (the
+/// dialog then takes numbers).
+pub async fn load_accounts(remote: &mut Remote, session: Option<&SessionHandle>) -> Accounts {
+    let mut acc = Accounts::default();
+    if let Remote::Sftp(s) = remote {
+        if let Some(text) = read_capped(s, "/etc/passwd").await {
+            acc.users = perms::parse_passwd(&text);
+        }
+        if let Some(text) = read_capped(s, "/etc/group").await {
+            acc.groups = perms::parse_group(&text);
+        }
+    }
+    if let Some(ssh) = session {
+        if acc.users.is_empty()
+            && let Ok(Ok(out)) = ssh.exec("getent passwd".into()).await
+        {
+            acc.users = perms::parse_passwd(out.as_bytes());
+        }
+        if acc.groups.is_empty()
+            && let Ok(Ok(out)) = ssh.exec("getent group".into()).await
+        {
+            acc.groups = perms::parse_group(out.as_bytes());
+        }
+    }
+    acc
+}
+
+/// Up to [`perms::ACCOUNTS_CAP`] bytes of a remote file; the transfer
+/// stops there. `None` when it cannot be read.
+async fn read_capped<T: FileTransfer>(t: &mut T, path: &str) -> Option<Vec<u8>> {
+    let mut sink = Capped(Vec::new());
+    let cancel = super::Cancel::default();
+    let mut progress = Progress {
+        total: None,
+        cancel: &cancel,
+        on_progress: &mut |_, _| {},
+    };
+    match t.read_into(path, &mut sink, &mut progress).await {
+        Ok(_) => Some(sink.0),
+        // Stopped by the cap: what fits is used.
+        Err(_) if sink.0.len() >= perms::ACCOUNTS_CAP => Some(sink.0),
+        Err(_) => None,
+    }
+}
+
+/// Keeps the first [`perms::ACCOUNTS_CAP`] bytes, then refuses more.
+struct Capped(Vec<u8>);
+
+impl AsyncWrite for Capped {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let room = perms::ACCOUNTS_CAP - self.0.len();
+        if room == 0 {
+            return Poll::Ready(Err(std::io::Error::other("account file too large")));
+        }
+        let n = buf.len().min(room);
+        self.0.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -411,6 +665,10 @@ mod tests {
                     size: 0,
                     modified: None,
                     perms: None,
+                    uid: None,
+                    gid: None,
+                    owner: None,
+                    group: None,
                 })
                 .collect();
             Ok((entries, self.typed))

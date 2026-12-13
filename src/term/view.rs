@@ -439,6 +439,9 @@ pub struct TerminalView {
     /// Highlighting rules and the settings they were built from.
     highlighter: Option<Rc<Highlighter>>,
     highlight_rules: (bool, Vec<HighlightRule>),
+    /// Session of an SFTP connection: no shell, only the login prompts,
+    /// notices and Reconnect are drawn (inside its file panel).
+    files_only: bool,
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
@@ -508,6 +511,7 @@ impl TerminalView {
             log_error: None,
             highlighter: highlighter(settings),
             highlight_rules: (settings.highlight_enabled, settings.highlight_rules.clone()),
+            files_only: false,
             #[cfg(debug_assertions)]
             frames: Rc::new(Cell::new(FrameStats::default())),
         }
@@ -528,6 +532,25 @@ impl TerminalView {
         if log {
             view.start_log(cx);
         }
+        view
+    }
+
+    /// The session of an SFTP connection, owned by its file panel: logs in
+    /// without a shell and draws only prompts and notices. `focus` is the
+    /// panel's, so prompts take the keys while the panel has them.
+    pub fn files_only(
+        target: Target,
+        focus: FocusHandle,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (session, events) = target.start(INITIAL_SIZE);
+        let title = target_title(&target.conn);
+        let mut view = Self::new(session, events, title, settings, window, cx);
+        view.target = Some(target);
+        view.focus = focus;
+        view.files_only = true;
         view
     }
 
@@ -1969,6 +1992,15 @@ impl Drop for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.files_only {
+            // No screen: the panel shows this only while not connected.
+            return div()
+                .id("sftp-session")
+                .relative()
+                .size_full()
+                .children(self.render_overlay(cx))
+                .into_any_element();
+        }
         let focused = self.focus.is_focused(window);
         let grid = self.grid(focused, cx);
         let search = self.render_search_bar(cx);

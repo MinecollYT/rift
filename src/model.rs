@@ -603,6 +603,9 @@ pub enum Protocol {
     Ftp,
     /// Remote desktop (RDP) in a tab.
     Rdp,
+    /// Files only over SFTP: the SSH login (keys, agent, jump hosts), but
+    /// no terminal, startup command, forwards or agent forwarding.
+    Sftp,
 }
 
 impl Protocol {
@@ -619,10 +622,30 @@ impl Protocol {
         self == Self::Rdp
     }
 
+    /// SFTP-only file connection.
+    pub fn is_sftp(self) -> bool {
+        self == Self::Sftp
+    }
+
+    /// Logs in over SSH (keys, agent, host key check): SSH and SFTP.
+    pub fn uses_ssh(self) -> bool {
+        matches!(self, Self::Ssh | Self::Sftp)
+    }
+
+    /// Opens a file panel of its own (FTP in any form, SFTP).
+    pub fn is_files(self) -> bool {
+        self.is_ftp() || self.is_sftp()
+    }
+
+    /// May tunnel through a jump host (SSH, SFTP). Only SSH can *be* one.
+    pub fn can_jump(self) -> bool {
+        self.uses_ssh()
+    }
+
     /// Logs in with user name and password only (FTP, RDP): no keys, no
     /// agent, no terminal settings.
     pub fn password_only(self) -> bool {
-        !self.is_ssh()
+        !self.uses_ssh()
     }
 
     /// Checks the server's TLS certificate and keeps a pin (`tls_pin`).
@@ -637,7 +660,7 @@ impl Protocol {
 
     pub fn default_port(self) -> u16 {
         match self {
-            Self::Ssh => 22,
+            Self::Ssh | Self::Sftp => 22,
             Self::Ftps | Self::Ftp => 21,
             Self::FtpsImplicit => 990,
             Self::Rdp => 3389,
@@ -651,6 +674,7 @@ impl Protocol {
             Self::Ftps | Self::FtpsImplicit => "ftps",
             Self::Ftp => "ftp",
             Self::Rdp => "rdp",
+            Self::Sftp => "sftp",
         }
     }
 }
@@ -929,10 +953,10 @@ pub fn jump_problems(conns: &[Connection]) -> HashMap<Uuid, JumpError> {
         return out;
     }
     let by_id: HashMap<Uuid, &Connection> = conns.iter().map(|c| (c.id, c)).collect();
-    // FTP connections never use their jump host (hand-edited file).
+    // FTP and RDP connections never use their jump host (hand-edited file).
     for c in conns
         .iter()
-        .filter(|c| c.jump_host.is_some() && c.protocol.is_ssh())
+        .filter(|c| c.jump_host.is_some() && c.protocol.can_jump())
     {
         if let Err(e) = walk_jumps(c, |id| by_id.get(&id).copied()) {
             out.insert(c.id, e);
@@ -1990,5 +2014,57 @@ save = false
         assert!(text.contains("ftps_pin_mode = \"strict\""), "{text}");
         assert!(text.contains("plain_ftp_warning = \"never\""), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn sftp_round_trips_and_old_profiles_stay_ssh() {
+        let mut c = named("files");
+        c.protocol = Protocol::Sftp;
+        c.port = Protocol::Sftp.default_port();
+        let p = Profile {
+            connections: vec![c.clone()],
+            ..Profile::default()
+        };
+        let text = toml::to_string(&p).unwrap();
+        assert!(text.contains("protocol = \"sftp\""), "{text}");
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.connections[0], c);
+        // No protocol key: SSH, as before.
+        let old = "[[connections]]\nid = \"aaaaaaaa-0000-0000-0000-000000000009\"\nhost = \"h\"\nport = 22\n";
+        let old: Profile = toml::from_str(old).unwrap();
+        assert_eq!(old.connections[0].protocol, Protocol::Ssh);
+    }
+
+    #[test]
+    fn sftp_protocol_helpers() {
+        let s = Protocol::Sftp;
+        assert!(s.uses_ssh() && s.is_files() && s.can_jump() && !s.is_ssh());
+        assert!(!s.password_only() && !s.is_ftp() && !s.uses_tls_pin() && !s.is_plain());
+        assert_eq!((s.default_port(), s.scheme()), (22, "sftp"));
+        assert!(Protocol::Ftp.is_files() && !Protocol::Ssh.is_files());
+        assert!(!Protocol::Ftp.can_jump() && !Protocol::Rdp.can_jump());
+    }
+
+    #[test]
+    fn sftp_uses_jump_hosts_but_is_never_one() {
+        let ssh = named("ssh");
+        let mut files = named("files");
+        files.protocol = Protocol::Sftp;
+        files.jump_host = Some(ssh.id);
+        let conns = vec![ssh.clone(), files.clone()];
+        assert_eq!(jump_chain(&files, &conns).unwrap().len(), 1);
+        // SFTP as a hop is refused, for SSH and SFTP targets alike.
+        let mut via = named("via");
+        via.jump_host = Some(files.id);
+        let mut via_sftp = via.clone();
+        via_sftp.protocol = Protocol::Sftp;
+        let conns = vec![ssh, files.clone(), via.clone(), via_sftp.clone()];
+        assert_eq!(
+            jump_chain(&via, &conns),
+            Err(JumpError::NotSsh("files".into()))
+        );
+        let problems = jump_problems(&conns);
+        assert!(problems.contains_key(&via.id) && problems.contains_key(&via_sftp.id));
+        assert!(!problems.contains_key(&files.id));
     }
 }

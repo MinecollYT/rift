@@ -82,6 +82,26 @@ pub fn validate_jump(conn: &Connection, conns: &[Connection]) -> Option<FieldErr
     Some(FieldError::new(Field::JumpHost, key))
 }
 
+/// Which optional parts of the form a protocol shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sections {
+    /// Jump host (SSH, SFTP).
+    pub jump: bool,
+    /// Keepalive (everything that logs in over SSH).
+    pub keepalive: bool,
+    /// Terminal-only: forwards, agent forwarding, startup command,
+    /// session log, macros.
+    pub terminal: bool,
+}
+
+pub fn sections(p: Protocol) -> Sections {
+    Sections {
+        jump: p.can_jump(),
+        keepalive: p.uses_ssh(),
+        terminal: p.is_ssh(),
+    }
+}
+
 /// Port from the text field: 1-65535, surrounding spaces ignored.
 pub fn parse_port(text: &str) -> Option<u16> {
     text.trim().parse::<u16>().ok().filter(|p| *p != 0)
@@ -192,8 +212,9 @@ pub const LOG_MODES: [(crate::model::LogMode, &str); 3] = [
     (crate::model::LogMode::Off, "log.mode.off"),
 ];
 
-pub const PROTOCOLS: [Protocol; 5] = [
+pub const PROTOCOLS: [Protocol; 6] = [
     Protocol::Ssh,
+    Protocol::Sftp,
     Protocol::Rdp,
     Protocol::Ftps,
     Protocol::FtpsImplicit,
@@ -203,6 +224,7 @@ pub const PROTOCOLS: [Protocol; 5] = [
 pub fn protocol_key(p: Protocol) -> &'static str {
     match p {
         Protocol::Ssh => "transfer.protocol.ssh",
+        Protocol::Sftp => "transfer.protocol.sftp",
         Protocol::Ftps => "transfer.protocol.ftps",
         Protocol::FtpsImplicit => "transfer.protocol.ftps_implicit",
         Protocol::Ftp => "transfer.protocol.ftp",
@@ -701,8 +723,8 @@ impl ConnectionEditor {
             startup_command: value(&self.startup_command),
             keepalive_secs,
             macros: self.macros.read(cx).macros().to_vec(),
-            // SSH only; FTP connections drop them.
-            jump_host: if ftp {
+            // SSH and SFTP only; FTP and RDP connections drop it.
+            jump_host: if !protocol.can_jump() {
                 None
             } else {
                 self.jump_host
@@ -711,12 +733,13 @@ impl ConnectionEditor {
                     .cloned()
                     .unwrap_or(None)
             },
-            forwards: if ftp {
+            // Terminal only: SFTP, FTP and RDP connections drop them.
+            forwards: if !protocol.is_ssh() {
                 Vec::new()
             } else {
                 self.forwards.read(cx).forwards(cx)
             },
-            forward_agent: !ftp && self.forward_agent,
+            forward_agent: protocol.is_ssh() && self.forward_agent,
             session_log: self
                 .session_log
                 .read(cx)
@@ -916,6 +939,7 @@ impl Render for ConnectionEditor {
         let l = |key: &str| t!(key).to_string();
         let protocol = self.protocol(cx);
         let ftp = protocol.password_only();
+        let sec = sections(protocol);
         let own = match self.identity(cx) {
             None => true,
             Some(id) => ftp && !self.ftp_identity(id),
@@ -1134,8 +1158,8 @@ impl Render for ConnectionEditor {
                             .child(field().label(l("editor.icon")).child(self.icon_button(cx))),
                     ),
             )
-            // Terminal-only settings: SSH jump host, forwards, startup command.
-            .when(!ftp, |form| {
+            // SSH login settings: jump host (SSH, SFTP).
+            .when(sec.jump, |form| {
                 form.child(
                     field()
                         .label(l("jump.label"))
@@ -1149,7 +1173,10 @@ impl Render for ConnectionEditor {
                             .jump_problem(cx)
                             .or_else(|| self.error(Field::JumpHost)))),
                 )
-                .child(
+            })
+            // Terminal-only settings: forwards, agent, startup command.
+            .when(sec.terminal, |form| {
+                form.child(
                     field()
                         .label(l("forward.section"))
                         .description(l("forward.section_hint"))
@@ -1200,14 +1227,18 @@ impl Render for ConnectionEditor {
                     &self.startup_command,
                     l("editor.startup_command"),
                 )))
-                .child(
+            })
+            .when(sec.keepalive, |form| {
+                form.child(
                     field()
                         .label(l("editor.keepalive"))
                         .description(l("editor.keepalive_hint"))
                         .child(input("keepalive", &self.keepalive, l("editor.keepalive")))
                         .children(err(self.error(Field::Keepalive))),
                 )
-                .child(
+            })
+            .when(sec.terminal, |form| {
+                form.child(
                     field()
                         .label(l("log.editor_label"))
                         .description(l("log.editor_hint"))
@@ -1223,7 +1254,7 @@ impl Render for ConnectionEditor {
                 &self.note,
                 l("editor.note"),
             )))
-            .when(!ftp, |form| {
+            .when(sec.terminal, |form| {
                 form.child(
                     field()
                         .label(l("macros.section"))
@@ -1251,6 +1282,42 @@ mod tests {
             port,
             ..Connection::default()
         }
+    }
+
+    #[test]
+    fn sections_per_protocol() {
+        let ssh = sections(Protocol::Ssh);
+        assert!(ssh.jump && ssh.keepalive && ssh.terminal);
+        let sftp = sections(Protocol::Sftp);
+        assert!(sftp.jump && sftp.keepalive && !sftp.terminal);
+        for p in [
+            Protocol::Ftp,
+            Protocol::Ftps,
+            Protocol::FtpsImplicit,
+            Protocol::Rdp,
+        ] {
+            let s = sections(p);
+            assert!(!s.jump && !s.keepalive && !s.terminal, "{p:?}");
+        }
+        // SFTP takes keys and agent identities like SSH.
+        let ids = vec![Identity {
+            name: "key".into(),
+            login: Login {
+                auth: crate::model::Auth::Agent,
+                ..Login::default()
+            },
+            ..Identity::default()
+        }];
+        assert!(!credential_choices(&ids, Protocol::Sftp)[1].disabled);
+        assert!(credential_choices(&ids, Protocol::Ftp)[1].disabled);
+        assert_eq!(
+            port_after_switch("22", Protocol::Ssh, Protocol::Sftp),
+            Some(22)
+        );
+        assert_eq!(
+            port_after_switch("22", Protocol::Sftp, Protocol::Ftp),
+            Some(21)
+        );
     }
 
     #[test]

@@ -1131,6 +1131,19 @@ mod tests {
     }
 
     #[test]
+    fn sftp_connection_round_trips() {
+        let mut p = sample();
+        let c = &mut p.connections[1];
+        c.protocol = crate::model::Protocol::Sftp;
+        c.port = 2222;
+        let b = read(&export(&p, None, None).unwrap(), None).unwrap();
+        let prep = prepare(b, "work", &[]);
+        let c = &prep.profile.connections[1];
+        assert_eq!(c.protocol, crate::model::Protocol::Sftp);
+        assert_eq!(c.port, 2222);
+    }
+
+    #[test]
     fn export_leaves_out_session_log_choice() {
         let mut p = sample();
         p.connections[0].session_log = crate::model::LogMode::On;

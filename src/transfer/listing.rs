@@ -125,33 +125,6 @@ pub fn format_perms(kind: EntryKind, mode: u32) -> String {
     s
 }
 
-/// A mode typed by the user: octal (`755`, `0644`, `4755`) or nine
-/// `rwx` characters (`rwxr-xr-x`). `None` for anything else.
-pub fn parse_mode(text: &str) -> Option<u32> {
-    let t = text.trim();
-    if !t.is_empty() && t.len() <= 4 && t.chars().all(|c| ('0'..='7').contains(&c)) {
-        return u32::from_str_radix(t, 8).ok();
-    }
-    let t = t
-        .strip_prefix(['-', 'd', 'l'])
-        .filter(|r| r.len() == 9)
-        .unwrap_or(t);
-    if t.len() != 9 || !t.is_ascii() {
-        return None;
-    }
-    let mut mode = 0;
-    for (i, c) in t.chars().enumerate() {
-        let expect = ['r', 'w', 'x'][i % 3];
-        let bit = 1 << (8 - i);
-        if c == expect {
-            mode |= bit;
-        } else if c != '-' {
-            return None;
-        }
-    }
-    Some(mode)
-}
-
 /// `YYYY-MM-DD HH:MM` in local time (UTC where the local zone is unknown).
 pub fn format_time(t: SystemTime) -> String {
     let secs = match t.duration_since(UNIX_EPOCH) {
@@ -253,6 +226,10 @@ mod tests {
             size,
             modified: None,
             perms: None,
+            uid: None,
+            gid: None,
+            owner: None,
+            group: None,
         }
     }
 
@@ -303,22 +280,6 @@ mod tests {
         assert_eq!(format_perms(EntryKind::File, 0o4755), "-rwsr-xr-x");
         assert_eq!(format_perms(EntryKind::Dir, 0o1777), "drwxrwxrwt");
         assert_eq!(format_perms(EntryKind::File, 0o1666), "-rw-rw-rwT");
-        assert_eq!(parse_mode("755"), Some(0o755));
-        assert_eq!(parse_mode(" 0644 "), Some(0o644));
-        assert_eq!(parse_mode("4755"), Some(0o4755));
-        assert_eq!(parse_mode("rwxr-x---"), Some(0o750));
-        assert_eq!(parse_mode("-rw-r--r--"), Some(0o644));
-        for bad in [
-            "",
-            "8",
-            "77777",
-            "rwxrwxrw",
-            "rwxrwxrwz",
-            "xwrxwrxwr",
-            "abc",
-        ] {
-            assert_eq!(parse_mode(bad), None, "{bad:?}");
-        }
     }
 
     #[test]

@@ -64,7 +64,7 @@ impl FtpTarget {
         pin_mode: PinMode,
     ) -> Option<Self> {
         let security = match conn.protocol {
-            Protocol::Ssh | Protocol::Rdp => return None,
+            Protocol::Ssh | Protocol::Sftp | Protocol::Rdp => return None,
             Protocol::Ftps => Security::Explicit,
             Protocol::FtpsImplicit => Security::Implicit,
             Protocol::Ftp => Security::None,
@@ -270,6 +270,51 @@ fn entry(f: &File) -> Entry {
         size: f.size() as u64,
         modified: Some(f.modified()),
         perms: None,
+        uid: f.uid(),
+        gid: f.gid(),
+        owner: None,
+        group: None,
+    }
+}
+
+/// A user or group name from a listing: shown only, so anything that is
+/// not a plain short name is dropped.
+fn listed_name(s: &str) -> Option<String> {
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '$' | '@'));
+    ok.then(|| s.to_string())
+}
+
+/// Owner and group named in a listing line: the `unix.owner` /
+/// `unix.group` facts of MLSD, or columns 3 and 4 of a Unix `LIST` line
+/// (`drwxr-xr-x 2 user group 4096 ...`). Lines without a group column
+/// give the owner only.
+fn owner_group(line: &str, mlsx: bool) -> (Option<String>, Option<String>) {
+    if mlsx {
+        let facts = line.split_once(' ').map_or("", |(f, _)| f);
+        let fact = |key: &str| {
+            facts.split(';').find_map(|f| {
+                let (k, v) = f.split_once('=')?;
+                k.eq_ignore_ascii_case(key)
+                    .then(|| listed_name(v))
+                    .flatten()
+            })
+        };
+        return (fact("unix.owner"), fact("unix.group"));
+    }
+    let cols: Vec<&str> = line.split_whitespace().take(6).collect();
+    let numeric = |s: &&str| s.bytes().all(|b| b.is_ascii_digit());
+    if cols.len() < 5 || cols[0].len() < 10 || !cols.get(1).is_some_and(numeric) {
+        return (None, None);
+    }
+    if cols.get(4).is_some_and(numeric) {
+        (listed_name(cols[2]), listed_name(cols[3]))
+    } else if cols.get(3).is_some_and(numeric) {
+        (listed_name(cols[2]), None)
+    } else {
+        (None, None)
     }
 }
 
@@ -342,6 +387,9 @@ fn parse_line(line: &str, mlsx: bool) -> Option<(Entry, bool)> {
     if has_perms {
         e.perms = Some(perms(&file));
     }
+    if typed || mlsx {
+        (e.owner, e.group) = owner_group(line, mlsx);
+    }
     let bad = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains('/');
     (!bad).then_some((e, typed))
 }
@@ -389,6 +437,16 @@ impl FtpTransfer {
     /// Ends the session politely.
     pub async fn quit(mut self) {
         let _ = self.ftp.quit().await;
+    }
+
+    /// `SITE CHMOD`: not every server has it; its refusal is passed on.
+    pub async fn chmod(&mut self, path: &str, mode: u32) -> Result<(), TransferError> {
+        let path = checked(path)?;
+        self.ftp
+            .site(format!("CHMOD {:o} {path}", mode & 0o7777))
+            .await
+            .map(|_| ())
+            .map_err(remote)
     }
 }
 
@@ -452,6 +510,10 @@ impl FileTransfer for FtpTransfer {
                     size: size as u64,
                     modified: None,
                     perms: None,
+                    uid: None,
+                    gid: None,
+                    owner: None,
+                    group: None,
                 })
             }
             Err(e) => Err(remote(e)),
@@ -605,6 +667,42 @@ mod link_tests {
             kind("lrwxrwxrwx 1 u g 4 Jan 1 2024 l -> /etc", false),
             Some((EntryKind::Symlink, true))
         );
+    }
+
+    #[test]
+    fn owner_and_group_from_listings() {
+        let og = |line: &str, mlsx| owner_group(line, mlsx);
+        let some = |a: &str, b: &str| (Some(a.to_string()), Some(b.to_string()));
+        assert_eq!(
+            og(
+                "drwxr-xr-x    2 www-data staff   4096 Jan 01 12:00 site",
+                false
+            ),
+            some("www-data", "staff")
+        );
+        assert_eq!(
+            og("-rw-r--r-- 1 alice 120 Jan 01 12:00 f", false),
+            (Some("alice".into()), None)
+        );
+        assert_eq!(
+            og(
+                "type=file;size=3;UNIX.owner=bob;unix.group=dev; a.txt",
+                true
+            ),
+            some("bob", "dev")
+        );
+        assert_eq!(og("type=file;size=3; a.txt", true), (None, None));
+        assert_eq!(
+            og("01-01-24  12:00PM       <DIR>  dir", false),
+            (None, None)
+        );
+        // Odd names are not shown.
+        assert_eq!(
+            og("-rw-r--r-- 1 a\u{1b}b grp 1 Jan 01 12:00 f", false).0,
+            None
+        );
+        let (e, _) = parse_line("-rw-r--r-- 1 1000 1000 12 Jan 01 12:00 f.txt", false).unwrap();
+        assert_eq!((e.owner.as_deref(), e.uid), (Some("1000"), Some(1000)));
     }
 
     #[test]

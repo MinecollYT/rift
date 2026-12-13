@@ -693,6 +693,11 @@ impl Workspace {
         let conn = Connection {
             host: spec.host.clone(),
             port: spec.port_or(s),
+            protocol: if spec.sftp {
+                crate::model::Protocol::Sftp
+            } else {
+                crate::model::Protocol::Ssh
+            },
             credentials: crate::model::Credentials::Own(crate::model::Login {
                 username: spec.user_or(s),
                 auth: Auth::Agent,
@@ -749,16 +754,21 @@ fn write_config_later(write: Option<io::Result<ConfigWrite>>, cx: &App) {
     }
 }
 
-/// Live SSH and RDP sessions (connecting or connected) and running local shells in
-/// all tabs: what the close confirmation counts.
+/// Live SSH, SFTP and RDP sessions (connecting or connected) and running
+/// local shells in all tabs: what the close confirmation counts.
 pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
         .views()
-        .filter(|&v| match v.clone().downcast::<TerminalView>() {
-            Ok(t) => t.read(cx).is_open(),
-            Err(v) => v
+        .filter(|&v| {
+            if let Ok(t) = v.clone().downcast::<TerminalView>() {
+                return t.read(cx).is_open();
+            }
+            if let Ok(f) = v.clone().downcast::<FilePanelView>() {
+                return f.read(cx).session_open(cx);
+            }
+            v.clone()
                 .downcast::<super::rdp_view::RdpView>()
-                .is_ok_and(|r| r.read(cx).is_open()),
+                .is_ok_and(|r| r.read(cx).is_open())
         })
         .count()
 }
@@ -1864,11 +1874,19 @@ impl RiftApp {
         )
     }
 
-    /// Opens `target` (SSH terminal, RDP desktop or FTP file panel) at
+    /// Opens `target` (SSH terminal, RDP desktop or FTP/SFTP file panel) at
     /// `place`.
     fn open(&mut self, target: Target, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if target.conn.protocol.is_ftp() {
             self.open_files(&target.conn, place, window, cx);
+            return;
+        }
+        if target.conn.protocol.is_sftp() {
+            let meta = conn_meta(&target.conn, PaneKind::Files);
+            let workspace = self.workspace.clone();
+            let view = cx.new(|cx| FilePanelView::for_sftp(target, workspace, window, cx));
+            let focus = view.read(cx).focus_handle().clone();
+            self.put(meta, view.into(), Some(focus), place, cx);
             return;
         }
         if target.conn.protocol.is_rdp() {

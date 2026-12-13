@@ -105,6 +105,7 @@ impl RiftApp {
         self.connection_commands(&mut cmds, &this, cx);
         self.macro_commands(&mut cmds, &this, cx);
         self.action_commands(&mut cmds, &focus, cx);
+        self.file_panel_commands(&mut cmds, cx);
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
@@ -140,12 +141,12 @@ impl RiftApp {
             )
             .icon(gpui_component::IconName::ExternalLink),
         );
-        // Quick connect from the typed text; only with `@` or `ssh://` so
+        // Quick connect from the typed text; only with `@`, `ssh://` or `sftp://` so
         // plain words keep matching commands.
         let quick = this.clone();
         cmds.add_for_query(move |q| {
             let q = q.trim();
-            if !(q.contains('@') || q.starts_with("ssh://")) {
+            if !(q.contains('@') || q.starts_with("ssh://") || q.starts_with("sftp://")) {
                 return Vec::new();
             }
             let Ok(spec) = crate::link::parse(q) else {
@@ -164,6 +165,34 @@ impl RiftApp {
             ]
         });
         cmds
+    }
+
+    /// Commands of the focused file panel: follow the terminal's folder
+    /// (side panels of a terminal only).
+    fn file_panel_commands(&self, cmds: &mut PaletteCommands, cx: &App) {
+        let Some(panel) = self
+            .tabs
+            .read(cx)
+            .focused_view()
+            .and_then(|v| v.clone().downcast::<crate::ui::files::FilePanelView>().ok())
+        else {
+            return;
+        };
+        if !panel.read(cx).can_follow() {
+            return;
+        }
+        let label = if panel.read(cx).is_following() {
+            t!("palette.follow_off")
+        } else {
+            t!("palette.follow_on")
+        };
+        let weak = panel.downgrade();
+        cmds.add(
+            PaletteCommand::new("files-follow", label, move |_, cx| {
+                weak.update(cx, |p, cx| p.toggle_follow(cx)).ok();
+            })
+            .icon(RiftIcon::Crosshair),
+        );
     }
 
     /// "Connect: name" per saved connection, "Connect in split: name" for
