@@ -58,6 +58,26 @@ md-5 = "0.11"
 # Highlighting rules (src/term/highlight.rs); already in the tree through
 # alacritty_terminal, same version.
 regex = "1.13"
+# RDP tabs (src/rdp): IronRDP client stack (MIT/Apache, Devolutions).
+# Pinned git revision of master: the released ironrdp-connector 0.12 still
+# needs sspi 0.23 -> picky rc.26 -> pkcs1 =0.8.0-rc.4, which cannot live next
+# to russh's pkcs1 0.8. Master uses sspi 0.24. Back to crates.io versions
+# once a connector with sspi 0.24 is published.
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "0db28d5d2925fc6c4b2fbdb81d6d067d5f5a164f" }
+# TLS for RDP: the FTPS verifier (src/transfer/tls.rs) over tokio; x509-cert
+# reads the server public key CredSSP binds to. Both already in the tree.
+tokio-rustls = { version = "0.26", default-features = false }
+x509-cert = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Threading", "Win32_Security_Credentials", "Win32_Graphics_DirectWrite", "Foundation", "Security_Credentials_UI", "Win32_System_WinRT", "Win32_System_RemoteDesktop"] }

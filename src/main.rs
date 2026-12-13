@@ -15,6 +15,7 @@ mod model;
 mod onboarding;
 mod palette;
 mod platform;
+mod rdp;
 mod secrets;
 mod share;
 mod ssh;
