@@ -342,6 +342,27 @@ fn pki(dir: &Path) -> TestPki {
     }
 }
 
+/// Passive data ports from the OS (port 0) instead of a fixed range.
+/// libunftp tries only 9 random ports of its range and then answers PASV
+/// with "425 No data connection established". On Windows, Hyper-V, WSL and
+/// Docker reserve large blocks of the dynamic range (here 50000-50912 of
+/// the old 50000-50999), so most PASV commands failed: the flaky tests.
+#[derive(Debug)]
+struct AnyFreePort;
+
+#[async_trait::async_trait]
+impl libunftp::options::Binder for AnyFreePort {
+    async fn bind(
+        &mut self,
+        local_addr: std::net::IpAddr,
+        _: std::ops::RangeInclusive<u16>,
+    ) -> std::io::Result<tokio::net::TcpSocket> {
+        let s = tokio::net::TcpSocket::new_v4()?;
+        s.bind(std::net::SocketAddr::new(local_addr, 0))?;
+        Ok(s)
+    }
+}
+
 /// libunftp on 127.0.0.1 serving `root`; FTPS (explicit) when `tls` is set,
 /// plain FTP allowed either way.
 async fn ftp_server(root: &Path, tls: Option<&TestPki>) -> u16 {
@@ -351,7 +372,7 @@ async fn ftp_server(root: &Path, tls: Option<&TestPki>) -> u16 {
         Arc::new(PwAuth),
     )
     .greeting("rift test")
-    .passive_ports(50000..=50999);
+    .binder(AnyFreePort);
     if let Some(p) = tls {
         builder = builder.ftps(p.cert_file.clone(), p.key_file.clone());
     }
