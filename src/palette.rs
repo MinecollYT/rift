@@ -36,7 +36,9 @@ pub struct Item<'a> {
 /// Fuzzy score of `query` against `text`: `None` unless every non-space
 /// character of `query` appears in `text` in order (case-insensitive).
 /// Higher is better: hits at the start, at word starts and in runs score
-/// more; gaps cost a little.
+/// more; gaps cost, and a hit in the middle of a word that does not
+/// continue a run costs extra (scattered letters are a weak match). The
+/// best alignment counts, not the first one found.
 pub fn score(query: &str, text: &str) -> Option<i32> {
     let q: Vec<char> = query
         .chars()
@@ -57,26 +59,41 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
             !prev.is_alphanumeric() || (prev.is_lowercase() && c.is_uppercase())
         }
     };
-    // Greedy subsequence, scored per hit.
-    let mut total = 0;
-    let mut last: Option<usize> = None;
-    let mut from = 0;
-    for qc in &q {
-        let i = (from..lower.len()).find(|&i| lower[i] == *qc)?;
-        total += 1;
+    // Value of a hit at `i` after the previous hit `prev`.
+    let hit = |i: usize, prev: Option<usize>| -> i32 {
+        let run = prev.is_some_and(|p| p + 1 == i);
+        let mut v = 1;
         if i == 0 {
-            total += 8;
+            v += 8;
         } else if word_start(i) {
-            total += 5;
+            v += 6;
+        } else if !run {
+            v -= 3;
         }
-        match last {
-            Some(l) if l + 1 == i => total += 4,
-            Some(l) => total -= ((i - l - 1) as i32).min(5),
-            None => total -= (i as i32).min(5),
+        v + match prev {
+            Some(_) if run => 5,
+            Some(p) => -((i - p - 1) as i32).min(6),
+            None => -(i as i32).min(5),
         }
-        last = Some(i);
-        from = i + 1;
+    };
+    // best[j]: best score of the query so far with its last hit at j.
+    let n = lower.len();
+    let mut best: Vec<Option<i32>> = (0..n)
+        .map(|j| (lower[j] == q[0]).then(|| hit(j, None)))
+        .collect();
+    for qc in &q[1..] {
+        let mut next = vec![None; n];
+        for j in 0..n {
+            if lower[j] != *qc {
+                continue;
+            }
+            next[j] = (0..j)
+                .filter_map(|k| best[k].map(|s| s + hit(j, Some(k))))
+                .max();
+        }
+        best = next;
     }
+    let mut total = best.into_iter().flatten().max()?;
     // A contiguous hit beats a scattered one.
     let needle: String = q.iter().collect();
     let hay: String = lower.iter().collect();
@@ -130,8 +147,36 @@ pub fn rank(items: &[Item], query: &str, recent: &Recent) -> Vec<usize> {
             )
             .then(a.cmp(b))
     });
-    hits.into_iter().map(|(_, i)| i).collect()
+    // With a strong match in the list, scattered letters are noise.
+    if let Some(&(top, _)) = hits.first()
+        && top >= STRONG
+    {
+        hits.retain(|(s, _)| *s >= top - WEAK_GAP);
+    }
+    // Entries of one family ("Local shell below: ...") stay together, at
+    // the place of their best member.
+    let family = |i: usize| items[i].label.split_once(": ").map(|(f, _)| f);
+    let mut out: Vec<usize> = Vec::with_capacity(hits.len());
+    let mut done = vec![false; hits.len()];
+    for a in 0..hits.len() {
+        if done[a] {
+            continue;
+        }
+        let fa = family(hits[a].1);
+        for b in a..hits.len() {
+            if !done[b] && (b == a || (fa.is_some() && family(hits[b].1) == fa)) {
+                done[b] = true;
+                out.push(hits[b].1);
+            }
+        }
+    }
+    out
 }
+
+/// A match this good (a word or prefix hit) makes far weaker ones noise.
+const STRONG: i32 = 15;
+/// How far below the best match a hit may score and still be shown.
+const WEAK_GAP: i32 = 25;
 
 #[cfg(test)]
 mod tests {
@@ -300,6 +345,47 @@ mod tests {
         ];
         let got = rank(&list, "web", &Recent::default());
         assert_eq!(got, vec![1, 0]);
+    }
+
+    #[test]
+    fn best_alignment_counts_not_the_first() {
+        // "st" as the word "start" beats the scattered s, t in "Restart".
+        let word = score("st", "Restart: start").unwrap();
+        assert!(word > score("st", "Restart").unwrap());
+        assert!(score("set", "Session token").unwrap() > score("set", "Nächster Tab").unwrap());
+    }
+
+    #[test]
+    fn scattered_hits_drop_out_next_to_a_strong_match() {
+        let r = Recent::default();
+        let got = ranked(&["Nächster Tab", "Settings", "Reset zoom"], "set", &r);
+        assert_eq!(got, vec!["Settings", "Reset zoom"]);
+        // Without a strong match the weak ones stay.
+        assert_eq!(ranked(&["Nächster Tab"], "set", &r), vec!["Nächster Tab"]);
+    }
+
+    #[test]
+    fn families_stay_together() {
+        let r = Recent::default();
+        let got = ranked(
+            &[
+                "Local shell below: PowerShell",
+                "Local shell right: PowerShell",
+                "Local shell below: Windows PowerShell",
+                "Local shell right: Windows PowerShell",
+            ],
+            "local",
+            &r,
+        );
+        assert_eq!(
+            got,
+            vec![
+                "Local shell below: PowerShell",
+                "Local shell below: Windows PowerShell",
+                "Local shell right: PowerShell",
+                "Local shell right: Windows PowerShell",
+            ]
+        );
     }
 
     #[test]

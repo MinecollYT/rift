@@ -2080,7 +2080,9 @@ impl FilePanelView {
                             .ghost()
                             .xsmall()
                             .label(label.clone())
-                            .selected(i == last)
+                            // The current folder in full text color, no pill
+                            // (a lone "/" looked like a stray button).
+                            .when(i != last, |b| b.text_color(muted))
                             .accessibility_label(t!("files.go_to", path = p.as_str()).to_string())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.load(p.clone(), None, cx)
@@ -2610,7 +2612,6 @@ impl FilePanelView {
                             notice::actions().child(
                                 Button::new("files-retry")
                                     .primary()
-                                    .small()
                                     .label(t!("files.retry").to_string())
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.connect(window, cx)

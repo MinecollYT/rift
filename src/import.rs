@@ -13,7 +13,8 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use crate::model::{
-    Auth, Connection, Credentials, Folder, KeySource, Login, Profile, Protocol, TagColor,
+    Auth, Connection, Credentials, Folder, Forward, ForwardKind, KeySource, Login, Profile,
+    Protocol, TagColor,
 };
 
 mod mobaxterm;
@@ -123,6 +124,9 @@ pub struct Candidate {
     pub hops: Vec<Hop>,
     /// Jump host the connection gets, set by [`prepare`].
     pub jump: Option<JumpRef>,
+    /// Port forwards from the source (`LocalForward` and friends). Only
+    /// added when the user opts in ([`apply`]), never public.
+    pub forwards: Vec<Forward>,
 }
 
 impl Candidate {
@@ -194,6 +198,9 @@ pub enum Reason {
     /// Key file path that is not an absolute local path (network share,
     /// relative): imported without key, so nothing reaches another host.
     KeyPath(PathBuf),
+    /// A port forward Rift cannot take over (Unix socket, SOCKS on the
+    /// server, unreadable value), as written.
+    Forward(String),
 }
 
 impl Reason {
@@ -214,6 +221,7 @@ impl Reason {
             Reason::KeyPath(p) => {
                 t!("import.reason.key_path", path = p.display().to_string()).to_string()
             }
+            Reason::Forward(f) => t!("import.reason.forward", forward = f).to_string(),
         }
     }
 }
@@ -259,13 +267,8 @@ impl Preview {
 /// OpenSSH's limit for nested `Include`s.
 const MAX_DEPTH: usize = 16;
 
-/// Options Rift has no field for yet; reported when set for a host.
-const UNSUPPORTED: [&str; 4] = [
-    "ProxyCommand",
-    "LocalForward",
-    "RemoteForward",
-    "DynamicForward",
-];
+/// Options Rift has no field for; reported when set for a host.
+const UNSUPPORTED: [&str; 1] = ["ProxyCommand"];
 
 /// Condition a line is under: a `Host` pattern list or a `Match` block
 /// (never true here).
@@ -486,6 +489,24 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
     let proxy_jump = first("proxyjump")
         .filter(|v| !v.eq_ignore_ascii_case("none"))
         .map(str::to_string);
+    // Unlike other options every forward line counts, like OpenSSH.
+    let mut forwards = Vec::new();
+    for l in &matching {
+        let (kind, name) = match l.keyword.as_str() {
+            "localforward" => (ForwardKind::Local, "LocalForward"),
+            "remoteforward" => (ForwardKind::Remote, "RemoteForward"),
+            "dynamicforward" => (ForwardKind::Dynamic, "DynamicForward"),
+            _ => continue,
+        };
+        match parse_forward(kind, &l.args) {
+            Some(f) if !forwards.contains(&f) => forwards.push(f),
+            Some(_) => {}
+            None => p.skip(
+                alias,
+                Reason::Forward(format!("{name} {}", l.args.join(" "))),
+            ),
+        }
+    }
     p.items.push(Candidate {
         name: alias.to_string(),
         host,
@@ -493,8 +514,62 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
         user,
         key_file,
         proxy_jump,
+        forwards,
         ..Default::default()
     });
+}
+
+/// `[address:]port` (`[v6]:port`, `*:port`); `None` for a Unix socket or
+/// anything else that is not a TCP listen spec.
+fn parse_listen(s: &str) -> Option<(String, u16)> {
+    let (addr, port) = if let Some(inner) = s.strip_prefix('[') {
+        let (a, rest) = inner.split_once(']')?;
+        (a, rest.strip_prefix(':')?)
+    } else {
+        s.rsplit_once(':').unwrap_or(("", s))
+    };
+    let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let addr = match addr {
+        "" | "localhost" => crate::model::LOOPBACK.to_string(),
+        "*" => "0.0.0.0".to_string(),
+        a if a.contains('/') => return None,
+        a => a.to_string(),
+    };
+    Some((addr, port))
+}
+
+/// `host:port` (`[v6]:port`) of a forward's destination.
+fn parse_target(s: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(inner) = s.strip_prefix('[') {
+        let (h, rest) = inner.split_once(']')?;
+        (h, rest.strip_prefix(':')?)
+    } else {
+        s.rsplit_once(':')?
+    };
+    let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+    (!host.is_empty() && !host.contains('/')).then(|| (host.to_string(), port))
+}
+
+/// One `LocalForward` / `RemoteForward` / `DynamicForward` line. Never
+/// public: a non-loopback listen address stays as written, but the editor
+/// asks for the explicit "allow" before it starts.
+fn parse_forward(kind: ForwardKind, args: &[String]) -> Option<Forward> {
+    let (bind_address, bind_port) = parse_listen(args.first()?)?;
+    let (host, port) = match (kind, args.len()) {
+        (ForwardKind::Dynamic, 1) => (String::new(), 0),
+        // A remote forward without destination is a SOCKS proxy on the
+        // server, which Rift does not offer.
+        (ForwardKind::Local | ForwardKind::Remote, 2) => parse_target(&args[1])?,
+        _ => return None,
+    };
+    Some(Forward {
+        kind,
+        bind_address,
+        bind_port,
+        host,
+        port,
+        allow_public: false,
+    })
 }
 
 /// Keyword (lowercase) and arguments of one config line; `None` for blank
@@ -944,7 +1019,14 @@ fn drop_duplicates(p: &mut Preview, profile: &Profile) {
 /// Adds the preview's candidates to `profile` in the source's folder
 /// (created at the top level if missing). Duplicates are checked again.
 /// Returns how many connections were added.
-pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> usize {
+/// `forwards`: the user opted in to the candidates' port forwards (they
+/// start with every connect); otherwise they are left out.
+pub fn apply(
+    profile: &mut Profile,
+    preview: &Preview,
+    keepalive_secs: u32,
+    forwards: bool,
+) -> usize {
     let mut p = preview.clone();
     prepare(&mut p, profile);
     if p.items.is_empty() {
@@ -992,6 +1074,11 @@ pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> u
             color: c.color,
             keepalive_secs,
             jump_host,
+            forwards: if forwards && c.protocol == Protocol::Ssh {
+                c.forwards
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         });
     }
@@ -1481,11 +1568,54 @@ HOST=\"my host\" plain
         assert_eq!(p.items.len(), 2);
         assert_eq!(
             reasons(&p),
-            vec![
-                ("inner".into(), Reason::Unsupported("ProxyCommand".into())),
-                ("inner".into(), Reason::Unsupported("LocalForward".into())),
+            vec![("inner".into(), Reason::Unsupported("ProxyCommand".into()))]
+        );
+        assert_eq!(item(&p, "inner").forwards.len(), 1);
+    }
+
+    #[test]
+    fn forwards_parsed_and_only_added_on_opt_in() {
+        let cfg = "Host a\n HostName a.example\n LocalForward 8080 localhost:80\n \
+                   LocalForward 0.0.0.0:5432 [::1]:5432\n RemoteForward 9000 127.0.0.1:3000\n \
+                   DynamicForward 1080\n LocalForward 8080 localhost:80\n \
+                   LocalForward /tmp/s.sock /run/x.sock\n RemoteForward 1081\n";
+        let (p, _h) = parse(cfg);
+        let f = &item(&p, "a").forwards;
+        let lo = crate::model::LOOPBACK.to_string();
+        let fw = |kind, bind: &str, bind_port, host: &str, port| Forward {
+            kind,
+            bind_address: bind.into(),
+            bind_port,
+            host: host.into(),
+            port,
+            allow_public: false,
+        };
+        assert_eq!(
+            f,
+            &vec![
+                fw(ForwardKind::Local, &lo, 8080, "localhost", 80),
+                fw(ForwardKind::Local, "0.0.0.0", 5432, "::1", 5432),
+                fw(ForwardKind::Remote, &lo, 9000, "127.0.0.1", 3000),
+                fw(ForwardKind::Dynamic, &lo, 1080, "", 0),
             ]
         );
+        assert_eq!(
+            reasons(&p),
+            vec![
+                (
+                    "a".into(),
+                    Reason::Forward("LocalForward /tmp/s.sock /run/x.sock".into())
+                ),
+                ("a".into(), Reason::Forward("RemoteForward 1081".into())),
+            ]
+        );
+        let mut off = Profile::default();
+        apply(&mut off, &p, 0, false);
+        assert!(off.connections[0].forwards.is_empty());
+        let mut on = Profile::default();
+        apply(&mut on, &p, 0, true);
+        assert_eq!(&on.connections[0].forwards, f);
+        assert!(on.connections[0].forwards.iter().all(|f| !f.allow_public));
     }
 
     #[test]
@@ -1508,7 +1638,7 @@ HOST=\"my host\" plain
     fn import_into(cfg: &str, profile: &mut Profile) -> Preview {
         let (mut p, _h) = parse(cfg);
         prepare(&mut p, profile);
-        apply(profile, &p, 0);
+        apply(profile, &p, 0, false);
         p
     }
 
@@ -1846,7 +1976,7 @@ HOST=\"my host\" plain
         );
         // Imported, but forwarding stays off (Candidate has no such field).
         let mut profile = Profile::default();
-        apply(&mut profile, &p, 0);
+        apply(&mut profile, &p, 0, false);
         assert!(profile.connections.iter().all(|c| !c.forward_agent));
     }
 
@@ -1918,7 +2048,7 @@ HOST=\"my host\" plain
             cand("b", "b.lan", "bob", Some(r"C:\Users\x\.ssh\id_ed25519")),
             cand("c", "c.lan", "", None),
         ];
-        assert_eq!(apply(&mut profile, &p, 15), 3);
+        assert_eq!(apply(&mut profile, &p, 15, false), 3);
         assert_eq!(profile.folders.len(), 1);
         let folder = profile.folders[0].id;
         assert!(
@@ -1940,9 +2070,9 @@ HOST=\"my host\" plain
             Credentials::Own(Login::default())
         );
         // Second run: everything is a duplicate, no second folder.
-        assert_eq!(apply(&mut profile, &p, 15), 0);
+        assert_eq!(apply(&mut profile, &p, 15, false), 0);
         p.items.push(cand("d", "d.lan", "", None));
-        assert_eq!(apply(&mut profile, &p, 15), 1);
+        assert_eq!(apply(&mut profile, &p, 15, false), 1);
         assert_eq!(profile.folders.len(), 1);
         assert_eq!(profile.connections.len(), 4);
     }

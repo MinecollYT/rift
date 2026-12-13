@@ -115,13 +115,7 @@ fn default_button(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     };
     let m = m.clone();
     let has_found = found.is_some();
-    Button::new("local-default-pick")
-        .outline()
-        .small()
-        .min_w(px(180.))
-        .justify_between()
-        .label(label.clone())
-        .dropdown_caret(true)
+    super::select_button("local-default-pick", &label)
         .accessibility_label(format!("{}: {label}", t!("settings.local.default")))
         .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
             let pick = |m: &Entity<SettingsModel>, value: String| {

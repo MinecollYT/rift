@@ -311,7 +311,7 @@ impl ToolsView {
                     .update(cx, |s, cx| s.set_value("localhost", window, cx));
                 self.start_dns(window, cx);
             }
-            ToolPage::Password => {}
+            ToolPage::Password => self.generate(cx),
         }
         cx.notify();
     }
@@ -956,15 +956,23 @@ impl ToolsView {
                         .child(t!("tools.dns.none").to_string()),
                 )
             })
-            .children(lines.into_iter().map(|(kind, value)| {
-                div()
-                    .h_flex()
-                    .gap_4()
-                    .text_sm()
-                    .font_family(mono.clone())
-                    .child(div().w(px(56.)).text_color(muted).child(kind))
-                    .child(value)
-            }))
+            // One list with the port check's row height.
+            .when(!lines.is_empty(), |d| {
+                d.child(
+                    div()
+                        .v_flex()
+                        .children(lines.into_iter().map(|(kind, value)| {
+                            div()
+                                .min_h(px(22.))
+                                .h_flex()
+                                .gap_4()
+                                .text_sm()
+                                .font_family(mono.clone())
+                                .child(div().flex_none().w(px(56.)).text_color(muted).child(kind))
+                                .child(div().min_w_0().child(value))
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1204,11 +1212,8 @@ fn parse_error_text(r: Result<Vec<u16>, PortError>) -> Result<Vec<u16>, String> 
 
 fn fmt_ms(d: Duration) -> String {
     let ms = d.as_secs_f64() * 1000.0;
-    if ms < 10.0 {
-        format!("{ms:.1} ms")
-    } else {
-        format!("{ms:.0} ms")
-    }
+    let places = if ms < 10.0 { 1 } else { 0 };
+    format!("{} ms", crate::i18n::decimal(ms, places))
 }
 
 /// First address of `host`; with `v4_first` an IPv4 address if there is one

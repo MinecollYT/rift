@@ -55,7 +55,8 @@ pub fn scroll_body(
         div()
             .flex_none()
             .h(px(1.))
-            .when(on, |d| d.bg(cx.theme().border))
+            // `border` nearly vanishes on the dark popover.
+            .when(on, |d| d.bg(cx.theme().foreground.opacity(0.18)))
     };
     let watch = handle.clone();
     div()

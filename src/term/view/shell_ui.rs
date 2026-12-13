@@ -75,7 +75,7 @@ impl ShellUi {
 
 /// "3.2 s", "4 min 5 s", "1 h 3 min".
 pub fn fmt_duration(d: Duration) -> String {
-    fmt_duration_in(d, rust_i18n::locale().starts_with("de"))
+    fmt_duration_in(d, crate::i18n::decimal_sep() == ",")
 }
 
 /// [`fmt_duration`] with a decimal comma (German) or point.

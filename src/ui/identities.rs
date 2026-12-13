@@ -386,12 +386,8 @@ impl Render for IdentitiesView {
             .v_flex()
             .w_full()
             .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("identities.intro").to_string()),
-            )
+            // Like a settings section description; the list's gap spaces it.
+            .child(super::style::section_desc(t!("identities.intro").to_string(), cx).pb_0())
             .child(
                 div()
                     .v_flex()

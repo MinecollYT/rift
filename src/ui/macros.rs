@@ -200,14 +200,19 @@ impl Render for MacroList {
                 .id(("macro", ix))
                 .h_flex()
                 .min_h(px(48.))
+                // Same icon column and text start as the "add" row below.
                 .gap_3()
-                .px_3()
+                .px_4()
                 .py_1p5()
                 .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
                 .child(
-                    conn_icons::macro_icon(m.icon.as_deref())
+                    div()
                         .flex_none()
-                        .text_color(muted),
+                        .w(px(20.))
+                        .mr_1()
+                        .flex()
+                        .justify_center()
+                        .child(conn_icons::macro_icon(m.icon.as_deref()).text_color(muted)),
                 )
                 .child(
                     div()

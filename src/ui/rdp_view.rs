@@ -731,7 +731,6 @@ impl RdpView {
                     div().h_flex().justify_end().child(
                         Button::new("rdp-login")
                             .primary()
-                            .small()
                             .label(t!("rdp.connect").to_string())
                             .on_click(
                                 cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
@@ -763,7 +762,6 @@ impl RdpView {
                             .child(
                                 Button::new("rdp-cert-cancel")
                                     .ghost()
-                                    .small()
                                     .label(t!("rdp.cancel").to_string())
                                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                                         v.state = State::Closed(Closed::User);
@@ -773,7 +771,6 @@ impl RdpView {
                             .child(
                                 Button::new("rdp-cert-trust")
                                     .primary()
-                                    .small()
                                     .label(t!("terminal.host_key.trust").to_string())
                                     .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
                                         v.trust(fp.clone(), w, cx)
@@ -842,7 +839,6 @@ impl RdpView {
                             .when(failed, |d| {
                                 d.child(
                                     Button::new("rdp-close")
-                                        .small()
                                         .label(t!("terminal.close").to_string())
                                         .on_click(|_: &ClickEvent, window, cx| {
                                             window.dispatch_action(
@@ -856,7 +852,6 @@ impl RdpView {
                             .child(
                                 Button::new("rdp-reconnect")
                                     .primary()
-                                    .small()
                                     .label(t!("terminal.reconnect").to_string())
                                     .on_click(
                                         cx.listener(|v, _: &ClickEvent, w, cx| v.reconnect(w, cx)),
@@ -883,7 +878,6 @@ impl RdpView {
         let id = self.conn.id;
         Button::new("rdp-edit")
             .ghost()
-            .small()
             .label(t!("terminal.edit_connection").to_string())
             .on_click(move |_: &ClickEvent, window, cx| {
                 window.dispatch_action(Box::new(EditConnection { id }), cx)

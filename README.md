@@ -202,7 +202,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 ### Import and sharing
 
-- Import from `~/.ssh/config` (with Include, Host patterns, ProxyJump) and from PuTTY sessions, with
+- Import from `~/.ssh/config` (with Include, Host patterns, ProxyJump, and LocalForward/RemoteForward/
+  DynamicForward as port forwards when ticked in the preview) and from PuTTY sessions, with
   a preview of what is imported and what is skipped and why.
 - Import straight from installed MobaXterm, WinSCP and XPipe (no export file): SSH, SFTP, RDP, FTP
   and FTPS sessions with their folders, key files and jump hosts (gateways, tunnels). Passwords are

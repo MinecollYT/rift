@@ -122,6 +122,33 @@ impl AuthEditor {
             } => (Kind::Key, false, Some(source.clone()), *save_passphrase),
             Auth::Agent => (Kind::Agent, false, None, false),
         };
+        // A key file saved without its public half (set up elsewhere, or an
+        // older profile): derive it now so "Copy public key" works.
+        if let (Some(KeySource::File { path }), None, Auth::Key { .. }) =
+            (&source, &login.public_key, &login.auth)
+        {
+            let path = path.clone();
+            cx.spawn(async move |this, cx| {
+                let read = path.clone();
+                let public = cx
+                    .background_executor()
+                    .spawn(async move { keys::public_from_file(&read) })
+                    .await;
+                if let Ok(public) = public {
+                    this.update(cx, |this, cx| {
+                        // Only if the key was not changed meanwhile.
+                        let same =
+                            matches!(&this.source, Some(KeySource::File { path: p }) if *p == path);
+                        if same && this.public_key.is_none() {
+                            this.public_key = Some(public);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         Self {
             owner,
             stored: stored.map(|id| (id, login.clone())),

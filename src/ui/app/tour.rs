@@ -594,8 +594,12 @@ impl Tour {
         self.answer_dialog_password(cx).await;
         self.wait(cx, 2000).await;
         self.shot(cx, "94_narrow_files").await;
-        // Overflow menu of the narrow file toolbar.
-        self.dropdown_at(cx, 778., 91., "95_narrow_files_overflow_menu")
+        // Overflow menu of the file toolbar: at 800 px every tool still
+        // fits, so at the minimum width.
+        self.resize(cx, 640., 700.);
+        self.wait(cx, 600).await;
+        self.shot(cx, "95_narrow_files_min_width").await;
+        self.dropdown_at(cx, 612., 91., "95_narrow_files_overflow_menu")
             .await;
         self.close_tabs(cx);
         self.resize(cx, 640., 520.);
@@ -605,9 +609,19 @@ impl Tour {
         self.wait(cx, 500).await;
     }
 
-    /// Types into the focused dialog input and presses Enter.
+    /// Clicks into the dialog input, types and clicks OK. The dialog is
+    /// centered and sits a tenth of the viewport from the top, so the input
+    /// is found at every window size.
     async fn answer_dialog_password(&self, cx: &mut Cx) {
-        self.fill(cx, (640., 174.), "test", (790., 222.)).await;
+        let (w, h) = self
+            .win(cx, |window, _| {
+                let s = window.viewport_size();
+                (f32::from(s.width), f32::from(s.height))
+            })
+            .unwrap_or((1280., 820.));
+        let top = h / 10.;
+        self.fill(cx, (w / 2., top + 92.), "test", (w / 2. + 150., top + 140.))
+            .await;
         self.wait(cx, 300).await;
     }
 
@@ -819,16 +833,22 @@ impl Tour {
                 &["cat: /etc/shadow: Permission denied"],
                 1,
             ),
-            ("journalctl -u nginx -n 40", &[], 0),
+            ("journalctl -u nginx -n 120", &[], 0),
         ];
         for (cmd, out, code) in cmds {
             s.extend_from_slice(b"\x1b]133;A\x07deploy@echo:~$ \x1b]133;B\x07");
             s.extend_from_slice(cmd.as_bytes());
             s.extend_from_slice(b"\x1b]133;C\x07\r");
+            // Longer than a screen, so the sticky header has history to
+            // scroll into.
             let lines: Vec<String> = if out.is_empty() {
-                (1..=40)
+                (1..=120)
                     .map(|i| {
-                        format!("Dec 13 10:{i:02}:00 web-01 nginx[812]: GET /api/v1/items/{i} 200")
+                        format!(
+                            "Dec 13 {:02}:{:02}:00 web-01 nginx[812]: GET /api/v1/items/{i} 200",
+                            10 + i / 60,
+                            i % 60
+                        )
                     })
                     .collect()
             } else {
@@ -847,7 +867,9 @@ impl Tour {
         // Scroll up into the long output: sticky header.
         self.scroll(cx, 0.6, 0.5, 300.);
         self.shot(cx, "74_term_sticky_header").await;
-        self.key(cx, "ctrl-end");
+        // Back down by wheel: a key would go to the echo server, which echoes
+        // its escape sequence and moves the cursor.
+        self.scroll(cx, 0.6, 0.5, -100_000.);
         // History picker and search bar.
         if let Some(t) = self.term(cx) {
             self.win(cx, |window, cx| {
@@ -878,6 +900,17 @@ impl Tour {
         self.wait(cx, 16_500).await;
         self.shot(cx, "78_term_files_panel_no_sftp_failed").await;
         self.app(cx, |app, window, cx| app.toggle_files(window, cx));
+        // The echo server never answers the widget reads: the tour sets the
+        // "answered without data" state, the sidebar widgets show "—".
+        if let Some(t) = self.term(cx) {
+            self.win(cx, |window, cx| {
+                window.focus(&t.read(cx).focus_handle().clone(), cx)
+            });
+        }
+        self.app(cx, |app, _, cx| {
+            app.widgets.update(cx, |h, cx| h.tour_no_data(cx))
+        });
+        self.shot(cx, "78_term_widgets_no_data").await;
         // Split + zoom.
         self.app(cx, |app, window, cx| {
             app.open_tools_at(Place::Split(Axis::Horizontal), window, cx)
@@ -925,11 +958,15 @@ impl Tour {
         self.shot(cx, "82_term_connect_failed").await;
         self.close_tabs(cx);
 
-        // RDP to a host that does not answer.
+        // RDP: login prompt, then a closed local port (refused at once).
         self.open_conn(cx, ids.rdp);
         self.wait(cx, 600).await;
-        self.shot(cx, "83_rdp_connecting").await;
-        self.wait(cx, 8000).await;
+        self.shot(cx, "83_rdp_login").await;
+        // Password field of the login card.
+        self.click(cx, 750., 512., MouseButton::Left).await;
+        self.type_text(cx, "test").await;
+        self.vk(cx, 0x0D).await;
+        self.wait(cx, 4000).await;
         self.shot(cx, "84_rdp_failed").await;
         self.close_tabs(cx);
 
@@ -1202,10 +1239,11 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             height: 1080,
             ..Default::default()
         },
+        // A closed local port: the tour shows the failed state quickly.
         ..c(
             "win-desktop",
-            "192.0.2.40",
-            3389,
+            "127.0.0.1",
+            3399,
             Protocol::Rdp,
             Some(lab.id),
         )

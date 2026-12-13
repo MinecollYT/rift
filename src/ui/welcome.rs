@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, FocusHandle, Focusable, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, img,
     prelude::FluentBuilder as _, px, rgb,
 };
@@ -69,6 +69,9 @@ pub struct WelcomeView {
     /// The "import connections" box for the picked origin.
     import_checked: bool,
     focus: FocusHandle,
+    /// Font size stepper.
+    font_input: gpui::Entity<gpui_component::input::InputState>,
+    _font_sub: gpui::Subscription,
     on_look: LookFn,
     on_done: DoneFn,
 }
@@ -87,8 +90,33 @@ impl WelcomeView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self::scan_keys(window, cx);
+        let state = WelcomeState::new(settings);
+        let font_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .default_value(state.font_size.to_string())
+                .min(8.)
+                .max(32.)
+                .step(1.)
+        });
+        let _font_sub = cx.subscribe_in(
+            &font_input,
+            window,
+            |this, input, ev: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change)
+                    && let Ok(v) = input.read(cx).value().trim().parse::<f32>()
+                {
+                    let v = v.clamp(8., 32.);
+                    if v != this.state.font_size {
+                        this.state.font_size = v;
+                        this.look_changed(window, cx);
+                    }
+                }
+            },
+        );
         Self {
-            state: WelcomeState::new(settings),
+            font_input,
+            _font_sub,
+            state,
             customize: false,
             done: false,
             agent_loaded: false,
@@ -219,7 +247,7 @@ impl WelcomeView {
         Button::new(id)
             .outline()
             .small()
-            .min_w(px(180.))
+            .w(px(180.))
             .justify_between()
             .label(label)
             .dropdown_caret(true)
@@ -328,37 +356,11 @@ impl WelcomeView {
             }),
             cx,
         );
-        let size = div()
-            .h_flex()
-            .gap_2()
-            .items_center()
-            .child(
-                Button::new("font-smaller")
-                    .small()
-                    .outline()
-                    .icon(IconName::Minus)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.state.font_size = (this.state.font_size - 1.0).max(8.0);
-                        this.look_changed(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(48.))
-                    .text_center()
-                    .text_sm()
-                    .child(format!("{} pt", s.font_size)),
-            )
-            .child(
-                Button::new("font-bigger")
-                    .small()
-                    .outline()
-                    .icon(IconName::Plus)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.state.font_size = (this.state.font_size + 1.0).min(32.0);
-                        this.look_changed(window, cx);
-                    })),
-            )
+        // The same stepper as the font size in the settings.
+        let size = gpui_component::input::NumberInput::new(&self.font_input)
+            .small()
+            .w(px(140.))
+            .accessibility_label(t!("welcome.look.font_size").to_string())
             .into_any_element();
         let preview = div()
             .m_4()
@@ -856,7 +858,11 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
         Change::Identities(n) => described(
             RiftIcon::KeyRound,
             "welcome.change.identities",
-            t!("welcome.value.identities", count = n).to_string(),
+            if *n == 1 {
+                t!("welcome.value.identities_one").to_string()
+            } else {
+                t!("welcome.value.identities", count = n).to_string()
+            },
         ),
         Change::ConfigDir(p) => described(
             IconName::FolderOpen,

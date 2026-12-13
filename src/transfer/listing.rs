@@ -92,11 +92,8 @@ pub fn format_size(bytes: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
-    if v < 10.0 {
-        format!("{v:.1} {}", UNITS[unit])
-    } else {
-        format!("{v:.0} {}", UNITS[unit])
-    }
+    let places = if v < 10.0 { 1 } else { 0 };
+    format!("{} {}", crate::i18n::decimal(v, places), UNITS[unit])
 }
 
 /// `drwxr-xr-x` style (setuid/setgid/sticky shown as `s`/`t`).
@@ -269,7 +266,8 @@ mod tests {
     fn sizes() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1023), "1023 B");
-        assert_eq!(format_size(1536), "1.5 KB");
+        // The separator follows the UI language (other tests may switch it).
+        assert_eq!(format_size(1536).replace(',', "."), "1.5 KB");
         assert_eq!(format_size(50 * 1024 * 1024), "50 MB");
         assert_eq!(format_size(u64::MAX), "16384 PB");
     }

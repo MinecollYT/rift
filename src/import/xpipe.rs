@@ -216,7 +216,7 @@ fn map(p: &mut Preview, entries: &[Entry], cats: &HashMap<String, (String, Optio
             Some((_, Some(t))) if t.kind() == "ssh" => proxies.push((p.items.len() - 1, *t)),
             Some((_, Some(t))) => p.skip(
                 name,
-                Reason::Unsupported(format!("XPipe connection via {}", t.kind())),
+                Reason::Unsupported(format!("XPipe connection via {}", type_label(t.kind()))),
             ),
             Some((_, None)) => p.skip(name, Reason::JumpUnresolved("XPipe".into())),
         }
@@ -240,8 +240,43 @@ fn map(p: &mut Preview, entries: &[Entry], cats: &HashMap<String, (String, Optio
         );
     }
     for (kind, n) in other {
-        p.skip(format!("{kind} ({n})"), Reason::Kind(kind));
+        let label = type_label(&kind);
+        p.skip(format!("{label} ({n})"), Reason::Kind(label));
     }
+}
+
+/// Readable name of an XPipe store type (`docker` -> `Docker`); unknown
+/// ones capitalized.
+fn type_label(kind: &str) -> String {
+    let k = kind.to_ascii_lowercase();
+    let known = [
+        ("docker", "Docker"),
+        ("podman", "Podman"),
+        ("lxd", "LXD"),
+        ("incus", "Incus"),
+        ("k8s", "Kubernetes"),
+        ("kubernetes", "Kubernetes"),
+        ("wsl", "WSL"),
+        ("proxmox", "Proxmox"),
+        ("hyperv", "Hyper-V"),
+        ("vmware", "VMware"),
+        ("virtualbox", "VirtualBox"),
+        ("tailscale", "Tailscale"),
+        ("teleport", "Teleport"),
+        ("vnc", "VNC"),
+        ("rdp", "RDP"),
+        ("serial", "Serial"),
+        ("telnet", "Telnet"),
+        ("powershell", "PowerShell"),
+        ("cmd", "cmd"),
+    ];
+    if let Some((_, label)) = known.iter().find(|(prefix, _)| k.starts_with(prefix)) {
+        return (*label).to_string();
+    }
+    let mut c = kind.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -423,13 +458,15 @@ mod tests {
             vec![
                 (
                     "in container".into(),
-                    Reason::Unsupported("XPipe connection via docker".into())
+                    Reason::Unsupported("XPipe connection via Docker".into())
                 ),
                 ("noh".into(), Reason::NoHost),
                 ("badport".into(), Reason::BadPort("70000".into())),
-                ("docker (2)".into(), Reason::Kind("docker".into())),
+                ("Docker (2)".into(), Reason::Kind("Docker".into())),
             ]
         );
+        assert_eq!(type_label("k8sPod"), "Kubernetes");
+        assert_eq!(type_label("fooBar"), "FooBar");
         // No secret material ends up anywhere.
         let dump = format!("{p:?}");
         assert!(!dump.contains("AAAA") && !dump.contains("BBBB"));
@@ -448,7 +485,7 @@ mod tests {
                 "10000000-0000-4000-8000-000000000001".into()
             ))
         );
-        assert_eq!(apply(&mut profile, &p, 0), 5);
+        assert_eq!(apply(&mut profile, &p, 0, false), 5);
         assert_eq!(
             profile
                 .connections
