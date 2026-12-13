@@ -152,6 +152,8 @@ pub enum Action {
     FocusSearch,
     NewConnection,
     DuplicateTab,
+    /// Opens the macro list ("Run macro...").
+    RunMacro,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -341,6 +343,36 @@ impl Default for Credentials {
     }
 }
 
+/// A saved text snippet typed into the terminal (see `crate::macros`).
+/// Never meant for secrets; the editor says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Macro {
+    pub name: String,
+    /// May span several lines; each line break is sent as Enter.
+    pub text: String,
+    /// Press Enter after the text.
+    pub enter: bool,
+    /// Key binding in keymap syntax (`ctrl-alt-1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    /// Icon id from `ui::conn_icons`; `None` = the macro icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+impl Default for Macro {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            text: String::new(),
+            enter: true,
+            shortcut: None,
+            icon: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -358,6 +390,9 @@ pub struct Connection {
     /// Icon id from `ui::conn_icons`; `None` (or unknown) = the server icon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The connection's own macros (listed before its folder's).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Macro>,
 }
 
 impl Default for Connection {
@@ -374,6 +409,7 @@ impl Default for Connection {
             startup_command: String::new(),
             keepalive_secs: 30,
             icon: None,
+            macros: Vec::new(),
         }
     }
 }
@@ -397,6 +433,9 @@ pub struct Folder {
     /// Icon id from `ui::conn_icons`; `None` (or unknown) = the folder icon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Macros for every connection in this folder and its subfolders.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Macro>,
 }
 
 impl Default for Folder {
@@ -406,6 +445,7 @@ impl Default for Folder {
             name: String::new(),
             parent: None,
             icon: None,
+            macros: Vec::new(),
         }
     }
 }
@@ -441,6 +481,10 @@ pub struct Profile {
     pub folders: Vec<Folder>,
     pub identities: Vec<Identity>,
     pub connections: Vec<Connection>,
+    /// Global macros, offered in every session after the connection's and
+    /// folder's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Macro>,
     /// (from, to) secret owners whose secrets must be copied after a
     /// version 1 file was converted (see [`migrate_v1`]). Not stored.
     #[serde(skip)]
@@ -454,6 +498,7 @@ impl Default for Profile {
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
+            macros: Vec::new(),
             migrated_secrets: Vec::new(),
         }
     }
@@ -467,6 +512,7 @@ struct ProfileFile {
     folders: Vec<Folder>,
     identities: Vec<Identity>,
     connections: Vec<Connection>,
+    macros: Vec<Macro>,
 }
 
 impl Default for ProfileFile {
@@ -477,6 +523,7 @@ impl Default for ProfileFile {
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
+            macros: Vec::new(),
         }
     }
 }
@@ -501,6 +548,7 @@ impl<'de> Deserialize<'de> for Profile {
             folders: f.folders,
             identities: f.identities,
             connections: f.connections,
+            macros: f.macros,
             migrated_secrets,
         })
     }
@@ -846,6 +894,45 @@ identity = "99999999-9999-9999-9999-999999999999"
             uuid("11111111-1111-1111-1111-111111111111"),
             p.identities[0].id
         );
+    }
+
+    #[test]
+    fn macros_round_trip_and_old_files_load() {
+        // A file from before macros: none anywhere, Enter defaults to on.
+        let old: Profile = toml::from_str(V1).unwrap();
+        assert!(old.macros.is_empty());
+        assert!(old.connections.iter().all(|c| c.macros.is_empty()));
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(!text.contains("macros"), "{text}");
+        let partial: Macro = toml::from_str("name = \"x\"").unwrap();
+        assert!(partial.enter);
+
+        let mac = |name: &str| Macro {
+            name: name.into(),
+            text: "cd /var/log\ntail -f {input:File}".into(),
+            enter: false,
+            shortcut: Some("ctrl-alt-l".into()),
+            icon: Some("linux".into()),
+        };
+        let folder = Folder {
+            name: "f".into(),
+            macros: vec![mac("folder")],
+            ..Folder::default()
+        };
+        let p = Profile {
+            folders: vec![folder.clone()],
+            connections: vec![Connection {
+                host: "h".into(),
+                folder: Some(folder.id),
+                macros: vec![mac("own"), Macro::default()],
+                ..Connection::default()
+            }],
+            macros: vec![mac("global")],
+            ..Profile::default()
+        };
+        let text = toml::to_string_pretty(&p).unwrap();
+        let again: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(again, p, "{text}");
     }
 
     #[test]
