@@ -55,6 +55,50 @@ fn kind_key(k: ForwardKind) -> &'static str {
     }
 }
 
+/// Column widths shared by both lines of a row, so they line up.
+const KIND_W: f32 = 150.;
+const COLON_W: f32 = 8.;
+const PORT_W: f32 = 72.;
+/// Width and height of a small icon button (and of a small input).
+const ACTION_W: f32 = 24.;
+
+/// One line of a row: label or kind column, address `:` port, action slot.
+/// The action slot always takes its width, empty or not, so the columns of
+/// every line stay aligned; everything is centered vertically.
+fn columns(
+    lead: impl IntoElement,
+    address: impl IntoElement,
+    port: impl IntoElement,
+    action: Option<impl IntoElement>,
+    muted: gpui::Hsla,
+) -> gpui::Div {
+    div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(div().w(px(KIND_W)).flex_none().child(lead))
+        .child(div().flex_1().min_w_0().child(address))
+        .child(
+            div()
+                .w(px(COLON_W))
+                .flex_none()
+                .text_center()
+                .text_sm()
+                .text_color(muted)
+                .child(":"),
+        )
+        .child(div().w(px(PORT_W)).flex_none().child(port))
+        .child(
+            div()
+                .size(px(ACTION_W))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(action),
+        )
+}
+
 /// Port text to a port, 0 when invalid (reported by `Forward::problem`).
 fn port_of(text: &str) -> u16 {
     parse_port(text).unwrap_or(0)
@@ -187,73 +231,42 @@ impl Render for ForwardList {
                 .px_3()
                 .py_2()
                 .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(
-                            div().w(px(150.)).flex_none().child(
-                                Select::new(&row.kind)
-                                    .id(("forward-kind", id))
-                                    .small()
-                                    .accessibility_label(t!("forward.kind_label").to_string()),
-                            ),
-                        )
-                        .child(div().flex_1().min_w_0().child(input(
-                            "forward-bind",
-                            &row.bind_address,
-                            "forward.bind_address",
-                        )))
-                        .child(div().text_sm().text_color(muted).child(":"))
-                        .child(div().w(px(72.)).flex_none().child(input(
-                            "forward-bind-port",
-                            &row.bind_port,
-                            "forward.bind_port",
-                        )))
-                        .child({
-                            let text = t!("forward.remove").to_string();
-                            Button::new(("forward-remove", id))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Delete)
-                                .tooltip(text.clone())
-                                .accessibility_label(text)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if let Some(i) = this.ids.iter().position(|x| *x == id) {
-                                        this.rows.remove(i);
-                                        this.ids.remove(i);
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                )
+                .child(columns(
+                    Select::new(&row.kind)
+                        .id(("forward-kind", id))
+                        .small()
+                        .accessibility_label(t!("forward.kind_label").to_string()),
+                    input("forward-bind", &row.bind_address, "forward.bind_address"),
+                    input("forward-bind-port", &row.bind_port, "forward.bind_port"),
+                    Some({
+                        let text = t!("forward.remove").to_string();
+                        Button::new(("forward-remove", id))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Delete)
+                            .tooltip(text.clone())
+                            .accessibility_label(text)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(i) = this.ids.iter().position(|x| *x == id) {
+                                    this.rows.remove(i);
+                                    this.ids.remove(i);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                    muted,
+                ))
                 .when(!dynamic, |d| {
-                    d.child(
+                    d.child(columns(
                         div()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(t!("forward.to").to_string()),
-                            )
-                            .child(div().flex_1().min_w_0().child(input(
-                                "forward-host",
-                                &row.host,
-                                "forward.host",
-                            )))
-                            .child(div().text_sm().text_color(muted).child(":"))
-                            .child(div().w(px(72.)).flex_none().child(input(
-                                "forward-port",
-                                &row.port,
-                                "forward.port",
-                            )))
-                            // Lines up with the remove button above.
-                            .child(div().w(px(24.)).flex_none()),
-                    )
+                            .text_sm()
+                            .text_color(muted)
+                            .child(t!("forward.to").to_string()),
+                        input("forward-host", &row.host, "forward.host"),
+                        input("forward-port", &row.port, "forward.port"),
+                        None::<Button>,
+                        muted,
+                    ))
                 })
                 .when(public, |d| {
                     d.child(
