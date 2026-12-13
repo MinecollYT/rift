@@ -356,6 +356,8 @@ pub struct SidebarView {
     scroll: UniformListScrollHandle,
     /// Server widget area, drawn above the bottom bar.
     widgets: Option<AnyView>,
+    /// Quick connect field, drawn above the search box.
+    quick: Option<AnyView>,
     _subs: Vec<Subscription>,
 }
 
@@ -399,6 +401,7 @@ impl SidebarView {
             keyboard_menu: Rc::default(),
             scroll: UniformListScrollHandle::new(),
             widgets: None,
+            quick: None,
             _subs: subs,
         };
         this.rebuild(cx);
@@ -408,6 +411,12 @@ impl SidebarView {
     /// Puts the server widget area at the bottom of the sidebar.
     pub fn set_widgets(&mut self, view: AnyView, cx: &mut Context<Self>) {
         self.widgets = Some(view);
+        cx.notify();
+    }
+
+    /// Puts the quick connect field above the search box.
+    pub fn set_quick(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.quick = Some(view);
         cx.notify();
     }
 
@@ -1600,6 +1609,7 @@ impl Render for SidebarView {
                     .child(self.render_profile_switcher(cx)),
             )
             .child(div().h_1())
+            .children(self.quick.clone())
             .child(
                 div()
                     .px_2()

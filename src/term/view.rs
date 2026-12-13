@@ -62,6 +62,8 @@ pub struct Target {
     /// Jump hosts, the one connected to directly first; the error when
     /// the chain cannot be used (cycle, deleted jump host).
     pub jumps: Result<Vec<Hop>, ConnectError>,
+    /// Quick connect: `conn` is not saved in the profile (see `crate::link`).
+    pub quick: bool,
 }
 
 impl Target {
@@ -90,6 +92,14 @@ fn target_title(conn: &Connection) -> String {
 #[action(namespace = rift, no_json)]
 pub struct EditConnection {
     pub id: uuid::Uuid,
+}
+
+/// Opens the connection editor on a new connection prefilled from a quick
+/// connect session ("Save as connection").
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = rift, no_json)]
+pub struct SaveQuickConnection {
+    pub conn: Connection,
 }
 
 /// Message from the pump on the SSH runtime to the view.
@@ -336,6 +346,8 @@ pub struct TerminalView {
     hop_user: Option<String>,
     /// Port forwards that could not start, shown above the terminal.
     forward_errors: Vec<ConnectError>,
+    /// The "not saved" bar of a quick connect session was closed.
+    save_offer_closed: bool,
     focus: FocusHandle,
     look: Look,
     font_size: f32,
@@ -406,6 +418,7 @@ impl TerminalView {
             title: title.into(),
             hop_user: None,
             forward_errors: Vec::new(),
+            save_offer_closed: false,
             focus,
             font_size: look.font_size,
             look,
@@ -1423,7 +1436,7 @@ impl TerminalView {
                 let edit = self
                     .target
                     .as_ref()
-                    .filter(|_| reason.can_edit())
+                    .filter(|t| reason.can_edit() && !t.quick)
                     .map(|t| t.conn.id);
                 Some(
                     div()
@@ -1530,8 +1543,89 @@ impl TerminalView {
                     )
                     .into_any_element(),
             ),
-            (None, Phase::Connected) => None,
+            (None, Phase::Connected) => self.render_save_offer(popover, border, muted, cx),
         }
+    }
+
+    /// The connection a quick connect session would be saved as: its
+    /// target with a name, and the user typed at the prompt if it had none.
+    fn quick_conn(&self) -> Option<Connection> {
+        let t = self.target.as_ref().filter(|t| t.quick)?;
+        let mut conn = t.conn.clone();
+        conn.name = conn.host.clone();
+        if let crate::model::Credentials::Own(login) = &mut conn.credentials
+            && login.username.trim().is_empty()
+            && let Some(u) = &self.asked_user
+        {
+            login.username = u.clone();
+        }
+        Some(conn)
+    }
+
+    /// "Not saved" bar of a connected quick connect session.
+    fn render_save_offer(
+        &self,
+        popover: Hsla,
+        border: Hsla,
+        muted: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.save_offer_closed {
+            return None;
+        }
+        let conn = self.quick_conn()?;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h_flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .bg(popover)
+                .border_b_1()
+                .border_color(border)
+                .text_sm()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(t!("quick.not_saved").to_string()),
+                )
+                .child(
+                    Button::new("quick-save")
+                        .small()
+                        .primary()
+                        .label(t!("quick.save").to_string())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.save_offer_closed = true;
+                            cx.notify();
+                            window.dispatch_action(
+                                Box::new(SaveQuickConnection { conn: conn.clone() }),
+                                cx,
+                            )
+                        })),
+                )
+                .child(
+                    Button::new("quick-save-dismiss")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip(t!("quick.dismiss").to_string())
+                        .accessibility_label(t!("quick.dismiss").to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.save_offer_closed = true;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 

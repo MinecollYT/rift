@@ -7,6 +7,7 @@ mod i18n;
 mod import;
 mod keymap;
 mod keys;
+mod link;
 mod macros;
 mod model;
 mod onboarding;
@@ -93,6 +94,15 @@ fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
     theme.tokens.sidebar = sidebar.into();
 }
 
+/// The `ssh://` link Rift was started with: the only argument (the handler
+/// command passes it quoted as one). Anything next to it means the command
+/// line was tampered with, and the link is ignored.
+fn link_arg(mut args: impl Iterator<Item = String>) -> Option<String> {
+    let first = args.next()?;
+    (args.next().is_none() && link::is_link(&first) && first.len() <= link::MAX_LEN)
+        .then_some(first)
+}
+
 fn main() {
     // Run by the uninstaller when the user chose to remove Rift's data.
     if std::env::args().nth(1).as_deref() == Some("--purge-secrets") {
@@ -105,9 +115,17 @@ fn main() {
         };
         std::process::exit(code);
     }
+    // Started from an ssh:// link: a running Rift of this user takes it.
+    // Only then is the pipe touched, so normal starts pay nothing.
+    let link = link_arg(std::env::args().skip(1));
+    if let Some(url) = &link
+        && platform::instance::send(url)
+    {
+        return;
+    }
     gpui_platform::application()
         .with_assets(ui::icons::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             // One small TOML read; a missing or broken file falls back to defaults.
             let dir = platform::config_dir();
             let loaded = store::load::<model::Config>(&dir.join("config.toml"));
@@ -137,6 +155,9 @@ fn main() {
                 // Mica), accent color and backdrop material.
                 ui::app::apply_window_theme(&loaded.value().settings, window, cx);
                 let view = cx.new(|cx| ui::app::RiftApp::new(dir, loaded, window, cx));
+                if let Some(url) = link {
+                    view.update(cx, |app, _| app.queue_link(url));
+                }
                 let focus = view.read(cx).initial_focus(cx);
                 window.focus(&focus, cx);
                 cx.new(|cx| Root::new(view, window, cx))
@@ -144,4 +165,25 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_arg;
+
+    fn args(a: &[&str]) -> Option<String> {
+        link_arg(a.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn only_a_lone_link_argument_counts() {
+        assert_eq!(args(&["ssh://h"]), Some("ssh://h".into()));
+        assert_eq!(args(&["SSH://h"]), Some("SSH://h".into()));
+        assert_eq!(args(&[]), None);
+        assert_eq!(args(&["--purge-secrets"]), None);
+        assert_eq!(args(&["ssh://h", "--purge-secrets"]), None);
+        assert_eq!(args(&["--x", "ssh://h"]), None);
+        assert_eq!(args(&["C:\\file.txt"]), None);
+        assert_eq!(args(&[&format!("ssh://{}", "a".repeat(600))]), None);
+    }
 }

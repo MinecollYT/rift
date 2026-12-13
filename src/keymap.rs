@@ -56,6 +56,7 @@ pub mod cmd {
             DuplicateTab,
             RunMacro,
             CommandPalette,
+            QuickConnect,
         ]
     );
 
@@ -183,6 +184,7 @@ const TABLE: &[(Action, [&str; 5])] = &[
             "ctrl-shift-p",
         ],
     ),
+    (Action::QuickConnect, ["ctrl-shift-n", "", "", "", ""]),
 ];
 
 /// Every action with its documented binding in `p`, `None` where the origin
@@ -372,6 +374,7 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::DuplicateTab => Box::new(DuplicateTab),
         Action::RunMacro => Box::new(RunMacro),
         Action::CommandPalette => Box::new(CommandPalette),
+        Action::QuickConnect => Box::new(QuickConnect),
     }
 }
 

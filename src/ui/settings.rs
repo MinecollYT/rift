@@ -1826,6 +1826,16 @@ fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                     },
                 )
                 .field(field!(connect_timeout_secs)),
+            )
+            .row(
+                Row::new(
+                    "ssh-link-handler",
+                    RiftIcon::Zap,
+                    "settings.ssh_link_handler",
+                    Control::Switch(|s| s.ssh_link_handler, |s, v| s.ssh_link_handler = v),
+                )
+                .desc("settings.ssh_link_handler_desc")
+                .field(field!(ssh_link_handler)),
             ),
         Section::new()
             .title("settings.group.security")

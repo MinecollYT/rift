@@ -194,6 +194,8 @@ pub enum Action {
     RunMacro,
     /// Opens the command palette.
     CommandPalette,
+    /// Focuses the quick connect field.
+    QuickConnect,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -281,6 +283,8 @@ pub struct Settings {
     pub hello_on_start: bool,
     /// Locked again after this many idle minutes (1 to 240).
     pub hello_idle_minutes: u32,
+    /// Rift is registered as the `ssh://` link handler (HKCU). Off by default.
+    pub ssh_link_handler: bool,
 }
 
 impl Default for Settings {
@@ -319,6 +323,7 @@ impl Default for Settings {
             hello_required: false,
             hello_on_start: false,
             hello_idle_minutes: 15,
+            ssh_link_handler: false,
         }
     }
 }
@@ -330,6 +335,9 @@ pub struct Config {
     pub version: u32,
     pub settings: Settings,
     pub active_profile: String,
+    /// Last quick connect targets (`user@host:port`), newest first. No secrets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quick_connect_history: Vec<String>,
 }
 
 impl Default for Config {
@@ -338,6 +346,7 @@ impl Default for Config {
             version: 1,
             settings: Settings::default(),
             active_profile: "default".into(),
+            quick_connect_history: Vec::new(),
         }
     }
 }
