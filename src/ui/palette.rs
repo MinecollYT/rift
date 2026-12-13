@@ -91,8 +91,6 @@ impl PaletteCommands {
 
     /// Adds a source of entries that depend on the typed text; it runs on
     /// every keystroke and should return nothing for text it does not handle.
-    // No caller yet: the hook for quick connect ("user@host").
-    #[allow(dead_code)]
     pub fn add_for_query(
         &mut self,
         f: impl Fn(&str) -> Vec<PaletteCommand> + 'static,

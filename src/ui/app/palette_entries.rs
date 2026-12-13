@@ -96,6 +96,40 @@ impl RiftApp {
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
+        let tabs = self.tabs.downgrade();
+        cmds.add(
+            PaletteCommand::new(
+                "tab:new-window",
+                t!("tabs.move_to_new_window"),
+                move |_, cx| {
+                    tabs.update(cx, |t, cx| t.tear_off_active(cx)).ok();
+                },
+            )
+            .icon(gpui_component::IconName::ExternalLink),
+        );
+        // Quick connect from the typed text; only with `@` or `ssh://` so
+        // plain words keep matching commands.
+        let quick = this.clone();
+        cmds.add_for_query(move |q| {
+            let q = q.trim();
+            if !(q.contains('@') || q.starts_with("ssh://")) {
+                return Vec::new();
+            }
+            let Ok(spec) = crate::link::parse(q) else {
+                return Vec::new();
+            };
+            let shown = spec.canonical();
+            vec![
+                PaletteCommand::new(
+                    format!("quick:{shown}"),
+                    t!("palette.quick_connect", target = shown),
+                    on_app(&quick, move |app, window, cx| {
+                        app.quick_connect(&spec, window, cx)
+                    }),
+                )
+                .icon(RiftIcon::Columns2),
+            ]
+        });
         cmds
     }
 

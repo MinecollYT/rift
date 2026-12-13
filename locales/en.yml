@@ -1027,3 +1027,4 @@ quick.error.bad_host: "the host is not a valid name or IP address (IPv6 in brack
 quick.error.bad_port: "the port must be a number from 1 to 65535."
 settings.ssh_link_handler: "Open ssh:// links with Rift"
 settings.ssh_link_handler_desc: "Registers Rift for ssh:// links of your Windows user. Off by default: it takes these links away from PuTTY or other programs. Turning it off gives them back if Rift is still the handler. A link never connects without your click."
+palette.quick_connect: "Quick connect: %{target}"

@@ -349,6 +349,15 @@ impl TabsView {
     /// Whether tab `ix` can move to another window: terminal tabs only (a
     /// terminal view re-binds to its new window, see
     /// `TerminalView::move_to_window`).
+    /// Moves the active tab to a new window (palette entry); no-op if it
+    /// cannot move.
+    pub fn tear_off_active(&mut self, cx: &mut Context<Self>) {
+        let ix = self.active;
+        if self.movable(ix) {
+            cx.emit(TabsEvent::TearOff { ix, at: None });
+        }
+    }
+
     pub fn movable(&self, ix: usize) -> bool {
         self.tabs
             .get(ix)

@@ -1027,3 +1027,4 @@ quick.error.bad_host: "Der Host ist kein gültiger Name und keine IP-Adresse (IP
 quick.error.bad_port: "Der Port muss eine Zahl von 1 bis 65535 sein."
 settings.ssh_link_handler: "ssh://-Links mit Rift öffnen"
 settings.ssh_link_handler_desc: "Meldet Rift für ssh://-Links deines Windows-Benutzers an. Standardmäßig aus: Damit nimmst du diese Links PuTTY oder anderen Programmen weg. Ausschalten gibt sie zurück, wenn Rift noch der Handler ist. Ein Link verbindet nie ohne deinen Klick."
+palette.quick_connect: "Schnellverbindung: %{target}"
