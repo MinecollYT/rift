@@ -92,6 +92,9 @@ pub enum TransferError {
     },
     /// TLS failed for another reason (no common version, server refused AUTH TLS).
     Tls(String),
+    /// The FTP server's listing of this folder does not say which entries
+    /// are links, so a recursive delete is refused.
+    NoTypeInfo(String),
 }
 
 impl TransferError {
@@ -113,6 +116,7 @@ impl TransferError {
             }
             Self::CertMismatch { .. } => t!("transfer.err.cert_mismatch").into(),
             Self::Tls(e) => t!("transfer.err.tls", error = e).into(),
+            Self::NoTypeInfo(p) => t!("transfer.err.no_type_info", path = p).into(),
         }
     }
 }

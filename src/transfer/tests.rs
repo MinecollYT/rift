@@ -780,6 +780,7 @@ fn error_messages_exist_in_locales() {
         TransferError::BadRemotePath("x".into()),
         TransferError::LocalExists("x".into()),
         TransferError::NotAFile("x".into()),
+        TransferError::NoTypeInfo("x".into()),
         TransferError::Local(std::io::Error::other("x")),
         TransferError::Remote("x".into()),
         TransferError::Connect("x".into()),

@@ -7,8 +7,8 @@
 //! its remote name (so the editor shows the real name and extension).
 //! `%TEMP%` is inside the user profile and readable only by the user.
 //!
-//! Nothing downloaded is executed: files whose extension Windows would run
-//! are never handed to the shell's default app (see [`is_risky`]).
+//! Nothing downloaded is executed: only plain text types are handed to the
+//! shell's default app, everything else opens in Notepad (see [`is_inert`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,91 +70,85 @@ pub fn temp_name(name: &str) -> String {
     s
 }
 
-/// Extensions Windows (or a common handler) runs instead of showing:
-/// these never go to the default app.
-const RISKY: &[&str] = &[
-    "exe",
-    "com",
-    "scr",
-    "pif",
-    "cpl",
-    "msi",
-    "msp",
-    "mst",
-    "msc",
-    "msix",
-    "msixbundle",
-    "appx",
-    "appxbundle",
-    "appinstaller",
-    "application",
-    "appref-ms",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "psd1",
-    "ps1xml",
-    "psc1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "ws",
-    "wsc",
-    "hta",
-    "jar",
-    "lnk",
-    "url",
-    "website",
-    "scf",
-    "reg",
-    "inf",
-    "chm",
-    "hlp",
-    "gadget",
-    "diagcab",
-    "settingcontent-ms",
-    "library-ms",
-    "searchconnector-ms",
-    "xll",
-    "xbap",
-    "sys",
-    "dll",
-    "ocx",
-    "drv",
-    "iso",
-    "img",
-    "vhd",
-    "vhdx",
-    "py",
-    "pyw",
-    "pyz",
-    "rb",
-    "pl",
-    "lua",
-    "vb",
-    "mshxml",
-    "theme",
-    "themepack",
-    "desktopthemepack",
-    "msh",
-    "msh1",
-    "msh2",
-    "msh1xml",
-    "msh2xml",
+/// Plain text types whose Windows default app only shows or edits them.
+/// Only these go to the default app; everything else (programs, scripts,
+/// shortcuts, installers, certificates, HTML, unknown types, no extension)
+/// opens in Notepad. An allowlist, because the list of types Windows or an
+/// installed tool would run is open-ended.
+const INERT: &[&str] = &[
+    "txt",
+    "text",
+    "log",
+    "conf",
+    "cfg",
+    "cnf",
+    "ini",
+    "json",
+    "jsonc",
+    "yml",
+    "yaml",
+    "toml",
+    "md",
+    "markdown",
+    "rst",
+    "xml",
+    "csv",
+    "tsv",
+    "env",
+    "properties",
+    "sql",
+    "css",
+    "scss",
+    "less",
+    "diff",
+    "patch",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "hh",
+    "rs",
+    "go",
+    "java",
+    "kt",
+    "kts",
+    "cs",
+    "swift",
+    "dart",
+    "ts",
+    "tsx",
+    "jsx",
+    "vue",
+    "svelte",
+    "gradle",
+    "proto",
+    "graphql",
+    "tf",
+    "hcl",
+    "nginx",
+    "service",
+    "socket",
+    "timer",
+    "mount",
+    "conf-available",
+    "rules",
+    "list",
+    "sources",
+    "repo",
+    "lock",
+    "dockerignore",
+    "gitignore",
+    "editorconfig",
 ];
 
-/// Whether `path` must not be opened with the Windows default app. Names
-/// without an extension are fine: Windows asks which app to use.
-pub fn is_risky(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let ext = ext.to_ascii_lowercase();
-    RISKY.contains(&ext.as_str())
+/// Whether `path` may be opened with the Windows default app (a plain
+/// text type from [`INERT`]). Everything else opens in Notepad.
+pub fn is_inert(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| INERT.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// What the server said about a file when it was last downloaded or
@@ -307,16 +301,17 @@ pub enum Launch {
     Started,
 }
 
-/// Opens `path` in `editor` (a program path; empty = default app). A risky
-/// file without a custom editor opens in Notepad. The program is started
-/// directly with the path as its only argument, never through a shell.
+/// Opens `path` in `editor` (a program path), always when one is set.
+/// Without one, plain text types ([`is_inert`]) go to the Windows default
+/// app and everything else opens in Notepad. A program is started directly
+/// with the path as its only argument, never through a shell.
 pub fn launch(path: &Path, editor: &str) -> io::Result<Launch> {
     let editor = editor.trim().trim_matches('"');
     if !editor.is_empty() {
         std::process::Command::new(editor).arg(path).spawn()?;
         return Ok(Launch::Started);
     }
-    if is_risky(path) {
+    if !is_inert(path) {
         let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let notepad = PathBuf::from(windir).join("System32").join("notepad.exe");
         std::process::Command::new(notepad).arg(path).spawn()?;
@@ -418,14 +413,54 @@ mod tests {
     }
 
     #[test]
-    fn risky_extensions_never_go_to_the_default_app() {
+    fn only_plain_text_goes_to_the_default_app() {
         for p in [
-            "a.exe", "A.BAT", "x.ps1", "y.lnk", "z.js", "s.hta", "m.msi", "q.Url",
+            "a.exe",
+            "A.BAT",
+            "x.ps1",
+            "y.lnk",
+            "z.js",
+            "s.hta",
+            "m.msi",
+            "q.Url",
+            "r.sh",
+            "c.pyc",
+            "w.pyw",
+            "z.pyzw",
+            "j.jnlp",
+            "t.tcl",
+            "d.ade",
+            "e.adp",
+            "f.mde",
+            "g.shb",
+            "h.shs",
+            "i.sct",
+            "k.cer",
+            "l.crt",
+            "n.der",
+            "o.html",
+            "p.htm",
+            "q.svg",
+            "r.py",
+            "s.php",
+            "t.vbs",
+            "u.scr",
+            "v.cmd",
+            "w.reg",
+            "x.chm",
+            "y.iso",
+            "Makefile",
+            ".bashrc",
+            "noext",
+            "a.txt.exe",
+            "a.txt.",
         ] {
-            assert!(is_risky(Path::new(p)), "{p}");
+            assert!(!is_inert(Path::new(p)), "{p}");
         }
-        for p in ["a.txt", "b.conf", "c.json", "Makefile", "d.yml", "e.sh"] {
-            assert!(!is_risky(Path::new(p)), "{p}");
+        for p in [
+            "a.txt", "b.conf", "c.JSON", "d.yml", "e.log", "f.ini", "g.toml", "h.md",
+        ] {
+            assert!(is_inert(Path::new(p)), "{p}");
         }
     }
 
