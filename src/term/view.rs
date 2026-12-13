@@ -31,12 +31,16 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use super::core::{SelectKind, TermCore};
+use super::highlight::Highlighter;
 use super::input::{self as keys, ClipboardAction};
+use super::log::SessionLog;
 use super::search::{self, spans};
 use super::snapshot::{Palette, Rgb, Snapshot};
 use crate::credentials::Resolved;
 use crate::keymap::cmd;
-use crate::model::{Bell, Connection, CopyMode, CursorStyle, SearchDirection, Settings};
+use crate::model::{
+    Bell, Connection, CopyMode, CursorStyle, HighlightRule, LogFormat, SearchDirection, Settings,
+};
 use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{
     ConnectError, ConnectOptions, Hop, SessionEvent, SessionHandle, runtime, session,
@@ -258,6 +262,7 @@ fn spawn_pump(
     session: SessionHandle,
     dirty: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    log: LogSlot,
     ui: mpsc::UnboundedSender<Msg>,
 ) {
     let bell = term.get().bell_signal();
@@ -287,7 +292,14 @@ fn spawn_pump(
                     break;
                 }
                 match &output {
-                    Some(bytes) => t.feed(bytes),
+                    Some(bytes) => {
+                        t.feed(bytes);
+                        // Server output only: what Rift sends (keys, login
+                        // answers) never passes here.
+                        if let Some(log) = lock_log(&log).as_ref() {
+                            log.write(bytes);
+                        }
+                    }
                     None => t.end_sync(),
                 }
                 sync_deadline = t.sync_deadline().map(tokio::time::Instant::from_std);
@@ -305,6 +317,38 @@ fn spawn_pump(
             }
         }
     });
+}
+
+/// The tab's running session log, shared with the output pump.
+type LogSlot = Arc<Mutex<Option<SessionLog>>>;
+
+fn lock_log(slot: &LogSlot) -> MutexGuard<'_, Option<SessionLog>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Session log settings, copied from `Settings` (used when a log starts).
+#[derive(Debug, Clone, PartialEq)]
+struct LogConfig {
+    folder: std::path::PathBuf,
+    format: LogFormat,
+}
+
+impl LogConfig {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            folder: super::log::folder(settings),
+            format: settings.log_format,
+        }
+    }
+}
+
+/// Compiled highlighting rules, `None` when off or without usable rules.
+fn highlighter(settings: &Settings) -> Option<Rc<Highlighter>> {
+    settings
+        .highlight_enabled
+        .then(|| Highlighter::new(&settings.highlight_rules))
+        .filter(|h| !h.is_empty())
+        .map(Rc::new)
 }
 
 /// Emitted when the session connects, closes or reconnects (server widgets
@@ -359,6 +403,16 @@ pub struct TerminalView {
     search: Option<search_bar::SearchBar>,
     /// Search matches the grid highlights (while the bar is open).
     highlight: search_bar::SharedHighlight,
+    /// Session log of this tab (`None`: not logging).
+    log: LogSlot,
+    log_config: LogConfig,
+    /// Waits for the writer's error report of the current log.
+    log_watch: Option<Task<()>>,
+    /// Why the log stopped, shown until dismissed.
+    log_error: Option<String>,
+    /// Highlighting rules and the settings they were built from.
+    highlighter: Option<Rc<Highlighter>>,
+    highlight_rules: (bool, Vec<HighlightRule>),
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
@@ -384,7 +438,8 @@ impl TerminalView {
         ));
         let dirty = Arc::new(AtomicBool::new(false));
         let bell = term.get().bell_signal();
-        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, events, window, cx);
+        let log: LogSlot = Arc::new(Mutex::new(None));
+        let (pump, pump_stop) = Self::attach(&term, &session, &dirty, &log, events, window, cx);
         let look = Look::from_settings(settings);
         let focus = cx.focus_handle();
         let blink_watch = [
@@ -421,6 +476,12 @@ impl TerminalView {
             pump_stop,
             search: None,
             highlight: Rc::new(RefCell::new(None)),
+            log,
+            log_config: LogConfig::from_settings(settings),
+            log_watch: None,
+            log_error: None,
+            highlighter: highlighter(settings),
+            highlight_rules: (settings.highlight_enabled, settings.highlight_rules.clone()),
             #[cfg(debug_assertions)]
             frames: Rc::new(Cell::new(FrameStats::default())),
         }
@@ -435,8 +496,12 @@ impl TerminalView {
     ) -> Self {
         let (session, events) = target.start(INITIAL_SIZE);
         let title = target_title(&target.conn);
+        let log = target.conn.session_log.enabled(settings);
         let mut view = Self::new(session, events, title, settings, window, cx);
         view.target = Some(target);
+        if log {
+            view.start_log(cx);
+        }
         view
     }
 
@@ -496,6 +561,15 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Applies to the next log started; a running one keeps its file.
+        self.log_config = LogConfig::from_settings(settings);
+        if self.highlight_rules.0 != settings.highlight_enabled
+            || self.highlight_rules.1 != settings.highlight_rules
+        {
+            self.highlight_rules = (settings.highlight_enabled, settings.highlight_rules.clone());
+            self.highlighter = highlighter(settings);
+            cx.notify();
+        }
         let look = Look::from_settings(settings);
         // Another setting changed: keep the zoom.
         if look == self.look {
@@ -507,12 +581,62 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Whether this tab writes a session log.
+    pub fn is_logging(&self) -> bool {
+        lock_log(&self.log).is_some()
+    }
+
+    /// Starts or stops the session log (tab context menu).
+    pub fn toggle_log(&mut self, cx: &mut Context<Self>) {
+        if self.is_logging() {
+            self.stop_log();
+        } else {
+            self.start_log(cx);
+        }
+        cx.notify();
+    }
+
+    /// Stops the session log; the writer flushes and closes the file.
+    fn stop_log(&mut self) {
+        lock_log(&self.log).take();
+        self.log_watch = None;
+    }
+
+    /// Starts a new log file named after the connection.
+    fn start_log(&mut self, cx: &mut Context<Self>) {
+        let name = match &self.target {
+            Some(t) => crate::ui::sidebar::display_name(&t.conn).to_string(),
+            None => self.title.clone(),
+        };
+        let (tx, rx) = oneshot::channel();
+        let log = SessionLog::start(
+            self.log_config.folder.clone(),
+            &name,
+            crate::platform::local_time(),
+            self.log_config.format,
+            tx,
+        );
+        *lock_log(&self.log) = Some(log);
+        self.log_error = None;
+        // An error stops logging for this tab and shows once.
+        self.log_watch = Some(cx.spawn(async move |this, cx| {
+            if let Ok(reason) = rx.await {
+                let _ = this.update(cx, |view, cx| {
+                    lock_log(&view.log).take();
+                    view.log_error = Some(reason);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
     /// Wires a session's events to this view; returns the UI side task and
     /// the pump's stop flag.
     fn attach(
         term: &Arc<SharedTerm>,
         session: &SessionHandle,
         dirty: &Arc<AtomicBool>,
+        log: &LogSlot,
         events: mpsc::Receiver<SessionEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -525,6 +649,7 @@ impl TerminalView {
             session.clone(),
             dirty.clone(),
             stop.clone(),
+            log.clone(),
             ui_tx,
         );
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -734,7 +859,15 @@ impl TerminalView {
         };
         let (session, events) = target.start(size);
         self.sent_size.set(size);
-        let (pump, stop) = Self::attach(&self.term, &session, &self.dirty, events, window, cx);
+        let (pump, stop) = Self::attach(
+            &self.term,
+            &session,
+            &self.dirty,
+            &self.log,
+            events,
+            window,
+            cx,
+        );
         self._pump = pump;
         self.pump_stop = stop;
         self.session = session;
@@ -957,6 +1090,7 @@ impl TerminalView {
             theme.primary,
         );
         let highlight = self.search_open().then(|| self.highlight.clone());
+        let rules = self.highlighter.clone();
         let term = self.term.clone();
         let dirty = self.dirty.clone();
         let session = self.session.clone();
@@ -1019,7 +1153,7 @@ impl TerminalView {
                             )
                         })
                         .unwrap_or_default();
-                    (t.snapshot(&pal, block), marks)
+                    (t.snapshot_with(&pal, block, rules.as_deref()), marks)
                 };
                 if sent.get() != size {
                     sent.set(size);
@@ -1172,6 +1306,62 @@ impl TerminalView {
             },
         )
         .size_full()
+    }
+
+    /// Bar at the bottom when the session log stopped on an error.
+    fn render_log_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let reason = self.log_error.clone()?;
+        let theme = cx.theme();
+        let dismiss = t!("log.dismiss").to_string();
+        Some(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h_flex()
+                .items_start()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .bg(theme.popover)
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.warning)
+                                .child(t!("log.failed").to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(reason),
+                        ),
+                )
+                .child(
+                    Button::new("log-error-dismiss")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip(dismiss.clone())
+                        .accessibility_label(dismiss)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.log_error = None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -1540,6 +1730,8 @@ impl Drop for TerminalView {
         // Pending prompts drop with the view; the session must not outlive it.
         self.pump_stop.store(true, Ordering::Release);
         self.session.close();
+        // Closes the log file now, not when the pump notices.
+        lock_log(&self.log).take();
     }
 }
 
@@ -1549,6 +1741,7 @@ impl Render for TerminalView {
         let grid = self.grid(focused, cx);
         let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
+        let log_error = self.render_log_error(cx);
         let base = div()
             .id("terminal")
             .key_context("Terminal")
@@ -1597,7 +1790,8 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.scroll_wheel(ev, cx)))
             .child(grid)
             .children(search)
-            .children(overlay);
+            .children(overlay)
+            .children(log_error);
         if self.look.copy_mode == CopyMode::WindowsTerminal {
             let focus = self.focus.clone();
             base.context_menu(move |menu, _, _| {

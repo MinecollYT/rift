@@ -49,6 +49,7 @@ mod widgets_page;
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
 pub const RIFT_PURPLE: u32 = 0x8344ff;
 
+#[allow(clippy::large_enum_variant, reason = "rare UI event, cloned once")]
 pub enum SettingsEvent {
     /// Settings changed (and were saved if possible): re-apply theme
     /// ([`apply_theme`]), key bindings and terminal look.
@@ -645,7 +646,7 @@ impl SettingsView {
         let m = &self.model;
         match page {
             SettingsPage::Appearance => appearance_page(m, cx),
-            SettingsPage::Terminal => terminal_page(m),
+            SettingsPage::Terminal => terminal_page(m, cx),
             SettingsPage::Connections => connections_page(m),
             SettingsPage::Widgets => widgets_page::widgets_page(m),
             SettingsPage::Identities => identities_page(&self.identities),
@@ -953,6 +954,9 @@ macro_rules! field {
         })
     };
 }
+
+// After `field!`, which it uses.
+mod terminal_extras;
 
 enum Control {
     Switch(Get<bool>, Set<bool>),
@@ -1657,8 +1661,8 @@ fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(sections)
 }
 
-fn terminal_page(_: &Entity<SettingsModel>) -> Page {
-    Page::new(vec![
+fn terminal_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
+    let mut page = Page::new(vec![
         Section::new()
             .title("settings.group.font")
             .row(
@@ -1767,7 +1771,11 @@ fn terminal_page(_: &Entity<SettingsModel>) -> Page {
                 .desc("settings.bell.desc")
                 .field(field!(bell)),
             ),
-    ])
+    ]);
+    page.sections.push(terminal_extras::log_section(cx));
+    page.sections.extend(terminal_extras::highlight_sections(m));
+    page.extra.push(terminal_extras::highlight_extra());
+    page
 }
 
 fn connections_page(_: &Entity<SettingsModel>) -> Page {

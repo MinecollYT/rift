@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, AnyView, AppContext as _, ClickEvent, Context, DragMoveEvent, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity,
+    FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
     rgb,
 };
@@ -13,9 +13,11 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 
+use super::menu::{ContextMenuExt as _, Menu, MenuItem};
 use super::panes::{Axis, CloseResult, Direction, PaneId, PaneNode};
 use crate::keymap::cmd;
 use crate::model::TagColor;
+use crate::term::view::TerminalView;
 
 /// Ratio change per resize shortcut press.
 const RESIZE_STEP: f32 = 0.05;
@@ -79,6 +81,21 @@ pub struct TabsView {
     /// The active pane changed: move keyboard focus on the next render.
     refocus: bool,
     focus: FocusHandle,
+}
+
+/// Tab context menu entry: start or stop the session log of `term`.
+fn log_menu(menu: Menu, term: &Entity<TerminalView>, cx: &App) -> Menu {
+    let key = if term.read(cx).is_logging() {
+        "log.stop"
+    } else {
+        "log.start"
+    };
+    let term = term.clone();
+    menu.item(
+        MenuItem::new(t!(key).to_string())
+            .icon(super::icons::RiftIcon::ScrollText)
+            .on_click(move |_, cx| term.update(cx, |v, cx| v.toggle_log(cx))),
+    )
 }
 
 /// Swatch color of a connection color tag (tab dot, sidebar dot).
@@ -338,6 +355,15 @@ impl TabsView {
         false
     }
 
+    /// The terminal in the tab's focused pane, if it shows one.
+    fn terminal_of(&self, tab: &Tab) -> Option<Entity<TerminalView>> {
+        self.contents
+            .get(&tab.focused)?
+            .clone()
+            .downcast::<TerminalView>()
+            .ok()
+    }
+
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.focused != pane
@@ -383,6 +409,9 @@ impl TabsView {
                     }
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
+                .when_some(self.terminal_of(tab), |d, term| {
+                    d.context_menu(move |menu, _, cx| log_menu(menu, &term, cx))
+                })
                 .child(
                     tab.icon
                         .as_deref()

@@ -209,6 +209,32 @@ pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::Pu
     Ok(out)
 }
 
+/// Local wall-clock time (session log file names).
+pub fn local_time() -> crate::term::log::LocalTime {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `st` is a valid, writable SYSTEMTIME.
+    unsafe { GetLocalTime(&mut st) };
+    crate::term::log::LocalTime {
+        year: st.wYear,
+        month: st.wMonth as u8,
+        day: st.wDay as u8,
+        hour: st.wHour as u8,
+        minute: st.wMinute as u8,
+        second: st.wSecond as u8,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

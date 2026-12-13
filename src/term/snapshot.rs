@@ -3,6 +3,7 @@
 //! Pure data, no GPUI types, so batching and color logic are unit-testable.
 
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::point_to_viewport;
@@ -11,6 +12,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 pub use alacritty_terminal::vte::ansi::Rgb;
 
 use super::core::TermCore;
+use super::highlight::{self, Highlighter};
 
 const fn rgb(hex: u32) -> Rgb {
     Rgb {
@@ -254,7 +256,77 @@ impl TermCore {
     /// Render data of the visible screen. With `block_cursor` the cell under
     /// the cursor is drawn inverted (block cursor); other cursor shapes are
     /// drawn by the view on top.
+    #[cfg(test)]
     pub fn snapshot(&self, pal: &Palette, block_cursor: bool) -> Snapshot {
+        self.snapshot_with(pal, block_cursor, None)
+    }
+
+    /// Text color per visible cell from the highlighting rules (`rows` x
+    /// `cols`, row-major), `None` where no rule matched. Empty without any
+    /// match, so the caller's lookup stays cheap.
+    fn highlight_colors(&self, hl: &Highlighter, dark: bool) -> Vec<Option<Rgb>> {
+        let grid = self.term.grid();
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let offset = grid.display_offset() as i32;
+        let mut out: Vec<Option<Rgb>> = Vec::new();
+        let mut text = String::with_capacity(cols);
+        // Byte offset in `text` and column of every character.
+        let mut starts: Vec<(usize, usize, bool)> = Vec::with_capacity(cols);
+        for row in 0..rows {
+            let line = Line(row as i32 - offset);
+            text.clear();
+            starts.clear();
+            for col in 0..cols {
+                let cell = &grid[Point::new(line, Column(col))];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                starts.push((text.len(), col, cell.flags.contains(Flags::WIDE_CHAR)));
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            let spans = hl.line(&text);
+            if spans.is_empty() {
+                continue;
+            }
+            if out.is_empty() {
+                out = vec![None; rows * cols];
+            }
+            let mut ix = 0;
+            for span in spans.iter() {
+                let rgb = highlight::color(span.color, dark);
+                while let Some(&(byte, col, wide)) = starts.get(ix) {
+                    if byte >= span.end {
+                        break;
+                    }
+                    if byte >= span.start {
+                        out[row * cols + col] = Some(rgb);
+                        if wide && col + 1 < cols {
+                            out[row * cols + col + 1] = Some(rgb);
+                        }
+                    }
+                    ix += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Like `snapshot`, with the text of matching cells recolored by the
+    /// highlighting rules (display only).
+    pub fn snapshot_with(
+        &self,
+        pal: &Palette,
+        block_cursor: bool,
+        hl: Option<&Highlighter>,
+    ) -> Snapshot {
+        let dark = u32::from(pal.bg.r) + u32::from(pal.bg.g) + u32::from(pal.bg.b) < 3 * 128;
+        let marked = match hl {
+            Some(hl) if !hl.is_empty() => self.highlight_colors(hl, dark),
+            _ => Vec::new(),
+        };
         let term = &self.term;
         let content = term.renderable_content();
         let cols = term.columns();
@@ -302,6 +374,11 @@ impl TermCore {
             }
             if flags.intersects(Flags::DIM) {
                 fg = mix(fg, bg.unwrap_or(pal.bg), 0.33);
+            }
+            if !flags.contains(Flags::INVERSE)
+                && let Some(Some(c)) = marked.get(vp.line * cols + col)
+            {
+                fg = *c;
             }
             if selection.is_some_and(|s| s.contains(item.point)) {
                 bg = Some(pal.selection_bg);
@@ -487,6 +564,78 @@ mod tests {
         assert_eq!(p.indexed(9), p.ansi[9]);
     }
 
+    #[test]
+    fn highlight_recolors_text_only() {
+        use crate::model::{HlColor, default_highlight_rules};
+        let pal = Palette::campbell(true);
+        let hl = Highlighter::new(&default_highlight_rules());
+        let mut t = TermCore::new(40, 5, 100);
+        t.feed("build \x1b[1mfailed\x1b[0m 漢 ok\r\n\x1b[7merror\x1b[0m".as_bytes());
+        let s = t.snapshot_with(&pal, false, Some(&hl));
+        let runs: Vec<_> = s.rows[0]
+            .runs
+            .iter()
+            .map(|r| (r.col, r.text.as_str(), r.fg, r.bold))
+            .collect();
+        let red = highlight::color(HlColor::Red, true);
+        let green = highlight::color(HlColor::Green, true);
+        assert_eq!(
+            runs,
+            vec![
+                (0, "build", pal.fg, false),
+                (6, "failed", red, true),
+                (13, "漢", pal.fg, false),
+                (16, "ok", green, false),
+            ]
+        );
+        // Inverse text keeps its colors.
+        assert_eq!(s.rows[1].runs[0].fg, pal.bg);
+        // The light theme gets the dark shade.
+        let light = Palette::campbell(false);
+        let s = t.snapshot_with(&light, false, Some(&hl));
+        assert_eq!(s.rows[0].runs[1].fg, highlight::color(HlColor::Red, false));
+        // The grid itself is untouched.
+        assert_eq!(t.grid_text()[0], "build failed 漢 ok");
+        assert!(
+            t.snapshot(&pal, false).rows[0]
+                .runs
+                .iter()
+                .all(|r| r.fg == pal.fg)
+        );
+    }
+
+    /// `cat` of a big file: output is parsed per chunk and a frame drawn
+    /// after each; highlighting must not make that noticeably slower.
+    #[test]
+    fn highlight_keeps_big_output_fast() {
+        use crate::model::default_highlight_rules;
+        use std::time::{Duration, Instant};
+        let pal = Palette::campbell(true);
+        let hl = Highlighter::new(&default_highlight_rules());
+        let mut data = Vec::new();
+        for i in 0..30_000 {
+            data.extend_from_slice(
+                format!("{i:>6} INFO request ok in 3ms, warning: none, error count {i}\r\n")
+                    .as_bytes(),
+            );
+        }
+        let run = |hl: Option<&Highlighter>| {
+            let mut t = TermCore::new(200, 50, 10_000);
+            let start = Instant::now();
+            for chunk in data.chunks(32 * 1024) {
+                t.feed(chunk);
+                std::hint::black_box(t.snapshot_with(&pal, false, hl));
+            }
+            start.elapsed()
+        };
+        let plain = run(None);
+        let colored = run(Some(&hl));
+        assert!(
+            colored < plain * 2 + Duration::from_millis(250),
+            "plain {plain:?}, highlighted {colored:?}"
+        );
+    }
+
     /// Not a regression test: parser and snapshot numbers.
     /// `cargo test --release -- --ignored --nocapture term_timing`
     #[test]
@@ -533,5 +682,29 @@ mod tests {
             runs.push(start.elapsed().as_secs_f64() * 1e6);
         }
         println!("TIMING snapshot 200x50 colored: {:.0} us", median(runs));
+        // Highlighting, worst case: a fresh highlighter (empty cache) per frame.
+        let rules = crate::model::default_highlight_rules();
+        let mut runs = Vec::new();
+        for _ in 0..500 {
+            let hl = Highlighter::new(&rules);
+            let start = Instant::now();
+            std::hint::black_box(t.snapshot_with(&pal, true, Some(&hl)));
+            runs.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "TIMING snapshot 200x50 highlighted, cold cache: {:.0} us",
+            median(runs)
+        );
+        let hl = Highlighter::new(&rules);
+        let mut runs = Vec::new();
+        for _ in 0..2000 {
+            let start = Instant::now();
+            std::hint::black_box(t.snapshot_with(&pal, true, Some(&hl)));
+            runs.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "TIMING snapshot 200x50 highlighted, warm cache: {:.0} us",
+            median(runs)
+        );
     }
 }

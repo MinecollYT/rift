@@ -254,6 +254,10 @@ fn export_with(
     let mut p = profile.clone();
     p.version = PROFILE_VERSION;
     p.migrated_secrets.clear();
+    // Whether a connection logs is the sender's local choice.
+    for c in &mut p.connections {
+        c.session_log = crate::model::LogMode::Default;
+    }
     if secrets.is_none() {
         strip_saved(&mut p);
     }
@@ -702,6 +706,8 @@ pub fn prepare(bundle: Bundle, file_stem: &str, existing: &[String]) -> Prepared
     for c in &mut profile.connections {
         c.tls_pin = None;
         c.skip_plain_warning = false;
+        // Imported connections never start writing files on their own.
+        c.session_log = crate::model::LogMode::Off;
     }
     secrets.retain_mut(|s| match renewed.get(&s.owner) {
         Some(new) => {
@@ -1086,6 +1092,14 @@ mod tests {
                 save_passphrase: false
             }
         );
+    }
+
+    #[test]
+    fn export_leaves_out_session_log_choice() {
+        let mut p = sample();
+        p.connections[0].session_log = crate::model::LogMode::On;
+        let text = String::from_utf8(export(&p, None, None).unwrap()).unwrap();
+        assert!(!text.contains("session_log"), "{text}");
     }
 
     #[test]
@@ -1490,6 +1504,7 @@ save_password = true
         p.connections[1].jump_host = Some(p.connections[0].id);
         p.connections[1].tls_pin = Some("AA:BB".into());
         p.connections[1].skip_plain_warning = true;
+        p.connections[1].session_log = crate::model::LogMode::On;
         let mut prep = prepare(
             Bundle {
                 profile: p,
@@ -1501,6 +1516,12 @@ save_password = true
         assert!(!prep.profile.connections[0].forwards[0].allow_public);
         assert_eq!(prep.profile.connections[1].tls_pin, None);
         assert!(!prep.profile.connections[1].skip_plain_warning);
+        assert!(
+            prep.profile
+                .connections
+                .iter()
+                .all(|c| c.session_log == crate::model::LogMode::Off)
+        );
         // Both show up in the preview and need the opt-in.
         let run = &prep.preview.auto_run;
         assert!(run.iter().any(

@@ -182,6 +182,13 @@ pub const TAG_COLORS: [TagColor; 9] = [
     TagColor::Gray,
 ];
 
+/// Session log choices of a connection and their labels.
+pub const LOG_MODES: [(crate::model::LogMode, &str); 3] = [
+    (crate::model::LogMode::Default, "log.mode.default"),
+    (crate::model::LogMode::On, "log.mode.on"),
+    (crate::model::LogMode::Off, "log.mode.off"),
+];
+
 pub const PROTOCOLS: [Protocol; 4] = [
     Protocol::Ssh,
     Protocol::Ftps,
@@ -253,6 +260,8 @@ pub struct ConnectionEditor {
     /// Saved connection to tunnel through; `None`: direct.
     jump_host: ChoiceSelect<Option<Uuid>>,
     forwards: Entity<ForwardList>,
+    /// Session log: default, on or off.
+    session_log: ChoiceSelect<crate::model::LogMode>,
     /// The profile's connections, to check the jump host chain.
     connections: Vec<Connection>,
     errors: Vec<FieldError>,
@@ -519,6 +528,18 @@ impl ConnectionEditor {
         }
         let jump_host = choice_select(jumps, &conn.jump_host, window, cx);
         let forwards = cx.new(|cx| ForwardList::new(&conn.forwards, window, cx));
+        let session_log = choice_select(
+            LOG_MODES
+                .iter()
+                .map(|(m, key)| Choice {
+                    label: t!(*key).to_string().into(),
+                    value: *m,
+                })
+                .collect(),
+            &conn.session_log,
+            window,
+            cx,
+        );
 
         Self {
             original: conn,
@@ -542,6 +563,7 @@ impl ConnectionEditor {
             macros,
             jump_host,
             forwards,
+            session_log,
             connections: profile.connections.clone(),
             errors: Vec::new(),
             secret_error: None,
@@ -623,6 +645,12 @@ impl ConnectionEditor {
             } else {
                 self.forwards.read(cx).forwards(cx)
             },
+            session_log: self
+                .session_log
+                .read(cx)
+                .selected_value()
+                .copied()
+                .unwrap_or_default(),
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -990,6 +1018,16 @@ impl Render for ConnectionEditor {
                         .description(l("editor.keepalive_hint"))
                         .child(input("keepalive", &self.keepalive, l("editor.keepalive")))
                         .children(err(self.error(Field::Keepalive))),
+                )
+                .child(
+                    field()
+                        .label(l("log.editor_label"))
+                        .description(l("log.editor_hint"))
+                        .child(
+                            Select::new(&self.session_log)
+                                .id("session-log")
+                                .accessibility_label(l("log.editor_label")),
+                        ),
                 )
             })
             .child(field().label(l("editor.note")).child(input(

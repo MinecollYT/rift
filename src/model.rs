@@ -118,6 +118,104 @@ pub enum PlainFtpWarning {
     Never,
 }
 
+/// How a session log stores the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// Text only: escape sequences and control characters removed.
+    #[default]
+    Plain,
+    /// The bytes exactly as the server sent them.
+    Raw,
+}
+
+/// Whether a connection's tabs write a session log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogMode {
+    /// Follow [`Settings::log_sessions`].
+    #[default]
+    Default,
+    On,
+    Off,
+}
+
+impl LogMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+
+    /// Whether a new tab of the connection starts logging.
+    pub fn enabled(self, settings: &Settings) -> bool {
+        match self {
+            Self::Default => settings.log_sessions,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+/// Text color of a highlighting rule; the shade follows the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HlColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+    Gray,
+}
+
+/// Colors the matching text in the visible terminal (display only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightRule {
+    /// A word or phrase, or a pattern with `regex`.
+    pub text: String,
+    pub color: HlColor,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub enabled: bool,
+}
+
+impl Default for HighlightRule {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            color: HlColor::Red,
+            case_sensitive: false,
+            whole_word: true,
+            regex: false,
+            enabled: true,
+        }
+    }
+}
+
+/// The rules a fresh config starts with.
+pub fn default_highlight_rules() -> Vec<HighlightRule> {
+    [
+        ("error", HlColor::Red),
+        ("failed", HlColor::Red),
+        ("fatal", HlColor::Red),
+        ("warn", HlColor::Yellow),
+        ("warning", HlColor::Yellow),
+        ("ok", HlColor::Green),
+        ("success", HlColor::Green),
+    ]
+    .into_iter()
+    .map(|(text, color)| HighlightRule {
+        text: text.into(),
+        color,
+        ..HighlightRule::default()
+    })
+    .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TagColor {
@@ -271,6 +369,14 @@ pub struct Settings {
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
     /// Server widgets (sidebar area, status bar).
     pub widgets: WidgetSettings,
+    /// Log every SSH tab unless its connection says otherwise. Off by default.
+    pub log_sessions: bool,
+    /// Folder for session logs; empty = `logs` in the config folder.
+    pub log_folder: String,
+    pub log_format: LogFormat,
+    /// Highlighting rules on/off.
+    pub highlight_enabled: bool,
+    pub highlight_rules: Vec<HighlightRule>,
 }
 
 impl Default for Settings {
@@ -305,6 +411,11 @@ impl Default for Settings {
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
+            log_sessions: false,
+            log_folder: String::new(),
+            log_format: LogFormat::default(),
+            highlight_enabled: true,
+            highlight_rules: default_highlight_rules(),
         }
     }
 }
@@ -513,6 +624,9 @@ pub struct Connection {
     /// Port forwards that run while the session is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    /// Session log of this connection's tabs.
+    #[serde(skip_serializing_if = "LogMode::is_default")]
+    pub session_log: LogMode,
 }
 
 impl Default for Connection {
@@ -535,6 +649,7 @@ impl Default for Connection {
             macros: Vec::new(),
             jump_host: None,
             forwards: Vec::new(),
+            session_log: LogMode::Default,
         }
     }
 }
