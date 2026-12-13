@@ -183,13 +183,26 @@ pub fn put(owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) -> Result<(
     put_in(&keys_dir(), owner, kind, value)
 }
 
-/// Returns the secret, or `None` if there is none.
-#[allow(
-    dead_code,
-    reason = "consumed by the SSH and editor layers in later tasks"
-)]
+/// Returns the secret, or `None` if there is none. An existing secret is
+/// only returned after the Windows Hello gate ([`crate::hello::check`]),
+/// which may show a prompt and block: never call this on the UI thread.
+/// A denial is a [`crate::hello::Denied`] inside the error.
 pub fn get(owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<String>>> {
-    get_in(&keys_dir(), owner, kind)
+    let value = get_in(&keys_dir(), owner, kind)?;
+    if value.is_some() {
+        crate::hello::check()?;
+    }
+    Ok(value)
+}
+
+/// Copies one secret of `from` to `to` if there is one. Not gated by
+/// Windows Hello: the value never leaves Credential Manager.
+pub fn copy_one(from: Uuid, to: Uuid, kind: SecretKind) -> Result<()> {
+    let dir = keys_dir();
+    if let Some(value) = get_in(&dir, from, kind)? {
+        put_in(&dir, to, kind, &value)?;
+    }
+    Ok(())
 }
 
 /// Removes the secret. Succeeds if there was none.
@@ -216,7 +229,8 @@ fn copy_in(dir: &Path, from: Uuid, to: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// Copies every secret of `from` to `to` (duplicated profiles).
+/// Copies every secret of `from` to `to` (duplicated profiles). Not gated
+/// by Windows Hello: the values never leave Credential Manager.
 pub fn copy(from: Uuid, to: Uuid) -> Result<()> {
     copy_in(&keys_dir(), from, to)
 }

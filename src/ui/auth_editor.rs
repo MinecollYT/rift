@@ -254,9 +254,8 @@ impl AuthEditor {
                     if let Some((from, _)) = &self.stored
                         && *from != owner
                         && self.has_stored(kind)
-                        && let Some(v) = secrets::get(*from, kind)?
                     {
-                        secrets::put(owner, kind, &v)?;
+                        secrets::copy_one(*from, owner, kind)?;
                     }
                 }
             }

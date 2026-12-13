@@ -209,6 +209,127 @@ pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::Pu
     Ok(out)
 }
 
+/// Win32 handle of `window` as an integer (0 if it has none), for system
+/// dialogs that need an owner window.
+pub fn window_handle(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// Whether Windows Hello (face, fingerprint or PIN) is set up for this
+/// user. `Err` says why not. Blocking WinRT call: never on the UI thread.
+pub fn hello_available() -> Result<(), String> {
+    use ::windows::Security::Credentials::UI::{
+        UserConsentVerifier, UserConsentVerifierAvailability as A,
+    };
+    let a = UserConsentVerifier::CheckAvailabilityAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| e.message())?;
+    match a {
+        A::Available => Ok(()),
+        A::DeviceNotPresent => Err("no Windows Hello device".into()),
+        A::NotConfiguredForUser => Err("Windows Hello is not set up for this user".into()),
+        A::DisabledByPolicy => Err("Windows Hello is disabled by policy".into()),
+        A::DeviceBusy => Err("the Windows Hello device is busy".into()),
+        other => Err(format!("Windows Hello unavailable ({})", other.0)),
+    }
+}
+
+/// Shows the Windows Hello prompt in front of `owner` (an HWND, 0 = no
+/// owner) and waits for the answer. Blocking: never on the UI thread.
+pub fn hello_verify(owner: isize, message: &str) -> crate::hello::Verdict {
+    use crate::hello::Verdict;
+    use ::windows::Foundation::IAsyncOperation;
+    use ::windows::Security::Credentials::UI::{
+        UserConsentVerificationResult as R, UserConsentVerifier,
+    };
+    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use ::windows::core::HSTRING;
+    let message = HSTRING::from(message);
+    let run = || -> ::windows::core::Result<R> {
+        let op: IAsyncOperation<R> = if owner != 0 {
+            let interop =
+                ::windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+            // SAFETY: `owner` is the HWND of Rift's own main window, which
+            // lives as long as the app.
+            unsafe { interop.RequestVerificationForWindowAsync(HWND(owner as _), &message)? }
+        } else {
+            UserConsentVerifier::RequestVerificationAsync(&message)?
+        };
+        op.join()
+    };
+    match run() {
+        Ok(R::Verified) => Verdict::Verified,
+        Ok(R::Canceled) => Verdict::Cancelled,
+        Ok(R::RetriesExhausted) => Verdict::Failed("too many attempts".into()),
+        Ok(R::DeviceNotPresent) => Verdict::Failed("no Windows Hello device".into()),
+        Ok(R::NotConfiguredForUser) => {
+            Verdict::Failed("Windows Hello is not set up for this user".into())
+        }
+        Ok(R::DisabledByPolicy) => Verdict::Failed("Windows Hello is disabled by policy".into()),
+        Ok(R::DeviceBusy) => Verdict::Failed("the Windows Hello device is busy".into()),
+        Ok(other) => Verdict::Failed(format!("result {}", other.0)),
+        Err(e) => Verdict::Failed(e.message()),
+    }
+}
+
+/// Time since the last keyboard or mouse input in this session.
+pub fn input_idle_time() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a valid, sized LASTINPUTINFO for the call.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return None;
+    }
+    // Both are 32-bit tick counts; wrapping_sub handles the 49.7-day wrap.
+    // SAFETY: no arguments.
+    let ms = unsafe { GetTickCount() }.wrapping_sub(info.dwTime);
+    Some(std::time::Duration::from_millis(u64::from(ms)))
+}
+
+/// Whether this Windows session is locked (lock screen shown).
+pub fn session_locked() -> bool {
+    use ::windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+        WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    use ::windows::core::PWSTR;
+    let mut buf = PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: out pointers are valid; the buffer is freed with WTSFreeMemory.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        )
+        .is_err()
+            || buf.is_null()
+        {
+            return false;
+        }
+        let locked = if len as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buf.0 as *const WTSINFOEXW);
+            info.Level == 1
+                && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
+        } else {
+            false
+        };
+        WTSFreeMemory(buf.0.cast());
+        locked
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +344,14 @@ mod tests {
         let read = read_registry_path(&key, CONFIG_DIR_VALUE);
         windows_registry::CURRENT_USER.remove_tree(&key).unwrap();
         assert_eq!(read, Some(dir));
+    }
+
+    /// Read-only system queries of the Hello watcher do not crash (CI
+    /// runs in a service session, so the answers are not checked).
+    #[test]
+    fn hello_watcher_queries_run() {
+        let _ = input_idle_time();
+        let _ = session_locked();
     }
 
     #[test]

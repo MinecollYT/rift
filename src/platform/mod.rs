@@ -19,6 +19,8 @@ pub use windows::font_family_installed;
 pub use windows::process_age;
 #[cfg(windows)]
 pub use windows::set_dark_backdrop;
+#[cfg(windows)]
+pub use windows::{hello_available, hello_verify, input_idle_time, session_locked, window_handle};
 
 /// A file with this name next to `rift.exe` switches on portable mode.
 pub const PORTABLE_MARKER: &str = "rift.portable";
