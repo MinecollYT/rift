@@ -126,7 +126,8 @@ pub fn winscp(sessions: Vec<WinscpSession>) -> Preview {
             continue;
         }
         let protocol = match (s.fs_protocol.unwrap_or(1), s.ftps.unwrap_or(0)) {
-            (0..=2, _) => Protocol::Ssh,
+            // WinSCP is a file tool: SCP/SFTP sessions become SFTP connections.
+            (0..=2, _) => Protocol::Sftp,
             (5, 0) => Protocol::Ftp,
             (5, 1) => Protocol::FtpsImplicit,
             (5, _) => Protocol::Ftps,
@@ -152,12 +153,12 @@ pub fn winscp(sessions: Vec<WinscpSession>) -> Preview {
         let Some(port) = port_of(&mut p, &name, s.port, protocol.default_port()) else {
             continue;
         };
-        let key_file = if protocol.is_ssh() {
+        let key_file = if protocol.uses_ssh() {
             app_key(&mut p, &name, &dec(&s.key_file))
         } else {
             None
         };
-        if protocol.is_ssh() && s.agent_fwd.unwrap_or(0) != 0 {
+        if protocol.uses_ssh() && s.agent_fwd.unwrap_or(0) != 0 {
             p.skip(name.clone(), Reason::AgentForwardOff);
         }
         p.items.push(Candidate {
@@ -175,7 +176,7 @@ pub fn winscp(sessions: Vec<WinscpSession>) -> Preview {
             continue;
         }
         let tunnel_host = dec(&s.tunnel_host).trim().to_string();
-        if !protocol.is_ssh() {
+        if !protocol.can_jump() {
             p.skip(name, Reason::Unsupported("SSH tunnel".into()));
             continue;
         }
@@ -293,12 +294,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("plain", Protocol::Ssh, 22, String::new()),
-                ("scp box", Protocol::Ssh, 2222, "Work/Lab Servers".into()),
+                ("plain", Protocol::Sftp, 22, String::new()),
+                ("scp box", Protocol::Sftp, 2222, "Work/Lab Servers".into()),
                 ("ftp", Protocol::Ftp, 21, String::new()),
                 ("ftps-implicit", Protocol::FtpsImplicit, 990, String::new()),
                 ("ftps", Protocol::Ftps, 2121, String::new()),
-                ("v6", Protocol::Ssh, 22, String::new()),
+                ("v6", Protocol::Sftp, 22, String::new()),
             ]
         );
         assert_eq!(p.items[1].user, "alice");

@@ -1101,7 +1101,7 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
             let refs: Option<Vec<JumpRef>> = c.hops.iter().map(&find).collect();
             refs.filter(|r| {
                 !r.is_empty()
-                    && c.protocol.is_ssh()
+                    && c.protocol.can_jump()
                     && !r.contains(&JumpRef::Import(c.key().to_string()))
             })
         })

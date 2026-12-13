@@ -145,7 +145,7 @@ fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &s
     };
     let (protocol, key_field) = match kind {
         SSH => (Protocol::Ssh, Some(14)),
-        SFTP => (Protocol::Ssh, Some(9)),
+        SFTP => (Protocol::Sftp, Some(9)),
         RDP => (Protocol::Rdp, None),
         // ponytail: MobaXterm's FTP has an "explicit TLS" box whose field is
         // not documented; imported as plain FTP (marked), user can switch.
@@ -324,7 +324,7 @@ mod tests {
         let files = item(&p, "files");
         assert_eq!((files.protocol, files.port), (Protocol::Ftp, 21));
         let sftp = item(&p, "sftp");
-        assert_eq!((sftp.protocol, sftp.port), (Protocol::Ssh, 2022));
+        assert_eq!((sftp.protocol, sftp.port), (Protocol::Sftp, 2022));
         assert_eq!(
             sftp.key_file,
             Some(PathBuf::from(r"C:\Users\test\.ssh\id_ed25519"))
