@@ -19,7 +19,7 @@ use rust_i18n::t;
 
 use super::TerminalView;
 use crate::model::{Settings, ShellIntegration};
-use crate::shell_integration::{self, READY, Shell};
+use crate::shell_integration::{self, Probe, READY, Shell};
 use crate::term::blocks::{Finished, Phase, Span};
 use crate::term::history;
 use crate::term::input as keys;
@@ -28,10 +28,9 @@ use crate::term::input as keys;
 const QUIET: Duration = Duration::from_millis(400);
 /// Give up on the automatic setup after this long.
 const SETUP_DEADLINE: Duration = Duration::from_secs(20);
-/// Wait this long for the probe's report, then set up nothing.
+/// Wait this long for the probe's report, then send one empty line (so the
+/// probe never hangs) and set up nothing.
 const READY_DEADLINE: Duration = Duration::from_secs(8);
-/// A report this late still gets an empty line, so the probe never hangs.
-const LATE_DEADLINE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(120);
 
 /// Shell integration state of one terminal view.
@@ -45,8 +44,8 @@ pub(super) struct ShellUi {
     pub(super) session: u64,
     /// The user typed into the current session (no automatic setup then).
     pub(super) typed: bool,
-    /// When a probe line was typed; its answer is due.
-    probe: Option<Instant>,
+    /// The probe line typed; its report is due.
+    probe: Option<Probe>,
     /// Block under the mouse (hover badge).
     hovered: Option<u64>,
     /// Block under the last right click (context menu target).
@@ -351,22 +350,17 @@ impl TerminalView {
             }
         }
         for (key, value) in props {
-            // Answered once per probe Rift typed itself; a server printing
-            // the property on its own gets nothing.
+            // Answered once per probe Rift typed itself, and only with its
+            // token; a server printing the property gets nothing.
             if key != READY {
                 continue;
             }
-            match self.shell.probe.take().map(|sent| sent.elapsed()) {
-                Some(age) if age <= READY_DEADLINE => {
-                    let nonce = shell_integration::new_nonce();
-                    self.term.ui().set_shell_nonce(nonce.clone());
-                    self.session
-                        .write(shell_integration::answer(&value, &nonce).into_bytes());
-                }
-                // Too late for the setup, but the probe's `head` waits for
-                // a line: an empty one lets the shell go on.
-                Some(age) if age <= LATE_DEADLINE => self.session.write(b"\n".to_vec()),
-                _ => {}
+            let nonce = shell_integration::new_nonce();
+            if let Some(reply) =
+                shell_integration::reply_to_ready(&mut self.shell.probe, &value, &nonce)
+            {
+                self.term.ui().set_shell_nonce(nonce);
+                self.session.write(reply.into_bytes());
             }
         }
     }
@@ -589,10 +583,11 @@ impl TerminalView {
                     break;
                 }
             }
-            let line = shell.probe_line();
             let sent = this.update(cx, |v, _| {
+                let probe = Probe::fresh();
+                let line = probe.line(shell);
                 v.term.ui().arm_erase(Some(line.trim_end().chars().count()));
-                v.shell.probe = Some(Instant::now());
+                v.shell.probe = Some(probe);
                 // Raw keys, never a bracketed paste.
                 v.session.write(line.as_bytes().to_vec());
             });
@@ -600,8 +595,16 @@ impl TerminalView {
                 return;
             }
             cx.background_executor().timer(READY_DEADLINE).await;
-            // No report yet: keep the echo of whatever ran instead.
-            this.update(cx, |v, _| v.term.ui().arm_erase(None)).ok();
+            // No report in time: release the probe's `head` once, forget the
+            // probe (a later report gets nothing) and keep the echo of
+            // whatever ran.
+            this.update(cx, |v, _| {
+                if let Some(line) = shell_integration::reply_to_timeout(&mut v.shell.probe) {
+                    v.session.write(line.as_bytes().to_vec());
+                }
+                v.term.ui().arm_erase(None);
+            })
+            .ok();
         }));
     }
 }

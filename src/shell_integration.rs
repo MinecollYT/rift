@@ -14,9 +14,12 @@
 //!   send marks of its own (starship, VS Code, fish 4).
 //! - Handshake: a short first line (leading space: kept out of the history
 //!   where `HISTCONTROL`/`HIST_IGNORE_SPACE` allow) turns echo off, reports
-//!   the running shell through `OSC 633;P;RiftReady=<bash>,<zsh>,<fish>` and
-//!   reads one more line; Rift answers with the snippet for that shell (not
-//!   echoed) or an empty line. Rift wipes the echoed first line on its own
+//!   the running shell through `OSC 633;P;RiftReady=<token>,<bash>,<zsh>,<fish>`
+//!   and reads one more line; Rift answers with the snippet for that shell
+//!   (not echoed) or an empty line. The token is fresh per probe and counts
+//!   once, so the same sequence in server output (`cat` of a file) gets
+//!   nothing; without a report in time Rift sends one empty line and forgets
+//!   the probe. Rift wipes the echoed first line on its own
 //!   screen, so the session looks untouched.
 //! - Each snippet guards itself (`__rift_si`), so a second run does nothing,
 //!   and wraps existing hooks instead of replacing them.
@@ -105,20 +108,70 @@ impl Shell {
     /// a bracketed paste (readline would wait for a real Enter). The answer
     /// ([`answer`]) ends in LF instead: `head` reads it from the cooked tty,
     /// where LF ends a line whatever `icrnl` says. The POSIX probe also works
-    /// when bash or zsh start another shell.
-    pub fn probe_line(self) -> &'static str {
-        match self {
+    /// when bash or zsh start another shell. `token` comes back first in the
+    /// report; only an alphanumeric one is put into the line.
+    fn probe_line(self, token: &str) -> String {
+        assert!(
+            !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric()),
+            "probe token must be alphanumeric"
+        );
+        let (head, tail) = match self {
             Shell::Bash | Shell::Zsh => PROBE_POSIX,
             Shell::Fish => PROBE_FISH,
-        }
+        };
+        format!("{head}{token}{tail}")
     }
 }
 
-/// Probe for bash and zsh (and any POSIX shell they hand over to).
-const PROBE_POSIX: &str = " stty -echo; printf '\\033]633;P;RiftReady=%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; eval \"$(head -n1)\"; stty echo\r";
+/// Probe for bash and zsh (and any POSIX shell they hand over to), split
+/// where the token goes.
+const PROBE_POSIX: (&str, &str) = (
+    " stty -echo; printf '\\033]633;P;RiftReady=",
+    ",%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; eval \"$(head -n1)\"; stty echo\r",
+);
 
-/// Probe for fish (every 3.x; `$(...)` needs 3.4).
-const PROBE_FISH: &str = " stty -echo; printf '\\e]633;P;RiftReady=,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\r";
+/// Probe for fish (every 3.x; `$(...)` needs 3.4), split like [`PROBE_POSIX`].
+const PROBE_FISH: (&str, &str) = (
+    " stty -echo; printf '\\e]633;P;RiftReady=",
+    ",,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\r",
+);
+
+/// A probe line Rift typed whose report is due. Its token is never logged
+/// and counts for one report only.
+pub struct Probe {
+    token: String,
+}
+
+impl Probe {
+    /// A probe with a fresh random token.
+    pub fn fresh() -> Self {
+        Self { token: new_nonce() }
+    }
+
+    /// The line to type for `shell`.
+    pub fn line(&self, shell: Shell) -> String {
+        shell.probe_line(&self.token)
+    }
+}
+
+/// What to type for a `RiftReady` report (`<token>,<bash>,<zsh>,<fish>`):
+/// [`answer`] only when it carries the pending probe's token, and then the
+/// probe is used up. Anything else (no probe, wrong or missing token, a
+/// second report) gets nothing and leaves `pending` as it is.
+pub fn reply_to_ready(pending: &mut Option<Probe>, payload: &str, nonce: &str) -> Option<String> {
+    let (token, report) = payload.split_once(',')?;
+    if pending.as_ref()?.token != token {
+        return None;
+    }
+    *pending = None;
+    Some(answer(report, nonce))
+}
+
+/// The probe's deadline passed: one empty line, only while it is still
+/// pending, so its `head` returns; the probe is forgotten.
+pub fn reply_to_timeout(pending: &mut Option<Probe>) -> Option<&'static str> {
+    pending.take().map(|_| "\n")
+}
 
 /// What Rift answers a probe with: the session nonce (an unexported shell
 /// variable; the snippet sends it with each prompt and command line, so
@@ -309,16 +362,63 @@ mod tests {
             // Canonical tty lines hold 4095 bytes.
             assert!(line.len() < 4000, "{shell:?}: {}", line.len());
             assert!(!line.contains('\r'));
-            let probe = shell.probe_line();
+            let probe = shell.probe_line("ab12");
             assert!(probe.starts_with(' '), "kept out of the history");
             // Exactly one Enter key at the end, no paste brackets.
             assert!(probe.ends_with('\r') && probe.matches('\r').count() == 1);
             assert!(!probe.contains('\n') && !probe.contains('\x1b'));
             assert!(probe.contains("stty -echo") && probe.contains("stty echo"));
-            assert!(probe.contains(READY));
+            assert!(probe.contains("RiftReady=ab12,"));
         }
         assert!(Shell::Fish.inject_line().contains("__rift_si 1; function"));
         assert!(Shell::Bash.inject_line().contains("then __rift_si=1;"));
+    }
+
+    #[test]
+    fn ready_report_needs_the_probes_token_once() {
+        let probe = Probe::fresh();
+        let token = probe.token.clone();
+        assert!(
+            probe
+                .line(Shell::Bash)
+                .contains(&format!("RiftReady={token},%s,%s,%s"))
+        );
+        assert!(
+            probe
+                .line(Shell::Fish)
+                .contains(&format!("RiftReady={token},,,%s"))
+        );
+        let mut pending = Some(probe);
+        // Wrong or missing token (e.g. `cat` of a file): nothing typed.
+        assert_eq!(reply_to_ready(&mut pending, "5.2,,", "n1"), None);
+        assert_eq!(reply_to_ready(&mut pending, "deadbeef,5.2,,", "n1"), None);
+        assert_eq!(reply_to_ready(&mut pending, ",5.2,,", "n1"), None);
+        assert_eq!(reply_to_ready(&mut pending, "", "n1"), None);
+        assert!(pending.is_some());
+        // The right one: the answer, once.
+        let report = format!("{token},5.2,,");
+        assert_eq!(
+            reply_to_ready(&mut pending, &report, "n1"),
+            Some(answer("5.2,,", "n1"))
+        );
+        assert!(pending.is_none());
+        assert_eq!(reply_to_ready(&mut pending, &report, "n1"), None);
+        // Nothing pending: the timeout sends nothing either.
+        assert_eq!(reply_to_timeout(&mut pending), None);
+        // Tokens differ per probe.
+        assert_ne!(Probe::fresh().token, token);
+    }
+
+    #[test]
+    fn timeout_sends_one_empty_line_and_forgets_the_probe() {
+        let probe = Probe::fresh();
+        let report = format!("{},5.2,,", probe.token);
+        let mut pending = Some(probe);
+        assert_eq!(reply_to_timeout(&mut pending), Some("\n"));
+        assert!(pending.is_none());
+        assert_eq!(reply_to_timeout(&mut pending), None);
+        // A report after the deadline gets nothing.
+        assert_eq!(reply_to_ready(&mut pending, &report, "n1"), None);
     }
 
     #[test]
