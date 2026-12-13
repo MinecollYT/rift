@@ -26,7 +26,8 @@ use super::menu::{DropdownMenuExt as _, MenuItem};
 use super::style;
 use crate::import::Source;
 use crate::model::{
-    Bell, CopyMode, CursorStyle, Identity, KeymapPreset, Language, Rgba, Settings, Theme,
+    Bell, CopyMode, CursorStyle, Identity, KeymapPreset, Language, Rgba, Settings,
+    ShellIntegration, Theme,
 };
 use crate::onboarding::{Change, KeyPick, Origin, WelcomeState, discover_keys, pick_from_pub};
 
@@ -568,6 +569,34 @@ impl WelcomeView {
         )
     }
 
+    /// "Shell integration?": asked once, sets the default for connections.
+    fn shell_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let items = SHELL_CHOICES
+            .iter()
+            .map(|(v, key)| (*v, t!(*key).to_string()))
+            .collect();
+        let control = self.dropdown(
+            "shell-integration",
+            items,
+            self.state.shell_integration,
+            |s, v| s.shell_integration = v,
+            cx,
+        );
+        section_with_desc(
+            t!("welcome.shell.title").to_string(),
+            t!("welcome.shell.explain").to_string(),
+            card(cx).child(row(
+                IconName::SquareTerminal,
+                t!("welcome.shell.label").to_string(),
+                Some(t!("welcome.shell.desc").to_string()),
+                control,
+                false,
+                cx,
+            )),
+            cx,
+        )
+    }
+
     /// What Get started changes, as a card of "Setting: value" rows.
     fn summary(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -856,8 +885,23 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
             "welcome.change.config_dir",
             p.display().to_string(),
         ),
+        Change::ShellIntegration(m) => described(
+            IconName::SquareTerminal,
+            "welcome.change.shell",
+            SHELL_CHOICES
+                .iter()
+                .find(|(v, _)| v == m)
+                .map(|(_, key)| t!(*key).to_string())
+                .unwrap_or_default(),
+        ),
     }
 }
+
+const SHELL_CHOICES: [(ShellIntegration, &str); 3] = [
+    (ShellIntegration::Off, "shell.mode.off"),
+    (ShellIntegration::Automatic, "shell.mode.automatic"),
+    (ShellIntegration::Manual, "shell.mode.manual"),
+];
 
 fn keymap_name(k: KeymapPreset) -> String {
     let origin = match k {
@@ -982,6 +1026,7 @@ impl Render for WelcomeView {
                                                 .child(self.origin_section(cx))
                                                 .child(self.look_section(cx))
                                                 .child(self.keys_section(cx))
+                                                .child(self.shell_section(cx))
                                                 .child(self.storage_section(cx)),
                                         )
                                     })

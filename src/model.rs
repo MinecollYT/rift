@@ -129,6 +129,47 @@ pub enum LogFormat {
     Raw,
 }
 
+/// Shell integration (OSC 133 command blocks) for SSH sessions; see
+/// `crate::shell_integration`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellIntegration {
+    /// Nothing is sent; blocks still work where the shell sends marks.
+    #[default]
+    Off,
+    /// After login, a small fixed setup line is typed into bash, zsh or fish.
+    Automatic,
+    /// Like Off; the setup lines for the shell's rc file are shown in a dialog.
+    Manual,
+}
+
+/// A connection's shell integration; `Default` follows the global setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellIntegrationMode {
+    #[default]
+    Default,
+    Off,
+    Automatic,
+    Manual,
+}
+
+impl ShellIntegrationMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+
+    /// The effective choice for a new session.
+    pub fn resolve(self, global: ShellIntegration) -> ShellIntegration {
+        match self {
+            Self::Default => global,
+            Self::Off => ShellIntegration::Off,
+            Self::Automatic => ShellIntegration::Automatic,
+            Self::Manual => ShellIntegration::Manual,
+        }
+    }
+}
+
 /// Whether a connection's tabs write a session log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,6 +341,18 @@ pub enum Action {
     ToggleFiles,
     /// Maximizes the focused pane inside its tab, or restores the layout.
     TogglePaneZoom,
+    /// Shell integration: scrolls to the previous command's prompt.
+    PrevCommand,
+    /// Shell integration: scrolls to the next command's prompt.
+    NextCommand,
+    /// Copies the output of the selected (or last) command.
+    CopyCommandOutput,
+    /// Copies the selected (or last) command line.
+    CopyCommand,
+    /// Picker over the commands run in this connection's tabs.
+    CommandHistory,
+    /// Shows the lines for setting up shell integration by hand.
+    ShellIntegrationHelp,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -408,6 +461,14 @@ pub struct Settings {
     /// Local shell tabs: default shell and user profiles. Boxed to keep
     /// `Settings` small (it travels in events by value).
     pub local_shells: Box<crate::local::LocalShellSettings>,
+    /// Shell integration for connections that do not choose their own.
+    pub shell_integration: ShellIntegration,
+    /// Notify when a command that ran at least this many seconds finishes
+    /// while its pane is not in focus (0 = never).
+    pub command_notify_secs: u32,
+    /// Command text also in Windows notifications (Action Center); off:
+    /// commands can hold secrets. In-app notifications always show it.
+    pub command_in_system_notifications: bool,
 }
 
 impl Default for Settings {
@@ -457,6 +518,9 @@ impl Default for Settings {
             highlight_enabled: true,
             highlight_rules: default_highlight_rules(),
             local_shells: Default::default(),
+            shell_integration: ShellIntegration::default(),
+            command_notify_secs: 10,
+            command_in_system_notifications: false,
         }
     }
 }
@@ -728,6 +792,9 @@ pub struct Connection {
     /// RDP only: domain, desktop size, colors, clipboard.
     #[serde(skip_serializing_if = "RdpOptions::is_default")]
     pub rdp: RdpOptions,
+    /// SSH only: shell integration of this connection's tabs.
+    #[serde(skip_serializing_if = "ShellIntegrationMode::is_default")]
+    pub shell_integration: ShellIntegrationMode,
 }
 
 /// Remote desktop settings of an RDP connection.
@@ -803,6 +870,7 @@ impl Default for Connection {
             forward_agent: false,
             session_log: LogMode::Default,
             rdp: RdpOptions::default(),
+            shell_integration: ShellIntegrationMode::Default,
         }
     }
 }
@@ -1487,6 +1555,22 @@ identity = "99999999-9999-9999-9999-999999999999"
             uuid("11111111-1111-1111-1111-111111111111"),
             p.identities[0].id
         );
+    }
+
+    #[test]
+    fn shell_integration_defaults_for_old_files() {
+        let old: Profile = toml::from_str(V1).unwrap();
+        assert!(
+            old.connections
+                .iter()
+                .all(|c| c.shell_integration == ShellIntegrationMode::Default)
+        );
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(!text.contains("shell_integration"), "{text}");
+        let s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.shell_integration, ShellIntegration::Off);
+        assert_eq!(s.command_notify_secs, 10);
+        assert!(!s.command_in_system_notifications);
     }
 
     #[test]

@@ -206,6 +206,23 @@ pub const TAG_COLORS: [TagColor; 9] = [
 ];
 
 /// Session log choices of a connection and their labels.
+/// Shell integration choices of a connection.
+pub const SHELL_MODES: [(crate::model::ShellIntegrationMode, &str); 4] = [
+    (
+        crate::model::ShellIntegrationMode::Default,
+        "shell.mode.default",
+    ),
+    (crate::model::ShellIntegrationMode::Off, "shell.mode.off"),
+    (
+        crate::model::ShellIntegrationMode::Automatic,
+        "shell.mode.automatic",
+    ),
+    (
+        crate::model::ShellIntegrationMode::Manual,
+        "shell.mode.manual",
+    ),
+];
+
 pub const LOG_MODES: [(crate::model::LogMode, &str); 3] = [
     (crate::model::LogMode::Default, "log.mode.default"),
     (crate::model::LogMode::On, "log.mode.on"),
@@ -321,6 +338,8 @@ pub struct ConnectionEditor {
     forward_agent: bool,
     /// Session log: default, on or off.
     session_log: ChoiceSelect<crate::model::LogMode>,
+    /// Shell integration: global default, off, automatic or manual.
+    shell_integration: ChoiceSelect<crate::model::ShellIntegrationMode>,
     /// The profile's connections, to check the jump host chain.
     connections: Vec<Connection>,
     /// RDP: domain, desktop size ((0, 0) = follow the tab), colors, clipboard.
@@ -606,6 +625,18 @@ impl ConnectionEditor {
             window,
             cx,
         );
+        let shell_integration = choice_select(
+            SHELL_MODES
+                .iter()
+                .map(|(m, key)| Choice {
+                    label: t!(*key).to_string().into(),
+                    value: *m,
+                })
+                .collect(),
+            &conn.shell_integration,
+            window,
+            cx,
+        );
 
         let rdp_domain = cx.new(|cx| {
             InputState::new(window, cx)
@@ -651,6 +682,7 @@ impl ConnectionEditor {
             forwards,
             forward_agent,
             session_log,
+            shell_integration,
             connections: profile.connections.clone(),
             rdp_domain,
             rdp_size,
@@ -746,6 +778,15 @@ impl ConnectionEditor {
                 .selected_value()
                 .copied()
                 .unwrap_or_default(),
+            shell_integration: if protocol.is_ssh() {
+                self.shell_integration
+                    .read(cx)
+                    .selected_value()
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                crate::model::ShellIntegrationMode::Default
+            },
             rdp: if protocol.is_rdp() {
                 let (width, height) = self
                     .rdp_size
@@ -1246,6 +1287,16 @@ impl Render for ConnectionEditor {
                             Select::new(&self.session_log)
                                 .id("session-log")
                                 .accessibility_label(l("log.editor_label")),
+                        ),
+                )
+                .child(
+                    field()
+                        .label(l("shell.editor_label"))
+                        .description(l("shell.editor_hint"))
+                        .child(
+                            Select::new(&self.shell_integration)
+                                .id("shell-integration")
+                                .accessibility_label(l("shell.editor_label")),
                         ),
                 )
             })

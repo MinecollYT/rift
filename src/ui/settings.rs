@@ -1809,6 +1809,8 @@ fn terminal_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                 .field(field!(bell)),
             ),
     ]);
+    page.sections
+        .push(terminal_extras::shell_integration_section(m));
     page.sections.push(terminal_extras::log_section(cx));
     page.sections.extend(terminal_extras::highlight_sections(m));
     page.extra.push(terminal_extras::highlight_extra());

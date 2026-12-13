@@ -124,6 +124,16 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   animations off; also on the pane header in a split), its tooltip names the file.
 - Highlighting rules: words or regular expressions in a color of your choice (error, warning, ok
   preset). Display only, copy and search see the plain text.
+- Shell integration (OSC 133, the standard also used by VS Code, Windows Terminal and iTerm2): a
+  colored bar left of each command (green ok, red error), exit code and duration on hover, the
+  command pinned at the top while you scroll through its long output, Ctrl+Up / Ctrl+Down jumps
+  between prompts, copy a command or its output (right-click, palette or a key), a command history
+  picker (Ctrl+Shift+R; Enter inserts, Shift+Enter runs; in memory only), and a notification when a
+  long command (default 10 s) finishes while its tab is out of view. Per connection Off, Automatic
+  (Rift sends a small one-line script into the session after login for bash, zsh and fish; nothing is
+  written on the server, it also turns on follow-folder) or Manual (lines to copy into `.bashrc`,
+  `.zshrc`, `config.fish`). Shells that already send the marks (starship, VS Code setup) need nothing.
+  Local PowerShell tabs can turn it on too; cmd is not supported.
 - Server widgets for the active tab: CPU with history, RAM and swap, load, disks, network, uptime
   and OS, plus your own command widgets, in the sidebar or a status bar. Read over the open SSH
   connection, nothing to install on the server. Each built-in widget has its own refresh interval
@@ -248,6 +258,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - Customize language, theme, accent color, font and size with a live preview, tick existing keys from
   `%USERPROFILE%\.ssh` and the running SSH agent to turn them into identities, choose the config
   folder.
+- Asks once whether to turn on shell integration (Off preselected, with what it does and that
+  it sends a small script into the session).
 - Everything is preselected: Enter applies, Esc skips. It can be reopened in Settings > About.
 
 ### Updates, install, languages
@@ -315,6 +327,8 @@ bindings can be changed in Settings > Keyboard.
 | New local shell tab | Ctrl+Shift+L |
 | File panel | Ctrl+Shift+E |
 | Maximize / restore pane | Ctrl+Shift+Z |
+| Previous / next command (shell integration) | Ctrl+Up / Ctrl+Down |
+| Command history | Ctrl+Shift+R |
 
 In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes.
 
@@ -338,6 +352,16 @@ In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes
   binary. Rift verifies signature and hash, requires a strictly newer version (no downgrade) and runs
   nothing otherwise. You can verify a download yourself with `ssh-keygen -Y verify`; the public key is
   `RELEASE_PUBKEY` in `src/update.rs`.
+- **Shell integration types only a fixed script.** In Automatic mode Rift sends one fixed line from
+  the binary (no user data or server output interpolated) into SSH terminal sessions only (never SFTP,
+  FTP or RDP), only after the login shell reported itself as bash, zsh or fish, only before you typed
+  anything, never when a startup command is set and never when the shell already sends OSC 133 marks.
+  Nothing is written on the server. Off is the default. Command lines seen through it are kept in
+  memory for the history picker and never logged. The snippet carries a random per-session nonce;
+  reported command lines and history entries need it, so server output or a nested shell cannot
+  plant commands in the history. History entries are single-line, without control or invisible
+  bidi characters, and are inserted with bracketed paste. Windows notifications leave the command
+  out unless you turn that on.
 - The release signing key stays on the maintainer's PC, never in the repo or CI.
 
 ## Privacy
@@ -396,6 +420,9 @@ Limits:
 - Built but not yet clicked through by hand in the running app: everything added on 2026-12-13
   (palette, quick connect, windows, local shells, file panel, key manager, tools, logging,
   highlighting, agent forwarding, Windows Hello). Automated tests cover their logic.
+- Shell integration: not yet clicked through by hand; zsh and fish snippets are untested against real
+  shells (bash and PowerShell were run). A command's mark is dropped when narrowing the window cuts off the
+  marked cell.
 - File panel: no folder upload/download yet. RDP: not yet tested by hand against a Windows host with NLA.
 - Import from Royal TS and mRemoteNG: not yet (they need export files). No cloud sync (by design).
 

@@ -18,6 +18,7 @@ mod platform;
 mod rdp;
 mod secrets;
 mod share;
+mod shell_integration;
 mod ssh;
 mod store;
 mod term;

@@ -45,6 +45,7 @@ const ACTIONS: &[Action] = &[
     Action::RunMacro,
     Action::OpenSettings,
     Action::ToggleFullscreen,
+    Action::ShellIntegrationHelp,
 ];
 
 /// Shortcut actions that only a focused terminal handles.
@@ -56,6 +57,11 @@ const TERMINAL_ACTIONS: &[Action] = &[
     Action::ZoomIn,
     Action::ZoomOut,
     Action::ZoomReset,
+    Action::CommandHistory,
+    Action::PrevCommand,
+    Action::NextCommand,
+    Action::CopyCommandOutput,
+    Action::CopyCommand,
 ];
 
 /// Where connections, shells and the tools can open from the palette.

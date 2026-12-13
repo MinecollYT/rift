@@ -57,6 +57,12 @@ pub struct TermCore {
     /// Watches the output for OSC 7 (current folder, see `osc7`).
     osc7: super::osc7::Scanner,
     cwd: super::osc7::CwdSignal,
+    /// Watches the output for shell integration marks (OSC 133 / 633).
+    osc133: super::osc133::Scanner,
+    pub(super) blocks: super::blocks::Blocks,
+    /// Rows of an injected integration line to wipe when the shell reports
+    /// it is ready (see `shell_integration`).
+    erase_on_ready: Option<u16>,
 }
 
 /// alacritty asserts on degenerate sizes, so clamp to its minimum.
@@ -82,12 +88,37 @@ impl TermCore {
             generation: 0,
             osc7: super::osc7::Scanner::default(),
             cwd: super::osc7::CwdSignal::default(),
+            osc133: super::osc133::Scanner::default(),
+            blocks: super::blocks::Blocks::default(),
+            erase_on_ready: None,
         }
     }
 
     /// Feeds raw bytes from the remote side through the VT parser.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
+        let marks = self.osc133.feed(bytes);
+        let mut done = 0;
+        for found in marks {
+            // Parse up to the mark, so the cursor is where the shell put it.
+            self.parser.advance(&mut self.term, &bytes[done..found.end]);
+            done = found.end;
+            // A synchronized update would hold that output back; draw it
+            // now so the mark lands on the right cell.
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.parser.stop_sync(&mut self.term);
+            }
+            if let super::osc133::Mark::Property(key, _) = &found.mark
+                && key == crate::shell_integration::READY
+                && let Some(rows) = self.erase_on_ready.take()
+            {
+                // Wipe the echoed setup line locally (the prompt it was
+                // typed at goes too; the shell draws a new one).
+                let wipe = format!("\r\x1b[{rows}A\x1b[J");
+                self.parser.advance(&mut self.term, wipe.as_bytes());
+            }
+            self.blocks.on_mark(found.mark, &mut self.term);
+        }
+        self.parser.advance(&mut self.term, &bytes[done..]);
         self.generation = self.generation.wrapping_add(1);
         if let Some(cwd) = self.osc7.feed(bytes)
             && let Ok(mut slot) = self.cwd.lock()
@@ -124,7 +155,19 @@ impl TermCore {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(size(cols, rows));
+        self.blocks.resized();
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// An integration setup line of `len` characters is about to be typed at
+    /// the cursor: remembers how many rows its echo takes, to wipe them when
+    /// the shell reports ready. `None` cancels.
+    pub fn arm_erase(&mut self, len: Option<usize>) {
+        self.erase_on_ready = len.map(|len| {
+            let cols = self.term.columns().max(1);
+            let col = self.term.grid().cursor.point.column.0;
+            u16::try_from((col + len).div_ceil(cols).max(1)).unwrap_or(u16::MAX)
+        });
     }
 
     /// Takes the bytes the terminal wants to write back to the remote side.

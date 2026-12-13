@@ -1144,6 +1144,23 @@ mod tests {
     }
 
     #[test]
+    fn shell_integration_choice_travels() {
+        let mut p = sample();
+        p.connections[0].shell_integration = crate::model::ShellIntegrationMode::Automatic;
+        let b = read(&export(&p, None, None).unwrap(), None).unwrap();
+        let prep = prepare(b, "work", &[]);
+        assert_eq!(
+            prep.profile.connections[0].shell_integration,
+            crate::model::ShellIntegrationMode::Automatic
+        );
+        // Unset stays out of the file.
+        assert_eq!(
+            prep.profile.connections[1].shell_integration,
+            crate::model::ShellIntegrationMode::Default
+        );
+    }
+
+    #[test]
     fn export_leaves_out_session_log_choice() {
         let mut p = sample();
         p.connections[0].session_log = crate::model::LogMode::On;

@@ -33,19 +33,42 @@ pub(super) fn local_page(m: &Entity<SettingsModel>) -> Page {
     profiles.wide = Some(element(move |_, cx| profile_list(&list, cx)));
     profiles.bare = true;
     Page::new(vec![
-        Section::new().row(
-            Row::new(
-                "local-default",
-                IconName::SquareTerminal,
-                "settings.local.default",
-                Control::Element(element(move |_, cx| default_button(&dflt, cx))),
+        Section::new()
+            .row(
+                Row::new(
+                    "local-default",
+                    IconName::SquareTerminal,
+                    "settings.local.default",
+                    Control::Element(element(move |_, cx| default_button(&dflt, cx))),
+                )
+                .desc("settings.local.default_desc")
+                .field(Some(Field {
+                    changed: |s, d| s.local_shells.default != d.local_shells.default,
+                    reset: |s, d| s.local_shells.default = d.local_shells.default.clone(),
+                })),
             )
-            .desc("settings.local.default_desc")
-            .field(Some(Field {
-                changed: |s, d| s.local_shells.default != d.local_shells.default,
-                reset: |s, d| s.local_shells.default = d.local_shells.default.clone(),
-            })),
-        ),
+            .row(
+                Row::new(
+                    "local-pwsh-integration",
+                    IconName::SquareTerminal,
+                    "settings.local.powershell_integration",
+                    Control::Switch(
+                        |s| s.local_shells.powershell_integration,
+                        |s, v| s.local_shells.powershell_integration = v,
+                    ),
+                )
+                .desc("settings.local.powershell_integration_desc")
+                .field(Some(Field {
+                    changed: |s, d| {
+                        s.local_shells.powershell_integration
+                            != d.local_shells.powershell_integration
+                    },
+                    reset: |s, d| {
+                        s.local_shells.powershell_integration =
+                            d.local_shells.powershell_integration
+                    },
+                })),
+            ),
         profiles,
         Section::new().row(Row::new(
             "local-add",

@@ -17,6 +17,10 @@ pub struct LocalShellSettings {
     /// (PowerShell 7, Windows PowerShell, Command Prompt).
     pub default: String,
     pub profiles: Vec<LocalProfile>,
+    /// PowerShell tabs start with Rift's shell integration (command blocks).
+    /// Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub powershell_integration: bool,
 }
 
 /// A user-made local shell. The command line is the user's own, so it is
@@ -227,6 +231,7 @@ mod tests {
                 color: Some(TagColor::Green),
                 ..LocalProfile::default()
             }],
+            powershell_integration: true,
         };
         let text = toml::to_string(&s).unwrap();
         assert_eq!(toml::from_str::<LocalShellSettings>(&text).unwrap(), s);

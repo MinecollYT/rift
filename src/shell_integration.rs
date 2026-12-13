@@ -1,0 +1,349 @@
+//! Shell integration ("warpify"): fixed shell snippets that make bash, zsh,
+//! fish and PowerShell send OSC 133 marks (command blocks) and OSC 7 (the
+//! current folder), and the small handshake that installs them into a live
+//! SSH session.
+//!
+//! Design decisions (see `docs/design.md`):
+//! - Every snippet is a constant. Nothing from the server, the connection or
+//!   the user is ever put into what Rift types.
+//! - Nothing is written on the server: the snippet lives in the running
+//!   shell only and is gone with it.
+//! - Automatic mode types only into an SSH terminal whose login shell
+//!   (`$SHELL`, read on a separate exec channel) is bash, zsh or fish, and
+//!   only when the connection has no startup command and the shell did not
+//!   send marks of its own (starship, VS Code, fish 4).
+//! - Handshake: a short first line (leading space: kept out of the history
+//!   where `HISTCONTROL`/`HIST_IGNORE_SPACE` allow) turns echo off, reports
+//!   the running shell through `OSC 633;P;RiftReady=<bash>,<zsh>,<fish>` and
+//!   reads one more line; Rift answers with the snippet for that shell (not
+//!   echoed) or an empty line. Rift wipes the echoed first line on its own
+//!   screen, so the session looks untouched.
+//! - Each snippet guards itself (`__rift_si`), so a second run does nothing,
+//!   and wraps existing hooks instead of replacing them.
+
+/// Property the probe line reports (`633;P;RiftReady=...`).
+pub const READY: &str = "RiftReady";
+
+/// Shells Rift has a snippet for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    pub const ALL: [Shell; 3] = [Shell::Bash, Shell::Zsh, Shell::Fish];
+
+    /// The shell of a login shell path (`/bin/bash`, `/usr/bin/zsh`).
+    pub fn from_login(path: &str) -> Option<Shell> {
+        let name = path.trim().rsplit('/').next()?.trim_start_matches('-');
+        match name {
+            "bash" => Some(Shell::Bash),
+            "zsh" => Some(Shell::Zsh),
+            "fish" => Some(Shell::Fish),
+            _ => None,
+        }
+    }
+
+    /// The running shell from the probe's report (`<bash>,<zsh>,<fish>`
+    /// versions, empty where it is not that shell).
+    pub fn from_ready(payload: &str) -> Option<Shell> {
+        Shell::ALL
+            .into_iter()
+            .zip(payload.splitn(3, ','))
+            .find(|(_, v)| !v.trim().is_empty())
+            .map(|(shell, _)| shell)
+    }
+
+    /// File the lines go into for manual setup.
+    pub fn rc_file(self) -> &'static str {
+        match self {
+            Shell::Bash => "~/.bashrc",
+            Shell::Zsh => "~/.zshrc",
+            Shell::Fish => "~/.config/fish/config.fish",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shell::Bash => "bash",
+            Shell::Zsh => "zsh",
+            Shell::Fish => "fish",
+        }
+    }
+
+    /// The snippet as lines for an rc file.
+    pub fn snippet(self) -> &'static str {
+        match self {
+            Shell::Bash => BASH,
+            Shell::Zsh => ZSH,
+            Shell::Fish => FISH,
+        }
+    }
+
+    /// The snippet as the one line Rift types after the probe (newline at
+    /// the end). bash and zsh lines end in `;` where needed; fish lines
+    /// are joined with `; `.
+    pub fn inject_line(self) -> String {
+        let sep = match self {
+            Shell::Fish => "; ",
+            Shell::Bash | Shell::Zsh => " ",
+        };
+        let mut line = self
+            .snippet()
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(sep);
+        line.push('\n');
+        line
+    }
+
+    /// The first line Rift types (newline at the end), chosen by the login
+    /// shell. The POSIX one also works when bash or zsh start another shell.
+    pub fn probe_line(self) -> &'static str {
+        match self {
+            Shell::Bash | Shell::Zsh => PROBE_POSIX,
+            Shell::Fish => PROBE_FISH,
+        }
+    }
+}
+
+/// Probe for bash and zsh (and any POSIX shell they hand over to).
+const PROBE_POSIX: &str = " stty -echo; printf '\\033]633;P;RiftReady=%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; eval \"$(head -n1)\"; stty echo\n";
+
+/// Probe for fish (every 3.x; `$(...)` needs 3.4).
+const PROBE_FISH: &str = " stty -echo; printf '\\e]633;P;RiftReady=,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\n";
+
+/// What Rift answers a probe with: the session nonce (an unexported shell
+/// variable; the snippet sends it with each prompt and command line, so
+/// marks from anything else, e.g. server output or a nested shell, are not
+/// trusted) and the matching snippet, or an empty line so the waiting
+/// `head` returns. The nonce is the only value put into the line and must
+/// be alphanumeric.
+pub fn answer(payload: &str, nonce: &str) -> String {
+    let Some(shell) = Shell::from_ready(payload) else {
+        return "\n".to_string();
+    };
+    if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return shell.inject_line();
+    }
+    let set = match shell {
+        Shell::Fish => format!("set -g __rift_nonce {nonce}; "),
+        Shell::Bash | Shell::Zsh => format!("__rift_nonce={nonce}; "),
+    };
+    set + &shell.inject_line()
+}
+
+/// A fresh nonce for [`answer`].
+pub fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+const BASH: &str = r#"if [ -z "${__rift_si-}" ]; then
+__rift_si=1;
+__rift_prompt() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$PWD" "${__rift_nonce-}"; return $s; };
+__rift_ps1() { local s=$?; case "$PS1" in *'133;B'*) ;; *) PS1='\[\033]133;A\007\]'"$PS1"'\[\033]133;B\007\]';; esac; return $s; };
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND=(__rift_prompt "${PROMPT_COMMAND[@]}" __rift_ps1); else PROMPT_COMMAND=$'__rift_prompt\n'"${PROMPT_COMMAND-}"$'\n__rift_ps1'; fi;
+PS0="${PS0-}"'\033]133;C\007';
+fi"#;
+
+const ZSH: &str = r#"if [[ -z "${__rift_si-}" ]]; then
+__rift_si=1;
+__rift_esc() { local s="${1//\\/\\\\}"; s="${s//;/\\x3b}"; s="${s//$'\n'/\\x0a}"; s="${s//$'\e'/\\x1b}"; s="${s//$'\a'/\\x07}"; print -rn -- "$s"; };
+__rift_precmd() { local s=$?; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$HOST" "$PWD" "${__rift_nonce-}"; return $s; };
+__rift_ps1() { [[ "$PS1" == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"$'%{\e]133;B\a%}'; };
+__rift_preexec() { __rift_run=1; printf '\033]633;E;%s;%s\007\033]133;C\007' "$(__rift_esc "$1")" "${__rift_nonce-}"; };
+precmd_functions=(__rift_precmd ${precmd_functions[@]} __rift_ps1);
+preexec_functions+=(__rift_preexec);
+fi"#;
+
+const FISH: &str = r#"if not set -q __rift_si
+set -g __rift_si 1
+function __rift_st; return $argv[1]; end
+function __rift_postexec --on-event fish_postexec; printf '\e]133;D;%s\a' $status; end
+function __rift_preexec --on-event fish_preexec; set -l c (string replace -a -- '\\' '\\\\' $argv[1] | string replace -a -- ';' '\\x3b' | string replace -a -- \e '\\x1b' | string replace -a -- \a '\\x07'); printf '\e]633;E;%s;%s\a\e]133;C\a' (string join '\\x0a' $c) "$__rift_nonce"; end
+functions -q fish_prompt; and functions -c fish_prompt __rift_orig_prompt
+function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]633;P;RiftNonce=%s\a\e]133;A\a' $hostname $PWD "$__rift_nonce"; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
+end"#;
+
+/// PowerShell (5.1 and 7): wraps `prompt` (D, A, B) and PSReadLine's
+/// history handler (C). For local tabs (`-EncodedCommand`) and `$PROFILE`.
+pub const POWERSHELL: &str = r#"if (-not $global:__rift_si) {
+  $global:__rift_si = $true
+  $global:__rift_hist = -1
+  $global:__rift_orig = $function:prompt
+  function global:prompt {
+    $ok = $global:?
+    $code = $global:LASTEXITCODE
+    $e = [char]27; $b = [char]7
+    $out = ''
+    $h = Get-History -Count 1
+    if ($h -and $h.Id -ne $global:__rift_hist) {
+      $global:__rift_hist = $h.Id
+      $ec = if ($ok) { 0 } elseif ($code) { $code } else { 1 }
+      $out += "$e]133;D;$ec$b"
+    }
+    $out += "$e]133;A$b"
+    $p = & $global:__rift_orig
+    $global:LASTEXITCODE = $code
+    "$out$p$e]133;B$b"
+  }
+  if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
+    $global:__rift_ah = (Get-PSReadLineOption).AddToHistoryHandler
+    Set-PSReadLineOption -AddToHistoryHandler {
+      param($line)
+      [Console]::Write("$([char]27)]133;C$([char]7)")
+      if ($global:__rift_ah) { $global:__rift_ah.Invoke($line) } else { $true }
+    }
+  }
+}"#;
+
+/// Arguments that start PowerShell with the integration (after `-NoLogo`).
+pub fn powershell_args() -> Vec<String> {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = POWERSHELL
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    vec![
+        "-NoExit".into(),
+        "-EncodedCommand".into(),
+        base64::engine::general_purpose::STANDARD.encode(utf16),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ShellIntegration, ShellIntegrationMode};
+
+    #[test]
+    fn login_shell_detection() {
+        assert_eq!(Shell::from_login("/bin/bash\n"), Some(Shell::Bash));
+        assert_eq!(Shell::from_login("/usr/local/bin/zsh"), Some(Shell::Zsh));
+        assert_eq!(Shell::from_login("/usr/bin/fish"), Some(Shell::Fish));
+        assert_eq!(Shell::from_login("-bash"), Some(Shell::Bash));
+        for other in [
+            "/bin/sh",
+            "/bin/tcsh",
+            "$SHELL",
+            "",
+            "cmd.exe",
+            "/bin/bash5",
+        ] {
+            assert_eq!(Shell::from_login(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn ready_report_picks_the_running_shell() {
+        assert_eq!(Shell::from_ready("5.2.15(1)-release,,"), Some(Shell::Bash));
+        assert_eq!(Shell::from_ready(",5.9,"), Some(Shell::Zsh));
+        assert_eq!(Shell::from_ready(",,3.7.1"), Some(Shell::Fish));
+        assert_eq!(Shell::from_ready(",,"), None);
+        assert_eq!(Shell::from_ready(""), None);
+        // Unknown shell: an empty line releases the waiting `head`.
+        assert_eq!(answer(",,", "abc"), "\n");
+        assert_eq!(answer(",5.9,", ""), Shell::Zsh.inject_line());
+    }
+
+    #[test]
+    fn answer_carries_only_an_alphanumeric_nonce() {
+        let n = new_nonce();
+        assert!(n.len() >= 32 && n.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(
+            answer("5.2,,", "ab12"),
+            format!("__rift_nonce=ab12; {}", Shell::Bash.inject_line())
+        );
+        assert!(answer(",,3.7", "ab12").starts_with("set -g __rift_nonce ab12; "));
+        // Anything else is never typed.
+        assert_eq!(answer("5.2,,", "a; rm -rf ~"), Shell::Bash.inject_line());
+        // Every snippet sends the nonce with prompts; zsh/fish also with `633;E`.
+        for s in [BASH, ZSH, FISH] {
+            assert!(s.contains("633;P;RiftNonce=%s"), "{s}");
+        }
+        assert!(ZSH.contains("633;E;%s;%s"));
+        assert!(FISH.contains("633;E;%s;%s"));
+        assert!(!BASH.contains("export"));
+    }
+
+    #[test]
+    fn snippets_are_idempotent_and_keep_existing_hooks() {
+        assert!(BASH.starts_with(r#"if [ -z "${__rift_si-}" ]; then"#));
+        assert!(BASH.contains("__rift_si=1;"));
+        assert!(ZSH.starts_with(r#"if [[ -z "${__rift_si-}" ]]; then"#));
+        assert!(FISH.starts_with("if not set -q __rift_si"));
+        assert!(POWERSHELL.starts_with("if (-not $global:__rift_si) {"));
+        // Existing hooks run too: prepended / appended, never replaced.
+        assert!(BASH.contains(r#""${PROMPT_COMMAND[@]}""#));
+        assert!(BASH.contains(r#""${PROMPT_COMMAND-}""#));
+        assert!(BASH.contains(r#"PS0="${PS0-}""#));
+        assert!(ZSH.contains("${precmd_functions[@]}"));
+        assert!(ZSH.contains("preexec_functions+=("));
+        assert!(FISH.contains("functions -c fish_prompt __rift_orig_prompt"));
+        assert!(POWERSHELL.contains("$global:__rift_orig = $function:prompt"));
+        assert!(POWERSHELL.contains("$global:__rift_ah.Invoke($line)"));
+        // A prompt that already has marks is not wrapped again.
+        assert!(BASH.contains("*'133;B'*) ;;"));
+        assert!(ZSH.contains("[[ \"$PS1\" == *'133;B'* ]] ||"));
+        // Every snippet emits all four marks and the folder.
+        for s in [BASH, ZSH, FISH] {
+            for m in ["133;A", "133;B", "133;C", "133;D", "]7;file://"] {
+                assert!(s.contains(m), "{m} missing");
+            }
+        }
+    }
+
+    #[test]
+    fn inject_lines_are_single_short_lines() {
+        for shell in Shell::ALL {
+            let line = shell.inject_line();
+            assert_eq!(line.matches('\n').count(), 1, "{shell:?}");
+            assert!(line.ends_with('\n'));
+            // Canonical tty lines hold 4095 bytes.
+            assert!(line.len() < 4000, "{shell:?}: {}", line.len());
+            assert!(!line.contains('\r'));
+            let probe = shell.probe_line();
+            assert!(probe.starts_with(' '), "kept out of the history");
+            assert!(probe.ends_with('\n') && probe.matches('\n').count() == 1);
+            assert!(probe.contains("stty -echo") && probe.contains("stty echo"));
+            assert!(probe.contains(READY));
+        }
+        assert!(Shell::Fish.inject_line().contains("__rift_si 1; function"));
+        assert!(Shell::Bash.inject_line().contains("then __rift_si=1;"));
+    }
+
+    #[test]
+    fn powershell_runs_encoded() {
+        let args = powershell_args();
+        assert_eq!(
+            args[..2],
+            ["-NoExit".to_string(), "-EncodedCommand".to_string()]
+        );
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&args[2])
+            .unwrap();
+        let utf16: Vec<u16> = bytes
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), POWERSHELL);
+    }
+
+    #[test]
+    fn setting_resolution_global_vs_connection() {
+        use ShellIntegration as G;
+        use ShellIntegrationMode as M;
+        for g in [G::Off, G::Automatic, G::Manual] {
+            assert_eq!(M::Default.resolve(g), g);
+            assert_eq!(M::Off.resolve(g), G::Off);
+            assert_eq!(M::Automatic.resolve(g), G::Automatic);
+            assert_eq!(M::Manual.resolve(g), G::Manual);
+        }
+        assert_eq!(G::default(), G::Off, "safe default");
+        assert!(M::default().is_default());
+    }
+}

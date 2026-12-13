@@ -48,6 +48,7 @@ use crate::ssh::{
 use crate::ui::notice::{self, Tone};
 
 mod search_bar;
+mod shell_ui;
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 72.0;
@@ -442,6 +443,8 @@ pub struct TerminalView {
     /// Session of an SFTP connection: no shell, only the login prompts,
     /// notices and Reconnect are drawn (inside its file panel).
     files_only: bool,
+    /// Command blocks, shell integration setup (see `shell_ui`).
+    shell: shell_ui::ShellUi,
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
@@ -512,6 +515,7 @@ impl TerminalView {
             highlighter: highlighter(settings),
             highlight_rules: (settings.highlight_enabled, settings.highlight_rules.clone()),
             files_only: false,
+            shell: shell_ui::ShellUi::new(settings),
             #[cfg(debug_assertions)]
             frames: Rc::new(Cell::new(FrameStats::default())),
         }
@@ -529,6 +533,7 @@ impl TerminalView {
         let log = target.conn.session_log.enabled(settings);
         let mut view = Self::new(session, events, title, settings, window, cx);
         view.target = Some(target);
+        view.resolve_shell_mode(settings);
         if log {
             view.start_log(cx);
         }
@@ -637,6 +642,8 @@ impl TerminalView {
     ) {
         // Applies to the next log started; a running one keeps its file.
         self.log_config = LogConfig::from_settings(settings);
+        // The mode applies from the next (re)connect.
+        self.resolve_shell_mode(settings);
         if self.highlight_rules.0 != settings.highlight_enabled
             || self.highlight_rules.1 != settings.highlight_rules
         {
@@ -854,6 +861,7 @@ impl TerminalView {
                     self.ring(cx);
                 }
                 self.search_output(cx);
+                self.shell_output(window, cx);
             }
             Msg::Event(ev) => {
                 self.on_event(ev, window, cx);
@@ -900,6 +908,7 @@ impl TerminalView {
                 self.phase = Phase::Connected;
                 self.prompt = None;
                 cx.emit(SessionChanged);
+                self.start_shell_setup(cx);
                 // Take the keys back from the prompt, but never from another tab.
                 if self.focus.contains_focused(window, cx) {
                     window.focus(&self.focus, cx);
@@ -1058,6 +1067,7 @@ impl TerminalView {
         }
         // Send before taking the terminal lock, which can wait for the pump.
         self.session.write(bytes);
+        self.shell.typed = true;
         {
             let mut t = self.term.ui();
             t.scroll_to_bottom();
@@ -1144,6 +1154,9 @@ impl TerminalView {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.gutter_click(ev, cx) {
+            return;
+        }
         let Some(g) = self.geometry.get() else {
             return;
         };
@@ -1224,7 +1237,12 @@ impl TerminalView {
 
     /// The grid itself: measures cells, resizes the terminal and session,
     /// takes a snapshot, then paints backgrounds, text and cursor.
-    fn grid(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn grid(
+        &self,
+        focused: bool,
+        bars: Vec<shell_ui::Bar>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let pal = Palette::campbell(theme.is_dark());
         let cursor_color = theme.caret;
@@ -1444,6 +1462,15 @@ impl TerminalView {
                         window.paint_quad(fill(bounds, flash_color));
                     }
                 });
+                // Command block marks in the left padding, visible rows only.
+                for (from, to, color) in &bars {
+                    let y = bounds.origin.y + line_h * *from as f32;
+                    let h = line_h * (to + 1 - from) as f32;
+                    window.paint_quad(fill(
+                        Bounds::new(point(bounds.origin.x - px(6.), y), size(px(3.), h)),
+                        *color,
+                    ));
+                }
                 #[cfg(debug_assertions)]
                 frames.set(frames.get().record(started.elapsed()));
                 #[cfg(not(debug_assertions))]
@@ -2002,7 +2029,11 @@ impl Render for TerminalView {
                 .into_any_element();
         }
         let focused = self.focus.is_focused(window);
-        let grid = self.grid(focused, cx);
+        let bars = self.shell_frame(cx);
+        let integrated = !bars.is_empty() || self.term.ui().integrated();
+        let grid = self.grid(focused, bars, cx);
+        let sticky = self.render_sticky(cx);
+        let badge = self.render_hover_badge(cx);
         let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
         let log_error = self.render_log_error(cx);
@@ -2046,41 +2077,78 @@ impl Render for TerminalView {
                 cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)),
             )
             .on_action(cx.listener(|this, _: &cmd::Find, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &cmd::PrevCommand, _, cx| this.jump_command(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &cmd::NextCommand, _, cx| this.jump_command(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &cmd::CopyCommandOutput, _, cx| this.copy_block(true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &cmd::CopyCommand, _, cx| this.copy_block(false, cx)))
+            .on_action(cx.listener(|this, _: &cmd::CommandHistory, window, cx| {
+                this.open_history(window, cx)
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| this.right_click(cx)),
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.shell_menu_target(ev);
+                    this.right_click(cx)
+                }),
             )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.shell_hover(ev, cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.scroll_wheel(ev, cx)))
             .child(grid)
+            .children(sticky)
+            .children(badge)
             .children(search)
             .children(overlay)
             .children(log_error);
         if self.look.copy_mode == CopyMode::WindowsTerminal {
             let focus = self.focus.clone();
             base.context_menu(move |menu, _, _| {
-                menu.action_context(focus.clone())
-                    .action(
-                        t!("terminal.copy").to_string(),
+                let menu = menu.action_context(focus.clone());
+                let menu = if integrated {
+                    menu.action(
+                        t!("action.copy_command_output").to_string(),
                         gpui_component::IconName::Copy,
-                        Box::new(cmd::Copy),
+                        Box::new(cmd::CopyCommandOutput),
                     )
                     .action(
-                        t!("terminal.paste").to_string(),
-                        crate::ui::icons::RiftIcon::ClipboardPaste,
-                        Box::new(cmd::Paste),
+                        t!("action.copy_command").to_string(),
+                        gpui_component::IconName::Copy,
+                        Box::new(cmd::CopyCommand),
                     )
                     .action(
-                        t!("terminal.find").to_string(),
-                        gpui_component::IconName::Search,
-                        Box::new(cmd::Find),
+                        t!("action.command_history").to_string(),
+                        crate::ui::icons::RiftIcon::ScrollText,
+                        Box::new(cmd::CommandHistory),
                     )
                     .separator()
-                    .action(
-                        t!("macros.run").to_string(),
-                        crate::ui::icons::RiftIcon::Zap,
-                        Box::new(cmd::RunMacro),
-                    )
+                } else {
+                    menu
+                };
+                menu.action(
+                    t!("terminal.copy").to_string(),
+                    gpui_component::IconName::Copy,
+                    Box::new(cmd::Copy),
+                )
+                .action(
+                    t!("terminal.paste").to_string(),
+                    crate::ui::icons::RiftIcon::ClipboardPaste,
+                    Box::new(cmd::Paste),
+                )
+                .action(
+                    t!("terminal.find").to_string(),
+                    gpui_component::IconName::Search,
+                    Box::new(cmd::Find),
+                )
+                .separator()
+                .action(
+                    t!("macros.run").to_string(),
+                    crate::ui::icons::RiftIcon::Zap,
+                    Box::new(cmd::RunMacro),
+                )
             })
             .into_any_element()
         } else {
