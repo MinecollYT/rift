@@ -1242,8 +1242,14 @@ impl FilePanelView {
                         keep,
                         move |b| async move {
                             let mut r = b.lock().await;
+                            let mut skipped = 0;
                             for (p, e) in &items {
-                                r.apply_attrs(p, e, &change).await?;
+                                skipped += r.apply_attrs(p, e, &change).await?.skipped;
+                            }
+                            if skipped > 0 {
+                                return Err(TransferError::Remote(
+                                    t!("files.perms.skipped", count = skipped).into(),
+                                ));
                             }
                             Ok(())
                         },

@@ -30,8 +30,35 @@ pub(crate) struct FsSftp {
     dirs: HashMap<String, Vec<SftpFile>>,
     next: u32,
     evil: bool,
-    /// Every SETSTAT (path, attributes), recorded instead of applied.
+    /// Every SETSTAT and FSETSTAT (path, attributes), recorded instead of
+    /// applied.
     pub(crate) setstats: Arc<std::sync::Mutex<Vec<(String, FileAttributes)>>>,
+    /// Server path of each open file handle.
+    file_paths: HashMap<String, String>,
+    /// Paths that become links to a root-owned file once their folder was
+    /// listed (an attacker swapping them between listing and change).
+    pub(crate) swap_on_list: Arc<std::sync::Mutex<Vec<String>>>,
+    swapped: std::collections::HashSet<String>,
+    /// Every folder listed (OPENDIR), in order.
+    pub(crate) listed: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Permissions and owners set so far, shown by later stats.
+    set: HashMap<String, FileAttributes>,
+}
+
+/// What a swapped path shows: `lstat` a link, `stat`/`fstat` the
+/// root-owned file it points to.
+fn swapped_attrs(link: bool) -> FileAttributes {
+    let mut a = FileAttributes::empty();
+    if link {
+        a.set_symlink(true);
+    } else {
+        a.set_regular(true);
+    }
+    a.permissions = Some(a.permissions.unwrap_or(0) | 0o640);
+    a.uid = Some(0);
+    a.gid = Some(0);
+    a.size = Some(999);
+    a
 }
 
 pub(crate) const EVIL_NAMES: [&str; 5] = ["../../evil.txt", "..", ".", "a\\..\\b.txt", "/abs.txt"];
@@ -45,6 +72,11 @@ impl FsSftp {
             next: 0,
             evil,
             setstats: Arc::default(),
+            file_paths: HashMap::new(),
+            swap_on_list: Arc::default(),
+            swapped: Default::default(),
+            listed: Arc::default(),
+            set: HashMap::new(),
         }
     }
 
@@ -59,6 +91,31 @@ impl FsSftp {
         } else {
             self.root.join(rel)
         })
+    }
+
+    /// `attrs` of `path` with what SETSTAT changed on it.
+    fn with_set(&self, path: &str, mut attrs: FileAttributes) -> FileAttributes {
+        if let Some(set) = self.set.get(path) {
+            if let Some(p) = set.permissions {
+                let kind = attrs.permissions.unwrap_or(0) & !0o7777;
+                attrs.permissions = Some(kind | p);
+            }
+            attrs.uid = set.uid.or(attrs.uid);
+            attrs.gid = set.gid.or(attrs.gid);
+        }
+        attrs
+    }
+
+    /// Records a SETSTAT / FSETSTAT and keeps its values for later stats.
+    fn record(&mut self, path: String, attrs: FileAttributes) {
+        let e = self
+            .set
+            .entry(path.clone())
+            .or_insert_with(FileAttributes::empty);
+        e.permissions = attrs.permissions.or(e.permissions);
+        e.uid = attrs.uid.or(e.uid);
+        e.gid = attrs.gid.or(e.gid);
+        self.setstats.lock().unwrap().push((path, attrs));
     }
 
     fn handle(&mut self, prefix: &str) -> String {
@@ -116,6 +173,7 @@ impl russh_sftp::server::Handler for FsSftp {
             .map_err(io_code)?;
         let h = self.handle("f");
         self.files.insert(h.clone(), file);
+        self.file_paths.insert(h.clone(), filename);
         Ok(Handle {
             id,
             handle: h.into(),
@@ -129,6 +187,7 @@ impl russh_sftp::server::Handler for FsSftp {
     ) -> Result<Status, Self::Error> {
         let h = key(&handle);
         self.files.remove(&h);
+        self.file_paths.remove(&h);
         self.dirs.remove(&h);
         Ok(ok(id))
     }
@@ -174,12 +233,58 @@ impl russh_sftp::server::Handler for FsSftp {
         let meta = std::fs::metadata(self.local(&path)?).map_err(io_code)?;
         Ok(Attrs {
             id,
-            attrs: FileAttributes::from(&meta),
+            attrs: self.with_set(&path, FileAttributes::from(&meta)),
         })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if self.swapped.contains(&path) {
+            return Ok(Attrs {
+                id,
+                attrs: swapped_attrs(true),
+            });
+        }
         self.stat(id, path).await
+    }
+
+    async fn fstat(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> Result<Attrs, Self::Error> {
+        let h = key(&handle);
+        let path = self.file_paths.get(&h).ok_or(StatusCode::Failure)?;
+        if self.swapped.contains(path) {
+            return Ok(Attrs {
+                id,
+                attrs: swapped_attrs(false),
+            });
+        }
+        let meta = self
+            .files
+            .get(&h)
+            .ok_or(StatusCode::Failure)?
+            .metadata()
+            .map_err(io_code)?;
+        Ok(Attrs {
+            id,
+            attrs: self.with_set(path, FileAttributes::from(&meta)),
+        })
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let path = self
+            .file_paths
+            .get(&key(&handle))
+            .ok_or(StatusCode::Failure)?
+            .clone();
+        self.record(path, attrs);
+        Ok(ok(id))
     }
 
     async fn setstat(
@@ -189,20 +294,29 @@ impl russh_sftp::server::Handler for FsSftp {
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         self.local(&path)?;
-        self.setstats.lock().unwrap().push((path, attrs));
+        self.record(path, attrs);
         Ok(ok(id))
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.listed.lock().unwrap().push(path.clone());
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        for p in self.swap_on_list.lock().unwrap().iter() {
+            if p.strip_prefix(&prefix).is_some_and(|n| !n.contains('/')) {
+                self.swapped.insert(p.clone());
+            }
+        }
         let dir = self.local(&path)?;
         let mut list = Vec::new();
         for e in std::fs::read_dir(dir).map_err(io_code)? {
             let e = e.map_err(io_code)?;
             let meta = e.metadata().map_err(io_code)?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let attrs = self.with_set(&format!("{prefix}{name}"), FileAttributes::from(&meta));
             list.push(SftpFile {
-                filename: e.file_name().to_string_lossy().into_owned(),
+                filename: name,
                 longname: String::new(),
-                attrs: FileAttributes::from(&meta),
+                attrs,
             });
         }
         if self.evil {
@@ -652,6 +766,63 @@ async fn sftp_recursive_permissions_and_owner() {
         assert_eq!((got[0].1.uid, got[0].1.gid), (Some(4242), file.gid));
         assert_eq!(got[0].1.permissions, None);
     }
+}
+
+/// A file and a folder swapped for links between listing and change are
+/// skipped: nothing is set on them or through them, and the walk never
+/// lists the swapped folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_recursive_change_skips_links_swapped_in() {
+    use super::perms::{PermState, Recurse};
+    use super::remote::{AttrChange, Remote};
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("site");
+    for d in ["sub", "sub2"] {
+        std::fs::create_dir_all(site.join(d)).unwrap();
+    }
+    for f in ["a.txt", "b.txt", "sub/c.txt", "sub2/d.txt"] {
+        std::fs::write(site.join(f), b"x").unwrap();
+    }
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let fs = FsSftp::new(root.path(), false);
+    let (calls, listed) = (fs.setstats.clone(), fs.listed.clone());
+    *fs.swap_on_list.lock().unwrap() = vec!["/site/b.txt".into(), "/site/sub2".into()];
+    russh_sftp::server::run(server, fs).await;
+    let mut r = Remote::Sftp(SftpTransfer::over(client).await.unwrap());
+    let listed_site = r.stat("/site").await.unwrap();
+    let change = AttrChange {
+        perms: Some(PermState::exact(0o777)),
+        uid: Some(4242),
+        gid: Some(4243),
+        recurse: Some(Recurse {
+            x_dirs_only: false,
+            ..Recurse::default()
+        }),
+    };
+    let done = r.apply_attrs("/site", &listed_site, &change).await.unwrap();
+    let touched: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    for safe in ["/site", "/site/a.txt", "/site/sub", "/site/sub/c.txt"] {
+        assert!(
+            touched.iter().any(|p| p == safe),
+            "{safe} not changed: {touched:?}"
+        );
+    }
+    for swapped in ["/site/b.txt", "/site/sub2", "/site/sub2/d.txt"] {
+        assert!(
+            !touched.iter().any(|p| p == swapped),
+            "{swapped} changed: {touched:?}"
+        );
+    }
+    assert!(
+        !listed.lock().unwrap().iter().any(|p| p == "/site/sub2"),
+        "walked into a link"
+    );
+    assert_eq!(done.skipped, 2, "{done:?}");
 }
 
 /// The account lists come from /etc/passwd and /etc/group over SFTP.

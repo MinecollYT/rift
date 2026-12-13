@@ -404,6 +404,15 @@ impl Render for PermsEditor {
                             cx.notify();
                         })),
                 )
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .pl_6()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("files.perms.race_note").to_string()),
+                    )
+                })
                 .child(
                     div()
                         .pl_6()

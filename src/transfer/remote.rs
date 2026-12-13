@@ -78,24 +78,26 @@ impl Remote {
 
     /// Applies `change` to `target` (as `listed`, the panel's entry) and,
     /// with [`AttrChange::recurse`], to what is inside a folder. Links are
-    /// never changed or followed. Returns how many entries changed.
+    /// never changed or followed; entries that changed between listing and
+    /// change are skipped (see [`SftpTransfer::set_attrs_checked`]).
     pub async fn apply_attrs(
         &mut self,
         target: &str,
         listed: &Entry,
         change: &AttrChange,
-    ) -> Result<usize, TransferError> {
+    ) -> Result<Applied, TransferError> {
         match self {
             Self::Sftp(s) => {
                 let e = s.lstat(target).await?;
                 if e.kind == EntryKind::Symlink {
-                    return Ok(0);
+                    return Ok(Applied::default());
                 }
-                let mut n = usize::from(apply_one(s, target, &e, change, None).await?);
+                let (mut n, now) = apply_one(s, target, &e, change, None).await?;
                 if e.kind == EntryKind::Dir
+                    && n.skipped == 0
                     && let Some(rule) = change.recurse
                 {
-                    n += Box::pin(apply_tree(s, target.to_string(), change, rule, 0)).await?;
+                    n += Box::pin(apply_tree(s, target.to_string(), &now, change, rule, 0)).await?;
                 }
                 Ok(n)
             }
@@ -104,10 +106,10 @@ impl Remote {
                     return Err(TransferError::Remote(t!("files.ftp_no_owner").into()));
                 }
                 let Some(state) = &change.perms else {
-                    return Ok(0);
+                    return Ok(Applied::default());
                 };
                 if listed.kind == EntryKind::Symlink {
-                    return Ok(0);
+                    return Ok(Applied::default());
                 }
                 let mode = match listed.perms {
                     Some(old) => state.apply(old),
@@ -115,9 +117,12 @@ impl Remote {
                     None => return Err(unknown_perms(target)),
                 };
                 if listed.perms == Some(mode) {
-                    return Ok(0);
+                    return Ok(Applied::default());
                 }
-                f.chmod(target, mode).await.map(|_| 1)
+                f.chmod(target, mode).await.map(|_| Applied {
+                    changed: 1,
+                    skipped: 0,
+                })
             }
         }
     }
@@ -237,68 +242,110 @@ fn unknown_perms(path: &str) -> TransferError {
     TransferError::Remote(t!("files.perms_unknown", path = path).into())
 }
 
-/// Changes one entry: `inside` is the recursion rule for an entry inside
-/// a selected folder (`None`: a selected entry). Whether it changed.
+/// What a permissions change did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub changed: usize,
+    /// Entries that were no longer what the listing showed (a link
+    /// swapped in, replaced files): left alone, never followed.
+    pub skipped: usize,
+}
+
+impl std::ops::AddAssign for Applied {
+    fn add_assign(&mut self, o: Self) {
+        self.changed += o.changed;
+        self.skipped += o.skipped;
+    }
+}
+
+/// Changes one entry, `e` as listed: `inside` is the recursion rule for
+/// an entry inside a selected folder (`None`: a selected entry). Also
+/// returns the entry as it should be now (for the check before a folder
+/// is entered).
 async fn apply_one(
     s: &mut SftpTransfer,
     path: &str,
     e: &Entry,
     change: &AttrChange,
     inside: Option<Recurse>,
-) -> Result<bool, TransferError> {
+) -> Result<(Applied, Entry), TransferError> {
+    let same = || Ok((Applied::default(), e.clone()));
     if let Some(rule) = inside
         && !rule.touches(e.kind)
     {
-        return Ok(false);
+        return same();
     }
-    let mut changed = false;
+    let mut mode = None;
     if let Some(state) = &change.perms {
-        let mode = match (e.perms, inside) {
+        mode = match (e.perms, inside) {
             (Some(old), Some(rule)) => rule.apply(state, e.kind, old),
             (Some(old), None) => Some(state.apply(old)),
             (None, _) if state.mixed == 0 => Some(state.on),
             (None, _) => return Err(unknown_perms(path)),
-        };
-        if let Some(mode) = mode
-            && e.perms != Some(mode)
-        {
-            s.chmod(path, mode).await?;
-            changed = true;
         }
+        .filter(|m| e.perms != Some(*m));
     }
+    let mut owner = None;
     if change.uid.is_some() || change.gid.is_some() {
         let (Some(uid), Some(gid)) = (change.uid.or(e.uid), change.gid.or(e.gid)) else {
             return Err(TransferError::Remote(
                 t!("files.owner_unknown", path = path).into(),
             ));
         };
-        if (Some(uid), Some(gid)) != (e.uid, e.gid) {
-            s.chown(path, uid, gid).await?;
-            changed = true;
-        }
+        owner = ((Some(uid), Some(gid)) != (e.uid, e.gid)).then_some((uid, gid));
     }
-    Ok(changed)
+    if mode.is_none() && owner.is_none() {
+        return same();
+    }
+    if !s.set_attrs_checked(path, e, mode, owner).await? {
+        let skipped = Applied {
+            changed: 0,
+            skipped: 1,
+        };
+        return Ok((skipped, e.clone()));
+    }
+    let mut now = e.clone();
+    now.perms = mode.or(now.perms);
+    if let Some((uid, gid)) = owner {
+        (now.uid, now.gid) = (Some(uid), Some(gid));
+    }
+    let changed = Applied {
+        changed: 1,
+        skipped: 0,
+    };
+    Ok((changed, now))
 }
 
 /// What is inside `dir`, depth first. SFTP listings report links as links,
-/// so the walk never leaves the folder through one.
+/// and every folder is checked again (`lstat`) right before it is listed,
+/// so the walk never enters a link, also not one swapped in meanwhile.
 async fn apply_tree(
     s: &mut SftpTransfer,
     dir: String,
+    listed: &Entry,
     change: &AttrChange,
     rule: Recurse,
     depth: usize,
-) -> Result<usize, TransferError> {
+) -> Result<Applied, TransferError> {
     if depth > MAX_DEPTH {
         return Err(too_deep(&dir));
     }
-    let mut n = 0;
+    let now = s.lstat(&dir).await?;
+    if !perms::same_object(listed, &now) {
+        return Ok(Applied {
+            changed: 0,
+            skipped: 1,
+        });
+    }
+    let mut n = Applied::default();
     for e in s.list(&dir).await? {
         let child = path::remote_join(&dir, &e.name)
             .ok_or_else(|| TransferError::BadRemotePath(e.name.clone()))?;
-        n += usize::from(apply_one(s, &child, &e, change, Some(rule)).await?);
-        if e.kind == EntryKind::Dir {
-            n += Box::pin(apply_tree(s, child, change, rule, depth + 1)).await?;
+        let (done, now) = apply_one(s, &child, &e, change, Some(rule)).await?;
+        n += done;
+        // A skipped folder is not entered: it is not what was listed.
+        if e.kind == EntryKind::Dir && done.skipped == 0 {
+            n += Box::pin(apply_tree(s, child, &now, change, rule, depth + 1)).await?;
         }
     }
     Ok(n)

@@ -190,6 +190,19 @@ impl Recurse {
     }
 }
 
+/// Whether `now` (an `lstat` or `fstat` just before a change) is still
+/// the entry `listed` described: same kind and owner, and for anything
+/// but a folder the same size and modification time. A link swapped in
+/// for a file or folder, or a path that now resolves somewhere else,
+/// fails this.
+pub fn same_object(listed: &super::Entry, now: &super::Entry) -> bool {
+    listed.kind == now.kind
+        && listed.uid == now.uid
+        && listed.gid == now.gid
+        && (listed.kind == EntryKind::Dir
+            || (listed.size == now.size && listed.modified == now.modified))
+}
+
 /// A user or group of the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -363,6 +376,67 @@ mod tests {
         assert_eq!(dirs_only.apply(&s, EntryKind::Dir, 0o700), Some(0o755));
         let files_only = Recurse { dirs: false, ..r };
         assert_eq!(files_only.apply(&s, EntryKind::Dir, 0o700), None);
+    }
+
+    #[test]
+    fn swapped_entries_are_not_the_same_object() {
+        let file = super::super::Entry {
+            name: "a".into(),
+            kind: EntryKind::File,
+            size: 10,
+            modified: None,
+            perms: Some(0o644),
+            uid: Some(1000),
+            gid: Some(1000),
+            owner: None,
+            group: None,
+        };
+        assert!(same_object(&file, &file.clone()));
+        // Permissions may differ (that is what changes).
+        let chmodded = super::super::Entry {
+            perms: Some(0o600),
+            ..file.clone()
+        };
+        assert!(same_object(&file, &chmodded));
+        for other in [
+            super::super::Entry {
+                kind: EntryKind::Symlink,
+                ..file.clone()
+            },
+            super::super::Entry {
+                uid: Some(0),
+                ..file.clone()
+            },
+            super::super::Entry {
+                gid: Some(0),
+                ..file.clone()
+            },
+            super::super::Entry {
+                size: 11,
+                ..file.clone()
+            },
+            super::super::Entry {
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                ..file.clone()
+            },
+        ] {
+            assert!(!same_object(&file, &other), "{other:?}");
+        }
+        // A folder's size and time change with its contents: not compared.
+        let dir = super::super::Entry {
+            kind: EntryKind::Dir,
+            ..file.clone()
+        };
+        let grown = super::super::Entry {
+            size: 4096,
+            ..dir.clone()
+        };
+        assert!(same_object(&dir, &grown));
+        let link = super::super::Entry {
+            kind: EntryKind::Symlink,
+            ..dir.clone()
+        };
+        assert!(!same_object(&dir, &link));
     }
 
     #[test]
