@@ -6,7 +6,7 @@
 //! the shared `TermCore` there and the view only gets a coalesced redraw
 //! request, so a flood of output never blocks the window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 
 use super::core::{SelectKind, TermCore};
 use super::input::{self as keys, ClipboardAction};
+use super::search::{self, spans};
 use super::snapshot::{Palette, Rgb, Snapshot};
 use crate::credentials::Resolved;
 use crate::keymap::cmd;
@@ -39,6 +40,8 @@ use crate::model::{Bell, Connection, CopyMode, CursorStyle, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{ConnectError, ConnectOptions, SessionEvent, SessionHandle, runtime};
 use crate::ui::notice::{self, Tone};
+
+mod search_bar;
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 72.0;
@@ -329,6 +332,10 @@ pub struct TerminalView {
     _pump: Task<()>,
     /// Stops the current pump (set on reconnect, under the terminal lock).
     pump_stop: Arc<AtomicBool>,
+    /// The search bar, created when first opened.
+    search: Option<search_bar::SearchBar>,
+    /// Search matches the grid highlights (while the bar is open).
+    highlight: search_bar::SharedHighlight,
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
@@ -387,6 +394,8 @@ impl TerminalView {
             _blink_watch: blink_watch,
             _pump: pump,
             pump_stop,
+            search: None,
+            highlight: Rc::new(RefCell::new(None)),
             #[cfg(debug_assertions)]
             frames: Rc::new(Cell::new(FrameStats::default())),
         }
@@ -553,6 +562,7 @@ impl TerminalView {
                 if self.bell.swap(false, Ordering::AcqRel) {
                     self.ring(cx);
                 }
+                self.search_output(cx);
             }
             Msg::Event(ev) => {
                 self.on_event(ev, window, cx);
@@ -775,8 +785,9 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.connected() {
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into the search bar or a prompt bubble up to here.
+        if !self.connected() || !self.focus.is_focused(window) {
             return;
         }
         let key = &ev.keystroke;
@@ -900,6 +911,12 @@ impl TerminalView {
         let pal = Palette::campbell(theme.is_dark());
         let cursor_color = theme.caret;
         let flash_color = theme.foreground.opacity(0.08);
+        let (hit_color, current_color, current_edge) = (
+            theme.primary.opacity(0.28),
+            theme.primary.opacity(0.55),
+            theme.primary,
+        );
+        let highlight = self.search_open().then(|| self.highlight.clone());
         let term = self.term.clone();
         let dirty = self.dirty.clone();
         let session = self.session.clone();
@@ -935,13 +952,34 @@ impl TerminalView {
                     fit(bounds.size.width / cell_w, 2),
                     fit(bounds.size.height / line_h, 1),
                 );
-                let mut snapshot: Snapshot = {
+                let (mut snapshot, marks): (Snapshot, Vec<(search::Span, bool)>) = {
                     let mut t = term.ui();
                     dirty.store(false, Ordering::Release);
                     if t.size() != size {
                         t.resize(size.0, size.1);
                     }
-                    t.snapshot(&pal, block)
+                    let marks = highlight
+                        .as_ref()
+                        .and_then(|h| {
+                            let mut h = h.borrow_mut();
+                            let h = h.as_mut()?;
+                            let (offset, rows, cols) =
+                                (t.display_offset(), usize::from(size.1), usize::from(size.0));
+                            let current = h.current.as_ref().map(|c| *c.start());
+                            Some(
+                                t.visible_matches(&mut h.regex)
+                                    .iter()
+                                    .flat_map(|m| {
+                                        let cur = current == Some(*m.start());
+                                        spans(m, offset, rows, cols)
+                                            .into_iter()
+                                            .map(move |s| (s, cur))
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    (t.snapshot(&pal, block), marks)
                 };
                 if sent.get() != size {
                     sent.set(size);
@@ -1003,9 +1041,9 @@ impl TerminalView {
                         lines.push((point(x, y), shaped));
                     }
                 }
-                (snapshot, lines, cell_w, line_h, started)
+                (snapshot, marks, lines, cell_w, line_h, started)
             },
-            move |bounds, (snapshot, lines, cell_w, line_h, started), window, cx| {
+            move |bounds, (snapshot, marks, lines, cell_w, line_h, started), window, cx| {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
                 // Selection drags and releases may leave the terminal's bounds.
                 let drag = weak.clone();
@@ -1038,6 +1076,19 @@ impl TerminalView {
                                 cell(bg.col, r, bg.cells, line_h),
                                 hsla(bg.color),
                             ));
+                        }
+                    }
+                    for (s, current) in &marks {
+                        let b = cell(s.col, s.row, s.cells, line_h);
+                        if *current {
+                            window.paint_quad(fill(b, current_color));
+                            window.paint_quad(gpui::outline(
+                                b,
+                                current_edge,
+                                gpui::BorderStyle::Solid,
+                            ));
+                        } else {
+                            window.paint_quad(fill(b, hit_color));
                         }
                     }
                     for (origin, line) in &lines {
@@ -1410,6 +1461,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let grid = self.grid(focused, cx);
+        let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
         let base = div()
             .id("terminal")
@@ -1422,8 +1474,21 @@ impl Render for TerminalView {
             .py_1p5()
             .cursor_text()
             .on_key_down(cx.listener(Self::key_down))
-            .on_action(cx.listener(|this, _: &cmd::Copy, _, cx| this.copy(cx)))
-            .on_action(cx.listener(|this, _: &cmd::Paste, _, cx| this.paste(cx)))
+            // In the search bar or a prompt, Copy and Paste go to its field.
+            .on_action(cx.listener(|this, _: &cmd::Copy, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.copy(cx)
+                } else {
+                    window.dispatch_action(Box::new(gpui_component::input::Copy), cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &cmd::Paste, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.paste(cx)
+                } else {
+                    window.dispatch_action(Box::new(gpui_component::input::Paste), cx)
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &cmd::ZoomIn, _, cx| {
                     this.zoom(Some(this.font_size + 1.0), cx)
@@ -1437,10 +1502,7 @@ impl Render for TerminalView {
             .on_action(
                 cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)),
             )
-            // v1 has no search in the terminal. Find is still bound by the
-            // presets, so swallow it: unhandled, the keystroke would fall
-            // through to key_down and send e.g. ^F to the remote.
-            .on_action(cx.listener(|_, _: &cmd::Find, _, _| {}))
+            .on_action(cx.listener(|this, _: &cmd::Find, window, cx| this.open_search(window, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1448,6 +1510,7 @@ impl Render for TerminalView {
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.scroll_wheel(ev, cx)))
             .child(grid)
+            .children(search)
             .children(overlay);
         if self.look.copy_mode == CopyMode::WindowsTerminal {
             let focus = self.focus.clone();
@@ -1462,6 +1525,11 @@ impl Render for TerminalView {
                         t!("terminal.paste").to_string(),
                         crate::ui::icons::RiftIcon::ClipboardPaste,
                         Box::new(cmd::Paste),
+                    )
+                    .action(
+                        t!("terminal.find").to_string(),
+                        gpui_component::IconName::Search,
+                        Box::new(cmd::Find),
                     )
                     .separator()
                     .action(
