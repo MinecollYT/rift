@@ -141,7 +141,8 @@ fn interval_button(
     Button::new(("widget-interval", ix))
         .outline()
         .small()
-        .min_w(px(84.))
+        // Fixed: "5 s" and "10 min" rows line up.
+        .w(px(104.))
         .justify_between()
         .icon(RiftIcon::Timer)
         .label(label.clone())

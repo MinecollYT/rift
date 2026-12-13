@@ -425,6 +425,17 @@ impl KeyManagerView {
         }
     }
 
+    /// Expands the first key's details (screenshot tour).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_expand_first(&mut self, cx: &mut Context<Self>) {
+        self.expanded = self
+            .entries
+            .as_ref()
+            .and_then(|l| l.first())
+            .map(fingerprint);
+        cx.notify();
+    }
+
     /// `Settings::allow_network_key_paths` of the workspace.
     fn allow_network(&self, cx: &App) -> bool {
         self.workspace

@@ -231,7 +231,7 @@ impl Render for MacroList {
                         .border_color(surf.card_border)
                         .text_xs()
                         .text_color(muted)
-                        .child(k)
+                        .child(super::menu::binding_label(&k))
                 }))
                 .child(
                     btn("macro-up", Icon::new(IconName::ArrowUp), "macros.move_up")
@@ -839,7 +839,7 @@ impl Render for MacroRunner {
                         .text_xs()
                         .text_color(muted)
                         .child(item.origin.clone())
-                        .children(item.mac.shortcut.clone()),
+                        .children(item.mac.shortcut.as_deref().map(super::menu::binding_label)),
                 )
         });
         let empty: Option<SharedString> = self.shown.is_empty().then(|| {
@@ -1007,7 +1007,23 @@ pub fn confirm_run(
         let theme = cx.theme();
         let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
         let (border, code_bg) = (theme.border, theme.muted);
-        let (warn, warn_bg) = (theme.warning, theme.warning.opacity(0.18));
+        // Hidden characters are what this dialog is for: a solid chip with
+        // text picked for contrast (>= 4.5:1), and Enter marks in the text
+        // color, not muted.
+        let warn_bg = gpui::Hsla {
+            a: 1.,
+            ..theme.warning
+        };
+        let warn = super::style::text_on(warn_bg);
+        // The warning paragraph sits on the dialog itself, not on the chip.
+        let warn_text = super::style::with_contrast(theme.warning, theme.popover, 4.5);
+        let enter_fg = theme.foreground;
+        // The return glyph renders as a faint font fallback; an icon stays crisp.
+        let enter_icon = move || {
+            gpui_component::Icon::new(super::icons::RiftIcon::CornerDownLeft)
+                .size_3p5()
+                .text_color(enter_fg)
+        };
         let max_h =
             ((window.viewport_size().height - px(280.)) / groups.len().max(1) as f32).max(px(80.));
         let blocks = groups.iter().enumerate().map(|(i, (names, lines))| {
@@ -1020,12 +1036,12 @@ pub fn confirm_run(
                         // Spaces as no-break spaces so runs keep their width.
                         let text = s.shown.replace(' ', "\u{00a0}");
                         div()
-                            .when(s.special, |d| d.text_color(warn).bg(warn_bg))
+                            .when(s.special, |d| {
+                                d.text_color(warn).bg(warn_bg).rounded_sm().px_0p5()
+                            })
                             .child(text)
                     }))
-                    .when(line.enter, |d| {
-                        d.child(div().text_color(muted).child("\u{23ce}"))
-                    })
+                    .when(line.enter, |d| d.child(div().ml_0p5().child(enter_icon())))
             });
             div()
                 .v_flex()
@@ -1066,16 +1082,25 @@ pub fn confirm_run(
                         d.child(
                             div()
                                 .text_sm()
-                                .text_color(warn)
+                                .text_color(warn_text)
                                 .child(t!("macros.confirm_run_hidden").to_string()),
                         )
                     })
                     .children(blocks)
                     .child(
                         div()
+                            .h_flex()
+                            .gap_1()
                             .text_xs()
                             .text_color(muted)
-                            .child(t!("macros.confirm_run_enter").to_string()),
+                            .items_start()
+                            .child(enter_icon())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(t!("macros.confirm_run_enter").to_string()),
+                            ),
                     ),
             )
             .ok_text(t!("macros.run_button").to_string())

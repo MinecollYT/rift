@@ -35,7 +35,6 @@ use crate::rdp::frame::{self, TILE};
 use crate::rdp::keys::{self, Keyboard, RawKey};
 use crate::rdp::{self, CertProblem, Closed, Command, Event, Handle};
 use crate::secrets::{self, SecretKind};
-use crate::term::view::EditConnection;
 
 /// Wait after the last pane size change before asking for a new desktop size.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -226,7 +225,10 @@ impl RdpView {
         let host = Rc::new(Cell::new(window.window_handle()));
         let (keys_tx, keys_rx) = mpsc::unbounded_channel();
         let subs = vec![
-            cx.on_focus(&focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.on_focus(&focus, window, |v, w, cx| {
+                v.sync_capture(w, cx);
+                v.focus_login(w, cx);
+            }),
             cx.on_blur(&focus, window, |v, w, cx| v.sync_capture(w, cx)),
             cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
         ];
@@ -298,7 +300,10 @@ impl RdpView {
             cx.drop_image(img, None);
         }
         self._subs = vec![
-            cx.on_focus(&self.focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.on_focus(&self.focus, window, |v, w, cx| {
+                v.sync_capture(w, cx);
+                v.focus_login(w, cx);
+            }),
             cx.on_blur(&self.focus, window, |v, w, cx| v.sync_capture(w, cx)),
             cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
         ];
@@ -366,17 +371,39 @@ impl RdpView {
             cx.subscribe_in(&user, window, enter),
             cx.subscribe_in(&pass, window, enter),
         ];
-        let first = if self.login.login.username.trim().is_empty() {
-            &user
-        } else {
-            &pass
-        };
-        first.update(cx, |i, cx| i.focus(window, cx));
         self.state = State::Login {
             user,
             pass,
             _subs: subs,
         };
+        // Deferred: whoever opened the pane focuses it after this, and the
+        // pane's focus is forwarded here (`focus_login`).
+        let this = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = this.update(cx, |v, cx| v.focus_login(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// While the login card shows, the pane's focus goes to its first empty
+    /// field (the password once the user name is known).
+    fn focus_login(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let State::Login { user, pass, .. } = &self.state {
+            let first = if user.read(cx).value().trim().is_empty() {
+                user
+            } else {
+                pass
+            };
+            first.update(cx, |i, cx| i.focus(window, cx));
+        }
+    }
+
+    fn cancel_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let State::Login { pass, .. } = &self.state {
+            pass.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.state = State::Closed(Closed::User);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -700,42 +727,39 @@ impl RdpView {
                 .child(Spinner::new().small())
                 .child(t!("rdp.connecting", host = self.title).to_string())
                 .into_any_element(),
-            // Like the terminal's login prompt: same width, labeled fields.
+            // The terminal's login prompt with two labeled fields.
             State::Login { user, pass, .. } => notice::card(None, cx)
                 .min_w(px(320.))
-                .child(notice::message(
-                    t!("rdp.login_title").to_string(),
-                    Some(t!("rdp.login_body", host = self.title).to_string()),
-                    Tone::Info,
-                    cx,
+                .child(notice::prompt_label(
+                    t!("rdp.login_body", host = self.title).to_string(),
+                ))
+                .child(notice::field(
+                    t!("editor.user").to_string(),
+                    Input::new(user).aria_label(t!("editor.user").to_string()),
+                ))
+                .child(notice::field(
+                    t!("editor.password").to_string(),
+                    Input::new(pass)
+                        .mask_toggle()
+                        .aria_label(t!("editor.password").to_string()),
                 ))
                 .child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(div().text_sm().child(t!("editor.user").to_string()))
-                        .child(Input::new(user).aria_label(t!("editor.user").to_string())),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(div().text_sm().child(t!("editor.password").to_string()))
+                    notice::actions()
                         .child(
-                            Input::new(pass)
-                                .mask_toggle()
-                                .aria_label(t!("editor.password").to_string()),
+                            Button::new("rdp-login-cancel")
+                                .label(t!("terminal.cancel").to_string())
+                                .on_click(
+                                    cx.listener(|v, _: &ClickEvent, w, cx| v.cancel_login(w, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("rdp-login")
+                                .primary()
+                                .label(t!("rdp.connect").to_string())
+                                .on_click(
+                                    cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
+                                ),
                         ),
-                )
-                .child(
-                    div().h_flex().justify_end().child(
-                        Button::new("rdp-login")
-                            .primary()
-                            .label(t!("rdp.connect").to_string())
-                            .on_click(
-                                cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
-                            ),
-                    ),
                 )
                 .into_any_element(),
             State::Certificate(CertProblem::Unknown {
@@ -808,16 +832,15 @@ impl RdpView {
                     }
                 };
                 let failed = tone == Tone::Danger;
+                let hint = match how {
+                    Closed::Failed { key, .. } => rdp_hint(key).map(|k| t!(k).to_string()),
+                    _ => None,
+                };
                 let open = self.details_open;
                 let this = cx.entity().downgrade();
                 notice::card(failed.then_some(Tone::Danger), cx)
                     .min_w(px(320.))
-                    .child(notice::message(
-                        headline,
-                        failed.then(|| t!("rdp.failed_hint").to_string()),
-                        tone,
-                        cx,
-                    ))
+                    .child(notice::message(headline, hint, tone, cx))
                     .when_some(details.filter(|d| !d.is_empty()), |c, d| {
                         c.child(crate::ui::notice::details(
                             "rdp",
@@ -836,18 +859,7 @@ impl RdpView {
                     })
                     .child(
                         notice::actions()
-                            .when(failed, |d| {
-                                d.child(
-                                    Button::new("rdp-close")
-                                        .label(t!("terminal.close").to_string())
-                                        .on_click(|_: &ClickEvent, window, cx| {
-                                            window.dispatch_action(
-                                                Box::new(crate::keymap::cmd::ClosePane),
-                                                cx,
-                                            )
-                                        }),
-                                )
-                            })
+                            .when(failed, |d| d.child(notice::close_button("rdp-close")))
                             .child(self.edit_button())
                             .child(
                                 Button::new("rdp-reconnect")
@@ -875,13 +887,7 @@ impl RdpView {
     }
 
     fn edit_button(&self) -> Button {
-        let id = self.conn.id;
-        Button::new("rdp-edit")
-            .ghost()
-            .label(t!("terminal.edit_connection").to_string())
-            .on_click(move |_: &ClickEvent, window, cx| {
-                window.dispatch_action(Box::new(EditConnection { id }), cx)
-            })
+        notice::edit_button("rdp-edit", self.conn.id)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -921,6 +927,18 @@ impl RdpView {
     }
 }
 
+/// Hint under an RDP failure headline: what to check for that error.
+fn rdp_hint(key: &str) -> Option<&'static str> {
+    match key {
+        "rdp.error.auth" => Some("rdp.hint.auth"),
+        "rdp.error.connect" | "rdp.error.timeout" => Some("rdp.failed_hint"),
+        "rdp.error.denied" => Some("rdp.hint.denied"),
+        "rdp.error.negotiation" | "rdp.error.tls" => Some("rdp.hint.security"),
+        "rdp.error.secret" => Some("rdp.hint.secret"),
+        _ => None,
+    }
+}
+
 /// Size of `pane` in device pixels, as RDP takes it.
 fn device_size(pane: Bounds<Pixels>, scale: f32) -> (u16, u16) {
     let d = |v: Pixels| (v.as_f32() * scale).round().clamp(0., f32::from(u16::MAX)) as u16;
@@ -953,6 +971,14 @@ impl gpui::Focusable for RdpView {
 
 impl Render for RdpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Login card: the pane itself (or nothing) holding focus means the
+        // focus belongs in the first empty field. Catches focus moves that
+        // land after `ask_login`'s deferred focus.
+        if matches!(self.state, State::Login { .. })
+            && (self.focus.is_focused(window) || window.focused(cx).is_none())
+        {
+            self.focus_login(window, cx);
+        }
         let connected = matches!(self.state, State::Connected(_));
         if connected && let Some(h) = self.handle() {
             let desktop = {

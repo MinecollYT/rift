@@ -372,6 +372,12 @@ pub struct SidebarView {
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
 impl SidebarView {
+    /// Reachability dots are in (or off): the screenshot tour waits for it.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_reach_ready(&self, cx: &App) -> bool {
+        self.reach.as_ref().is_none_or(|r| r.read(cx).tour_ready())
+    }
+
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.search").to_string()));
@@ -986,11 +992,20 @@ impl SidebarView {
                     .h_flex()
                     .gap_2()
                     .child(Icon::new(RiftIcon::Users).small())
-                    .child(div().min_w_0().truncate().child(current.clone())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(crate::store::profile_label(&current)),
+                    ),
             )
             .dropdown_caret(true)
             .tooltip(t!("sidebar.profile").to_string())
-            .accessibility_label(format!("{}: {current}", t!("sidebar.profile")))
+            .accessibility_label(format!(
+                "{}: {}",
+                t!("sidebar.profile"),
+                crate::store::profile_label(&current)
+            ))
             .dropdown_menu(move |menu, _, cx| {
                 // The folder is read when the menu opens, never at startup.
                 let names = workspace
@@ -1003,7 +1018,8 @@ impl SidebarView {
                 for name in names {
                     let this = this.clone();
                     let checked = name == current;
-                    menu = menu.item(MenuItem::new(name.clone()).checked(checked).on_click(
+                    let label = crate::store::profile_label(&name);
+                    menu = menu.item(MenuItem::new(label).checked(checked).on_click(
                         move |window, cx| {
                             let name = name.clone();
                             this.update(cx, |this, cx| this.switch_profile(name, window, cx))
@@ -1189,8 +1205,7 @@ impl SidebarView {
                                 .flex_none()
                                 .aria_label(label.clone())
                                 .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(label.clone())
-                                        .build(window, cx)
+                                    crate::ui::menu::tip(label.clone())(window, cx)
                                 })
                                 .child(
                                     Icon::new(IconName::TriangleAlert)
@@ -1227,9 +1242,7 @@ fn reach_dot(
             .rounded_full()
             .bg(color)
             .aria_label(label.clone())
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-            }),
+            .tooltip(move |window, cx| crate::ui::menu::tip(label.clone())(window, cx)),
     )
 }
 
@@ -1477,50 +1490,49 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             }
             // Long names and targets are cut; the tooltip has both in full.
             let tip: SharedString = format!("{}  {target}", c.name).into();
-            list = list.child(
-                div()
-                    .v_flex()
-                    .min_w_0()
-                    .text_sm()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("import-row-{}", c.name)))
-                            .h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(200.))
-                                    .truncate()
-                                    .child(c.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(muted)
-                                    .child(target),
-                            )
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                            }),
-                    )
-                    .when_some(c.key_file.as_ref(), |d, k| {
-                        d.child(
-                            div().text_xs().text_color(muted).child(
-                                t!("import.key", path = k.display().to_string()).to_string(),
-                            ),
+            list =
+                list.child(
+                    div()
+                        .v_flex()
+                        .min_w_0()
+                        .text_sm()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("import-row-{}", c.name)))
+                                .h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(200.))
+                                        .truncate()
+                                        .child(c.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(muted)
+                                        .child(target),
+                                )
+                                .tooltip(move |window, cx| {
+                                    crate::ui::menu::tip(tip.clone())(window, cx)
+                                }),
                         )
-                    })
-                    .children(c.forwards.iter().map(|f| {
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("import.forward", forward = f.summary()).to_string())
-                    })),
-            );
+                        .when_some(c.key_file.as_ref(), |d, k| {
+                            d.child(div().text_xs().text_color(muted).child(
+                                t!("import.key", path = k.display().to_string()).to_string(),
+                            ))
+                        })
+                        .children(c.forwards.iter().map(|f| {
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(t!("import.forward", forward = f.summary()).to_string())
+                        })),
+                );
         }
     }
     if !p.skipped.is_empty() {

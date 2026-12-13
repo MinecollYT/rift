@@ -19,7 +19,9 @@ use gpui_component::form::field;
 use gpui_component::input::{Input, InputState};
 use gpui_component::searchable_list::SearchableListItem;
 use gpui_component::select::{Select, SelectEvent, SelectState};
-use gpui_component::{ActiveTheme as _, IndexPath, StyledExt as _, WindowExt as _};
+use gpui_component::{
+    ActiveTheme as _, FocusableExt as _, IndexPath, StyledExt as _, WindowExt as _,
+};
 use rust_i18n::t;
 use uuid::Uuid;
 
@@ -249,6 +251,9 @@ pub fn protocol_key(p: Protocol) -> &'static str {
     }
 }
 
+/// Keepalive stepper, same range as the settings' default keepalive.
+const KEEPALIVE: super::number::Spec = super::number::Spec::new(0., 3600., 5.);
+
 /// Fixed RDP desktop sizes offered; (0, 0) follows the tab.
 pub const RDP_SIZES: [(u16, u16); 7] = [
     (0, 0),
@@ -272,7 +277,7 @@ pub fn rdp_size_choices(current: (u16, u16)) -> Vec<Choice<(u16, u16)>> {
             label: if w == 0 {
                 t!("rdp.size_fit").to_string().into()
             } else {
-                format!("{w} x {h}").into()
+                format!("{w} × {h}").into()
             },
             value: (w, h),
         })
@@ -350,6 +355,8 @@ pub struct ConnectionEditor {
     rdp_depth: ChoiceSelect<u8>,
     rdp_clipboard: bool,
     errors: Vec<FieldError>,
+    /// Move the focus to the first invalid field on the next render.
+    focus_error: bool,
     /// Error from the login form, saving the profile or the Credential
     /// Manager, shown at the bottom of the form.
     secret_error: Option<String>,
@@ -470,13 +477,7 @@ impl ConnectionEditor {
         let note = text(conn.note.clone(), window, cx);
         let startup_command = text(conn.startup_command.clone(), window, cx);
         // A stepper like the settings' default keepalive (same range).
-        let keepalive = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(conn.keepalive_secs.to_string())
-                .min(0.)
-                .max(3600.)
-                .step(5.)
-        });
+        let keepalive = super::number::state(conn.keepalive_secs as f64, KEEPALIVE, window, cx);
         let choices = credential_choices(&profile.identities, conn.protocol);
         let ix = choices
             .iter()
@@ -699,6 +700,7 @@ impl ConnectionEditor {
             rdp_depth,
             rdp_clipboard,
             errors: Vec::new(),
+            focus_error: false,
             secret_error: None,
             identity_users,
             last_identity,
@@ -719,16 +721,19 @@ impl ConnectionEditor {
         // Password-only connections (FTP, RDP) have no terminal settings.
         let ftp = protocol.password_only();
         let keepalive = value(&self.keepalive);
-        let keepalive_secs = keepalive.trim().parse::<u32>().unwrap_or_else(|_| {
-            // Hidden for FTP: no error the user cannot see.
-            if !ftp {
-                errors.push(FieldError::new(
-                    Field::Keepalive,
-                    "editor.error.keepalive_number",
-                ));
-            }
-            self.original.keepalive_secs
-        });
+        let keepalive_secs = KEEPALIVE
+            .parse(&keepalive)
+            .map(|v| v as u32)
+            .unwrap_or_else(|| {
+                // Hidden for FTP: no error the user cannot see.
+                if !ftp {
+                    errors.push(FieldError::new(
+                        Field::Keepalive,
+                        "editor.error.keepalive_number",
+                    ));
+                }
+                self.original.keepalive_secs
+            });
         let host = value(&self.host).trim().to_string();
         let name = value(&self.name).trim().to_string();
         let conn = Connection {
@@ -866,6 +871,7 @@ impl ConnectionEditor {
             Ok(c) => c,
             Err(errors) => {
                 self.errors = errors;
+                self.focus_error = true;
                 cx.notify();
                 return None;
             }
@@ -970,6 +976,20 @@ impl ConnectionEditor {
             .map(|e| super::sidebar::jump_problem_text(&e))
     }
 
+    /// The text field of `field`, for focus after a failed save.
+    fn field_input(&self, field: Field) -> Option<&Entity<InputState>> {
+        match field {
+            Field::Host => Some(&self.host),
+            Field::Port => Some(&self.port),
+            Field::Keepalive => Some(&self.keepalive),
+            Field::JumpHost | Field::Forwards => None,
+        }
+    }
+
+    fn invalid(&self, field: Field) -> bool {
+        self.errors.iter().any(|e| e.field == field)
+    }
+
     fn error(&self, field: Field) -> Option<String> {
         self.errors
             .iter()
@@ -981,11 +1001,26 @@ impl ConnectionEditor {
 impl Render for ConnectionEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
+        if std::mem::take(&mut self.focus_error)
+            && let Some(state) = self
+                .errors
+                .iter()
+                .find_map(|e| self.field_input(e.field))
+                .cloned()
+        {
+            state.update(cx, |s, cx| s.focus(window, cx));
+        }
         // Keeps title and buttons on screen in small windows.
         let max_h = (window.viewport_size().height - px(180.)).max(px(160.));
         let err = |text: Option<String>| text.map(|t| div().text_xs().text_color(danger).child(t));
         let input = |id: &'static str, state: &Entity<InputState>, label: String| {
             Input::new(state).id(id).aria_label(label)
+        };
+        // Red border, kept while focused (no focus ring over it).
+        let mark = |field: Field, i: Input| {
+            i.when(self.invalid(field), |i| {
+                i.border_color(danger).focus_ring(false)
+            })
         };
         let l = |key: &str| t!(key).to_string();
         let protocol = self.protocol(cx);
@@ -1055,14 +1090,20 @@ impl Render for ConnectionEditor {
                 field()
                     .label(l("editor.host"))
                     .required(true)
-                    .child(input("host", &self.host, l("editor.host")))
+                    .child(mark(
+                        Field::Host,
+                        input("host", &self.host, l("editor.host")),
+                    ))
                     .children(err(self.error(Field::Host))),
             )
             .child(
                 div().w(px(120.)).child(
                     field()
                         .label(l("editor.port"))
-                        .child(input("port", &self.port, l("editor.port")))
+                        .child(mark(
+                            Field::Port,
+                            input("port", &self.port, l("editor.port")),
+                        ))
                         .children(err(self.error(Field::Port))),
                 ),
             )
@@ -1112,10 +1153,12 @@ impl Render for ConnectionEditor {
             .child(
                 field()
                     .label(l("editor.credentials"))
+                    // One hint for password-only protocols: which identities
+                    // work and where the password goes.
                     .description(if protocol.is_rdp() {
-                        l("rdp.identity_hint")
+                        l("rdp.credentials_hint")
                     } else if ftp {
-                        l("transfer.identity_hint")
+                        l("transfer.credentials_hint")
                     } else {
                         l("editor.credentials_hint")
                     })
@@ -1125,18 +1168,6 @@ impl Render for ConnectionEditor {
                             .accessibility_label(l("editor.credentials")),
                     ),
             )
-            .when(ftp && own, |form| {
-                form.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if protocol.is_rdp() {
-                            l("rdp.credentials_hint")
-                        } else {
-                            l("transfer.credentials_hint")
-                        }),
-                )
-            })
             .when(own, |form| {
                 form.child(
                     div()
@@ -1299,6 +1330,7 @@ impl Render for ConnectionEditor {
                         .child(
                             gpui_component::input::NumberInput::new(&self.keepalive)
                                 .w(px(140.))
+                                .when(self.invalid(Field::Keepalive), |i| i.border_color(danger))
                                 .accessibility_label(l("editor.keepalive")),
                         )
                         .children(err(self.error(Field::Keepalive))),

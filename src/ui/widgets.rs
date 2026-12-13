@@ -12,7 +12,6 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 use tokio::sync::mpsc;
@@ -610,7 +609,7 @@ fn with_error(el: gpui::Stateful<gpui::Div>, error: Option<&String>) -> gpui::St
     match error {
         Some(e) => {
             let text = SharedString::from(e.clone());
-            el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            el.tooltip(move |window, cx| crate::ui::menu::tip(text.clone())(window, cx))
         }
         None => el,
     }
@@ -702,7 +701,7 @@ fn with_no_data(el: gpui::Stateful<gpui::Div>, on: bool) -> gpui::Stateful<gpui:
     if !on {
         return el;
     }
-    el.tooltip(|window, cx| Tooltip::new(t!("widgets.no_data").to_string()).build(window, cx))
+    el.tooltip(crate::ui::menu::tip(t!("widgets.no_data").to_string()))
 }
 
 fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {

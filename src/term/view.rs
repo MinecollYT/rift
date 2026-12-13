@@ -1741,13 +1741,10 @@ impl TerminalView {
                                 cx,
                             ))
                         })
-                        .child(div().text_sm().child(label))
+                        .child(notice::prompt_label(label))
                         .child(Input::new(input))
                         .child(
-                            div()
-                                .h_flex()
-                                .justify_end()
-                                .gap_2()
+                            notice::actions()
                                 .child(
                                     Button::new("secret-cancel")
                                         .label(t!("terminal.cancel").to_string())
@@ -1845,26 +1842,13 @@ impl TerminalView {
                             .when(failure, |d| d.justify_end())
                             .when(failure, |d| {
                                 d.child(
-                                    Button::new("closed-close")
-                                        .with_size(size)
-                                        .label(t!("terminal.close").to_string())
-                                        .on_click(|_: &ClickEvent, window, cx| {
-                                            window.dispatch_action(Box::new(cmd::ClosePane), cx)
-                                        }),
+                                    crate::ui::notice::close_button("closed-close").with_size(size),
                                 )
                             })
                             .when_some(edit, |d, id| {
                                 d.child(
-                                    Button::new("edit-connection")
-                                        .with_size(size)
-                                        .outline()
-                                        .label(t!("terminal.edit_connection").to_string())
-                                        .on_click(move |_: &ClickEvent, window, cx| {
-                                            window.dispatch_action(
-                                                Box::new(EditConnection { id }),
-                                                cx,
-                                            )
-                                        }),
+                                    crate::ui::notice::edit_button("edit-connection", id)
+                                        .with_size(size),
                                 )
                             })
                             .when(self.target.is_some() || self.local.is_some(), |d| {

@@ -1826,22 +1826,15 @@ impl RiftApp {
         .detach();
     }
 
-    /// Toasts start below the title bar, the banners and the tab bar, so
-    /// they never cover the banner buttons or the toolbar icons.
+    /// Toasts sit in the bottom right corner. At the top they covered page
+    /// headers (Settings' "Reset this page") and, sliding 96 px in and out,
+    /// the tab and title bar; at the bottom they slide out of the window.
     fn place_notifications(&self, cx: &mut Context<Self>) {
-        let issues = self.workspace.read(cx).issues().count();
-        let mut top = gpui_component::TITLE_BAR_HEIGHT + px(super::style::BAR_H + 8.);
-        if self.update.is_some() {
-            top += px(36.);
-        }
-        if issues > 0 {
-            top += px(20. + 20. * issues as f32);
-        }
-        if cx.theme().notification.margins.top != top {
-            gpui_component::Theme::global_mut(cx)
-                .notification
-                .margins
-                .top = top;
+        let n = &cx.theme().notification;
+        if n.placement != gpui::Anchor::BottomRight || n.margins.bottom != px(16.) {
+            let n = &mut gpui_component::Theme::global_mut(cx).notification;
+            n.placement = gpui::Anchor::BottomRight;
+            n.margins.bottom = px(16.);
         }
     }
 

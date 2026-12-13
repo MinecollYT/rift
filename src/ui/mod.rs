@@ -16,6 +16,7 @@ pub mod key_manager;
 pub mod macros;
 pub mod menu;
 pub mod notice;
+pub mod number;
 pub mod palette;
 pub mod panes;
 pub mod profile_share;
