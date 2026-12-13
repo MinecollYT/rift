@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::auth::AuthFallback;
 use super::error::{ConnectError, ErrorKind, duration_text};
+use super::forward::{self, Remote};
 use super::known_hosts::{self, HostKeyStatus};
 use super::{auth, tcp};
 use crate::credentials::Resolved;
@@ -59,8 +60,15 @@ pub enum SessionEvent {
     NeedUsername {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
+    /// The next hop of a jump host chain starts (only sent when the
+    /// connection has jump hosts, once per hop, the target last). Prompts
+    /// up to the next `HopStarted` belong to this hop. `host`: `host:port`,
+    /// `user`: its configured user name (empty: asked).
+    HopStarted { host: String, user: String },
     /// Logged in, shell open.
     Connected,
+    /// A port forward could not start; the session goes on.
+    ForwardFailed { reason: ConnectError },
     /// Bytes from the remote shell (stdout and stderr).
     Output(Vec<u8>),
     /// The session is over; why, for the user.
@@ -164,9 +172,29 @@ impl SessionHandle {
     }
 }
 
+/// A jump host on the way to the target: its connection and login.
+#[derive(Debug, Clone)]
+pub struct Hop {
+    pub conn: Connection,
+    pub login: Resolved,
+}
+
 /// Starts a session to `conn` with a PTY of `size` (columns, rows).
 /// Must be called inside a tokio runtime; the session runs as a tokio task.
+#[allow(dead_code, reason = "the app always goes through connect_via")]
 pub async fn connect(
+    conn: Connection,
+    login: Resolved,
+    size: (u16, u16),
+    opts: ConnectOptions,
+) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
+    connect_via(Vec::new(), conn, login, size, opts).await
+}
+
+/// Like [`connect`], tunnelled through `jumps` (the one connected to
+/// directly first). Every hop gets its own host key check and login.
+pub async fn connect_via(
+    jumps: Vec<Hop>,
     conn: Connection,
     login: Resolved,
     size: (u16, u16),
@@ -176,14 +204,32 @@ pub async fn connect(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let (host, port) = (conn.host.trim().to_string(), conn.port);
-        let mut reason = run(conn, login, size, opts, &ev_tx, cmd_rx).await;
+        let mut reason = run(jumps, conn, login, size, opts, &ev_tx, cmd_rx).await;
         if reason.is_failure() {
-            reason = with_target(reason, &host, port)
-                .detail(t!("ssh.detail.rift"), env!("CARGO_PKG_VERSION"));
+            reason = finish(reason, &host, port);
         }
         let _ = ev_tx.send(SessionEvent::Closed { reason }).await;
     });
     (SessionHandle { tx: cmd_tx }, ev_rx)
+}
+
+/// A session that cannot start (`reason`: e.g. a jump host cycle). Its
+/// only event is `Closed`; needs no runtime.
+pub fn failed(
+    reason: ConnectError,
+    host: &str,
+    port: u16,
+) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
+    let (ev_tx, ev_rx) = mpsc::channel(1);
+    let (cmd_tx, _) = mpsc::unbounded_channel();
+    let reason = finish(reason, host.trim(), port);
+    let _ = ev_tx.try_send(SessionEvent::Closed { reason });
+    (SessionHandle { tx: cmd_tx }, ev_rx)
+}
+
+/// Target and Rift version in the details of a failure.
+fn finish(reason: ConnectError, host: &str, port: u16) -> ConnectError {
+    with_target(reason, host, port).detail(t!("ssh.detail.rift"), env!("CARGO_PKG_VERSION"))
 }
 
 /// Puts host name and port first unless the details already name the host.
@@ -198,6 +244,7 @@ fn with_target(e: ConnectError, host: &str, port: u16) -> ConnectError {
 
 /// Runs the whole session and returns the reason it ended.
 async fn run(
+    jumps: Vec<Hop>,
     conn: Connection,
     login: Resolved,
     mut size: (u16, u16),
@@ -205,9 +252,11 @@ async fn run(
     events: &mpsc::Sender<SessionEvent>,
     mut cmds: mpsc::UnboundedReceiver<Command>,
 ) -> ConnectError {
+    // Remote forwards the target's server accepted (filled by `forward::run`).
+    let remote = Arc::new(Remote::default());
     // Connect and log in, while still honouring Close and remembering resizes.
     let established = {
-        let setup = establish(&conn, &login, size, &opts, events);
+        let setup = establish(&jumps, &conn, &login, size, &opts, events, &remote);
         tokio::pin!(setup);
         loop {
             tokio::select! {
@@ -224,21 +273,37 @@ async fn run(
             }
         }
     };
-    let (handle, mut channel, opened_size, early) = match established {
+    let (handle, mut channel, opened_size, early, chain) = match established {
         Ok(v) => v,
         Err(reason) => return reason,
     };
-    // Shared with running `exec` tasks.
+    // Shared with running `exec` tasks and the forwards.
     let handle = Arc::new(handle);
+    let hang_up = async |handle: &Handle<ClientHandler>| {
+        disconnect(handle).await;
+        for jump in chain.iter().rev() {
+            disconnect(jump).await;
+        }
+    };
 
     if events.send(SessionEvent::Connected).await.is_err() {
-        disconnect(&handle).await;
+        hang_up(&handle).await;
         return ConnectError::by_user();
     }
     if !early.is_empty() && events.send(SessionEvent::Output(early)).await.is_err() {
-        disconnect(&handle).await;
+        hang_up(&handle).await;
         return ConnectError::by_user();
     }
+    // Aborted when the session ends: closes every listener and connection.
+    let forwards = (!conn.forwards.is_empty()).then(|| {
+        AbortOnDrop(tokio::spawn(forward::run(
+            handle.clone(),
+            conn.forwards.clone(),
+            remote.clone(),
+            events.clone(),
+            opts.connect_timeout,
+        )))
+    });
     if size != opened_size {
         let _ = channel
             .window_change(u32::from(size.0), u32::from(size.1), 0, 0)
@@ -247,7 +312,8 @@ async fn run(
     if !conn.startup_command.trim().is_empty() {
         let line = format!("{}\n", conn.startup_command.trim_end());
         if let Err(e) = channel.data(line.as_bytes()).await {
-            disconnect(&handle).await;
+            drop(forwards);
+            hang_up(&handle).await;
             return ConnectError::lost(&e);
         }
     }
@@ -300,8 +366,18 @@ async fn run(
             },
         }
     };
-    disconnect(&handle).await;
+    drop(forwards);
+    hang_up(&handle).await;
     reason
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn disconnect(handle: &Handle<ClientHandler>) {
@@ -364,7 +440,13 @@ type Established = (
     (u16, u16),
     // Shell output that arrived before the shell request was confirmed.
     Vec<u8>,
+    // Jump host sessions the target is tunnelled through, first hop first.
+    Vec<Handle<ClientHandler>>,
 );
+
+/// A byte stream an SSH session runs on: TCP or a tunnel through a jump host.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// Key exchange preference: hybrid post-quantum and curve25519 first, then
 /// ECDH, then finite-field DH from the cheapest acceptable group up (8192-bit
@@ -386,86 +468,81 @@ pub(super) const KEX_ORDER: &[russh::kex::Name] = &[
     russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
 ];
 
-/// TCP connect, handshake with host key check, authentication, PTY + shell.
+/// Every hop in turn (TCP to the first, then a tunnel through the one
+/// before), each with its own host key check and login; then PTY + shell
+/// on the target.
 async fn establish(
+    jumps: &[Hop],
     conn: &Connection,
     login: &Resolved,
     size: (u16, u16),
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
+    remote: &Arc<Remote>,
 ) -> Result<Established, ConnectError> {
-    let host = conn.host.trim();
-    let port = conn.port;
-    let stream = tcp::connect(host, port, opts.connect_timeout)
-        .await
-        .map_err(|f| ConnectError::from_tcp(f, host, port, opts.connect_timeout))?;
-    let _ = stream.set_nodelay(true);
-    let (stream, banner) = tcp::Recorded::new(stream);
-    let banner = move || banner.lock().unwrap_or_else(|e| e.into_inner()).clone();
-
-    let stored = known_hosts::stored_algorithms(&opts.known_hosts, host, conn.port);
-    let config = Arc::new(client::Config {
-        preferred: russh::Preferred {
-            key: known_hosts::host_key_order(&stored, &russh::Preferred::DEFAULT.key).into(),
-            kex: KEX_ORDER.into(),
-            ..Default::default()
-        },
-        keepalive_interval: (conn.keepalive_secs > 0)
-            .then(|| Duration::from_secs(u64::from(conn.keepalive_secs))),
-        keepalive_max: 3,
-        nodelay: true,
-        ..Default::default()
-    });
-    let shared = Arc::new(Shared::default());
-    let handler = ClientHandler {
-        host: host.to_string(),
-        port: conn.port,
-        known_hosts: opts.known_hosts.clone(),
-        events: events.clone(),
-        shared: shared.clone(),
-    };
-
-    let handshake = client::connect_stream(config, stream, handler);
-    tokio::pin!(handshake);
-    let result = loop {
-        match tokio::time::timeout(opts.connect_timeout, &mut handshake).await {
-            Ok(r) => break r,
-            // The user is looking at the host key prompt: keep waiting.
-            Err(_) if shared.prompting.load(Ordering::SeqCst) => continue,
-            Err(_) => {
-                return Err(ConnectError::handshake(
-                    None,
-                    &banner(),
-                    host,
-                    port,
-                    opts.connect_timeout,
-                ));
+    let hops = jumps
+        .iter()
+        .map(|h| (&h.conn, &h.login))
+        .chain(std::iter::once((conn, login)));
+    let mut chain: Vec<Handle<ClientHandler>> = Vec::new();
+    let mut server = Vec::new();
+    for (i, (hop, hop_login)) in hops.enumerate() {
+        let last = i == jumps.len();
+        let (host, port) = (hop.host.trim(), hop.port);
+        if !jumps.is_empty() {
+            let _ = events
+                .send(SessionEvent::HopStarted {
+                    host: format!("{host}:{port}"),
+                    user: hop_login.login.username.trim().to_string(),
+                })
+                .await;
+        }
+        let stream: Result<Box<dyn Io>, ConnectError> = match chain.last() {
+            None => match tcp::connect(host, port, opts.connect_timeout).await {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    Ok(Box::new(s))
+                }
+                Err(f) => Err(ConnectError::from_tcp(f, host, port, opts.connect_timeout)),
+            },
+            Some(via) => tunnel(via, &jumps[i - 1].conn, host, port, opts)
+                .await
+                .map(|s| Box::new(s) as Box<dyn Io>),
+        };
+        // The target's handler serves remote forwards; a jump host has none.
+        let forwards = if last {
+            remote.clone()
+        } else {
+            Arc::new(Remote::default())
+        };
+        let result = match stream {
+            Ok(stream) => log_in(stream, hop, hop_login, opts, events, forwards).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok((handle, banner)) => {
+                chain.push(handle);
+                server = banner;
+            }
+            Err(e) => {
+                for h in chain.iter().rev() {
+                    disconnect(h).await;
+                }
+                return Err(if last {
+                    e
+                } else {
+                    e.context(t!("jump.detail.jump_host"), format!("{host}:{port}"))
+                });
             }
         }
-    };
-    let mut handle = match result {
-        Ok(h) => h,
-        Err(e) => {
-            let reason = shared.reason.lock().unwrap().take();
-            return Err(reason.unwrap_or_else(|| {
-                ConnectError::handshake(Some(&e), &banner(), host, port, opts.connect_timeout)
-            }));
+    }
+    let handle = chain.pop().expect("the target is always a hop");
+    let hang_up = async |handle: &Handle<ClientHandler>| {
+        disconnect(handle).await;
+        for jump in chain.iter().rev() {
+            disconnect(jump).await;
         }
     };
-    let server = banner();
-
-    if let Err(reason) = auth::authenticate(
-        &mut handle,
-        login,
-        &format!("{host}:{}", conn.port),
-        opts,
-        events,
-    )
-    .await
-    {
-        disconnect(&handle).await;
-        return Err(reason.with_server(&server));
-    }
 
     // Which request a refusal or timeout belongs to.
     const STEPS: [&str; 3] = ["session", "pty-req", "shell"];
@@ -517,12 +594,125 @@ async fn establish(
         )
     });
     match opened {
-        Ok((ch, early)) => Ok((handle, ch, size, early)),
+        Ok((ch, early)) => Ok((handle, ch, size, early, chain)),
         Err(reason) => {
-            disconnect(&handle).await;
+            hang_up(&handle).await;
             Err(reason.with_server(&server))
         }
     }
+}
+
+/// A `direct-tcpip` channel from jump host `via` (connection `via_conn`)
+/// to `host:port`, as a stream for the next hop's SSH session.
+async fn tunnel(
+    via: &Handle<ClientHandler>,
+    via_conn: &Connection,
+    host: &str,
+    port: u16,
+    opts: &ConnectOptions,
+) -> Result<russh::ChannelStream<client::Msg>, ConnectError> {
+    let jump = format!("{}:{}", via_conn.host.trim(), via_conn.port);
+    let fail = || {
+        ConnectError::new(
+            ErrorKind::JumpTunnel,
+            t!("jump.err.tunnel", jump = jump, host = host, port = port),
+        )
+        .hint(t!("jump.hint.tunnel"))
+        .detail(t!("jump.detail.jump_host"), &jump)
+        .detail(t!("ssh.detail.host_name"), host)
+        .detail(t!("ssh.detail.port"), port)
+    };
+    let open = via.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+    match tokio::time::timeout(opts.connect_timeout, open).await {
+        Ok(Ok(ch)) => Ok(ch.into_stream()),
+        Ok(Err(e)) => Err(fail().detail(t!("ssh.detail.error"), e)),
+        Err(_) => Err(fail().detail(
+            t!("ssh.detail.timeout"),
+            format!("{} s", opts.connect_timeout.as_secs()),
+        )),
+    }
+}
+
+/// Handshake with host key check and login of one hop on `stream`.
+/// Returns the session and the server's first bytes (version line).
+async fn log_in(
+    stream: Box<dyn Io>,
+    conn: &Connection,
+    login: &Resolved,
+    opts: &ConnectOptions,
+    events: &mpsc::Sender<SessionEvent>,
+    remote: Arc<Remote>,
+) -> Result<(Handle<ClientHandler>, Vec<u8>), ConnectError> {
+    let host = conn.host.trim();
+    let port = conn.port;
+    let (stream, banner) = tcp::Recorded::new(stream);
+    let banner = move || banner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let stored = known_hosts::stored_algorithms(&opts.known_hosts, host, conn.port);
+    let config = Arc::new(client::Config {
+        preferred: russh::Preferred {
+            key: known_hosts::host_key_order(&stored, &russh::Preferred::DEFAULT.key).into(),
+            kex: KEX_ORDER.into(),
+            ..Default::default()
+        },
+        keepalive_interval: (conn.keepalive_secs > 0)
+            .then(|| Duration::from_secs(u64::from(conn.keepalive_secs))),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    });
+    let shared = Arc::new(Shared::default());
+    let handler = ClientHandler {
+        host: host.to_string(),
+        port: conn.port,
+        known_hosts: opts.known_hosts.clone(),
+        events: events.clone(),
+        shared: shared.clone(),
+        remote,
+    };
+
+    let handshake = client::connect_stream(config, stream, handler);
+    tokio::pin!(handshake);
+    let result = loop {
+        match tokio::time::timeout(opts.connect_timeout, &mut handshake).await {
+            Ok(r) => break r,
+            // The user is looking at the host key prompt: keep waiting.
+            Err(_) if shared.prompting.load(Ordering::SeqCst) => continue,
+            Err(_) => {
+                return Err(ConnectError::handshake(
+                    None,
+                    &banner(),
+                    host,
+                    port,
+                    opts.connect_timeout,
+                ));
+            }
+        }
+    };
+    let mut handle = match result {
+        Ok(h) => h,
+        Err(e) => {
+            let reason = shared.reason.lock().unwrap().take();
+            return Err(reason.unwrap_or_else(|| {
+                ConnectError::handshake(Some(&e), &banner(), host, port, opts.connect_timeout)
+            }));
+        }
+    };
+    let server = banner();
+
+    if let Err(reason) = auth::authenticate(
+        &mut handle,
+        login,
+        &format!("{host}:{}", conn.port),
+        opts,
+        events,
+    )
+    .await
+    {
+        disconnect(&handle).await;
+        return Err(reason.with_server(&server));
+    }
+    Ok((handle, server))
 }
 
 /// Cap for output buffered before the shell is confirmed. Legit output
@@ -587,6 +777,8 @@ struct ClientHandler {
     known_hosts: PathBuf,
     events: mpsc::Sender<SessionEvent>,
     shared: Arc<Shared>,
+    /// Remote forwards of this session (empty for a jump host).
+    remote: Arc<Remote>,
 }
 
 impl ClientHandler {
@@ -689,5 +881,24 @@ impl client::Handler for ClientHandler {
                 Ok(false)
             }
         }
+    }
+
+    /// A connection to one of our remote forwards: only ports this session
+    /// asked for are accepted (dropping `reply` refuses the channel).
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some((host, port)) = self.remote.destination(connected_port) {
+            reply.accept().await;
+            tokio::spawn(forward::serve_remote(channel, host, port));
+        }
+        Ok(())
     }
 }

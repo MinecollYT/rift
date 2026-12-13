@@ -6,6 +6,7 @@ pub mod background;
 pub mod conn_icons;
 pub mod connection_editor;
 pub mod dialogs;
+pub mod forward_list;
 pub mod icon_picker;
 pub mod icons;
 pub mod identities;

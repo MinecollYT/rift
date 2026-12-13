@@ -25,7 +25,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::spinner::Spinner;
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
 use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -38,7 +38,9 @@ use crate::credentials::Resolved;
 use crate::keymap::cmd;
 use crate::model::{Bell, Connection, CopyMode, CursorStyle, SearchDirection, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
-use crate::ssh::{ConnectError, ConnectOptions, SessionEvent, SessionHandle, runtime};
+use crate::ssh::{
+    ConnectError, ConnectOptions, Hop, SessionEvent, SessionHandle, runtime, session,
+};
 use crate::ui::notice::{self, Tone};
 
 mod search_bar;
@@ -57,18 +59,30 @@ pub struct Target {
     /// Effective login: the identity's or the connection's own.
     pub login: Resolved,
     pub opts: ConnectOptions,
+    /// Jump hosts, the one connected to directly first; the error when
+    /// the chain cannot be used (cycle, deleted jump host).
+    pub jumps: Result<Vec<Hop>, ConnectError>,
 }
 
 impl Target {
     /// Starts a new session to this target on the shared SSH runtime.
     pub fn start(&self, size: (u16, u16)) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
-        runtime::start(
-            self.conn.clone(),
-            self.login.clone(),
-            size,
-            self.opts.clone(),
-        )
+        match &self.jumps {
+            Ok(jumps) => runtime::start(
+                jumps.clone(),
+                self.conn.clone(),
+                self.login.clone(),
+                size,
+                self.opts.clone(),
+            ),
+            Err(reason) => session::failed(reason.clone(), &self.conn.host, self.conn.port),
+        }
     }
+}
+
+/// `host:port` of a connection, as prompts and notices name it.
+fn target_title(conn: &Connection) -> String {
+    format!("{}:{}", conn.host.trim(), conn.port)
 }
 
 /// Opens the connection editor for a connection (from a failure notice).
@@ -314,7 +328,14 @@ pub struct TerminalView {
     target: Option<Target>,
     /// User name typed into the prompt of a login without one.
     asked_user: Option<String>,
+    /// `host:port` the prompts name: the target, or the jump host the
+    /// session is logging in to.
     title: String,
+    /// Configured user of the jump host being logged in to (`None`: the
+    /// target's, see `title`).
+    hop_user: Option<String>,
+    /// Port forwards that could not start, shown above the terminal.
+    forward_errors: Vec<ConnectError>,
     focus: FocusHandle,
     look: Look,
     font_size: f32,
@@ -383,6 +404,8 @@ impl TerminalView {
             target: None,
             asked_user: None,
             title: title.into(),
+            hop_user: None,
+            forward_errors: Vec::new(),
             focus,
             font_size: look.font_size,
             look,
@@ -411,7 +434,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let (session, events) = target.start(INITIAL_SIZE);
-        let title = format!("{}:{}", target.conn.host, target.conn.port);
+        let title = target_title(&target.conn);
         let mut view = Self::new(session, events, title, settings, window, cx);
         view.target = Some(target);
         view
@@ -600,7 +623,14 @@ impl TerminalView {
             SessionEvent::NeedUsername { reply } => {
                 self.ask_secret(Ask::Username, reply, window, cx)
             }
+            SessionEvent::HopStarted { host, user } => {
+                let target = self.target.as_ref().map(|t| target_title(&t.conn));
+                self.hop_user = (Some(&host) != target.as_ref()).then_some(user);
+                self.title = host;
+            }
+            SessionEvent::ForwardFailed { reason } => self.forward_errors.push(reason),
             SessionEvent::Connected => {
+                self.hop_user = None;
                 self.phase = Phase::Connected;
                 self.prompt = None;
                 cx.emit(SessionChanged);
@@ -654,7 +684,12 @@ impl TerminalView {
         {
             let value = ok.then(|| Zeroizing::new(input.read(cx).value().to_string()));
             if ask == Ask::Username {
-                self.asked_user = value.as_ref().map(|v| v.trim().to_string());
+                let typed = value.as_ref().map(|v| v.trim().to_string());
+                match &mut self.hop_user {
+                    // A jump host's login: not the target's user.
+                    Some(u) => *u = typed.unwrap_or_default(),
+                    None => self.asked_user = typed,
+                }
             }
             // Do not keep the typed secret in the input's buffer.
             input.update(cx, |state, cx| state.set_value("", window, cx));
@@ -707,6 +742,9 @@ impl TerminalView {
         self.prompt = None;
         self.blocked = None;
         self.details_open = false;
+        self.title = target_title(&target.conn);
+        self.hop_user = None;
+        self.forward_errors.clear();
         cx.emit(SessionChanged);
         self.sync_blink(window, cx);
         window.focus(&self.focus, cx);
@@ -1306,12 +1344,15 @@ impl TerminalView {
                     Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
                     Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
                     Ask::Password => {
-                        let user = self
-                            .target
-                            .as_ref()
-                            .map(|t| t.login.login.username.trim())
-                            .filter(|u| !u.is_empty())
-                            .or(self.asked_user.as_deref());
+                        let user = match &self.hop_user {
+                            Some(u) => Some(u.as_str()).filter(|u| !u.is_empty()),
+                            None => self
+                                .target
+                                .as_ref()
+                                .map(|t| t.login.login.username.trim())
+                                .filter(|u| !u.is_empty())
+                                .or(self.asked_user.as_deref()),
+                        };
                         let target = match user {
                             Some(u) => format!("{u}@{}", self.title),
                             None => self.title.clone(),
@@ -1446,6 +1487,49 @@ impl TerminalView {
                         .into_any_element(),
                 )
             }
+            (None, Phase::Connected) if !self.forward_errors.is_empty() => Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h_flex()
+                    .items_start()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .bg(popover)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().v_flex().gap_2().flex_1().min_w_0().children(
+                        self.forward_errors.iter().enumerate().map(|(i, e)| {
+                            notice::notice(
+                                &format!("forward-{i}"),
+                                e,
+                                Tone::Warning,
+                                self.details_open,
+                                self.look.font_family.clone(),
+                                self.toggle_details(cx),
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(
+                        Button::new("forward-dismiss")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(t!("forward.dismiss").to_string())
+                            .accessibility_label(t!("forward.dismiss").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.forward_errors.clear();
+                                this.details_open = false;
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            ),
             (None, Phase::Connected) => None,
         }
     }

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
-use super::session::{ConnectOptions, SessionEvent, SessionHandle, connect};
+use super::session::{ConnectOptions, Hop, SessionEvent, SessionHandle, connect_via};
 use crate::credentials::Resolved;
 use crate::model::Connection;
 
@@ -28,10 +28,11 @@ pub fn get() -> &'static Runtime {
 /// Starts a session on the shared runtime. Returns at once: `connect` only
 /// spawns the session task, all network work happens on the runtime.
 pub fn start(
+    jumps: Vec<Hop>,
     conn: Connection,
     login: Resolved,
     size: (u16, u16),
     opts: ConnectOptions,
 ) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
-    get().block_on(connect(conn, login, size, opts))
+    get().block_on(connect_via(jumps, conn, login, size, opts))
 }
