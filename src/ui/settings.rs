@@ -1,8 +1,8 @@
 //! Settings page: every `Settings` field in grouped cards (Appearance,
-//! Terminal, Connections, Widgets, Identities, Keyboard, Profiles, Storage, Updates,
-//! About): a flat page list on the left, the page as a centered column of
-//! cards with one row per setting. The search field sits in the window
-//! title bar ([`SettingsView::search_input`]).
+//! Terminal, Connections, Widgets, Identities, Keyboard, Macros, Profiles,
+//! Storage, Updates, About): a flat page list on the left, the page as a
+//! centered column of cards with one row per setting. The search field sits
+//! in the window title bar ([`SettingsView::search_input`]).
 //!
 //! [`SettingsView`] edits the app's [`Workspace`] (config.toml is saved on
 //! every change) and emits [`SettingsEvent`] so the app can re-apply theme,
@@ -34,6 +34,7 @@ use super::background;
 use super::dialogs;
 use super::icons::{self, RiftIcon};
 use super::identities::IdentitiesView;
+use super::macros::MacroList;
 use super::style;
 use crate::keymap;
 use crate::model::{
@@ -392,6 +393,7 @@ pub enum SettingsPage {
     Widgets,
     Identities,
     Keyboard,
+    Macros,
     Profiles,
     Storage,
     Updates,
@@ -399,13 +401,14 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 10] = [
+    const ALL: [SettingsPage; 11] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
         SettingsPage::Connections,
         SettingsPage::Widgets,
         SettingsPage::Identities,
         SettingsPage::Keyboard,
+        SettingsPage::Macros,
         SettingsPage::Profiles,
         SettingsPage::Storage,
         SettingsPage::Updates,
@@ -420,6 +423,7 @@ impl SettingsPage {
             SettingsPage::Widgets => "settings.page.widgets",
             SettingsPage::Identities => "settings.page.identities",
             SettingsPage::Keyboard => "settings.page.keyboard",
+            SettingsPage::Macros => "settings.page.macros",
             SettingsPage::Profiles => "settings.page.profiles",
             SettingsPage::Storage => "settings.page.storage",
             SettingsPage::Updates => "settings.page.updates",
@@ -436,6 +440,7 @@ impl SettingsPage {
             SettingsPage::Widgets => Icon::new(RiftIcon::Gauge),
             SettingsPage::Identities => Icon::new(RiftIcon::KeyRound),
             SettingsPage::Keyboard => Icon::new(RiftIcon::Keyboard),
+            SettingsPage::Macros => Icon::new(RiftIcon::Zap),
             SettingsPage::Profiles => Icon::new(RiftIcon::Users),
             SettingsPage::Storage => Icon::new(IconName::HardDrive),
             SettingsPage::Updates => Icon::new(IconName::RefreshCw),
@@ -447,6 +452,8 @@ impl SettingsPage {
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     identities: Entity<IdentitiesView>,
+    /// The profile's global macros.
+    macros: Entity<MacroList>,
     page: SettingsPage,
     bindings: BTreeMap<Action, Entity<InputState>>,
     /// Shown in the window title bar while this tab is active.
@@ -478,6 +485,27 @@ impl SettingsView {
         });
         let identities = cx.new(|cx| IdentitiesView::new(&workspace, cx));
         let effective = keymap::effective(model.read(cx).settings(cx));
+        let macros = {
+            let save_model = model.downgrade();
+            let initial = workspace.read(cx).profile.macros.clone();
+            let keymap = effective.clone();
+            cx.new(|_| {
+                MacroList::new(
+                    initial,
+                    keymap,
+                    Some(
+                        move |list: &[crate::model::Macro], _: &mut Window, cx: &mut App| {
+                            let list = list.to_vec();
+                            save_model
+                                .update(cx, |m, cx| {
+                                    m.profile_op(|ws| ws.set_global_macros(list), cx)
+                                })
+                                .ok();
+                        },
+                    ),
+                )
+            })
+        };
         let mut subs = Vec::new();
         let mut bindings = BTreeMap::new();
         for (action, keys) in effective {
@@ -513,13 +541,20 @@ impl SettingsView {
             cx.notify();
         }));
         // Changes from elsewhere (sidebar profile switch, welcome page).
-        subs.push(cx.observe_in(&workspace, window, |this, _, window, cx| {
+        subs.push(cx.observe_in(&workspace, window, |this, ws, window, cx| {
             this.sync_bindings(window, cx);
+            let ws = ws.read(cx);
+            let (list, keymap) = (
+                ws.profile.macros.clone(),
+                keymap::effective(&ws.config.settings),
+            );
+            this.macros.update(cx, |m, cx| m.sync(&list, keymap, cx));
             cx.notify();
         }));
         Self {
             model,
             identities,
+            macros,
             page: SettingsPage::Appearance,
             bindings,
             search,
@@ -587,6 +622,7 @@ impl SettingsView {
             SettingsPage::Widgets => widgets_page::widgets_page(m),
             SettingsPage::Identities => identities_page(&self.identities),
             SettingsPage::Keyboard => keyboard_page(m, &self.bindings, cx),
+            SettingsPage::Macros => macros_page(&self.macros),
             SettingsPage::Profiles => profiles_page(m),
             SettingsPage::Storage => storage_page(m, cx),
             SettingsPage::Updates => updates_page(m, cx),
@@ -2160,6 +2196,19 @@ fn identities_page(view: &Entity<IdentitiesView>) -> Page {
     section.wide = Some(element(move |_, _| {
         div().w_full().child(view.clone()).into_any_element()
     }));
+    section.bare = true;
+    Page::new(vec![section])
+}
+
+fn macros_page(list: &Entity<MacroList>) -> Page {
+    let list = list.clone();
+    let mut section = Section::new()
+        .title("settings.macros.title")
+        .desc("settings.macros.hint");
+    section.wide = Some(element(move |_, _| {
+        div().w_full().child(list.clone()).into_any_element()
+    }));
+    // The list draws its own card.
     section.bare = true;
     Page::new(vec![section])
 }

@@ -72,6 +72,7 @@ rift_icons! {
     Type => "type.svg",
     UserRound => "user-round.svg",
     Users => "users.svg",
+    Zap => "zap.svg",
 }
 
 /// Rift logo in color, for `gpui::img` (16 to 32 px).

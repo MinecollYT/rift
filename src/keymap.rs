@@ -54,8 +54,18 @@ pub mod cmd {
             FocusSearch,
             NewConnection,
             DuplicateTab,
+            RunMacro,
         ]
     );
+
+    /// A macro shortcut was pressed. Bound once per distinct shortcut; the
+    /// window picks the macro of the focused session (see `crate::macros`).
+    #[derive(Debug, Clone, PartialEq, gpui::Action)]
+    #[action(namespace = rift, no_json)]
+    pub struct MacroKey {
+        /// The normalized binding.
+        pub keys: String,
+    }
 }
 
 /// Columns: WindowsTerminal, MobaXterm, RoyalTs, Putty, Tmux. "" = unbound.
@@ -160,6 +170,7 @@ const TABLE: &[(Action, [&str; 5])] = &[
     (Action::FocusSearch, ["", "", "ctrl-shift-f", "", ""]),
     (Action::NewConnection, ["", "", "", "", ""]),
     (Action::DuplicateTab, ["ctrl-shift-d", "", "", "", ""]),
+    (Action::RunMacro, ["ctrl-shift-m", "", "", "", ""]),
 ];
 
 /// Every action with its documented binding in `p`, `None` where the origin
@@ -347,6 +358,7 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::FocusSearch => Box::new(FocusSearch),
         Action::NewConnection => Box::new(NewConnection),
         Action::DuplicateTab => Box::new(DuplicateTab),
+        Action::RunMacro => Box::new(RunMacro),
     }
 }
 
@@ -358,19 +370,21 @@ struct BaseBindings(Vec<KeyBinding>);
 
 impl Global for BaseBindings {}
 
-/// The effective keymap Rift's bindings were last built from.
-struct BoundKeymap(BTreeMap<Action, Option<String>>);
+/// The effective keymap and macro shortcuts Rift's bindings were last
+/// built from.
+struct BoundKeymap(BTreeMap<Action, Option<String>>, Vec<String>);
 
 impl Global for BoundKeymap {}
 
-/// Replaces Rift's key bindings with the effective keymap of `settings`.
+/// Replaces Rift's key bindings with the effective keymap of `settings`
+/// plus the macro shortcuts `macro_keys` (see `macros::shortcuts`).
 /// GPUI cannot remove single bindings, so the keymap is cleared and the
-/// other bindings are registered again. Does nothing if the effective
-/// keymap did not change (most settings edits do not touch it).
-pub fn rebind(settings: &Settings, cx: &mut App) {
+/// other bindings are registered again. Does nothing if neither changed
+/// (most settings and profile edits do not touch them).
+pub fn rebind(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if cx
         .try_global::<BoundKeymap>()
-        .is_some_and(|b| b.0 == effective(settings))
+        .is_some_and(|b| b.0 == effective(settings) && b.1 == macro_keys)
     {
         return;
     }
@@ -380,7 +394,7 @@ pub fn rebind(settings: &Settings, cx: &mut App) {
         .unwrap_or_default();
     cx.clear_key_bindings();
     cx.bind_keys(base);
-    bind(settings, cx);
+    bind_all(settings, macro_keys, cx);
 }
 
 /// Registers the effective keymap as global GPUI key bindings. Invalid
@@ -389,12 +403,26 @@ pub fn rebind(settings: &Settings, cx: &mut App) {
 /// The first call records every binding registered so far as the base that
 /// [`rebind`] restores; bindings registered after it are lost on a rebind.
 pub fn bind(settings: &Settings, cx: &mut App) {
+    bind_all(settings, &[], cx);
+}
+
+fn bind_all(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if !cx.has_global::<BaseBindings>() {
         let base = cx.key_bindings().borrow().bindings().cloned().collect();
         cx.set_global(BaseBindings(base));
     }
-    cx.set_global(BoundKeymap(effective(settings)));
+    cx.set_global(BoundKeymap(effective(settings), macro_keys.to_vec()));
     let mut bindings = Vec::new();
+    // Macro shortcuts first: on an exact clash with an action (the macro
+    // editor warns about it) the action, bound later, wins.
+    for keys in macro_keys {
+        let (strokes, physical) = to_gpui(keys);
+        let action = Box::new(cmd::MacroKey { keys: keys.clone() });
+        match KeyBinding::load(&strokes, action, None, physical, None, cx) {
+            Ok(b) => bindings.push(b),
+            Err(e) => eprintln!("skipping macro shortcut {keys:?}: {e}"),
+        }
+    }
     for (action, keys) in effective(settings) {
         let Some(keys) = keys else { continue };
         let (strokes, physical) = to_gpui(&keys);

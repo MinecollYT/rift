@@ -5,6 +5,7 @@ mod credentials;
 mod i18n;
 mod keymap;
 mod keys;
+mod macros;
 mod model;
 mod onboarding;
 mod platform;

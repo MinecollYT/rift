@@ -3,3 +3,12 @@
 *.exe
 *.pdb
 /.claude/worktrees/
+
+# Internal, only for the maintainer
+/PLAN.md
+/CLAUDE.md
+/docs/design.md
+/docs/license-options.md
+/docs/perf.md
+/docs/perf-connect.md
+/scripts/release.ps1

@@ -425,6 +425,34 @@ impl TerminalView {
         !matches!(self.phase, Phase::Closed { .. })
     }
 
+    /// Whether input reaches the shell (macros are sent only then).
+    pub fn is_connected(&self) -> bool {
+        self.connected()
+    }
+
+    /// Placeholder values of this session for macros: the target's host,
+    /// port and name, and the user name (also one typed at the prompt).
+    pub fn macro_vars(&self) -> crate::macros::Vars {
+        let Some(t) = &self.target else {
+            return crate::macros::Vars::default();
+        };
+        let user = Some(t.login.login.username.as_str())
+            .filter(|u| !u.is_empty())
+            .or(self.asked_user.as_deref())
+            .unwrap_or_default();
+        crate::macros::Vars {
+            host: t.conn.host.clone(),
+            port: t.conn.port,
+            user: user.to_string(),
+            name: crate::ui::sidebar::display_name(&t.conn).to_string(),
+        }
+    }
+
+    /// Types a macro's bytes into the shell (see `macros::to_bytes`).
+    pub fn send_macro(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.send(bytes, cx);
+    }
+
     /// Takes over changed look settings (font, cursor, bell, copy mode).
     /// A look change resets a zoom; the scrollback size applies to new
     /// sessions only.
@@ -1434,6 +1462,12 @@ impl Render for TerminalView {
                         t!("terminal.paste").to_string(),
                         crate::ui::icons::RiftIcon::ClipboardPaste,
                         Box::new(cmd::Paste),
+                    )
+                    .separator()
+                    .action(
+                        t!("macros.run").to_string(),
+                        crate::ui::icons::RiftIcon::Zap,
+                        Box::new(cmd::RunMacro),
                     )
             })
             .into_any_element()

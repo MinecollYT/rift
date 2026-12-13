@@ -25,11 +25,12 @@ use super::app::Workspace;
 use super::conn_icons;
 use super::icon_picker;
 use super::icons::RiftIcon;
+use super::macros::MacroList;
 use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use super::tabs::tag_color;
 use crate::credentials::username;
 use crate::keymap::cmd;
-use crate::model::{Connection, Folder, Identity, Profile, TagColor};
+use crate::model::{Connection, Folder, Identity, Macro, Profile, TagColor};
 
 /// Ids of the connections whose name, host, user or note contains `query`
 /// (case-insensitive, Unicode aware), in profile order. An empty query
@@ -539,20 +540,31 @@ impl SidebarView {
         }
     }
 
+    /// Macro list for the folder dialog.
+    fn folder_macros(&self, macros: Vec<Macro>, cx: &mut Context<Self>) -> Entity<MacroList> {
+        let keymap = crate::keymap::effective(&self.workspace.read(cx).config.settings);
+        let no_save: Option<fn(&[Macro], &mut Window, &mut App)> = None;
+        cx.new(|_| MacroList::new(macros, keymap, no_save))
+    }
+
     fn new_folder(&mut self, parent: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
+        let macros = self.folder_macros(Vec::new(), cx);
         ask_name(
             t!("sidebar.new_folder").to_string(),
             "",
             Some(None),
+            Some(macros.clone()),
             window,
             cx,
             move |name, icon, window, cx| {
+                let macros = macros.read(cx).macros().to_vec();
                 this.update(cx, |this, cx| {
                     let folder = Folder {
                         name,
                         parent,
                         icon,
+                        macros,
                         ..Default::default()
                     };
                     let id = folder.id;
@@ -572,20 +584,24 @@ impl SidebarView {
         let Some(old) = ws.profile.folders.iter().find(|f| f.id == id) else {
             return;
         };
-        let (old, old_icon) = (old.name.clone(), old.icon.clone());
+        let (old, old_icon, old_macros) = (old.name.clone(), old.icon.clone(), old.macros.clone());
         let this = cx.entity().downgrade();
+        let macros = self.folder_macros(old_macros, cx);
         ask_name(
             t!("sidebar.edit_folder").to_string(),
             &old,
             Some(old_icon),
+            Some(macros.clone()),
             window,
             cx,
             move |name, icon, window, cx| {
+                let macros = macros.read(cx).macros().to_vec();
                 this.update(cx, |this, cx| {
                     this.edit(window, cx, |p| {
                         if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
                             f.name = name;
                             f.icon = icon;
+                            f.macros = macros;
                         }
                     });
                 })
@@ -689,6 +705,7 @@ impl SidebarView {
         ask_name(
             t!("sidebar.new_profile").to_string(),
             "",
+            None,
             None,
             window,
             cx,
@@ -1107,11 +1124,13 @@ fn dialog_bg(cx: &App) -> gpui::Hsla {
 /// Small dialog with one text field. `on_ok` gets the trimmed, non-empty
 /// text; Enter in the field confirms too. With `icon` (folders) an icon
 /// button in front of the field opens the picker; `on_ok` gets the chosen
-/// icon (always `None` without `icon`).
+/// icon (always `None` without `icon`). With `macros` (folders) the
+/// folder's macro list is shown below; the caller reads it in `on_ok`.
 fn ask_name(
     title: String,
     initial: &str,
     icon: Option<Option<String>>,
+    macros: Option<Entity<MacroList>>,
     window: &mut Window,
     cx: &mut App,
     on_ok: impl Fn(String, Option<String>, &mut Window, &mut App) + 'static,
@@ -1167,10 +1186,25 @@ fn ask_name(
             .gap_2()
             .when(with_icon, |d| d.child(icon_button(&icon, cx)))
             .child(div().flex_1().child(Input::new(&input)));
+        let field = match &macros {
+            Some(list) => div()
+                .v_flex()
+                .gap_3()
+                .child(field)
+                .child(
+                    gpui_component::form::field()
+                        .label(t!("macros.section").to_string())
+                        .description(t!("macros.folder_hint").to_string())
+                        .child(list.clone()),
+                )
+                .into_any_element(),
+            None => field.into_any_element(),
+        };
         alert
             .confirm()
             .bg(dialog_bg(cx))
             .title(title.clone())
+            .when(macros.is_some(), |a| a.w(px(520.)))
             .child(field)
             .ok_text(t!("sidebar.ok").to_string())
             .cancel_text(t!("sidebar.cancel").to_string())

@@ -1485,7 +1485,7 @@ async fn login_time(
     times[times.len() / 2]
 }
 
-/// Not a regression test: prints the numbers for docs/perf-connect.md.
+/// Not a regression test: prints the numbers for docs/benchmarks.md.
 /// `cargo test --config 'profile.dev.package."*".opt-level=3' -- --ignored --nocapture connect_timing`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "timing report, run by hand"]
