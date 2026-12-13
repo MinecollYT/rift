@@ -436,4 +436,25 @@ mod tests {
         assert_eq!(by_shortcut(&list, "ctrl-alt-1").unwrap().name, "g");
         assert!(by_shortcut(&list, "ctrl-alt-2").is_none());
     }
+
+    #[test]
+    fn non_ascii_macro_shortcuts_do_not_panic() {
+        let macros = ["ctrl-ä", "-ä", "strg+€", "😀", "ctrl-alt-ß", "ä+"]
+            .into_iter()
+            .map(|k| {
+                let mut x = m(k);
+                x.shortcut = Some(k.into());
+                x
+            })
+            .collect();
+        let p = Profile {
+            macros,
+            ..Profile::default()
+        };
+        let keys = shortcuts(&p);
+        assert!(keys.contains(&"ctrl-ä".to_string()), "{keys:?}");
+        let list = for_connection(&p, None);
+        assert_eq!(by_shortcut(&list, "ctrl-ä").unwrap().name, "ctrl-ä");
+        assert!(bindings_clash("ctrl-ä", "ctrl-ä x"));
+    }
 }
