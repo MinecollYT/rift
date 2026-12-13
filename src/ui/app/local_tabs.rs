@@ -86,6 +86,9 @@ impl RiftApp {
     }
 }
 
+/// Opens an entry of the "+" dropdown at a place.
+type OpenAt = Rc<dyn Fn(Place, &mut Window, &mut App)>;
+
 /// The tab bar's "+" dropdown: local shells and the tools, each in a new
 /// tab, split right or split down.
 fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> LocalMenu {
@@ -94,59 +97,66 @@ fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> L
         let mut menu = menu;
         let found = local::detected(cx);
         let shells = workspace.read(cx).config.settings.local_shells.clone();
-        for (place, label) in [
-            (Place::Tab, None),
-            (
-                Place::Split(Axis::Horizontal),
-                Some(t!("local.menu_split_right")),
-            ),
-            (
-                Place::Split(Axis::Vertical),
-                Some(t!("local.menu_split_down")),
-            ),
-        ] {
-            if let Some(label) = label {
-                menu = menu.separator().label(label.to_string());
-            }
-            let Some(found) = &found else {
+        // One row per entry: click opens a tab, the two icons at the right
+        // split right / below.
+        let sides = |item: MenuItem, open: OpenAt| {
+            let (a, b) = (open.clone(), open.clone());
+            item.on_click(move |w, cx| open(Place::Tab, w, cx))
+                .side(
+                    IconName::PanelRight,
+                    t!("local.menu_split_right").to_string(),
+                    move |w, cx| a(Place::Split(Axis::Horizontal), w, cx),
+                )
+                .side(
+                    IconName::PanelBottom,
+                    t!("local.menu_split_down").to_string(),
+                    move |w, cx| b(Place::Split(Axis::Vertical), w, cx),
+                )
+        };
+        match &found {
+            None => {
                 menu = menu.item(MenuItem::new(t!("local.detecting").to_string()).disabled(true));
-                continue;
-            };
-            let default = local::default_id(found, &shells);
-            let entries = local::entries(found, &shells);
-            if entries.is_empty() {
-                menu = menu.item(MenuItem::new(t!("local.none_found").to_string()).disabled(true));
             }
-            for (id, name) in entries {
-                let icon = local::launch(&id, found, &shells)
-                    .and_then(|l| l.icon)
-                    .and_then(|i| crate::ui::conn_icons::find(&i))
-                    .map_or_else(|| Icon::new(IconName::SquareTerminal), |i| i.icon());
-                let mut item = MenuItem::new(name).icon(icon);
-                if Some(&id) == default.as_ref() {
-                    item = item.shortcut(t!("local.default").to_string());
+            Some(found) => {
+                let default = local::default_id(found, &shells);
+                let entries = local::entries(found, &shells);
+                if entries.is_empty() {
+                    menu =
+                        menu.item(MenuItem::new(t!("local.none_found").to_string()).disabled(true));
                 }
-                let app = app.clone();
-                menu = menu.item(item.on_click(move |window, cx| {
-                    let (id, split) = (id.clone(), split_of(place));
-                    app.update(cx, |app, cx| {
-                        app.open_local_shell(Some(id), split, window, cx)
-                    })
-                    .ok();
-                }));
+                for (id, name) in entries {
+                    let icon = local::launch(&id, found, &shells)
+                        .and_then(|l| l.icon)
+                        .and_then(|i| crate::ui::conn_icons::find(&i))
+                        .map_or_else(|| Icon::new(IconName::SquareTerminal), |i| i.icon());
+                    let mut item = MenuItem::new(name).icon(icon);
+                    if Some(&id) == default.as_ref() {
+                        item = item.shortcut(t!("local.default").to_string());
+                    }
+                    let app = app.clone();
+                    menu = menu.item(sides(
+                        item,
+                        Rc::new(move |place, window, cx| {
+                            let (id, split) = (id.clone(), split_of(place));
+                            app.update(cx, |app, cx| {
+                                app.open_local_shell(Some(id), split, window, cx)
+                            })
+                            .ok();
+                        }),
+                    ));
+                }
             }
-            let app = app.clone();
-            menu = menu.item(
-                MenuItem::new(t!("tools.title").to_string())
-                    .icon(crate::ui::conn_icons::connection_icon(Some("wrench")))
-                    .on_click(move |window, cx| {
-                        app.update(cx, |app, cx| {
-                            app.open_tools_at(place, window, cx);
-                        })
-                        .ok();
-                    }),
-            );
         }
+        let tools_app = app.clone();
+        menu = menu.separator().item(sides(
+            MenuItem::new(t!("tools.title").to_string())
+                .icon(crate::ui::conn_icons::connection_icon(Some("wrench"))),
+            Rc::new(move |place, window, cx| {
+                tools_app
+                    .update(cx, |app, cx| app.open_tools_at(place, window, cx))
+                    .ok();
+            }),
+        ));
         let app = app.clone();
         menu.separator().item(
             MenuItem::new(t!("local.menu_settings").to_string())

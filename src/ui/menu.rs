@@ -9,8 +9,9 @@
 //! [`area`] (and every [`ContextMenuExt::context_menu`] element); [`layer`]
 //! starts each frame and draws the open menu.
 //!
-//! One menu is open at a time. Keyboard: Up/Down/Home/End move, Enter/Space
-//! activate, Esc closes; focus returns to where it was.
+//! One menu is open at a time. Keyboard: Up/Down/Home/End move, Right/Left
+//! step into a row's side buttons, Enter/Space activate, Esc closes; focus
+//! returns to where it was.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -44,6 +45,8 @@ const ICON: f32 = 16.;
 const ICON_GAP: f32 = 12.;
 const SHORTCUT_GAP: f32 = 32.;
 const MIN_W: f32 = 180.;
+/// Side button square.
+const SIDE: f32 = 24.;
 const TEXT: f32 = 14.;
 const TEXT_SMALL: f32 = 12.;
 
@@ -58,6 +61,16 @@ pub struct MenuItem {
     checked: bool,
     on_click: Option<Handler>,
     action: Option<Box<dyn Action>>,
+    side: Vec<Side>,
+}
+
+/// Small icon button at the right end of a row (e.g. "split right"); the
+/// row itself keeps its own click.
+#[derive(Clone)]
+pub struct Side {
+    icon: Icon,
+    tooltip: SharedString,
+    run: Handler,
 }
 
 impl MenuItem {
@@ -70,6 +83,7 @@ impl MenuItem {
             checked: false,
             on_click: None,
             action: None,
+            side: Vec::new(),
         }
     }
 
@@ -97,6 +111,21 @@ impl MenuItem {
 
     pub fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Adds an icon button at the right end of the row.
+    pub fn side(
+        mut self,
+        icon: impl Into<Icon>,
+        tooltip: impl Into<SharedString>,
+        f: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.side.push(Side {
+            icon: icon.into(),
+            tooltip: tooltip.into(),
+            run: Rc::new(f),
+        });
         self
     }
 }
@@ -205,6 +234,7 @@ struct Row {
     disabled: bool,
     checked: bool,
     run: Option<Handler>,
+    side: Vec<Side>,
 }
 
 enum Resolved {
@@ -221,6 +251,8 @@ struct Open {
     size: Size<Pixels>,
     has_icons: bool,
     selected: Option<usize>,
+    /// Side button of the selected row picked with Left/Right.
+    side_sel: Option<usize>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
     /// The window the menu opened in; only that window draws it.
@@ -337,6 +369,7 @@ pub fn open(menu: Menu, anchor: Anchor, window: &mut Window, cx: &mut App) {
         has_icons,
         // Keyboard users start on the first item, like Windows menus.
         selected: window.last_input_was_keyboard().then_some(first).flatten(),
+        side_sel: None,
         focus,
         restore,
         window: here,
@@ -382,6 +415,7 @@ fn resolve(item: MenuItem, ctx: Option<&FocusHandle>, window: &Window) -> Row {
         disabled: item.disabled || run.is_none(),
         checked: item.checked,
         run,
+        side: item.side,
     }
 }
 
@@ -433,6 +467,7 @@ fn measure(
 ) -> Size<Pixels> {
     let font = gpui::font(cx.theme().font_family.clone());
     let (mut label_w, mut key_w, mut h) = (px(0.), px(0.), 0.);
+    let mut side_w = 0f32;
     for e in entries {
         match e {
             Resolved::Separator => h += SEP_H,
@@ -446,6 +481,7 @@ fn measure(
                 if let Some(s) = &r.shortcut {
                     key_w = key_w.max(text_width(s, TEXT_SMALL, &font, window));
                 }
+                side_w = side_w.max(r.side.len() as f32 * (SIDE + 2.));
             }
         }
     }
@@ -455,6 +491,9 @@ fn measure(
     }
     if key_w > px(0.) {
         w += SHORTCUT_GAP + f32::from(key_w).ceil();
+    }
+    if side_w > 0. {
+        w += ICON_GAP + side_w;
     }
     let w = px(w.max(MIN_W)).max(min_w);
     size(w, px(h + 2. * (PAD + BORDER)))
@@ -612,6 +651,7 @@ fn select(ix: Option<usize>, window: &mut Window, cx: &mut App) {
         && o.selected != ix
     {
         o.selected = ix;
+        o.side_sel = None;
         window.refresh();
     }
 }
@@ -648,12 +688,38 @@ fn activate(ix: usize, window: &mut Window, cx: &mut App) {
         .open
         .as_ref()
         .and_then(|o| match o.entries.get(ix) {
-            Some(Resolved::Item(r)) if !r.disabled => r.run.clone(),
+            Some(Resolved::Item(r)) => match o.side_sel {
+                Some(si) => r.side.get(si).map(|s| s.run.clone()),
+                None if !r.disabled => r.run.clone(),
+                None => None,
+            },
             _ => None,
         });
     if let Some(run) = run {
         close(window, cx);
         run(window, cx);
+    }
+}
+
+/// Left/Right walk the selected row: row itself, then its side buttons.
+fn side_step(right: bool, window: &mut Window, cx: &mut App) {
+    let Some(o) = state(cx).open.as_mut() else {
+        return;
+    };
+    let n = match o.selected.and_then(|ix| o.entries.get(ix)) {
+        Some(Resolved::Item(r)) => r.side.len(),
+        _ => 0,
+    };
+    let next = match (o.side_sel, right) {
+        (None, true) if n > 0 => Some(0),
+        (Some(i), true) if i + 1 < n => Some(i + 1),
+        (Some(0), false) => None,
+        (Some(i), false) => Some(i - 1),
+        (cur, _) => cur,
+    };
+    if next != o.side_sel {
+        o.side_sel = next;
+        window.refresh();
     }
 }
 
@@ -673,6 +739,7 @@ fn key_down(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
                 activate(ix, window, cx);
             }
         }
+        "right" | "left" => side_step(ev.keystroke.key == "right", window, cx),
         "escape" => close(window, cx),
         _ => return,
     }
@@ -764,6 +831,31 @@ fn render_open(o: &Open, cx: &App) -> AnyElement {
                         .text_size(px(TEXT_SMALL))
                         .text_color(muted)
                         .child(s)
+                }))
+                .children(r.side.iter().enumerate().map(|(si, s)| {
+                    let run = s.run.clone();
+                    let tip = s.tooltip.clone();
+                    let picked = selected && o.side_sel == Some(si);
+                    div()
+                        .id(("rift-menu-side", ix * 8 + si))
+                        .flex_none()
+                        .size(px(SIDE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(muted)
+                        .hover(move |d| d.bg(hover).text_color(fg))
+                        .when(picked, |d| d.border_1().border_color(fg).text_color(fg))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            close(window, cx);
+                            run(window, cx);
+                        })
+                        .child(s.icon.clone().size(px(ICON)))
                 }))
                 .into_any_element()
         }
