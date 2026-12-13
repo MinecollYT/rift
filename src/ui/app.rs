@@ -49,6 +49,7 @@ use crate::term::view::{EditConnection, SaveQuickConnection, Target, TerminalVie
 use crate::widgets::config::WidgetPlace;
 use crate::{i18n, platform, update};
 
+mod local_tabs;
 mod palette_entries;
 
 /// Why a file is shown in a banner.
@@ -749,7 +750,8 @@ fn files_pending(name: &str, window: &mut Window, cx: &mut App) {
     window.push_notification(t!("transfer.panel_pending", name = name).to_string(), cx);
 }
 
-/// Live SSH sessions (connecting or connected) in all tabs.
+/// Live SSH sessions (connecting or connected) and running local shells in
+/// all tabs: what the close confirmation counts.
 pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
         .views()
@@ -1056,6 +1058,7 @@ impl RiftApp {
         let settings = app.workspace.read(cx).config.settings.clone();
         crate::hello::start(&settings, window, cx);
         app.sync_background(&settings, true, window, cx);
+        app.init_local_shells(cx);
         if first_run {
             app.open_welcome(true, window, cx);
         }
@@ -1913,6 +1916,10 @@ impl RiftApp {
     }
 
     fn duplicate_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(launch) = self.focused_local(cx) {
+            self.open_local(launch, None, window, cx);
+            return;
+        }
         if let Some(target) = self.focused_target(cx) {
             self.open(target, false, window, cx);
         }
@@ -1921,6 +1928,10 @@ impl RiftApp {
     /// Splits the focused pane; a terminal pane gets a new session to the
     /// same host, like Windows Terminal duplicating the profile.
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(launch) = self.focused_local(cx) {
+            self.open_local(launch, Some(axis), window, cx);
+            return;
+        }
         let Some(target) = self.focused_target(cx) else {
             self.tabs.update(cx, |tabs, cx| {
                 tabs.split_focused(axis, None, cx);
@@ -2237,6 +2248,13 @@ impl Render for RiftApp {
             }))
             .on_action(cx.listener(|this, a: &SaveQuickConnection, window, cx| {
                 this.open_editor(a.conn.clone(), true, None, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &cmd::NewLocalTab, window, cx| {
+                this.open_local_shell(None, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &cmd::OpenLocalShell, window, cx| {
+                let id = crate::local::ShellId::parse(&a.id);
+                this.open_local_shell(id, None, window, cx)
             }))
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)

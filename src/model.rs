@@ -294,6 +294,8 @@ pub enum Action {
     CommandPalette,
     /// Focuses the quick connect field.
     QuickConnect,
+    /// Opens the default local shell in a new tab.
+    NewLocalTab,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -393,6 +395,9 @@ pub struct Settings {
     /// Highlighting rules on/off.
     pub highlight_enabled: bool,
     pub highlight_rules: Vec<HighlightRule>,
+    /// Local shell tabs: default shell and user profiles. Boxed to keep
+    /// `Settings` small (it travels in events by value).
+    pub local_shells: Box<crate::local::LocalShellSettings>,
 }
 
 impl Default for Settings {
@@ -438,6 +443,7 @@ impl Default for Settings {
             log_format: LogFormat::default(),
             highlight_enabled: true,
             highlight_rules: default_highlight_rules(),
+            local_shells: Default::default(),
         }
     }
 }

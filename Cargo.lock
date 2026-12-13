@@ -6171,6 +6171,7 @@ dependencies = [
  "keyring-core",
  "libunftp",
  "md-5 0.11.0",
+ "polling",
  "rand 0.10.5",
  "raw-window-handle",
  "rcgen",

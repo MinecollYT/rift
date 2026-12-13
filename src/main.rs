@@ -9,6 +9,7 @@ mod keymap;
 mod keymgr;
 mod keys;
 mod link;
+mod local;
 mod macros;
 mod model;
 mod onboarding;

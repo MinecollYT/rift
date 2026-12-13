@@ -106,7 +106,7 @@ impl ConnectOptions {
     }
 }
 
-enum Command {
+pub(crate) enum Command {
     Write(Vec<u8>),
     Resize(u16, u16),
     Exec(String, oneshot::Sender<Result<String, ExecError>>),
@@ -254,6 +254,13 @@ pub async fn connect_via(
         let _ = ev_tx.send(SessionEvent::Closed { reason }).await;
     });
     (SessionHandle { tx: cmd_tx }, ev_rx)
+}
+
+/// A handle whose commands go to `rx` instead of an SSH session (local
+/// shells on a ConPTY, see `crate::local::pty`).
+pub(crate) fn custom_handle() -> (SessionHandle, mpsc::UnboundedReceiver<Command>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (SessionHandle { tx }, rx)
 }
 
 /// A session that cannot start (`reason`: e.g. a jump host cycle). Its

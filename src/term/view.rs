@@ -119,6 +119,15 @@ enum Phase {
     Closed { reason: ConnectError },
 }
 
+impl Phase {
+    /// Counts for the close confirmation: an SSH session connecting or
+    /// connected, a local shell starting or running. A closed session or an
+    /// exited shell does not.
+    fn is_open(&self) -> bool {
+        !matches!(self, Phase::Closed { .. })
+    }
+}
+
 /// A question the session waits for. Dropping it (tab closed, session
 /// ended) drops the reply sender, which the session reads as "no".
 /// What a text prompt asks for.
@@ -380,6 +389,8 @@ pub struct TerminalView {
     details_open: bool,
     /// Known when opened through `connect`; enables Reconnect.
     target: Option<Target>,
+    /// Set for a local shell tab (`TerminalView::local`); enables Restart.
+    local: Option<crate::local::Launch>,
     /// User name typed into the prompt of a login without one.
     asked_user: Option<String>,
     /// `host:port` the prompts name: the target, or the jump host the
@@ -469,6 +480,7 @@ impl TerminalView {
             blocked: None,
             details_open: false,
             target: None,
+            local: None,
             asked_user: None,
             title: title.into(),
             hop_user: None,
@@ -519,6 +531,24 @@ impl TerminalView {
         view
     }
 
+    /// Starts a local shell and a view for it (with Restart).
+    pub fn local(
+        launch: crate::local::Launch,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (session, events) = crate::local::pty::start(&launch, INITIAL_SIZE);
+        let mut view = Self::new(session, events, launch.title.clone(), settings, window, cx);
+        view.local = Some(launch);
+        view
+    }
+
+    /// The local shell this view runs (set when opened through `local`).
+    pub fn local_launch(&self) -> Option<&crate::local::Launch> {
+        self.local.as_ref()
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -528,14 +558,16 @@ impl TerminalView {
         self.target.as_ref()
     }
 
-    /// The session while it is connected (for extra exec channels).
+    /// The session while it is connected (for extra exec channels; a
+    /// local shell has none).
     pub fn live_session(&self) -> Option<&SessionHandle> {
-        self.connected().then_some(&self.session)
+        (self.connected() && self.local.is_none()).then_some(&self.session)
     }
 
-    /// Whether the session is still connecting or connected.
+    /// Whether the session is still connecting or connected (a local shell:
+    /// starting or running). Close confirmations count these.
     pub fn is_open(&self) -> bool {
-        !matches!(self.phase, Phase::Closed { .. })
+        self.phase.is_open()
     }
 
     /// Whether input reaches the shell (macros are sent only then).
@@ -915,9 +947,9 @@ impl TerminalView {
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.target.clone() else {
+        if self.target.is_none() && self.local.is_none() {
             return;
-        };
+        }
         self.session.close();
         // Stop the old pump under the lock: late output of the closed session
         // must not reach the reused screen, nor its replies the old session.
@@ -926,7 +958,11 @@ impl TerminalView {
             self.pump_stop.store(true, Ordering::Release);
             t.size()
         };
-        let (session, events) = target.start(size);
+        let (session, events) = match (&self.target, &self.local) {
+            (Some(target), _) => target.start(size),
+            (None, Some(launch)) => crate::local::pty::start(launch, size),
+            (None, None) => return,
+        };
         self.sent_size.set(size);
         let (pump, stop) = Self::attach(
             &self.term,
@@ -944,7 +980,11 @@ impl TerminalView {
         self.prompt = None;
         self.blocked = None;
         self.details_open = false;
-        self.title = target_title(&target.conn);
+        self.title = match (&self.target, &self.local) {
+            (Some(target), _) => target_title(&target.conn),
+            (None, Some(launch)) => launch.title.clone(),
+            (None, None) => String::new(),
+        };
         self.hop_user = None;
         self.forward_errors.clear();
         cx.emit(SessionChanged);
@@ -1670,7 +1710,11 @@ impl TerminalView {
                     .text_sm()
                     .text_color(muted)
                     .child(Spinner::new())
-                    .child(t!("terminal.connecting", host = self.title).to_string())
+                    .child(if self.local.is_some() {
+                        t!("local.starting", shell = self.title).to_string()
+                    } else {
+                        t!("terminal.connecting", host = self.title).to_string()
+                    })
                     .into_any_element(),
             )),
             (None, Phase::Closed { reason }) => {
@@ -1729,12 +1773,17 @@ impl TerminalView {
                                             }),
                                     )
                                 })
-                                .when(self.target.is_some(), |d| {
+                                .when(self.target.is_some() || self.local.is_some(), |d| {
+                                    let label = if self.local.is_some() {
+                                        t!("local.restart")
+                                    } else {
+                                        t!("terminal.reconnect")
+                                    };
                                     d.child(
                                         Button::new("reconnect")
                                             .primary()
                                             .small()
-                                            .label(t!("terminal.reconnect").to_string())
+                                            .label(label.to_string())
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
                                                     this.reconnect(window, cx)
@@ -2154,6 +2203,57 @@ mod tests {
         assert!(is_text_input(&key_down("ctrl-alt-q->@", true)));
         assert!(is_text_input(&key_down("a->a", false)));
         assert!(!is_text_input(&key_down("ctrl-c", false)));
+    }
+
+    #[test]
+    fn close_confirmation_counts_running_sessions_and_shells_only() {
+        assert!(Phase::Connecting.is_open());
+        assert!(Phase::Connected.is_open());
+        assert!(
+            !Phase::Closed {
+                reason: ConnectError::by_user()
+            }
+            .is_open()
+        );
+        // A local shell that exited (any code) no longer counts.
+        let exited = ConnectError::new(
+            crate::ssh::error::ErrorKind::ClosedByServer,
+            "The process exited with code 0.",
+        );
+        assert!(!Phase::Closed { reason: exited }.is_open());
+    }
+
+    /// A real local shell: running counts, exited does not (the view's
+    /// phase follows these events, see `on_event`).
+    #[cfg(windows)]
+    #[test]
+    fn local_shell_counts_until_it_exits() {
+        let found = crate::local::Detected {
+            cmd: std::env::var_os("ComSpec").map(Into::into),
+            ..Default::default()
+        };
+        let launch = crate::local::launch(&crate::local::ShellId::Cmd, &found, &Default::default())
+            .expect("cmd");
+        let (handle, mut rx) = crate::local::pty::start(&launch, (80, 24));
+        let mut phase = Phase::Connecting;
+        assert!(phase.is_open());
+        let mut seen_running = false;
+        handle.write(b"exit 0\r".to_vec());
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                SessionEvent::Connected => {
+                    phase = Phase::Connected;
+                    seen_running = phase.is_open();
+                }
+                SessionEvent::Closed { reason } => {
+                    phase = Phase::Closed { reason };
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen_running);
+        assert!(!phase.is_open());
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub mod cmd {
             RunMacro,
             CommandPalette,
             QuickConnect,
+            NewLocalTab,
         ]
     );
 
@@ -67,6 +68,14 @@ pub mod cmd {
     pub struct MacroKey {
         /// The normalized binding.
         pub keys: String,
+    }
+
+    /// Opens a local shell tab; `id` is a `local::ShellId` (empty: the
+    /// default local shell).
+    #[derive(Debug, Clone, PartialEq, gpui::Action)]
+    #[action(namespace = rift, no_json)]
+    pub struct OpenLocalShell {
+        pub id: String,
     }
 }
 
@@ -185,6 +194,7 @@ const TABLE: &[(Action, [&str; 5])] = &[
         ],
     ),
     (Action::QuickConnect, ["ctrl-shift-n", "", "", "", ""]),
+    (Action::NewLocalTab, ["ctrl-shift-l", "", "", "", ""]),
 ];
 
 /// Every action with its documented binding in `p`, `None` where the origin
@@ -375,6 +385,7 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::RunMacro => Box::new(RunMacro),
         Action::CommandPalette => Box::new(CommandPalette),
         Action::QuickConnect => Box::new(QuickConnect),
+        Action::NewLocalTab => Box::new(NewLocalTab),
     }
 }
 
