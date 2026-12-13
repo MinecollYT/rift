@@ -22,7 +22,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::credentials;
-use crate::model::{Auth, Credentials, KeySource, Login, PROFILE_VERSION, Profile};
+use crate::model::{Auth, Credentials, KeySource, Login, Macro, PROFILE_VERSION, Profile};
 use crate::secrets::SecretKind;
 use crate::store;
 
@@ -173,13 +173,34 @@ pub struct Preview {
     pub first: Vec<String>,
     /// Logins with an imported key whose private key did not come along.
     pub keys_missing: usize,
-    /// Logins that point at a key file path (must exist on this PC).
-    pub key_files: usize,
-    /// Startup commands and enabled command widgets: run on the server
-    /// without a further click.
-    pub auto_commands: usize,
+    /// Key file paths that were kept (local, absolute; must exist on this PC).
+    pub key_files: Vec<String>,
+    /// Key file paths that were not local (UNC, device, relative) and were
+    /// replaced by "key missing".
+    pub key_paths_cleared: usize,
+    /// What runs without a further confirm: imported disabled unless the
+    /// user opts in ([`disable_auto_run`]).
+    pub auto_run: Vec<AutoRun>,
+    /// Macro shortcuts without Ctrl/Alt/Win that were removed (they would
+    /// fire on a plain key typed into the terminal).
+    pub shortcuts_dropped: usize,
     /// Saved secrets that come along.
     pub secrets: usize,
+}
+
+/// Something an imported profile runs on connect or on a keypress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoRun {
+    /// Startup command of connection `connection`.
+    Startup { connection: String, command: String },
+    /// Enabled command widget.
+    Widget { title: String, command: String },
+    /// Macro bound to `keys`; `text` is what it types.
+    Shortcut {
+        name: String,
+        keys: String,
+        text: String,
+    },
 }
 
 /// An import ready to be written: new ids, a free name, the preview.
@@ -653,7 +674,11 @@ pub fn prepare(bundle: Bundle, file_stem: &str, existing: &[String]) -> Prepared
         }
         None => false,
     });
-    let preview = preview(&profile, &secrets);
+    let key_paths_cleared = clear_remote_key_paths(&mut profile);
+    let shortcuts_dropped = drop_bare_shortcuts(&mut profile);
+    let mut preview = preview(&profile, &secrets);
+    preview.key_paths_cleared = key_paths_cleared;
+    preview.shortcuts_dropped = shortcuts_dropped;
     Prepared {
         name: unique_name(file_stem, existing),
         profile,
@@ -688,18 +713,13 @@ fn preview(p: &Profile, secrets: &[SharedSecret]) -> Preview {
                 ..
             } if !has_key(owner) => v.keys_missing += 1,
             Auth::Key {
-                source: KeySource::File { .. },
+                source: KeySource::File { path },
                 ..
-            } => v.key_files += 1,
+            } => v.key_files.push(path.display().to_string()),
             _ => {}
         }
     }
-    v.auto_commands = p
-        .connections
-        .iter()
-        .filter(|c| !c.startup_command.trim().is_empty())
-        .count()
-        + p.custom_widgets.iter().filter(|w| w.enabled).count();
+    v.auto_run = auto_run(p);
     v.first = p
         .connections
         .iter()
@@ -719,6 +739,134 @@ fn preview(p: &Profile, secrets: &[SharedSecret]) -> Preview {
         })
         .collect();
     v
+}
+
+/// Every macro of `p` (global, folder, connection).
+fn macros_mut(p: &mut Profile) -> impl Iterator<Item = &mut Macro> {
+    p.macros
+        .iter_mut()
+        .chain(p.folders.iter_mut().flat_map(|f| f.macros.iter_mut()))
+        .chain(p.connections.iter_mut().flat_map(|c| c.macros.iter_mut()))
+}
+
+fn all_macros(p: &Profile) -> impl Iterator<Item = &Macro> {
+    p.macros
+        .iter()
+        .chain(p.folders.iter().flat_map(|f| f.macros.iter()))
+        .chain(p.connections.iter().flat_map(|c| c.macros.iter()))
+}
+
+/// What `p` runs on connect or on a keypress, with the text it runs.
+fn auto_run(p: &Profile) -> Vec<AutoRun> {
+    let startup = p
+        .connections
+        .iter()
+        .filter(|c| !c.startup_command.trim().is_empty())
+        .map(|c| AutoRun::Startup {
+            connection: if c.name.is_empty() {
+                c.host.clone()
+            } else {
+                c.name.clone()
+            },
+            command: c.startup_command.clone(),
+        });
+    let widgets = p
+        .custom_widgets
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|w| AutoRun::Widget {
+            title: w.title.clone(),
+            command: w.command.clone(),
+        });
+    let shortcuts = all_macros(p).filter_map(|m| {
+        m.shortcut.as_ref().map(|keys| AutoRun::Shortcut {
+            name: m.name.clone(),
+            keys: keys.clone(),
+            text: m.text.clone(),
+        })
+    });
+    startup.chain(widgets).chain(shortcuts).collect()
+}
+
+/// Imports without the user's opt-in: startup commands are left out,
+/// command widgets switched off, macro shortcuts removed (the macros stay
+/// and can be run from the macro list).
+pub fn disable_auto_run(p: &mut Profile) {
+    for c in &mut p.connections {
+        c.startup_command.clear();
+    }
+    for w in &mut p.custom_widgets {
+        w.enabled = false;
+    }
+    for m in macros_mut(p) {
+        m.shortcut = None;
+    }
+}
+
+/// The first stroke of a shortcut holds Ctrl, Alt or Win. Anything else
+/// (a plain letter, Shift only) would fire while typing in the terminal.
+fn has_modifier(shortcut: &str) -> bool {
+    let Some(first) = shortcut.split_whitespace().next() else {
+        return false;
+    };
+    let mut parts: Vec<&str> = first.split('-').collect();
+    parts.pop();
+    parts.iter().any(|m| {
+        matches!(
+            m.to_ascii_lowercase().as_str(),
+            "ctrl" | "alt" | "super" | "win" | "cmd" | "platform" | "secondary"
+        )
+    })
+}
+
+/// Removes macro shortcuts without a modifier. Returns how many.
+fn drop_bare_shortcuts(p: &mut Profile) -> usize {
+    let mut n = 0;
+    for m in macros_mut(p) {
+        if m.shortcut.as_deref().is_some_and(|k| !has_modifier(k)) {
+            m.shortcut = None;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// An absolute path on a local drive (`C:\...`). UNC (`\\host\share`),
+/// `\\?\`, `\\.\` device paths, drive-relative (`C:x`) and relative
+/// paths are refused: opening a remote path makes Windows send the user's
+/// NTLM credentials to that host.
+fn is_local_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// Key file logins with a non-local path become imported-key logins
+/// without a key ("key missing"). Returns how many.
+fn clear_remote_key_paths(p: &mut Profile) -> usize {
+    let logins =
+        p.identities
+            .iter_mut()
+            .map(|i| &mut i.login)
+            .chain(
+                p.connections
+                    .iter_mut()
+                    .filter_map(|c| match &mut c.credentials {
+                        Credentials::Own(login) => Some(login),
+                        Credentials::Identity { .. } => None,
+                    }),
+            );
+    let mut n = 0;
+    for login in logins {
+        if let Auth::Key { source, .. } = &mut login.auth
+            && let KeySource::File { path } = source
+            && !is_local_path(path)
+        {
+            *source = KeySource::Imported;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// `stem` if it is a valid, free profile name, else with " (2)", " (3)",
@@ -1293,8 +1441,21 @@ save_password = true
             (1, 2, 2, 1)
         );
         assert_eq!(v.keys_missing, 1);
-        assert_eq!(v.key_files, 1);
-        assert_eq!(v.auto_commands, 2);
+        assert_eq!(v.key_files, vec![r"C:\Users\x\.ssh\id_ed25519".to_string()]);
+        assert_eq!(v.key_paths_cleared, 0);
+        assert_eq!(
+            v.auto_run,
+            vec![
+                AutoRun::Startup {
+                    connection: "web".into(),
+                    command: "uptime".into()
+                },
+                AutoRun::Widget {
+                    title: String::new(),
+                    command: "df -h".into()
+                },
+            ]
+        );
         assert_eq!(v.secrets, 0);
         assert_eq!(
             v.first,
@@ -1303,6 +1464,97 @@ save_password = true
                 "db (root@db.example:2222)".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn remote_key_paths_become_key_missing() {
+        let local = [r"C:\Users\x\.ssh\id", "D:/keys/id"];
+        let remote = [
+            r"\\attacker\share\id",
+            "//attacker/share/id",
+            r"\\?\UNC\attacker\share\id",
+            r"\\?\C:\keys\id",
+            r"\\.\pipe\x",
+            r"C:keys\id",
+            r"keys\id",
+            r"\keys\id",
+            "",
+        ];
+        for path in local {
+            assert!(is_local_path(Path::new(path)), "{path}");
+        }
+        for path in remote {
+            assert!(!is_local_path(Path::new(path)), "{path}");
+        }
+        let mut p = sample();
+        p.identities[1].login.auth = Auth::Key {
+            source: KeySource::File {
+                path: remote[0].into(),
+            },
+            save_passphrase: false,
+        };
+        p.connections[1].credentials = Credentials::Own(Login {
+            auth: Auth::Key {
+                source: KeySource::File {
+                    path: local[1].into(),
+                },
+                save_passphrase: false,
+            },
+            ..Login::default()
+        });
+        let bytes = export(&p, None, None).unwrap();
+        let prep = prepare(read(&bytes, None).unwrap(), "x", &[]);
+        assert_eq!(prep.preview.key_paths_cleared, 1);
+        assert_eq!(prep.preview.key_files, vec![local[1].to_string()]);
+        // The cleared login asks for the key again instead of opening the share.
+        assert_eq!(prep.preview.keys_missing, 2);
+        assert_eq!(
+            prep.profile.identities[1].login.auth,
+            Auth::Key {
+                source: KeySource::Imported,
+                save_passphrase: false
+            }
+        );
+    }
+
+    #[test]
+    fn shortcuts_need_a_modifier_and_auto_run_can_be_disabled() {
+        for keys in ["ctrl-alt-1", "alt-x", "ctrl-b c", "super-k", "Ctrl-Shift-L"] {
+            assert!(has_modifier(keys), "{keys}");
+        }
+        for keys in ["a", "enter", "shift-a", "f5", "", "b ctrl-c", "-"] {
+            assert!(!has_modifier(keys), "{keys}");
+        }
+        let mut p = sample();
+        let mac = |name: &str, keys: &str| Macro {
+            name: name.into(),
+            text: format!("echo {name}"),
+            shortcut: Some(keys.into()),
+            ..Macro::default()
+        };
+        p.macros = vec![mac("bare", "x"), mac("ok", "ctrl-alt-9")];
+        p.folders[0].macros = vec![mac("enter", "enter")];
+        p.custom_widgets.push(crate::widgets::config::CustomWidget {
+            title: "disk".into(),
+            enabled: true,
+            command: "df -h".into(),
+            ..Default::default()
+        });
+        let bytes = export(&p, None, None).unwrap();
+        let mut prep = prepare(read(&bytes, None).unwrap(), "x", &[]);
+        assert_eq!(prep.preview.shortcuts_dropped, 2);
+        assert!(prep.preview.auto_run.contains(&AutoRun::Shortcut {
+            name: "ok".into(),
+            keys: "ctrl-alt-9".into(),
+            text: "echo ok".into()
+        }));
+        // Startup command, widget, one shortcut; the connection macro has none.
+        assert_eq!(prep.preview.auto_run.len(), 3);
+        disable_auto_run(&mut prep.profile);
+        assert!(auto_run(&prep.profile).is_empty());
+        // The macros and the widget stay, only switched off.
+        assert_eq!(all_macros(&prep.profile).count(), 4);
+        assert_eq!(prep.profile.custom_widgets.len(), 1);
     }
 
     #[test]

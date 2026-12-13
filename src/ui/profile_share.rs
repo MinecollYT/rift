@@ -10,10 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement,
-    PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, PathPromptOptions, Render, StatefulInteractiveElement as _, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::form::field;
 use gpui_component::input::{Input, InputState};
 use gpui_component::switch::Switch;
@@ -23,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::app::Workspace;
 use super::dialogs;
-use crate::share::{self, FileKind, Prepared, ShareError};
+use crate::share::{self, AutoRun, FileKind, Prepared, ShareError};
 use crate::{secrets, store};
 
 /// Folder the save and open dialogs start in.
@@ -377,6 +379,9 @@ struct PreviewForm {
     /// Taken on a successful import.
     prepared: Option<Prepared>,
     name: Entity<InputState>,
+    /// Keep startup commands, enabled widgets and macro shortcuts. Off by
+    /// default: an imported profile runs nothing until the user opts in.
+    allow_auto_run: bool,
     error: Option<String>,
 }
 
@@ -399,7 +404,11 @@ impl PreviewForm {
             Some(t!("share.error.name_taken").to_string())
         } else {
             match self.ws.update(cx, |ws, cx| {
-                let r = ws.import_profile(&name, &prepared.profile, &prepared.secrets);
+                let mut profile = prepared.profile.clone();
+                if !self.allow_auto_run {
+                    share::disable_auto_run(&mut profile);
+                }
+                let r = ws.import_profile(&name, &profile, &prepared.secrets);
                 cx.notify();
                 r
             }) {
@@ -467,22 +476,73 @@ impl Render for PreviewForm {
         }
         let warnings = [
             (v.keys_missing, "share.warn_keys_missing"),
-            (v.key_files, "share.warn_key_files"),
-            (v.auto_commands, "share.warn_auto_commands"),
+            (v.key_paths_cleared, "share.warn_key_paths_cleared"),
+            (v.shortcuts_dropped, "share.warn_shortcuts_dropped"),
             (v.secrets, "share.warn_secrets"),
         ];
-        body.children(
+        let line = |text: String| div().text_xs().text_color(warning).child(text);
+        let item = |text: String| {
+            div()
+                .pl_2()
+                .text_xs()
+                .text_color(muted)
+                .font_family("monospace")
+                .child(text)
+        };
+        body = body.children(
             warnings
                 .into_iter()
                 .filter(|(n, _)| *n > 0)
-                .map(|(n, key)| {
+                .map(|(n, key)| line(t!(key, count = n).to_string())),
+        );
+        if !v.key_files.is_empty() {
+            body = body
+                .child(line(t!("share.warn_key_files").to_string()))
+                .children(v.key_files.iter().map(|p| item(p.clone())));
+        }
+        if !v.auto_run.is_empty() {
+            let rows = v.auto_run.iter().map(|a| {
+                let text = match a {
+                    AutoRun::Startup {
+                        connection,
+                        command,
+                    } => t!("share.auto_startup", name = connection, command = command),
+                    AutoRun::Widget { title, command } => {
+                        t!("share.auto_widget", name = title, command = command)
+                    }
+                    AutoRun::Shortcut { name, keys, text } => {
+                        t!(
+                            "share.auto_shortcut",
+                            name = name,
+                            keys = keys,
+                            command = text
+                        )
+                    }
+                };
+                item(text.to_string())
+            });
+            body = body
+                .child(line(t!("share.warn_auto_run").to_string()))
+                .child(
                     div()
-                        .text_xs()
-                        .text_color(warning)
-                        .child(t!(key, count = n).to_string())
-                }),
-        )
-        .when_some(self.error.clone(), |d, e| {
+                        .id("auto-run")
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .v_flex()
+                        .gap_0p5()
+                        .children(rows),
+                )
+                .child(
+                    Checkbox::new("allow-auto-run")
+                        .label(t!("share.allow_auto_run").to_string())
+                        .checked(self.allow_auto_run)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            this.allow_auto_run = *on;
+                            cx.notify();
+                        })),
+                );
+        }
+        body.when_some(self.error.clone(), |d, e| {
             d.child(div().text_sm().text_color(danger).child(e))
         })
     }
@@ -494,6 +554,7 @@ fn preview(ws: Entity<Workspace>, prepared: Prepared, window: &mut Window, cx: &
         ws,
         prepared: Some(prepared),
         name: cx.new(|cx| InputState::new(window, cx).default_value(initial)),
+        allow_auto_run: false,
         error: None,
     });
     let first = Cell::new(true);
@@ -560,7 +621,13 @@ mod tests {
             "share.preview_more",
             "share.warn_keys_missing",
             "share.warn_key_files",
-            "share.warn_auto_commands",
+            "share.warn_key_paths_cleared",
+            "share.warn_shortcuts_dropped",
+            "share.warn_auto_run",
+            "share.auto_startup",
+            "share.auto_widget",
+            "share.auto_shortcut",
+            "share.allow_auto_run",
             "share.warn_secrets",
             "share.import_ok",
             "share.imported",
