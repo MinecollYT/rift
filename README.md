@@ -96,6 +96,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   keyboard, duplicate a tab, go to tab 1 to 9.
 - 256 colors and truecolor, wide and non-ASCII text (umlauts, CJK, emoji), full-screen programs like
   vim and htop, scrollback, zoom per pane, full screen (F11).
+- Search output and scrollback (Ctrl+Shift+F): match case, regular expressions, a match count, all
+  matches highlighted.
 - Copy and paste in Windows Terminal style (select, Ctrl+Shift+C / V, Ctrl+C without a selection is
   SIGINT, right-click menu) or PuTTY style (select copies, right-click pastes).
 - Font family, size and line height, cursor style (bar, block, underline) and blinking, scrollback
