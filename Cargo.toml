@@ -43,7 +43,13 @@ raw-window-handle = "0.6"
 # gpui (same version), so no new crates; only the formats Rift offers.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # russh runs on tokio; gpui has no tokio runtime, so SSH sessions get their own.
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs"] }
+# File transfer: SFTP on an SSH channel, FTP/FTPS (rustls with ring, like
+# ureq; "deprecated" unlocks implicit FTPS). Roots for FTPS certificate
+# checks: the same Mozilla bundle ureq uses.
+russh-sftp = "4.0"
+suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
+webpki-roots = "1.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Threading", "Win32_Security_Credentials", "Win32_Graphics_DirectWrite"] }
@@ -55,6 +61,12 @@ embed-resource = "3.0"
 
 [dev-dependencies]
 tempfile = "3.27"
+# In-process FTP/FTPS server and a throwaway certificate for transfer tests.
+libunftp = { version = "0.27", default-features = false, features = ["ring"] }
+unftp-sbe-fs = "0.4"
+unftp-core = "0.1"
+async-trait = "0.1"
+rcgen = "0.14"
 
 [profile.release]
 lto = "fat"

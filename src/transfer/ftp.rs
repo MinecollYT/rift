@@ -1,0 +1,443 @@
+//! FTP and FTPS (explicit `AUTH TLS` and implicit) through `suppaftp` with
+//! rustls. Certificates are checked as described in `tls`; a plain FTP
+//! connection sends the password and all data in clear, which the UI
+//! warns about before connecting.
+//!
+//! Passive mode only, with the NAT workaround on: the data connection goes
+//! to the control connection's address, never to an address the server
+//! names in its PASV reply (a hostile server could otherwise point it at
+//! another host inside the user's network).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::RootCertStore;
+use suppaftp::list::{File, ListParser};
+use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
+use suppaftp::tokio_rustls::TlsConnector;
+use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
+use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
+
+use super::tls::{self, PinningVerifier};
+use super::{
+    Entry, EntryKind, FileTransfer, Progress, TransferError, clean_server_text, copy, path,
+};
+use crate::model::{Connection, Protocol};
+use crate::ssh::ConnectError;
+use crate::ssh::tcp;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Security {
+    /// `AUTH TLS` after the greeting; control and data encrypted.
+    Explicit,
+    /// TLS from the first byte.
+    Implicit,
+    /// Nothing encrypted.
+    None,
+}
+
+/// Where and how to connect. Holds no password.
+#[derive(Debug, Clone)]
+pub struct FtpTarget {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+    pub username: String,
+    /// Pinned certificate fingerprint (`Connection::tls_pin`).
+    pub tls_pin: Option<String>,
+    /// For the TCP connect, the TLS handshake and the login together.
+    pub timeout: Duration,
+    pub roots: Arc<RootCertStore>,
+}
+
+impl FtpTarget {
+    /// Target for an FTP connection (`None` for SSH). `username` comes from
+    /// the resolved login (or a prompt).
+    pub fn from_connection(conn: &Connection, username: String, timeout: Duration) -> Option<Self> {
+        let security = match conn.protocol {
+            Protocol::Ssh => return None,
+            Protocol::Ftps => Security::Explicit,
+            Protocol::FtpsImplicit => Security::Implicit,
+            Protocol::Ftp => Security::None,
+        };
+        Some(Self {
+            host: conn.host.trim().to_string(),
+            port: conn.port,
+            security,
+            username,
+            tls_pin: conn.tls_pin.clone(),
+            timeout,
+            roots: tls::default_roots(),
+        })
+    }
+}
+
+/// A logged-in FTP connection.
+pub struct FtpTransfer {
+    ftp: AsyncRustlsFtpStream,
+    /// Whether the server knows MLSD; `None` until the first listing.
+    mlsd: Option<bool>,
+}
+
+impl std::fmt::Debug for FtpTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FtpTransfer")
+    }
+}
+
+/// Connects, secures (unless plain FTP), logs in and switches to binary.
+/// Certificate problems come back as `CertUntrusted` (ask, then retry with
+/// the fingerprint pinned) or `CertMismatch` (blocked).
+pub async fn connect(
+    target: &FtpTarget,
+    password: &Zeroizing<String>,
+) -> Result<FtpTransfer, TransferError> {
+    let timed_out =
+        || TransferError::Connect(t_timeout(&target.host, target.timeout.as_secs().max(1)));
+    tokio::time::timeout(target.timeout, connect_inner(target, password))
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
+}
+
+fn t_timeout(host: &str, secs: u64) -> String {
+    rust_i18n::t!("ssh.err.timeout", host = host, secs = secs).into()
+}
+
+async fn connect_inner(
+    target: &FtpTarget,
+    password: &Zeroizing<String>,
+) -> Result<FtpTransfer, TransferError> {
+    let host = target.host.as_str();
+    let stream = tcp::connect(host, target.port, target.timeout)
+        .await
+        .map_err(|f| {
+            TransferError::Connect(
+                ConnectError::from_tcp(f, host, target.port, target.timeout).headline,
+            )
+        })?;
+    // TLS name: the host without IPv6 brackets.
+    let domain = host.trim_start_matches('[').trim_end_matches(']');
+    let secure = || -> Result<(AsyncRustlsConnector, Arc<PinningVerifier>), TransferError> {
+        let (config, verifier) = tls::client_config(target.roots.clone(), target.tls_pin.clone())
+            .map_err(|e| TransferError::Tls(e.to_string()))?;
+        Ok((
+            AsyncRustlsConnector::from(TlsConnector::from(config)),
+            verifier,
+        ))
+    };
+    let mut verifier = None;
+    let opened = match target.security {
+        Security::None => AsyncRustlsFtpStream::connect_with_stream(stream).await,
+        Security::Explicit => {
+            let (connector, v) = secure()?;
+            verifier = Some(v);
+            match AsyncRustlsFtpStream::connect_with_stream(stream).await {
+                Ok(ftp) => ftp.into_secure(connector, domain).await,
+                Err(e) => Err(e),
+            }
+        }
+        Security::Implicit => {
+            let (connector, v) = secure()?;
+            verifier = Some(v);
+            AsyncRustlsFtpStream::connect_secure_implicit_with_stream(stream, connector, domain)
+                .await
+        }
+    };
+    let mut ftp = opened.map_err(|e| handshake_error(e, verifier.as_deref(), target))?;
+    ftp.set_passive_nat_workaround(true);
+    match ftp.login(target.username.as_str(), password.as_str()).await {
+        Ok(()) => {}
+        Err(FtpError::UnexpectedResponse(r)) if r.status == Status::NotLoggedIn => {
+            return Err(TransferError::Login);
+        }
+        Err(e) => return Err(remote(e)),
+    }
+    ftp.transfer_type(FileType::Binary).await.map_err(remote)?;
+    Ok(FtpTransfer { ftp, mlsd: None })
+}
+
+/// Maps a failed greeting / TLS setup. A certificate the verifier refused
+/// wins over the generic error text.
+fn handshake_error(
+    e: FtpError,
+    verifier: Option<&PinningVerifier>,
+    target: &FtpTarget,
+) -> TransferError {
+    if let Some(r) = verifier.and_then(PinningVerifier::rejected) {
+        return match &target.tls_pin {
+            Some(pinned) => TransferError::CertMismatch {
+                pinned: pinned.clone(),
+                presented: r.fingerprint,
+            },
+            None => TransferError::CertUntrusted {
+                fingerprint: r.fingerprint,
+                reason: r.reason,
+            },
+        };
+    }
+    match e {
+        FtpError::SecureError(s) => TransferError::Tls(clean_server_text(&s)),
+        // AUTH TLS refused: the server has no FTPS.
+        FtpError::UnexpectedResponse(r) if target.security == Security::Explicit => {
+            TransferError::Tls(clean_server_text(&String::from_utf8_lossy(&r.body)))
+        }
+        other => remote(other),
+    }
+}
+
+fn remote(e: FtpError) -> TransferError {
+    match e {
+        FtpError::UnexpectedResponse(r) => {
+            TransferError::Remote(clean_server_text(&String::from_utf8_lossy(&r.body)))
+        }
+        FtpError::ConnectionError(io) => TransferError::Connect(clean_server_text(&io.to_string())),
+        other => TransferError::Remote(clean_server_text(&other.to_string())),
+    }
+}
+
+fn checked(path: &str) -> Result<&str, TransferError> {
+    if path::remote_path_ok(path) {
+        Ok(path)
+    } else {
+        Err(TransferError::BadRemotePath(
+            path.escape_debug().to_string(),
+        ))
+    }
+}
+
+fn entry(f: &File) -> Entry {
+    let kind = if f.is_directory() {
+        EntryKind::Dir
+    } else if f.is_symlink() {
+        EntryKind::Symlink
+    } else if f.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    };
+    Entry {
+        name: f.name().to_string(),
+        kind,
+        size: f.size() as u64,
+        modified: Some(f.modified()),
+    }
+}
+
+/// One listing line as an entry; `None` for unparseable lines, `.`, `..`
+/// and names that are not a single path segment.
+fn parse_line(line: &str, mlsx: bool) -> Option<Entry> {
+    let file = if mlsx {
+        ListParser::parse_mlsd(line).ok()?
+    } else {
+        ListParser::parse_posix(line)
+            .or_else(|_| ListParser::parse_dos(line))
+            .ok()?
+    };
+    let e = entry(&file);
+    let bad = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains('/');
+    (!bad).then_some(e)
+}
+
+/// "425 Can't open data connection": often transient (a busy passive
+/// port, a server still tearing down the last transfer).
+fn no_data_connection(e: &FtpError) -> bool {
+    matches!(e, FtpError::UnexpectedResponse(r) if r.status == Status::CannotOpenDataConnection)
+}
+
+/// Runs a command that opens a data connection, retrying a 425 twice after
+/// a short pause like common clients do.
+macro_rules! with_data_retry {
+    ($e:expr) => {{
+        let mut tries = 0;
+        loop {
+            match $e {
+                Err(e) if tries < 2 && no_data_connection(&e) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100 * tries)).await;
+                }
+                other => break other,
+            }
+        }
+    }};
+}
+
+/// MLSD / LIST not understood by the server.
+fn unsupported(e: &FtpError) -> bool {
+    matches!(e, FtpError::UnexpectedResponse(r) if matches!(
+        r.status,
+        Status::CommandNotImplemented
+            | Status::BadCommand
+            | Status::NotImplemented
+            | Status::NotImplementedParameter
+    ))
+}
+
+impl FtpTransfer {
+    /// Current folder after login (the start folder for the panel).
+    pub async fn home(&mut self) -> Result<String, TransferError> {
+        self.ftp.pwd().await.map_err(remote)
+    }
+
+    /// Ends the session politely.
+    pub async fn quit(mut self) {
+        let _ = self.ftp.quit().await;
+    }
+}
+
+impl FileTransfer for FtpTransfer {
+    async fn list(&mut self, dir: &str) -> Result<Vec<Entry>, TransferError> {
+        let dir = checked(dir)?;
+        if self.mlsd != Some(false) {
+            match with_data_retry!(self.ftp.mlsd(Some(dir)).await) {
+                Ok(lines) => {
+                    self.mlsd = Some(true);
+                    return Ok(lines.iter().filter_map(|l| parse_line(l, true)).collect());
+                }
+                Err(e) if self.mlsd.is_none() && unsupported(&e) => self.mlsd = Some(false),
+                Err(e) => return Err(remote(e)),
+            }
+        }
+        let lines = with_data_retry!(self.ftp.list(Some(dir)).await).map_err(remote)?;
+        Ok(lines.iter().filter_map(|l| parse_line(l, false)).collect())
+    }
+
+    async fn stat(&mut self, path: &str) -> Result<Entry, TransferError> {
+        let path = checked(path)?;
+        match self.ftp.mlst(Some(path)).await {
+            Ok(line) => {
+                let file = ListParser::parse_mlst(&line)
+                    .map_err(|_| TransferError::Remote(clean_server_text(&line)))?;
+                Ok(entry(&file))
+            }
+            Err(e) if unsupported(&e) => {
+                // No MLST: SIZE answers for files only.
+                let size = self.ftp.size(path).await.map_err(remote)?;
+                Ok(Entry {
+                    name: path::remote_file_name(path).to_string(),
+                    kind: EntryKind::File,
+                    size: size as u64,
+                    modified: None,
+                })
+            }
+            Err(e) => Err(remote(e)),
+        }
+    }
+
+    async fn mkdir(&mut self, path: &str) -> Result<(), TransferError> {
+        self.ftp.mkdir(checked(path)?).await.map_err(remote)
+    }
+
+    async fn rename(&mut self, from: &str, to: &str) -> Result<(), TransferError> {
+        let (from, to) = (checked(from)?, checked(to)?);
+        self.ftp.rename(from, to).await.map_err(remote)
+    }
+
+    async fn remove_file(&mut self, path: &str) -> Result<(), TransferError> {
+        self.ftp.rm(checked(path)?).await.map_err(remote)
+    }
+
+    async fn remove_dir(&mut self, path: &str) -> Result<(), TransferError> {
+        self.ftp.rmdir(checked(path)?).await.map_err(remote)
+    }
+
+    async fn read_into<W: AsyncWrite + Unpin + Send>(
+        &mut self,
+        path: &str,
+        sink: &mut W,
+        progress: &mut Progress<'_>,
+    ) -> Result<u64, TransferError> {
+        let path = checked(path)?;
+        let mut stream = with_data_retry!(self.ftp.retr_as_stream(path).await).map_err(remote)?;
+        match copy(&mut stream, sink, progress).await {
+            Ok(n) => {
+                stream.finish().await.map_err(remote)?;
+                Ok(n)
+            }
+            Err(e) => {
+                // Closing the data connection and reading the one reply
+                // keeps the control channel in step; ABOR answers differ
+                // between servers (one or two replies).
+                let _ = stream.finish().await;
+                Err(e.into_transfer(true))
+            }
+        }
+    }
+
+    async fn write_from<R: AsyncRead + Unpin + Send>(
+        &mut self,
+        path: &str,
+        source: &mut R,
+        progress: &mut Progress<'_>,
+    ) -> Result<u64, TransferError> {
+        let path = checked(path)?;
+        let mut stream = with_data_retry!(self.ftp.put_with_stream(path).await).map_err(remote)?;
+        match copy(source, &mut stream, progress).await {
+            Ok(n) => {
+                stream.finish().await.map_err(remote)?;
+                Ok(n)
+            }
+            Err(e) => {
+                // Closing the data connection and reading the one reply
+                // keeps the control channel in step; ABOR answers differ
+                // between servers (one or two replies).
+                let _ = stream.finish().await;
+                Err(e.into_transfer(false))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn listing_lines_drop_dots_and_slashes() {
+        let posix = "-rw-r--r--    1 0        0            1024 Jan 01 12:00 a.txt";
+        assert_eq!(parse_line(posix, false).unwrap().name, "a.txt");
+        assert_eq!(parse_line(posix, false).unwrap().size, 1024);
+        let dir = "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 sub";
+        assert_eq!(parse_line(dir, false).unwrap().kind, EntryKind::Dir);
+        for dots in [
+            "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 .",
+            "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 ..",
+            "type=cdir;modify=20240101120000; .",
+            "type=pdir;modify=20240101120000; ..",
+        ] {
+            assert!(parse_line(dots, dots.contains('=')).is_none(), "{dots}");
+        }
+        let m = parse_line("type=file;size=5;modify=20240101120000; x.bin", true).unwrap();
+        assert_eq!(
+            (m.name.as_str(), m.size, m.kind),
+            ("x.bin", 5, EntryKind::File)
+        );
+        assert!(parse_line("garbage", false).is_none());
+    }
+
+    #[test]
+    fn command_injection_paths_are_refused() {
+        for bad in ["a\r\nDELE b", "a\nb", "a\0", ""] {
+            assert!(matches!(checked(bad), Err(TransferError::BadRemotePath(_))));
+        }
+        assert!(checked("/a b/c").is_ok());
+    }
+
+    #[test]
+    fn target_from_connection() {
+        let mut c = Connection {
+            host: " files.example ".into(),
+            port: 2121,
+            protocol: Protocol::FtpsImplicit,
+            tls_pin: Some("AA".into()),
+            ..Connection::default()
+        };
+        let t = FtpTarget::from_connection(&c, "u".into(), Duration::from_secs(3)).unwrap();
+        assert_eq!(t.host, "files.example");
+        assert_eq!(t.security, Security::Implicit);
+        assert_eq!(t.tls_pin.as_deref(), Some("AA"));
+        c.protocol = Protocol::Ssh;
+        assert!(FtpTarget::from_connection(&c, "u".into(), Duration::from_secs(3)).is_none());
+    }
+}

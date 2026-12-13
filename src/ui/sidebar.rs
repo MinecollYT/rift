@@ -74,6 +74,8 @@ pub enum Row {
         detail: String,
         color: Option<TagColor>,
         icon: Option<String>,
+        /// Plain FTP: shown with a permanent warning marker.
+        plain: bool,
     },
 }
 
@@ -97,13 +99,18 @@ pub fn display_name(c: &Connection) -> &str {
 /// `user@host[:port]`, the second line of a list entry.
 fn detail(c: &Connection, identities: &[Identity]) -> String {
     let mut s = String::new();
+    // File connections say what they are; SSH stays as it always looked.
+    if c.protocol.is_ftp() {
+        s.push_str(c.protocol.scheme());
+        s.push_str("://");
+    }
     let user = username(c, identities);
     if !user.is_empty() {
         s.push_str(user);
         s.push('@');
     }
     s.push_str(&c.host);
-    if c.port != 22 {
+    if c.port != c.protocol.default_port() {
         s.push_str(&format!(":{}", c.port));
     }
     s
@@ -215,6 +222,7 @@ pub fn build_rows(
                     detail: detail(c, self.identities),
                     color: c.color,
                     icon: c.icon.clone(),
+                    plain: c.protocol.is_plain(),
                 });
             }
         }
@@ -993,6 +1001,7 @@ impl SidebarView {
                 detail,
                 color,
                 icon,
+                plain,
                 ..
             } => {
                 let row = row.clone();
@@ -1026,6 +1035,24 @@ impl SidebarView {
                                     .child(detail.clone()),
                             ),
                     )
+                    .when(*plain, |row| {
+                        let label = t!("transfer.plain_marker").to_string();
+                        row.child(
+                            div()
+                                .id(("plain-ftp", id.as_u64_pair().0))
+                                .flex_none()
+                                .aria_label(label.clone())
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(label.clone())
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(cx.theme().warning),
+                                ),
+                        )
+                    })
                     .context_menu(move |menu, _, _| conn_menu(menu, &this, &row, writable))
                     .into_any_element()
             }
@@ -1735,6 +1762,35 @@ mod tests {
             panic!("pg is a connection")
         };
         assert_eq!(detail, "postgres@p");
+    }
+
+    #[test]
+    fn ftp_rows_show_scheme_and_plain_marker() {
+        use crate::model::Protocol;
+        let mut plain = conn("old", "files", "up", "");
+        plain.protocol = Protocol::Ftp;
+        plain.port = 21;
+        let mut tls = conn("new", "secure", "", "");
+        tls.protocol = Protocol::FtpsImplicit;
+        tls.port = 2990;
+        let p = Profile {
+            connections: vec![plain, tls, conn("ssh", "s", "", "")],
+            ..Default::default()
+        };
+        let rows = build_rows(&p, &HashSet::new(), None);
+        let info: Vec<(String, bool)> = rows
+            .iter()
+            .map(|r| match r {
+                Row::Conn { detail, plain, .. } => (detail.clone(), *plain),
+                Row::Folder { .. } => unreachable!(),
+            })
+            .collect();
+        assert!(info.contains(&("ftp://up@files".into(), true)), "{info:?}");
+        assert!(
+            info.contains(&("ftps://secure:2990".into(), false)),
+            "{info:?}"
+        );
+        assert!(info.contains(&("s".into(), false)), "{info:?}");
     }
 
     #[test]

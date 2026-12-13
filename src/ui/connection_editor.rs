@@ -27,7 +27,7 @@ use super::forward_list::ForwardList;
 use super::macros::{Keymap, MacroList};
 use super::{conn_icons, icon_picker};
 use crate::model::{
-    Connection, Credentials, JumpError, Login, Profile, Settings, TagColor, jump_chain,
+    Connection, Credentials, JumpError, Login, Profile, Protocol, Settings, TagColor, jump_chain,
 };
 
 /// The form field an error belongs to.
@@ -130,6 +130,29 @@ pub const TAG_COLORS: [TagColor; 9] = [
     TagColor::Gray,
 ];
 
+pub const PROTOCOLS: [Protocol; 4] = [
+    Protocol::Ssh,
+    Protocol::Ftps,
+    Protocol::FtpsImplicit,
+    Protocol::Ftp,
+];
+
+pub fn protocol_key(p: Protocol) -> &'static str {
+    match p {
+        Protocol::Ssh => "transfer.protocol.ssh",
+        Protocol::Ftps => "transfer.protocol.ftps",
+        Protocol::FtpsImplicit => "transfer.protocol.ftps_implicit",
+        Protocol::Ftp => "transfer.protocol.ftp",
+    }
+}
+
+/// Port after switching from `old` to `new`: a port left at the old
+/// protocol's default follows to the new default, a custom one stays.
+pub fn port_after_switch(port_text: &str, old: Protocol, new: Protocol) -> Option<u16> {
+    (parse_port(port_text) == Some(old.default_port()) || port_text.trim().is_empty())
+        .then_some(new.default_port())
+}
+
 pub fn color_key(c: TagColor) -> &'static str {
     match c {
         TagColor::Red => "editor.color.red",
@@ -154,6 +177,11 @@ pub struct ConnectionEditor {
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
+    protocol: ChoiceSelect<Protocol>,
+    /// Protocol before the last change (for the port default).
+    last_protocol: Protocol,
+    /// Pinned FTPS certificate; cleared by "Forget".
+    tls_pin: Option<String>,
     /// `None`: own credentials.
     credentials: ChoiceSelect<Option<Uuid>>,
     auth: Entity<AuthEditor>,
@@ -179,6 +207,7 @@ pub struct ConnectionEditor {
     identity_users: Vec<(Uuid, String)>,
     last_identity: Option<Uuid>,
     _credentials_changed: Subscription,
+    _protocol_changed: Subscription,
 }
 
 impl ConnectionEditor {
@@ -332,7 +361,40 @@ impl ConnectionEditor {
             Credentials::Identity { .. } => (Login::default(), None),
         };
         let owner = conn.id;
-        let auth = cx.new(|cx| AuthEditor::new(owner, &own, stored, window, cx));
+        let ftp = conn.protocol.is_ftp();
+        let auth = cx.new(|cx| {
+            let mut a = AuthEditor::new(owner, &own, stored, window, cx);
+            a.set_password_only(ftp, cx);
+            a
+        });
+        let protocol = choice_select(
+            PROTOCOLS
+                .iter()
+                .map(|p| Choice {
+                    label: t!(protocol_key(*p)).to_string().into(),
+                    value: *p,
+                })
+                .collect(),
+            &conn.protocol,
+            window,
+            cx,
+        );
+        let _protocol_changed = cx.subscribe_in(
+            &protocol,
+            window,
+            |this, _, _: &SelectEvent<Vec<Choice<Protocol>>>, window, cx| {
+                let now = this.protocol(cx);
+                let old = std::mem::replace(&mut this.last_protocol, now);
+                let text = this.port.read(cx).value().to_string();
+                if let Some(port) = port_after_switch(&text, old, now) {
+                    this.port
+                        .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
+                }
+                this.auth
+                    .update(cx, |a, cx| a.set_password_only(now.is_ftp(), cx));
+                cx.notify();
+            },
+        );
 
         let mut folders = vec![Choice {
             label: t!("editor.folder_none").to_string().into(),
@@ -354,6 +416,7 @@ impl ConnectionEditor {
         }));
         let color = choice_select(colors, &conn.color, window, cx);
         let icon = conn.icon.clone();
+        let (last_protocol, tls_pin) = (conn.protocol, conn.tls_pin.clone());
         let no_save: Option<fn(&[crate::model::Macro], &mut Window, &mut App)> = None;
         let macros = cx.new(|_| MacroList::new(conn.macros.clone(), keymap, no_save));
         let mut jumps = vec![Choice {
@@ -364,7 +427,8 @@ impl ConnectionEditor {
             profile
                 .connections
                 .iter()
-                .filter(|c| c.id != conn.id)
+                // Only SSH connections can carry a hop.
+                .filter(|c| c.id != conn.id && c.protocol.is_ssh())
                 .map(|c| Choice {
                     label: format!(
                         "{} ({}:{})",
@@ -385,6 +449,9 @@ impl ConnectionEditor {
             name,
             host,
             port,
+            last_protocol,
+            tls_pin,
+            protocol,
             credentials,
             auth,
             folder,
@@ -402,6 +469,7 @@ impl ConnectionEditor {
             identity_users,
             last_identity,
             _credentials_changed,
+            _protocol_changed,
         }
     }
 
@@ -413,12 +481,17 @@ impl ConnectionEditor {
             errors.push(FieldError::new(Field::Port, "editor.error.port_range"));
             self.original.port.max(1)
         });
+        let protocol = self.protocol(cx);
+        let ftp = protocol.is_ftp();
         let keepalive = value(&self.keepalive);
         let keepalive_secs = keepalive.trim().parse::<u32>().unwrap_or_else(|_| {
-            errors.push(FieldError::new(
-                Field::Keepalive,
-                "editor.error.keepalive_number",
-            ));
+            // Hidden for FTP: no error the user cannot see.
+            if !ftp {
+                errors.push(FieldError::new(
+                    Field::Keepalive,
+                    "editor.error.keepalive_number",
+                ));
+            }
             self.original.keepalive_secs
         });
         let host = value(&self.host).trim().to_string();
@@ -427,10 +500,16 @@ impl ConnectionEditor {
             name: if name.is_empty() { host.clone() } else { name },
             host,
             port,
+            protocol,
+            tls_pin: match protocol {
+                Protocol::Ftps | Protocol::FtpsImplicit => self.tls_pin.clone(),
+                Protocol::Ssh | Protocol::Ftp => None,
+            },
             credentials: match self.identity(cx) {
-                Some(id) => Credentials::Identity { id },
+                // FTP logs in with its own user name and password.
+                Some(id) if !protocol.is_ftp() => Credentials::Identity { id },
                 // Filled in by `save` from the login form.
-                None => Credentials::Own(Login::default()),
+                _ => Credentials::Own(Login::default()),
             },
             folder: self
                 .folder
@@ -449,13 +528,21 @@ impl ConnectionEditor {
             startup_command: value(&self.startup_command),
             keepalive_secs,
             macros: self.macros.read(cx).macros().to_vec(),
-            jump_host: self
-                .jump_host
-                .read(cx)
-                .selected_value()
-                .cloned()
-                .unwrap_or(None),
-            forwards: self.forwards.read(cx).forwards(cx),
+            // SSH only; FTP connections drop them.
+            jump_host: if ftp {
+                None
+            } else {
+                self.jump_host
+                    .read(cx)
+                    .selected_value()
+                    .cloned()
+                    .unwrap_or(None)
+            },
+            forwards: if ftp {
+                Vec::new()
+            } else {
+                self.forwards.read(cx).forwards(cx)
+            },
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -468,6 +555,14 @@ impl ConnectionEditor {
         } else {
             Err(errors)
         }
+    }
+
+    fn protocol(&self, cx: &App) -> Protocol {
+        self.protocol
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Selected identity; `None` means own credentials.
@@ -592,7 +687,13 @@ impl Render for ConnectionEditor {
             Input::new(state).id(id).aria_label(label)
         };
         let l = |key: &str| t!(key).to_string();
-        let own = self.identity(cx).is_none();
+        let protocol = self.protocol(cx);
+        let ftp = protocol.is_ftp();
+        let own = ftp || self.identity(cx).is_none();
+        let warning = cx.theme().warning;
+        let pin = matches!(protocol, Protocol::Ftps | Protocol::FtpsImplicit)
+            .then(|| self.tls_pin.clone())
+            .flatten();
 
         let form = div()
             .v_flex()
@@ -602,6 +703,35 @@ impl Render for ConnectionEditor {
                 &self.name,
                 l("editor.name"),
             )))
+            .child(
+                field()
+                    .label(l("transfer.protocol.label"))
+                    .description(l("transfer.protocol.hint"))
+                    .child(
+                        Select::new(&self.protocol)
+                            .id("protocol")
+                            .accessibility_label(l("transfer.protocol.label")),
+                    ),
+            )
+            .when(protocol.is_plain(), |form| {
+                form.child(
+                    div()
+                        .id("plain-ftp-warning")
+                        .h_flex()
+                        .gap_2()
+                        .items_start()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(warning)
+                        .child(
+                            gpui_component::Icon::new(gpui_component::IconName::TriangleAlert)
+                                .flex_none()
+                                .text_color(warning),
+                        )
+                        .child(div().text_sm().child(l("transfer.plain_warning"))),
+                )
+            })
             .child(
                 field()
                     .label(l("editor.host"))
@@ -617,16 +747,54 @@ impl Render for ConnectionEditor {
                         .children(err(self.error(Field::Port))),
                 ),
             )
-            .child(
-                field()
-                    .label(l("editor.credentials"))
-                    .description(l("editor.credentials_hint"))
-                    .child(
-                        Select::new(&self.credentials)
-                            .id("credentials")
-                            .accessibility_label(l("editor.credentials")),
-                    ),
-            )
+            .when_some(pin, |form, pin| {
+                form.child(
+                    field()
+                        .label(l("transfer.tls_pin_label"))
+                        .description(l("transfer.tls_pin_hint"))
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_family("Cascadia Mono")
+                                        .child(pin),
+                                )
+                                .child(
+                                    Button::new("forget-pin")
+                                        .label(l("transfer.tls_pin_forget"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.tls_pin = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(!ftp, |form| {
+                form.child(
+                    field()
+                        .label(l("editor.credentials"))
+                        .description(l("editor.credentials_hint"))
+                        .child(
+                            Select::new(&self.credentials)
+                                .id("credentials")
+                                .accessibility_label(l("editor.credentials")),
+                        ),
+                )
+            })
+            .when(ftp, |form| {
+                form.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(l("transfer.credentials_hint")),
+                )
+            })
             .when(own, |form| {
                 form.child(
                     div()
@@ -664,47 +832,52 @@ impl Render for ConnectionEditor {
                             .child(field().label(l("editor.icon")).child(self.icon_button(cx))),
                     ),
             )
-            .child(
-                field()
-                    .label(l("jump.label"))
-                    .description(l("jump.hint"))
-                    .child(
-                        Select::new(&self.jump_host)
-                            .id("jump-host")
-                            .accessibility_label(l("jump.label")),
-                    )
-                    .children(err(self.error(Field::JumpHost))),
-            )
-            .child(
-                field()
-                    .label(l("forward.section"))
-                    .description(l("forward.section_hint"))
-                    .child(self.forwards.clone())
-                    .children(err(self.error(Field::Forwards))),
-            )
-            .child(field().label(l("editor.startup_command")).child(input(
-                "startup",
-                &self.startup_command,
-                l("editor.startup_command"),
-            )))
-            .child(
-                field()
-                    .label(l("editor.keepalive"))
-                    .description(l("editor.keepalive_hint"))
-                    .child(input("keepalive", &self.keepalive, l("editor.keepalive")))
-                    .children(err(self.error(Field::Keepalive))),
-            )
+            // Terminal-only settings: SSH jump host, forwards, startup command.
+            .when(!ftp, |form| {
+                form.child(
+                    field()
+                        .label(l("jump.label"))
+                        .description(l("jump.hint"))
+                        .child(
+                            Select::new(&self.jump_host)
+                                .id("jump-host")
+                                .accessibility_label(l("jump.label")),
+                        )
+                        .children(err(self.error(Field::JumpHost))),
+                )
+                .child(
+                    field()
+                        .label(l("forward.section"))
+                        .description(l("forward.section_hint"))
+                        .child(self.forwards.clone())
+                        .children(err(self.error(Field::Forwards))),
+                )
+                .child(field().label(l("editor.startup_command")).child(input(
+                    "startup",
+                    &self.startup_command,
+                    l("editor.startup_command"),
+                )))
+                .child(
+                    field()
+                        .label(l("editor.keepalive"))
+                        .description(l("editor.keepalive_hint"))
+                        .child(input("keepalive", &self.keepalive, l("editor.keepalive")))
+                        .children(err(self.error(Field::Keepalive))),
+                )
+            })
             .child(field().label(l("editor.note")).child(input(
                 "note",
                 &self.note,
                 l("editor.note"),
             )))
-            .child(
-                field()
-                    .label(l("macros.section"))
-                    .description(l("macros.connection_hint"))
-                    .child(self.macros.clone()),
-            )
+            .when(!ftp, |form| {
+                form.child(
+                    field()
+                        .label(l("macros.section"))
+                        .description(l("macros.connection_hint"))
+                        .child(self.macros.clone()),
+                )
+            })
             .children(err(self.secret_error.clone()));
         div()
             .id("editor-scroll")
@@ -786,6 +959,28 @@ mod tests {
         assert_eq!(parse_port("65536"), None);
         assert_eq!(parse_port("-1"), None);
         assert_eq!(parse_port("ssh"), None);
+    }
+
+    #[test]
+    fn port_follows_protocol_default_only() {
+        use Protocol::*;
+        assert_eq!(port_after_switch("22", Ssh, Ftp), Some(21));
+        assert_eq!(port_after_switch("21", Ftps, FtpsImplicit), Some(990));
+        assert_eq!(port_after_switch("990", FtpsImplicit, Ssh), Some(22));
+        assert_eq!(port_after_switch("", Ssh, Ftps), Some(21));
+        // A custom port stays.
+        assert_eq!(port_after_switch("2222", Ssh, Ftp), None);
+        assert_eq!(port_after_switch("2121", Ftp, Ftps), None);
+    }
+
+    #[test]
+    fn protocol_labels_exist_in_locales() {
+        for p in PROTOCOLS {
+            for locale in ["en", "de"] {
+                let key = protocol_key(p);
+                assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
+            }
+        }
     }
 
     #[test]

@@ -102,8 +102,12 @@ enum Command {
     Write(Vec<u8>),
     Resize(u16, u16),
     Exec(String, oneshot::Sender<Result<String, ExecError>>),
+    Sftp(oneshot::Sender<Result<SftpChannel, ExecError>>),
     Close,
 }
+
+/// Byte stream of an SFTP subsystem channel (see [`SessionHandle::sftp`]).
+pub type SftpChannel = russh::ChannelStream<client::Msg>;
 
 /// Why a one-off command (`SessionHandle::exec`) gave no output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +141,7 @@ impl std::fmt::Debug for Command {
             Self::Write(b) => write!(f, "Write({} bytes)", b.len()),
             Self::Resize(c, r) => write!(f, "Resize({c}x{r})"),
             Self::Exec(..) => f.write_str("Exec"),
+            Self::Sftp(_) => f.write_str("Sftp"),
             Self::Close => f.write_str("Close"),
         }
     }
@@ -161,6 +166,17 @@ impl SessionHandle {
         if let Err(mpsc::error::SendError(Command::Exec(_, tx))) =
             self.tx.send(Command::Exec(command, tx))
         {
+            let _ = tx.send(Err(ExecError::NotConnected));
+        }
+        rx
+    }
+
+    /// Opens an SFTP subsystem channel on this connection (no new login,
+    /// the terminal is not touched). `crate::transfer::sftp` speaks the
+    /// protocol on the returned stream.
+    pub fn sftp(&self) -> oneshot::Receiver<Result<SftpChannel, ExecError>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::Sftp(tx))) = self.tx.send(Command::Sftp(tx)) {
             let _ = tx.send(Err(ExecError::NotConnected));
         }
         rx
@@ -269,6 +285,9 @@ async fn run(
                     Some(Command::Exec(_, reply)) => {
                         let _ = reply.send(Err(ExecError::NotConnected));
                     }
+                    Some(Command::Sftp(reply)) => {
+                        let _ = reply.send(Err(ExecError::NotConnected));
+                    }
                 },
             }
         }
@@ -362,6 +381,12 @@ async fn run(
                         let _ = reply.send(exec_once(&handle, command).await);
                     });
                 }
+                Some(Command::Sftp(reply)) => {
+                    let handle = handle.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(open_sftp(&handle).await);
+                    });
+                }
                 None | Some(Command::Close) => break ConnectError::by_user(),
             },
         }
@@ -397,6 +422,39 @@ async fn exec_once(handle: &Handle<ClientHandler>, command: String) -> Result<St
         .unwrap_or(Err(ExecError::Timeout));
     let _ = ch.close().await;
     result
+}
+
+/// Opens a session channel and starts the `sftp` subsystem on it.
+async fn open_sftp(handle: &Handle<ClientHandler>) -> Result<SftpChannel, ExecError> {
+    let mut ch = match tokio::time::timeout(EXEC_TIMEOUT, handle.channel_open_session()).await {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(_)) if handle.is_closed() => return Err(ExecError::NotConnected),
+        Ok(Err(_)) => return Err(ExecError::Refused),
+        Err(_) => return Err(ExecError::Timeout),
+    };
+    let started = tokio::time::timeout(EXEC_TIMEOUT, async {
+        ch.request_subsystem(true, "sftp")
+            .await
+            .map_err(|_| ExecError::Refused)?;
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) | Some(ChannelMsg::Close) | None => {
+                    return Err(ExecError::Refused);
+                }
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(ExecError::Timeout));
+    match started {
+        Ok(()) => Ok(ch.into_stream()),
+        Err(e) => {
+            let _ = ch.close().await;
+            Err(e)
+        }
+    }
 }
 
 async fn run_exec(

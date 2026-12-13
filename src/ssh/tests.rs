@@ -75,6 +75,12 @@ struct TestServer {
     bulk: usize,
     /// Channels of this client that carry forwarded TCP (not echoed).
     tunnels: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
+    /// Serves the `sftp` subsystem over this folder.
+    sftp_root: Option<PathBuf>,
+    /// Open channels, kept for a subsystem request (only with `sftp_root`).
+    channels: Arc<Mutex<std::collections::HashMap<ChannelId, Channel<Msg>>>>,
+    /// Channels running SFTP: their data is not echoed.
+    sftp_channels: Arc<Mutex<Vec<ChannelId>>>,
 }
 
 impl server::Server for TestServer {
@@ -169,11 +175,33 @@ impl server::Handler for TestServer {
 
     async fn channel_open_session(
         &mut self,
-        _: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: server::ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sftp_root.is_some() {
+            self.channels.lock().unwrap().insert(channel.id(), channel);
+        }
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let ch = self.channels.lock().unwrap().remove(&channel);
+        match (name, ch, &self.sftp_root) {
+            ("sftp", Some(ch), Some(root)) => {
+                self.sftp_channels.lock().unwrap().push(channel);
+                session.channel_success(channel)?;
+                let handler = crate::transfer::tests::FsSftp::new(root, false);
+                russh_sftp::server::run(ch.into_stream(), handler).await;
+            }
+            _ => session.channel_failure(channel)?,
+        }
         Ok(())
     }
 
@@ -321,7 +349,9 @@ impl server::Handler for TestServer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.tunnels.lock().unwrap().contains(&channel) {
+        if self.tunnels.lock().unwrap().contains(&channel)
+            || self.sftp_channels.lock().unwrap().contains(&channel)
+        {
             return Ok(());
         }
         if self.bulk > 0 && data == b"B" {
@@ -2582,4 +2612,78 @@ async fn forward_bind_error_is_reported_and_session_goes_on() {
     })
     .await;
     assert!(seen.closed.is_none());
+}
+
+/// SFTP runs on an extra channel of the open session, next to the shell.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_opens_on_the_session() {
+    use crate::transfer::{self, FileTransfer as _};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("hello.txt"), b"hi there").unwrap();
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            sftp_root: Some(root.path().to_path_buf()),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (h, mut rx) = connect(conn(srv.port), pw(), (80, 24), opts(&env)).await;
+    // Before the login there is no channel to open.
+    assert!(matches!(
+        transfer::sftp::open(&h).await,
+        Err(transfer::TransferError::SftpUnavailable)
+    ));
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+
+    let mut sftp = transfer::sftp::open(&h).await.unwrap();
+    let names: Vec<String> = sftp
+        .list("/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["hello.txt"]);
+    let dl = tempfile::tempdir().unwrap();
+    let got = transfer::download(
+        &mut sftp,
+        "/hello.txt",
+        dl.path(),
+        &transfer::Cancel::default(),
+        &mut |_, _| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(got).unwrap(), b"hi there");
+
+    // The shell still works.
+    h.write(b"still here".to_vec());
+    pump(&mut rx, &script, &mut seen, |s| {
+        s.output().contains("still here")
+    })
+    .await;
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+}
+
+/// A server without the subsystem refuses it cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_refused_without_subsystem() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (h, mut rx) = connect(conn(srv.port), pw(), (80, 24), opts(&env)).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(matches!(
+        crate::transfer::sftp::open(&h).await,
+        Err(crate::transfer::TransferError::SftpUnavailable)
+    ));
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
 }

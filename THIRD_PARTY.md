@@ -13,6 +13,9 @@ the crates below, each under its own license. No GPL or AGPL code is included.
 | gpui-kit-assets | 0.13.0 | Apache-2.0, bundled Lucide icons under ISC | https://github.com/longbridge/gpui-kit |
 | alacritty_terminal | 0.26.0 | Apache-2.0 | https://github.com/alacritty/alacritty |
 | russh | 0.66.1 | Apache-2.0 | https://github.com/warp-tech/russh |
+| russh-sftp | 4.0.0 | Apache-2.0 | https://github.com/AspectUnk/russh-sftp |
+| suppaftp | 13.1.0 | MIT OR Apache-2.0 | https://github.com/veeso/suppaftp |
+| webpki-roots | 1.0.12 | CDLA-Permissive-2.0 (Mozilla root list) | https://github.com/rustls/webpki-roots |
 | tokio | 1.54.2 | MIT | https://github.com/tokio-rs/tokio |
 | ureq | 3.6.0 | MIT OR Apache-2.0 | https://github.com/algesten/ureq |
 | rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
@@ -26,6 +29,8 @@ the crates below, each under its own license. No GPL or AGPL code is included.
 | embed-resource (build) | 3.0.12 | MIT | https://github.com/nabijaczleweli/rust-embed-resource |
 | resvg, ico (icon tool only, feature `icon-tool`) | 0.51.0, 0.6.0 | Apache-2.0 OR MIT, MIT | https://github.com/linebender/resvg |
 | tempfile (tests only) | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
+| libunftp, unftp-sbe-fs, unftp-core (tests only) | 0.27.1, 0.4.2, 0.1.2 | Apache-2.0 | https://github.com/bolcom/libunftp |
+| rcgen, async-trait (tests only) | 0.14.12, 0.1.92 | MIT OR Apache-2.0 | https://github.com/rustls/rcgen, https://github.com/dtolnay/async-trait |
 
 Only the GPUI framework crates are used from the Zed repository. Zed's GPL
 terminal crates (`terminal`, `terminal_view`) are not used or copied.

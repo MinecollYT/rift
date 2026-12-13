@@ -391,6 +391,54 @@ impl Default for Macro {
     }
 }
 
+/// What a connection speaks. SSH (terminal, later also SFTP on the same
+/// session) unless set; files from before this field load as SSH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    /// FTP with explicit TLS (`AUTH TLS` on the normal port).
+    Ftps,
+    /// FTP inside TLS from the first byte (port 990).
+    FtpsImplicit,
+    /// Plain FTP: password and files travel unencrypted. Always marked.
+    Ftp,
+}
+
+impl Protocol {
+    pub fn is_ssh(&self) -> bool {
+        *self == Self::Ssh
+    }
+
+    /// FTP in any form (a file connection, no terminal).
+    pub fn is_ftp(self) -> bool {
+        !self.is_ssh()
+    }
+
+    /// The unencrypted one.
+    pub fn is_plain(self) -> bool {
+        self == Self::Ftp
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ssh => 22,
+            Self::Ftps | Self::Ftp => 21,
+            Self::FtpsImplicit => 990,
+        }
+    }
+
+    /// Scheme for display (`ssh`, `ftps`, `ftp`).
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Ftps | Self::FtpsImplicit => "ftps",
+            Self::Ftp => "ftp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -398,6 +446,13 @@ pub struct Connection {
     pub name: String,
     pub host: String,
     pub port: u16,
+    /// Not written for SSH, so SSH-only profiles stay byte for byte as before.
+    #[serde(skip_serializing_if = "Protocol::is_ssh")]
+    pub protocol: Protocol,
+    /// FTPS: SHA-256 fingerprint of a certificate the user trusted although
+    /// it failed the normal check (self-signed). Not a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_pin: Option<String>,
     pub credentials: Credentials,
     pub folder: Option<Uuid>,
     pub color: Option<TagColor>,
@@ -427,6 +482,8 @@ impl Default for Connection {
             name: String::new(),
             host: String::new(),
             port: 22,
+            protocol: Protocol::Ssh,
+            tls_pin: None,
             credentials: Credentials::default(),
             folder: None,
             color: None,
@@ -1329,6 +1386,70 @@ identity = "99999999-9999-9999-9999-999999999999"
         for a in ["0.0.0.0", "::", "192.168.1.5", "example.com"] {
             assert!(!is_loopback(a), "{a}");
         }
+    }
+
+    #[test]
+    fn connections_without_protocol_load_as_ssh_and_stay_unchanged() {
+        // A version 2 file from before file transfer.
+        let old = r#"
+version = 2
+
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000001"
+name = "web"
+host = "web.example"
+port = 22
+
+[connections.credentials]
+type = "own"
+username = "root"
+
+[connections.credentials.auth]
+type = "password"
+save = true
+"#;
+        let p: Profile = toml::from_str(old).unwrap();
+        assert!(p.migrated_secrets.is_empty());
+        assert_eq!(p.connections[0].protocol, Protocol::Ssh);
+        assert_eq!(p.connections[0].tls_pin, None);
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert!(!text.contains("protocol"), "{text}");
+        assert!(!text.contains("tls_pin"), "{text}");
+        // And a version 1 file converts as before, all SSH.
+        let v1: Profile = toml::from_str(V1).unwrap();
+        assert!(v1.connections.iter().all(|c| c.protocol == Protocol::Ssh));
+    }
+
+    #[test]
+    fn ftp_connections_round_trip() {
+        let mk = |protocol: Protocol, pin: Option<&str>| Connection {
+            host: "files.example".into(),
+            port: protocol.default_port(),
+            protocol,
+            tls_pin: pin.map(str::to_string),
+            credentials: Credentials::Own(Login {
+                username: "up".into(),
+                auth: Auth::Password { save: true },
+                public_key: None,
+            }),
+            ..Connection::default()
+        };
+        let p = Profile {
+            connections: vec![
+                mk(Protocol::Ftps, Some("AB:CD")),
+                mk(Protocol::FtpsImplicit, None),
+                mk(Protocol::Ftp, None),
+            ],
+            ..Profile::default()
+        };
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert!(text.contains("protocol = \"ftps_implicit\""), "{text}");
+        assert!(text.contains("tls_pin = \"AB:CD\""), "{text}");
+        assert!(!text.contains("password ="), "{text}");
+        let again: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(again, p);
+        assert_eq!(again.connections[1].port, 990);
+        assert!(again.connections[2].protocol.is_plain());
     }
 
     #[test]
