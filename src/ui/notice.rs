@@ -23,17 +23,33 @@ pub enum Tone {
     Danger,
 }
 
-/// Headline, hint and details of `err`. `id` keeps the buttons' element ids
-/// apart; `open` shows the details, `on_toggle` flips it.
-pub fn notice(
-    id: &str,
-    err: &ConnectError,
-    tone: Tone,
-    open: bool,
-    mono: SharedString,
-    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Div {
+/// The card every prompt and connection problem sits in, the same in the
+/// terminal, the file panel and RDP: popover surface with a flyout shadow,
+/// at most 520 px wide (it shrinks with a narrow pane). A failure (`Danger`)
+/// gets a border in the error color.
+pub fn card(tone: Option<Tone>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let border = match tone {
+        Some(Tone::Danger) => theme.danger,
+        Some(Tone::Warning) => theme.warning,
+        _ => theme.border,
+    };
+    div()
+        .v_flex()
+        .gap_3()
+        .p_4()
+        .w_full()
+        .min_w_0()
+        .max_w(px(520.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(border)
+        .bg(theme.popover)
+        .shadow(crate::ui::menu::flyout_shadow(cx))
+}
+
+/// Headline in the tone's color and an optional sentence under it.
+pub fn message(title: String, body: Option<String>, tone: Tone, cx: &App) -> Div {
     let theme = cx.theme();
     let color = match tone {
         Tone::Info => theme.foreground,
@@ -50,22 +66,40 @@ pub fn notice(
                 .text_sm()
                 .font_semibold()
                 .text_color(color)
-                .child(err.headline.clone()),
+                .child(title),
         )
-        .when_some(err.hint.clone(), |d, hint| {
-            d.child(div().text_sm().text_color(muted).child(hint))
+        .when_some(body, |d, body| {
+            d.child(div().text_sm().text_color(muted).child(body))
         })
-        .when(!err.details.is_empty(), |d| {
-            d.child(details(
-                id,
-                err.details_text(),
-                err.report(),
-                open,
-                mono,
-                on_toggle,
-                cx,
-            ))
-        })
+}
+
+/// The buttons row at the bottom of a [`card`], right aligned.
+pub fn actions() -> Div {
+    div().h_flex().flex_wrap().justify_end().gap_2()
+}
+
+/// Headline, hint and details of `err`. `id` keeps the buttons' element ids
+/// apart; `open` shows the details, `on_toggle` flips it.
+pub fn notice(
+    id: &str,
+    err: &ConnectError,
+    tone: Tone,
+    open: bool,
+    mono: SharedString,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    message(err.headline.clone(), err.hint.clone(), tone, cx).when(!err.details.is_empty(), |d| {
+        d.child(details(
+            id,
+            err.details_text(),
+            err.report(),
+            open,
+            mono,
+            on_toggle,
+            cx,
+        ))
+    })
 }
 
 /// The collapsible "Technical details" block alone. `text` is shown,

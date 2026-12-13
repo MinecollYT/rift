@@ -741,6 +741,7 @@ impl SidebarView {
             let row = row.clone();
             let this = this.clone();
             alert
+                .close_button(true)
                 .confirm()
                 .bg(dialog_bg(cx))
                 .title(title.clone())
@@ -877,7 +878,12 @@ impl SidebarView {
     }
 
     /// Preview of an import; nothing changes until "Import".
-    fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_import(
+        &mut self,
+        preview: Preview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.entity().downgrade();
         let preview = Rc::new(preview);
         let title = t!(preview.source.title_key()).to_string();
@@ -887,11 +893,19 @@ impl SidebarView {
             .config
             .settings
             .allow_network_key_paths;
+        let scroll = gpui::ScrollHandle::new();
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let has_items = !preview.items.is_empty();
-            let body = import_preview_body(&preview, allow_network, cx);
+            let body = super::dialogs::scroll_body(
+                "import-preview",
+                &scroll,
+                px(380.),
+                import_preview_body(&preview, allow_network, cx),
+                cx,
+            );
             let (this, preview) = (this.clone(), preview.clone());
             alert
+                .close_button(true)
                 .bg(dialog_bg(cx))
                 .title(title.clone())
                 .w(px(560.))
@@ -1410,12 +1424,7 @@ fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool, cx: 
 fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
     let heading = |text: String| div().pt_2().text_sm().font_semibold().child(text);
-    let mut list = div()
-        .id("import-preview")
-        .max_h(px(380.))
-        .overflow_y_scroll()
-        .v_flex()
-        .gap_1();
+    let mut list = div().v_flex().gap_1();
     if p.items.is_empty() {
         list = list.child(div().text_sm().child(t!("import.nothing").to_string()));
     } else {
@@ -1444,24 +1453,46 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             if !c.folder.is_empty() {
                 target = format!("{target}  ({})", c.folder.join(" / "));
             }
-            list =
-                list.child(
-                    div()
-                        .v_flex()
-                        .text_sm()
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .child(c.name.clone())
-                                .child(div().text_color(muted).child(target)),
-                        )
-                        .when_some(c.key_file.as_ref(), |d, k| {
-                            d.child(div().text_xs().text_color(muted).child(
+            // Long names and targets are cut; the tooltip has both in full.
+            let tip: SharedString = format!("{}  {target}", c.name).into();
+            list = list.child(
+                div()
+                    .v_flex()
+                    .min_w_0()
+                    .text_sm()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("import-row-{}", c.name)))
+                            .h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .child(c.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(target),
+                            )
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            }),
+                    )
+                    .when_some(c.key_file.as_ref(), |d, k| {
+                        d.child(
+                            div().text_xs().text_color(muted).child(
                                 t!("import.key", path = k.display().to_string()).to_string(),
-                            ))
-                        }),
-                );
+                            ),
+                        )
+                    }),
+            );
         }
     }
     if !p.skipped.is_empty() {
@@ -1616,6 +1647,7 @@ fn ask_name(
             None => field.into_any_element(),
         };
         alert
+            .close_button(true)
             .confirm()
             .bg(dialog_bg(cx))
             .title(title.clone())

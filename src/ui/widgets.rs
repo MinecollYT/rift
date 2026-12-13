@@ -47,6 +47,8 @@ struct Data {
     error: Option<String>,
     /// The server has no /proc.
     unsupported: bool,
+    /// Built-in polls answered so far (with values or an error).
+    reads: u32,
     custom: HashMap<Uuid, CustomState>,
 }
 
@@ -196,37 +198,43 @@ impl WidgetHub {
     /// Takes a poll result; redraws only when something changed.
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         let d = &mut self.data;
-        let changed = match update {
-            Update::Stats(Ok(s)) => {
-                let changed = d.stats.as_ref() != Some(&s) || d.error.is_some();
-                d.stats = Some(s);
-                d.error = None;
-                changed
-            }
-            Update::Stats(Err(e)) => {
-                let text = Some(poll_error_text(&e));
-                let changed = d.error != text;
-                d.error = text;
-                changed
-            }
-            Update::Unsupported => !std::mem::replace(&mut d.unsupported, true),
-            Update::Custom(id, r) => {
-                let state = d.custom.entry(id).or_default();
-                let new = match r {
-                    Ok(text) => CustomState {
-                        text: Some(text),
-                        error: None,
-                    },
-                    Err(e) => CustomState {
-                        text: state.text.clone(),
-                        error: Some(exec_error_text(&e)),
-                    },
-                };
-                let changed = *state != new;
-                *state = new;
-                changed
-            }
-        };
+        if matches!(update, Update::Stats(_)) {
+            d.reads = d.reads.saturating_add(1);
+        }
+        // The first reads also turn "pending" into "no data".
+        let first = d.reads <= 2;
+        let changed = first
+            | match update {
+                Update::Stats(Ok(s)) => {
+                    let changed = d.stats.as_ref() != Some(&s) || d.error.is_some();
+                    d.stats = Some(s);
+                    d.error = None;
+                    changed
+                }
+                Update::Stats(Err(e)) => {
+                    let text = Some(poll_error_text(&e));
+                    let changed = d.error != text;
+                    d.error = text;
+                    changed
+                }
+                Update::Unsupported => !std::mem::replace(&mut d.unsupported, true),
+                Update::Custom(id, r) => {
+                    let state = d.custom.entry(id).or_default();
+                    let new = match r {
+                        Ok(text) => CustomState {
+                            text: Some(text),
+                            error: None,
+                        },
+                        Err(e) => CustomState {
+                            text: state.text.clone(),
+                            error: Some(exec_error_text(&e)),
+                        },
+                    };
+                    let changed = *state != new;
+                    *state = new;
+                    changed
+                }
+            };
         if changed {
             cx.notify();
         }
@@ -647,6 +655,47 @@ fn sparkline(history: &[f32], ink: Ink) -> gpui::Div {
 }
 
 const PENDING: &str = "\u{2026}";
+/// Shown once the server answered (or failed) without this value.
+const NO_DATA: &str = "\u{2014}";
+
+impl WidgetHub {
+    /// Placeholder for a missing value: "…" while the first reads are on
+    /// their way (CPU and network need two), "—" after that or an error.
+    fn gap(&self) -> &'static str {
+        if self.data.reads >= 2 || self.data.error.is_some() {
+            NO_DATA
+        } else {
+            PENDING
+        }
+    }
+
+    /// `kind` shows "—" without an error to explain it: gets a tooltip.
+    fn no_data(&self, kind: WidgetKind) -> bool {
+        if self.data.unsupported || self.data.error.is_some() || self.gap() != NO_DATA {
+            return false;
+        }
+        let Some(s) = self.data.stats.as_ref() else {
+            return true;
+        };
+        match kind {
+            WidgetKind::Cpu => s.cpu.is_none(),
+            WidgetKind::Memory => s.mem.is_none(),
+            WidgetKind::Disks => s.disks.is_empty(),
+            WidgetKind::Load => s.load.is_none(),
+            WidgetKind::Network => s.net.is_empty(),
+            WidgetKind::Uptime => s.uptime_secs.is_none(),
+            WidgetKind::Os => s.os.is_none(),
+        }
+    }
+}
+
+/// Tooltip for a widget that got nothing from the server.
+fn with_no_data(el: gpui::Stateful<gpui::Div>, on: bool) -> gpui::Stateful<gpui::Div> {
+    if !on {
+        return el;
+    }
+    el.tooltip(|window, cx| Tooltip::new(t!("widgets.no_data").to_string()).build(window, cx))
+}
 
 fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
     let sep = sep();
@@ -671,17 +720,23 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
                         .font_family(mono)
                         .text_color(ink.fg)
                         .children(
-                            text.unwrap_or_else(|| PENDING.into())
-                                .lines()
-                                .map(|l| div().truncate().child(l.to_string()))
-                                .collect::<Vec<_>>(),
+                            text.unwrap_or_else(|| {
+                                if error.is_some() { NO_DATA } else { PENDING }.into()
+                            })
+                            .lines()
+                            .map(|l| div().truncate().child(l.to_string()))
+                            .collect::<Vec<_>>(),
                         ),
                 )
                 .into_any_element()
         }
         Item::Builtin(kind) => {
             let ink = Ink::of(cx, hub.data.error.is_some());
-            let base = with_error(base, hub.data.error.as_ref());
+            let base = with_no_data(
+                with_error(base, hub.data.error.as_ref()),
+                hub.no_data(*kind),
+            );
+            let gap = hub.gap();
             if hub.data.unsupported {
                 return base
                     .child(line(
@@ -693,14 +748,14 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
             }
             let Some(s) = hub.data.stats.as_ref() else {
                 return base
-                    .child(line(kind_label(*kind), PENDING, ink))
+                    .child(line(kind_label(*kind), gap, ink))
                     .into_any_element();
             };
             match kind {
                 WidgetKind::Cpu => base
                     .child(line(
                         kind_label(*kind),
-                        s.cpu.map(percent).unwrap_or(PENDING.into()),
+                        s.cpu.map(percent).unwrap_or(gap.into()),
                         ink,
                     ))
                     .when(!s.cpu_history.is_empty(), |d| {
@@ -722,11 +777,11 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
                             ))
                             .child(meter(share(m.swap_used(), m.swap_total), ink))
                         }),
-                    None => base.child(line(kind_label(*kind), PENDING, ink)),
+                    None => base.child(line(kind_label(*kind), gap, ink)),
                 },
                 WidgetKind::Disks => {
                     if s.disks.is_empty() {
-                        base.child(line(kind_label(*kind), PENDING, ink))
+                        base.child(line(kind_label(*kind), gap, ink))
                     } else {
                         base.children(s.disks.iter().map(|d| {
                             div()
@@ -746,12 +801,12 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
                                 .collect::<Vec<_>>()
                                 .join("  ")
                         })
-                        .unwrap_or(PENDING.into()),
+                        .unwrap_or(gap.into()),
                     ink,
                 )),
                 WidgetKind::Network => {
                     if s.net.is_empty() {
-                        base.child(line(kind_label(*kind), PENDING, ink))
+                        base.child(line(kind_label(*kind), gap, ink))
                     } else {
                         base.children(
                             s.net
@@ -762,7 +817,7 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
                 }
                 WidgetKind::Uptime => base.child(line(
                     kind_label(*kind),
-                    s.uptime_secs.map(fmt_uptime).unwrap_or(PENDING.into()),
+                    s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
                     ink,
                 )),
                 WidgetKind::Os => base
@@ -770,7 +825,7 @@ fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement
                         div()
                             .truncate()
                             .text_color(ink.fg)
-                            .child(s.os.clone().unwrap_or(PENDING.into())),
+                            .child(s.os.clone().unwrap_or(gap.into())),
                     )
                     .when_some(s.kernel.clone(), |d, k| {
                         d.child(div().truncate().text_color(ink.muted).child(k))
@@ -809,7 +864,7 @@ fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
             let first = state
                 .and_then(|s| s.text.as_deref())
                 .map(|t| t.lines().next().unwrap_or("").to_string())
-                .unwrap_or(PENDING.into());
+                .unwrap_or(if error.is_some() { NO_DATA } else { PENDING }.into());
             with_error(base, error)
                 .max_w(px(320.))
                 .children(pair(w.title.clone(), first, ink))
@@ -817,17 +872,21 @@ fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
         }
         Item::Builtin(kind) => {
             let ink = Ink::of(cx, hub.data.error.is_some());
-            let base = with_error(base, hub.data.error.as_ref());
+            let base = with_no_data(
+                with_error(base, hub.data.error.as_ref()),
+                hub.no_data(*kind),
+            );
+            let gap = hub.gap();
             let label = kind_label(*kind);
             let value = match hub.data.stats.as_ref() {
                 _ if hub.data.unsupported => t!("widgets.unsupported").to_string(),
-                None => PENDING.into(),
+                None => gap.into(),
                 Some(s) => match kind {
-                    WidgetKind::Cpu => s.cpu.map(percent).unwrap_or(PENDING.into()),
+                    WidgetKind::Cpu => s.cpu.map(percent).unwrap_or(gap.into()),
                     WidgetKind::Memory => s
                         .mem
                         .map(|m| fmt_pair(m.used(), m.total, &sep))
-                        .unwrap_or(PENDING.into()),
+                        .unwrap_or(gap.into()),
                     WidgetKind::Disks => s
                         .disks
                         .iter()
@@ -837,7 +896,7 @@ fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
                     WidgetKind::Load => s
                         .load
                         .map(|l| format!("{:.2}", l[0]).replace('.', &sep))
-                        .unwrap_or(PENDING.into()),
+                        .unwrap_or(gap.into()),
                     WidgetKind::Network => s
                         .net
                         .iter()
@@ -845,8 +904,8 @@ fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
                         .map(|n| format!("{} {}", n.name, net_text(n.rate, &sep)))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    WidgetKind::Uptime => s.uptime_secs.map(fmt_uptime).unwrap_or(PENDING.into()),
-                    WidgetKind::Os => s.os.clone().unwrap_or(PENDING.into()),
+                    WidgetKind::Uptime => s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
+                    WidgetKind::Os => s.os.clone().unwrap_or(gap.into()),
                 },
             };
             base.children(pair(label, value, ink)).into_any_element()

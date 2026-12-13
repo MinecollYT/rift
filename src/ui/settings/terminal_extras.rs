@@ -307,9 +307,10 @@ fn rule_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                     .gap_3()
                     .child(
                         // Sample: the text in its color on the terminal background.
+                        // A fixed column, so the details line up in every row.
                         div()
                             .flex_none()
-                            .max_w(px(220.))
+                            .w(px(180.))
                             .truncate()
                             .px_2()
                             .py_0p5()

@@ -167,10 +167,21 @@ impl Palette {
     }
 }
 
+/// The detail next to `label`, unless the label already says it
+/// ("Settings: About" needs no "Settings" behind it). It still counts
+/// for matching.
+fn shown_detail<'a>(label: &str, detail: &'a str) -> &'a str {
+    if !detail.is_empty() && label.to_lowercase().contains(&detail.to_lowercase()) {
+        ""
+    } else {
+        detail
+    }
+}
+
 fn item(cmd: &PaletteCommand) -> CommandItem {
     let (label, detail, keys, icon) = (
         SharedString::from(cmd.label.clone()),
-        cmd.detail.clone(),
+        shown_detail(&cmd.label, &cmd.detail).to_string(),
         cmd.keys.clone(),
         cmd.icon.clone(),
     );

@@ -52,6 +52,8 @@ use crate::{i18n, platform, update};
 
 mod local_tabs;
 mod palette_entries;
+#[cfg(feature = "audit-tour")]
+mod tour;
 
 /// Why a file is shown in a banner.
 #[derive(Debug, Clone, PartialEq)]
@@ -1081,6 +1083,10 @@ impl RiftApp {
         if first_run {
             app.open_welcome(true, window, cx);
         }
+        #[cfg(feature = "audit-tour")]
+        if first_window {
+            tour::maybe_start(window, cx);
+        }
         app
     }
 
@@ -1820,6 +1826,25 @@ impl RiftApp {
         .detach();
     }
 
+    /// Toasts start below the title bar, the banners and the tab bar, so
+    /// they never cover the banner buttons or the toolbar icons.
+    fn place_notifications(&self, cx: &mut Context<Self>) {
+        let issues = self.workspace.read(cx).issues().count();
+        let mut top = gpui_component::TITLE_BAR_HEIGHT + px(super::style::BAR_H + 8.);
+        if self.update.is_some() {
+            top += px(36.);
+        }
+        if issues > 0 {
+            top += px(20. + 20. * issues as f32);
+        }
+        if cx.theme().notification.margins.top != top {
+            gpui_component::Theme::global_mut(cx)
+                .notification
+                .margins
+                .top = top;
+        }
+    }
+
     fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let rel = self.update.clone()?;
         let install = self.workspace.read(cx).install.clone();
@@ -2351,6 +2376,7 @@ impl Render for RiftApp {
                 .into_any_element();
         }
         let tabs = self.tabs.clone();
+        self.place_notifications(cx);
         // No background on the root so the Mica material (or the background
         // picture, drawn first) shows through.
         div()

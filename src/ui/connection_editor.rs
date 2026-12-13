@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
-    Window, div, prelude::FluentBuilder as _, px,
+    ParentElement, Render, SharedString, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -305,6 +305,8 @@ pub fn color_key(c: TagColor) -> &'static str {
 type OnSave = Rc<dyn Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()>>;
 
 pub struct ConnectionEditor {
+    /// Scroll position of the form (for its scrollbar and edge dividers).
+    scroll: gpui::ScrollHandle,
     original: Connection,
     is_new: bool,
     name: Entity<InputState>,
@@ -659,6 +661,7 @@ impl ConnectionEditor {
         );
         let rdp_clipboard = conn.rdp.clipboard;
         Self {
+            scroll: gpui::ScrollHandle::new(),
             original: conn,
             is_new,
             name,
@@ -1029,7 +1032,7 @@ impl Render for ConnectionEditor {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
+                                .text_xs()
                                 .child(l("transfer.plain_warning")),
                         ),
                 )
@@ -1111,7 +1114,7 @@ impl Render for ConnectionEditor {
             .when(ftp && own, |form| {
                 form.child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(if protocol.is_rdp() {
                             l("rdp.credentials_hint")
@@ -1258,7 +1261,7 @@ impl Render for ConnectionEditor {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
+                                    .text_xs()
                                     .child(l("agent_forward.warning")),
                             ),
                     )
@@ -1314,12 +1317,7 @@ impl Render for ConnectionEditor {
                 )
             })
             .children(err(self.secret_error.clone()));
-        div()
-            .id("editor-scroll")
-            .max_h(max_h)
-            .overflow_y_scroll()
-            .pr_2()
-            .child(form)
+        super::dialogs::scroll_body("editor-scroll", &self.scroll, max_h, form, cx)
     }
 }
 

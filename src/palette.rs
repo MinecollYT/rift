@@ -96,8 +96,8 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
 
 /// Indexes of `items` to show for `query`, best first. Empty query: the
 /// recently used ones in recency order, then the rest as given. Otherwise
-/// only matches, by score (recent ones get a bonus), shorter labels first
-/// on a tie, then as given.
+/// only matches, by score (recent ones get a bonus); on a tie grouped by
+/// category (the detail), then shorter labels first, then as given.
 pub fn rank(items: &[Item], query: &str, recent: &Recent) -> Vec<usize> {
     if query.trim().is_empty() {
         let mut order: Vec<usize> = (0..items.len()).collect();
@@ -120,6 +120,7 @@ pub fn rank(items: &[Item], query: &str, recent: &Recent) -> Vec<usize> {
         .collect();
     hits.sort_by(|(sa, a), (sb, b)| {
         sb.cmp(sa)
+            .then_with(|| items[*a].detail.cmp(items[*b].detail))
             .then(
                 items[*a]
                     .label
@@ -223,6 +224,25 @@ mod tests {
             ranked(&["web b", "web a"], "web", &r),
             vec!["web b", "web a"]
         );
+    }
+
+    #[test]
+    fn rank_tie_groups_by_category() {
+        let item = |id, detail| Item {
+            id,
+            label: "web",
+            detail,
+        };
+        let list = vec![
+            item("1", "Settings"),
+            item("2", "Connection"),
+            item("3", "Settings"),
+        ];
+        let got: Vec<&str> = rank(&list, "web", &Recent::default())
+            .into_iter()
+            .map(|i| list[i].id)
+            .collect();
+        assert_eq!(got, vec!["2", "1", "3"]);
     }
 
     #[test]

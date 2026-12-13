@@ -4,6 +4,7 @@
 //! scaled to the pane. Keys come from a low-level hook (`rdp::keys::hook`)
 //! while the view has the focus; mouse and wheel from GPUI.
 
+use crate::ui::notice::{self, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -342,8 +343,16 @@ impl RdpView {
 
     fn ask_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let username = self.login.login.username.clone();
-        let user = cx.new(|cx| InputState::new(window, cx).default_value(username));
-        let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let user = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("editor.user").to_string())
+                .default_value(username)
+        });
+        let pass = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(t!("editor.password").to_string())
+        });
         let enter = |v: &mut Self,
                      _: &Entity<InputState>,
                      ev: &InputEvent,
@@ -676,37 +685,10 @@ impl RdpView {
     }
 
     fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let theme = cx.theme();
-        let (popover, border, muted, danger, warning) = (
-            theme.popover,
-            theme.border,
-            theme.muted_foreground,
-            theme.danger,
-            theme.warning,
-        );
-        let shadow = crate::ui::menu::flyout_shadow(cx);
-        let card = || {
-            div()
-                .v_flex()
-                .gap_3()
-                .p_4()
-                .w_full()
-                .min_w_0()
-                .max_w(px(520.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(border)
-                .bg(popover)
-                .shadow(shadow.clone())
-        };
+        let muted = cx.theme().muted_foreground;
         let mono = |text: String| div().font_family("Consolas").text_sm().child(text);
-        let title = |text: String, color| {
-            div()
-                .text_base()
-                .font_semibold()
-                .text_color(color)
-                .child(text)
-        };
+        // Same look as the terminal's notices.
+        let title = |text: String, tone: Tone| div().child(notice::message(text, None, tone, cx));
         let body = |text: String| div().text_sm().text_color(muted).child(text);
         let el = match &self.state {
             State::Connected(_) => return None,
@@ -718,11 +700,33 @@ impl RdpView {
                 .child(Spinner::new().small())
                 .child(t!("rdp.connecting", host = self.title).to_string())
                 .into_any_element(),
-            State::Login { user, pass, .. } => card()
-                .child(title(t!("rdp.login_title").to_string(), theme.foreground))
-                .child(body(t!("rdp.login_body", host = self.title).to_string()))
-                .child(Input::new(user).small())
-                .child(Input::new(pass).small().mask_toggle())
+            // Like the terminal's login prompt: same width, labeled fields.
+            State::Login { user, pass, .. } => notice::card(None, cx)
+                .min_w(px(320.))
+                .child(notice::message(
+                    t!("rdp.login_title").to_string(),
+                    Some(t!("rdp.login_body", host = self.title).to_string()),
+                    Tone::Info,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(t!("editor.user").to_string()))
+                        .child(Input::new(user).aria_label(t!("editor.user").to_string())),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(div().text_sm().child(t!("editor.password").to_string()))
+                        .child(
+                            Input::new(pass)
+                                .mask_toggle()
+                                .aria_label(t!("editor.password").to_string()),
+                        ),
+                )
                 .child(
                     div().h_flex().justify_end().child(
                         Button::new("rdp-login")
@@ -740,8 +744,11 @@ impl RdpView {
                 reason,
             }) => {
                 let fp = fingerprint.clone();
-                card()
-                    .child(title(t!("rdp.cert.unknown_title").to_string(), warning))
+                notice::card(None, cx)
+                    .child(title(
+                        t!("rdp.cert.unknown_title").to_string(),
+                        Tone::Warning,
+                    ))
                     .child(body(
                         t!("rdp.cert.unknown_body", host = self.title).to_string(),
                     ))
@@ -775,33 +782,45 @@ impl RdpView {
                     )
                     .into_any_element()
             }
-            State::Certificate(CertProblem::Changed { pinned, presented }) => card()
-                .child(title(t!("rdp.cert.changed_title").to_string(), danger))
-                .child(body(
-                    t!("rdp.cert.changed_body", host = self.title).to_string(),
-                ))
-                .child(body(t!("rdp.cert.pinned").to_string()))
-                .child(mono(pinned.clone()))
-                .child(body(t!("rdp.cert.presented").to_string()))
-                .child(mono(presented.clone()))
-                .child(div().h_flex().justify_end().child(self.edit_button()))
-                .into_any_element(),
+            State::Certificate(CertProblem::Changed { pinned, presented }) => {
+                notice::card(None, cx)
+                    .child(title(
+                        t!("rdp.cert.changed_title").to_string(),
+                        Tone::Danger,
+                    ))
+                    .child(body(
+                        t!("rdp.cert.changed_body", host = self.title).to_string(),
+                    ))
+                    .child(body(t!("rdp.cert.pinned").to_string()))
+                    .child(mono(pinned.clone()))
+                    .child(body(t!("rdp.cert.presented").to_string()))
+                    .child(mono(presented.clone()))
+                    .child(div().h_flex().justify_end().child(self.edit_button()))
+                    .into_any_element()
+            }
             State::Closed(how) => {
                 let (headline, details, tone) = match how {
-                    Closed::User => (t!("rdp.closed.user").to_string(), None, theme.foreground),
+                    Closed::User => (t!("rdp.closed.user").to_string(), None, Tone::Info),
                     Closed::Server(reason) => (
                         t!("rdp.closed.server").to_string(),
                         Some(reason.clone()),
-                        theme.foreground,
+                        Tone::Info,
                     ),
                     Closed::Failed { key, details } => {
-                        (t!(*key).to_string(), Some(details.clone()), danger)
+                        (t!(*key).to_string(), Some(details.clone()), Tone::Danger)
                     }
                 };
+                let failed = tone == Tone::Danger;
                 let open = self.details_open;
                 let this = cx.entity().downgrade();
-                card()
-                    .child(title(headline, tone))
+                notice::card(failed.then_some(Tone::Danger), cx)
+                    .min_w(px(320.))
+                    .child(notice::message(
+                        headline,
+                        failed.then(|| t!("rdp.failed_hint").to_string()),
+                        tone,
+                        cx,
+                    ))
                     .when_some(details.filter(|d| !d.is_empty()), |c, d| {
                         c.child(crate::ui::notice::details(
                             "rdp",
@@ -819,10 +838,20 @@ impl RdpView {
                         ))
                     })
                     .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .justify_end()
+                        notice::actions()
+                            .when(failed, |d| {
+                                d.child(
+                                    Button::new("rdp-close")
+                                        .small()
+                                        .label(t!("terminal.close").to_string())
+                                        .on_click(|_: &ClickEvent, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(crate::keymap::cmd::ClosePane),
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            })
                             .child(self.edit_button())
                             .child(
                                 Button::new("rdp-reconnect")

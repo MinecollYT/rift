@@ -285,6 +285,46 @@ impl ToolsView {
         cx.notify();
     }
 
+    /// Screenshot tour only: fills in and runs a page against local hosts.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_run(&mut self, page: ToolPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        match page {
+            ToolPage::Ports => {
+                self.scan_host
+                    .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
+                self.scan_ports.update(cx, |s, cx| {
+                    s.set_value("21,22,80,443,2121,2222,3389", window, cx)
+                });
+                self.show_closed = true;
+                self.start_scan(window, cx);
+            }
+            ToolPage::Ping => {
+                self.ping_host
+                    .update(cx, |s, cx| s.set_value("127.0.0.1", window, cx));
+                self.ping_port
+                    .update(cx, |s, cx| s.set_value("2222", window, cx));
+                self.start_ping(window, cx);
+            }
+            ToolPage::Dns => {
+                self.dns_query
+                    .update(cx, |s, cx| s.set_value("localhost", window, cx));
+                self.start_dns(window, cx);
+            }
+            ToolPage::Password => {}
+        }
+        cx.notify();
+    }
+
+    /// Screenshot tour only: password generator in passphrase mode.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_passphrase(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.page = ToolPage::Password;
+        self.pass_opts.passphrase = on;
+        self.generate(cx);
+        cx.notify();
+    }
+
     /// "Is port X open on Y": fills in the port scan and starts it.
     pub fn check_port(
         &mut self,
@@ -610,6 +650,9 @@ impl ToolsView {
         let has_results = !self.scan.results.is_empty();
         let colors = state_colors(cx);
         let mono = cx.theme().mono_font_family.clone();
+        // As tall as its rows, up to 320 px (then it scrolls), so the card
+        // fits its content like the other tools.
+        let list_h = px((shown.len() as f32 * 22.).min(320.));
         let list = uniform_list("tools-scan-results", shown.len(), {
             let shown = shown.clone();
             let mono = mono.clone();
@@ -635,7 +678,7 @@ impl ToolsView {
                     .collect()
             }
         })
-        .h(px(320.));
+        .h(list_h);
         div()
             .v_flex()
             .gap_3()

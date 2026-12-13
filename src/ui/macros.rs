@@ -229,7 +229,7 @@ impl Render for MacroList {
                         .child(k)
                 }))
                 .child(
-                    btn("macro-up", Icon::new(IconName::ChevronUp), "macros.move_up")
+                    btn("macro-up", Icon::new(IconName::ArrowUp), "macros.move_up")
                         .disabled(ix == 0)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.move_by(ix, true, window, cx)
@@ -238,7 +238,7 @@ impl Render for MacroList {
                 .child(
                     btn(
                         "macro-down",
-                        Icon::new(IconName::ChevronDown),
+                        Icon::new(IconName::ArrowDown),
                         "macros.move_down",
                     )
                     .disabled(ix + 1 >= count)
@@ -296,17 +296,15 @@ impl Render for MacroList {
                     )
                 }
             })
-            .child(
-                div().h_flex().child(
-                    Button::new("macro-add")
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(t!("macros.add").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_editor(None, window, cx)
-                        })),
-                ),
-            )
+            .child(super::style::add_row(
+                t!("macros.add").to_string(),
+                Button::new("macro-add")
+                    .label(t!("widgets.settings.add_button").to_string())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_editor(None, window, cx)
+                    })),
+                cx,
+            ))
     }
 }
 
@@ -1050,8 +1048,8 @@ pub fn confirm_run(
                 )
         });
         alert
+            .close_button(true)
             .confirm()
-            .centered()
             .bg(cx.theme().popover)
             .w(px(560.))
             .title(t!("macros.confirm_run_title", name = name.clone()).to_string())

@@ -281,7 +281,7 @@ pub fn layer(window: &Window, cx: &App) -> AnyElement {
         .try_global::<MenuLayer>()
         .and_then(|s| s.open.as_ref())
         .filter(|o| o.window == here)
-        .map(|o| render_open(o, cx));
+        .map(|o| render_open(o, window.viewport_size(), cx));
     div()
         .absolute()
         .size_0()
@@ -599,6 +599,32 @@ pub fn apply_popup_theme(backdrop: Backdrop, cx: &mut App) {
     theme.colors.popover = popover;
     theme.tokens.popover = popover.into();
     theme.radius_lg = px(RADIUS);
+    apply_status_colors(theme, is_dark);
+}
+
+/// Readable status colors (WCAG AA, 4.5:1). gpui-component's danger button
+/// is a red tint with red text (about 2:1), and its light theme uses
+/// yellow-500 / red-500 as text colors on white (about 2:1 / 3.8:1). Danger
+/// buttons become a solid Windows red with white text; in the light theme
+/// warning and danger text get darker shades.
+fn apply_status_colors(theme: &mut Theme, is_dark: bool) {
+    macro_rules! set {
+        ($field:ident, $color:expr) => {{
+            let c: gpui::Hsla = $color;
+            theme.colors.$field = c;
+            theme.tokens.$field = c.into();
+        }};
+    }
+    // White on these: 5.9:1, 7.1:1, 8.6:1.
+    set!(button_danger, gpui::rgb(0xc42b1c).into());
+    set!(button_danger_hover, gpui::rgb(0xb02418).into());
+    set!(button_danger_active, gpui::rgb(0x9a1f14).into());
+    set!(button_danger_foreground, gpui::white());
+    if !is_dark {
+        // On white / the #f3f3f3 window: 6.0:1 / 5.4:1 and 6.4:1 / 5.8:1.
+        set!(warning, gpui::rgb(0x8a5d00).into());
+        set!(danger, gpui::rgb(0xb91c1c).into());
+    }
 }
 
 fn border(cx: &App) -> gpui::Hsla {
@@ -746,7 +772,7 @@ fn key_down(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
-fn render_open(o: &Open, cx: &App) -> AnyElement {
+fn render_open(o: &Open, viewport: Size<Pixels>, cx: &App) -> AnyElement {
     let id = o.id;
     let theme = cx.theme();
     let (fg, muted) = (theme.popover_foreground, theme.muted_foreground);
@@ -889,9 +915,26 @@ fn render_open(o: &Open, cx: &App) -> AnyElement {
                 .flex_col()
                 .children(rows),
         );
-    deferred(anchored().position(o.origin).child(surface))
-        .with_priority(3)
-        .into_any_element()
+    // A transparent layer over the whole window under the menu: nothing
+    // behind an open menu is hovered, so no tooltip (e.g. of the button that
+    // opened it) shows over the menu, and the click that closes the menu is
+    // not also delivered to what is under it (as with Windows menus). The
+    // wheel still scrolls.
+    let shield = div()
+        .id("rift-menu-shield")
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(viewport.width)
+        .h(viewport.height)
+        .block_mouse_except_scroll();
+    deferred(
+        div()
+            .child(shield)
+            .child(anchored().position(o.origin).child(surface)),
+    )
+    .with_priority(3)
+    .into_any_element()
 }
 
 /// Right-click (and Shift+F10) menu on any element.

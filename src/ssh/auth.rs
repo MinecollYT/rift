@@ -751,7 +751,10 @@ async fn ask(
     make: impl FnOnce(oneshot::Sender<Option<Zeroizing<String>>>) -> SessionEvent,
 ) -> Result<Zeroizing<String>, ConnectError> {
     let (tx, rx) = oneshot::channel();
-    let cancelled = || ConnectError::new(ErrorKind::AuthCancelled, t!("ssh.err.auth_cancelled"));
+    let cancelled = || {
+        ConnectError::new(ErrorKind::AuthCancelled, t!("ssh.err.auth_cancelled"))
+            .hint(t!("ssh.err.auth_cancelled_hint"))
+    };
     events.send(make(tx)).await.map_err(|_| cancelled())?;
     rx.await.ok().flatten().ok_or_else(cancelled)
 }

@@ -429,6 +429,14 @@ impl TerminalView {
             (Phase::Done, Some(_)) => theme.danger,
             _ => theme.muted_foreground,
         };
+        // Exactly the view's top padding plus one grid row, so it hides
+        // the first visible row completely and the next one is whole; opaque
+        // so nothing of the hidden row shows through.
+        let line_h = (px(self.font_size) * self.look.line_height).round();
+        let bg = gpui::Hsla {
+            a: 1.,
+            ..theme.popover
+        };
         Some(
             div()
                 .id("sticky-command")
@@ -436,11 +444,12 @@ impl TerminalView {
                 .top_0()
                 .left_0()
                 .right_0()
+                .h(px(6.) + line_h)
+                .pt(px(2.))
                 .h_flex()
                 .gap_2()
                 .px_2()
-                .py_1()
-                .bg(theme.popover.opacity(0.96))
+                .bg(bg)
                 .border_b_1()
                 .border_color(theme.border)
                 .cursor_pointer()
