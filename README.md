@@ -88,6 +88,11 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   and ssh config imports never turn it on.
 - An empty user name is asked on connect. Identities can be edited, duplicated and deleted; the page
   shows how many connections use each one.
+- Optional Windows Hello lock: saved passwords and keys need Windows Hello (face, fingerprint or PIN)
+  again after N idle minutes, a Windows lock or sleep. Off by default. It protects against someone
+  at your unlocked PC, not against malware running as you.
+- Key files on network shares and network drives are refused by default (opening them could send
+  your Windows credentials to that server); a setting allows trusted shares.
 - Optional "Remember unlocked keys": a key unlocked once stays decrypted in memory until Rift closes,
   so later connects skip the passphrase prompt. Off by default, never written to disk.
 
@@ -116,6 +121,58 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Two tabs, the active one split into a web server and a database pane"></picture>
 
+### Command palette, quick connect, windows and local shells
+
+- Command palette (Ctrl+Shift+P in every preset): fuzzy search over connections, macros, tab and pane
+  actions, settings pages, import/export, theme and language. Typing `user@host` offers to connect.
+- Quick connect: type `user@host:port` in the field above the sidebar search (Ctrl+Shift+N) and
+  press Enter. Same host key check and prompts as saved connections; the tab offers "Save as
+  connection". The last 10 targets are kept (no secrets).
+- `ssh://` links: optional, off by default (Settings > Connections). A link never connects on its
+  own, it asks first and offers a matching saved connection. A running Rift receives the link.
+- Drag a tab out of the tab bar into its own window, or onto another Rift window. The session keeps
+  running. Also in the tab's right-click menu and the palette.
+- Local shell tabs: PowerShell 7, Windows PowerShell, cmd, every WSL distro and your own profiles
+  (program, arguments, start folder, environment). Ctrl+Shift+L opens the default one; splits,
+  search, highlighting and copy/paste work as in SSH tabs.
+
+### Jump hosts, port forwarding and files
+
+- Jump hosts (ProxyJump), also chained. Every hop checks its own host key and logs in with its own
+  identity. A deleted or broken jump host shows a warning icon with the reason.
+- Port forwarding per connection: local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`).
+- File panel for SSH tabs (Ctrl+Shift+E): SFTP over the same login, next to the terminal. Browse,
+  sort, rename, delete, new folder, chmod, upload by drag and drop, download, transfer queue with
+  progress and cancel. Uploads go to a `.rift-part` file first, so a failed upload never destroys
+  the old file.
+- FTPS (explicit and implicit) and plain FTP as file-only tabs. Plain FTP warns first (always, once
+  per run or never, plus "do not ask again for this connection"). FTPS certificates can be pinned
+  (lenient or strict mode).
+- Open a remote file in your editor: Rift uploads it again on save and asks first if the server copy
+  changed. Only plain text types go to the default app, everything else opens in Notepad.
+- Optional: the file panel follows the shell's current folder (OSC 7; Rift shows the line to add to
+  your shell, it never changes the server).
+
+### Keys and tools
+
+- Key manager (Settings > Identities): every key in `~/.ssh`, in identities and in the agent, with
+  type, bits, SHA256/MD5 fingerprints and randomart.
+- Generate Ed25519, ECDSA or RSA keys, change passphrase or comment, add to the agent, create an
+  identity.
+- Convert like PuTTYgen: PuTTY `.ppk` (v2, v3) to OpenSSH and back, PEM/PKCS#8 to OpenSSH, public
+  key as OpenSSH or RFC 4716. The PuTTY import converts `.ppk` keys on request.
+- Copy a public key to a server (like `ssh-copy-id`) over an open tab, without duplicates.
+- Tools tab: port check (lists and ranges), TCP and ICMP ping, DNS lookup, password generator (the
+  clipboard is cleared after 30 s). Optional reachability dots in the sidebar.
+
+### Import and sharing
+
+- Import from `~/.ssh/config` (with Include, Host patterns, ProxyJump) and from PuTTY sessions, with
+  a preview of what is imported and what is skipped and why.
+- Export a profile to a file to share it, optionally encrypted with a password (Argon2id +
+  XChaCha20-Poly1305) and optionally with saved secrets. Importing shows what would run on its own
+  (startup commands, port forwards, jump hosts, agent forwarding) and turns it off unless you allow
+  it.
 ### Look
 
 <img src="docs/animations/background.gif" width="100%" alt="Settings: window background switched from Solid to Image, blur and dim sliders moved, then the terminal on the new background">
@@ -141,7 +198,7 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 - Profiles: separate sets of folders, identities and connections, for example work and home. Switch
   from the sidebar; create, rename, duplicate and delete in Settings > Profiles.
-- Settings pages: Appearance, Terminal, Connections, Widgets, Identities, Keyboard, Macros,
+- Settings pages: Appearance, Terminal, Local shells, Connections, Widgets, Identities, Keyboard, Macros,
   Profiles, Storage, Updates, About. A search box finds any setting, and each page can be reset
   with one click.
 - Defaults for new connections (port, user, keepalive), connect timeout, close confirmation with open
@@ -221,6 +278,10 @@ bindings can be changed in Settings > Keyboard.
 | Scroll page up / down | Ctrl+Shift+PageUp / PageDown |
 | Fullscreen | F11 |
 | Settings | Ctrl+, |
+| Command palette | Ctrl+Shift+P |
+| Quick connect | Ctrl+Shift+N |
+| New local shell tab | Ctrl+Shift+L |
+| File panel | Ctrl+Shift+E |
 
 In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes.
 
@@ -298,7 +359,11 @@ Limits:
 - `cargo audit` reports no vulnerabilities, only 7 "unmaintained" notices for transitive crates pulled
   in by GPUI (`instant`, `paste`, `rustls-pemfile`, `ttf-parser`, `zbus_names`, `zvariant`,
   `zvariant_derive`).
-- Not in v1: SFTP, port forwarding, jump hosts, local shells, cloud sync, import from other tools.
+- Built but not yet clicked through by hand in the running app: everything added on 2026-12-13
+  (palette, quick connect, windows, local shells, file panel, key manager, tools, logging,
+  highlighting, agent forwarding, Windows Hello). Automated tests cover their logic.
+- File panel: no folder upload/download yet. RDP is planned (own client on IronRDP).
+- Import from XPipe, MobaXterm, Royal TS, mRemoteNG: not yet. No cloud sync (by design).
 
 ## Building from source
 
