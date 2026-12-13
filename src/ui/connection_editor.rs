@@ -14,6 +14,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::form::field;
 use gpui_component::input::{Input, InputState};
 use gpui_component::searchable_list::SearchableListItem;
@@ -253,6 +254,8 @@ pub struct ConnectionEditor {
     /// Saved connection to tunnel through; `None`: direct.
     jump_host: ChoiceSelect<Option<Uuid>>,
     forwards: Entity<ForwardList>,
+    /// `ssh -A` for this connection (SSH only).
+    forward_agent: bool,
     /// The profile's connections, to check the jump host chain.
     connections: Vec<Connection>,
     errors: Vec<FieldError>,
@@ -277,6 +280,7 @@ impl ConnectionEditor {
             }),
             keepalive_secs: settings.default_keepalive_secs,
             folder,
+            forward_agent: settings.forward_agent_default,
             ..Connection::default()
         }
     }
@@ -519,6 +523,7 @@ impl ConnectionEditor {
         }
         let jump_host = choice_select(jumps, &conn.jump_host, window, cx);
         let forwards = cx.new(|cx| ForwardList::new(&conn.forwards, window, cx));
+        let forward_agent = conn.forward_agent;
 
         Self {
             original: conn,
@@ -542,6 +547,7 @@ impl ConnectionEditor {
             macros,
             jump_host,
             forwards,
+            forward_agent,
             connections: profile.connections.clone(),
             errors: Vec::new(),
             secret_error: None,
@@ -623,6 +629,7 @@ impl ConnectionEditor {
             } else {
                 self.forwards.read(cx).forwards(cx)
             },
+            forward_agent: !ftp && self.forward_agent,
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -979,6 +986,39 @@ impl Render for ConnectionEditor {
                         .child(self.forwards.clone())
                         .children(err(self.error(Field::Forwards))),
                 )
+                .child(
+                    field()
+                        .label(l("agent_forward.label"))
+                        .description(l("agent_forward.hint"))
+                        .child(
+                            Checkbox::new("forward-agent")
+                                .label(l("agent_forward.switch"))
+                                .checked(self.forward_agent)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.forward_agent = *on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(self.forward_agent, |form| {
+                    form.child(
+                        div()
+                            .id("forward-agent-warning")
+                            .h_flex()
+                            .gap_2()
+                            .items_start()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(warning)
+                            .child(
+                                gpui_component::Icon::new(gpui_component::IconName::TriangleAlert)
+                                    .flex_none()
+                                    .text_color(warning),
+                            )
+                            .child(div().text_sm().child(l("agent_forward.warning"))),
+                    )
+                })
                 .child(field().label(l("editor.startup_command")).child(input(
                     "startup",
                     &self.startup_command,

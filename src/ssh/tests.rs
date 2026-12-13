@@ -44,6 +44,11 @@ struct Probe {
     password_users: Arc<Mutex<Vec<String>>>,
     /// Destination of every `direct-tcpip` channel request, in order.
     direct: Arc<Mutex<Vec<(String, u32)>>>,
+    /// `auth-agent-req@openssh.com` requests from the client.
+    agent_requests: Arc<AtomicUsize>,
+    /// Every agent channel the server opened: the agent's answer to
+    /// REQUEST_IDENTITIES, `None` when the client refused the channel.
+    agent_answers: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
 }
 
 impl Probe {
@@ -81,6 +86,9 @@ struct TestServer {
     channels: Arc<Mutex<std::collections::HashMap<ChannelId, Channel<Msg>>>>,
     /// Channels running SFTP: their data is not echoed.
     sftp_channels: Arc<Mutex<Vec<ChannelId>>>,
+    /// Opens an agent channel unasked (shell or `direct-tcpip` request),
+    /// like a hostile server would.
+    push_agent: bool,
 }
 
 impl server::Server for TestServer {
@@ -240,6 +248,9 @@ impl server::Handler for TestServer {
         if self.silent_shell {
             return Ok(());
         }
+        if self.push_agent {
+            self.ask_agent(session.handle(), 1);
+        }
         if let Some(g) = self.greeting {
             session.data(channel, g.as_bytes().to_vec())?;
         }
@@ -286,13 +297,16 @@ impl server::Handler for TestServer {
         _: &str,
         _: u32,
         reply: server::ChannelOpenHandle,
-        _: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.probe
             .direct
             .lock()
             .unwrap()
             .push((host.to_string(), port));
+        if self.push_agent {
+            self.ask_agent(session.handle(), 1);
+        }
         let Ok(mut sock) = TcpStream::connect((host, port as u16)).await else {
             return Ok(());
         };
@@ -343,6 +357,17 @@ impl server::Handler for TestServer {
         Ok(true)
     }
 
+    /// Agent forwarding asked for: uses it twice (two agent channels).
+    async fn agent_request(
+        &mut self,
+        _: ChannelId,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.probe.agent_requests.fetch_add(1, Ordering::SeqCst);
+        self.ask_agent(session.handle(), 2);
+        Ok(true)
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -376,6 +401,29 @@ impl server::Handler for TestServer {
 }
 
 impl TestServer {
+    /// Opens `times` agent channels to the client, one after the other, and
+    /// asks each for the identities (`Probe::agent_answers`).
+    fn ask_agent(&self, handle: server::Handle, times: usize) {
+        let (tunnels, answers) = (self.tunnels.clone(), self.probe.agent_answers.clone());
+        tokio::spawn(async move {
+            for _ in 0..times {
+                let answer = async {
+                    let ch = handle.channel_open_agent().await.ok()?;
+                    tunnels.lock().unwrap().insert(ch.id());
+                    let mut s = ch.into_stream();
+                    s.write_all(&[0, 0, 0, 1, 11]).await.ok()?;
+                    let mut len = [0u8; 4];
+                    s.read_exact(&mut len).await.ok()?;
+                    let mut body = vec![0; u32::from_be_bytes(len) as usize];
+                    s.read_exact(&mut body).await.ok()?;
+                    Some(body)
+                }
+                .await;
+                answers.lock().unwrap().push(answer);
+            }
+        });
+    }
+
     fn key_verdict(&self, key: &PublicKey) -> Auth {
         match &self.client_key {
             Some(k) if k.key_data() == key.key_data() => Auth::Accept,
@@ -469,6 +517,7 @@ fn opts(env: &Env) -> ConnectOptions {
         known_hosts: env.known_hosts.clone(),
         remember_unlocked_keys: false,
         allow_network_key_paths: false,
+        agent_pipe: None,
     }
 }
 
@@ -1584,6 +1633,7 @@ async fn login_time(
             known_hosts: kh,
             remember_unlocked_keys: false,
             allow_network_key_paths: false,
+            agent_pipe: None,
         };
         let mut c = conn(port);
         c.host = host.into();
@@ -2686,6 +2736,215 @@ async fn sftp_refused_without_subsystem() {
         crate::transfer::sftp::open(&h).await,
         Err(crate::transfer::TransferError::SftpUnavailable)
     ));
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+}
+
+// ---------------------------------------------------------------- agent forwarding
+
+/// What the fake agent received: the body of every request, in order.
+#[cfg(windows)]
+struct FakeAgent {
+    pipe: String,
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+/// An SSH agent on a fresh named pipe: answers REQUEST_IDENTITIES with no
+/// keys, `session-bind` with SUCCESS, anything else with FAILURE.
+#[cfg(windows)]
+fn fake_agent() -> FakeAgent {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let pipe = format!(r"\\.\pipe\rift-test-agent-{}", uuid::Uuid::new_v4());
+    let requests: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe)
+        .unwrap();
+    let (name, seen) = (pipe.clone(), requests.clone());
+    tokio::spawn(async move {
+        while server.connect().await.is_ok() {
+            let Ok(next) = ServerOptions::new().create(&name) else {
+                return;
+            };
+            let mut io = std::mem::replace(&mut server, next);
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut len = [0u8; 4];
+                    if io.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0; u32::from_be_bytes(len) as usize];
+                    if body.is_empty() || io.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let reply: &[u8] = match body[0] {
+                        11 => &[12, 0, 0, 0, 0],
+                        27 => &[6],
+                        _ => &[5],
+                    };
+                    seen.lock().unwrap().push(body);
+                    let mut out = (reply.len() as u32).to_be_bytes().to_vec();
+                    out.extend_from_slice(reply);
+                    if io.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    FakeAgent { pipe, requests }
+}
+
+/// Waits until `done` holds; panics after 10 s.
+async fn wait_until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// IDENTITIES_ANSWER without keys, as the fake agent sends it.
+const NO_KEYS: [u8; 5] = [12, 0, 0, 0, 0];
+
+/// The server's agent channels reach the local agent unchanged, each on
+/// its own agent connection bound to the session as forwarded.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_forwarding_relays_to_local_agent() {
+    let agent = fake_agent();
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let mut c = conn(srv.port);
+    c.forward_agent = true;
+    let mut o = opts(&env);
+    o.agent_pipe = Some(agent.pipe.clone());
+    let (h, mut rx) = connect(c, pw(), (80, 24), o).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert_eq!(srv.probe.agent_requests.load(Ordering::SeqCst), 1);
+    wait_until(|| srv.probe.agent_answers.lock().unwrap().len() == 2).await;
+    assert_eq!(
+        *srv.probe.agent_answers.lock().unwrap(),
+        [Some(NO_KEYS.to_vec()), Some(NO_KEYS.to_vec())]
+    );
+    let requests = agent.requests.lock().unwrap().clone();
+    let binds: Vec<&Vec<u8>> = requests.iter().filter(|r| r[0] == 27).collect();
+    assert_eq!(binds.len(), 2, "one session-bind per channel");
+    for b in binds {
+        let name = b"session-bind@openssh.com";
+        assert!(b.windows(name.len()).any(|w| w == name));
+        assert_eq!(b.last(), Some(&1), "bound as forwarding");
+    }
+    assert_eq!(requests.iter().filter(|r| r == &&vec![11u8]).count(), 2);
+    assert!(seen.forward_errors.is_empty(), "{seen:?}");
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+}
+
+/// Without the setting the agent is never offered, and an agent channel
+/// the server opens anyway is refused (russh would accept it).
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_channels_refused_without_forwarding() {
+    let srv = serve(
+        vec![ed_host()],
+        TestServer {
+            push_agent: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (h, mut rx) = connect(conn(srv.port), pw(), (80, 24), opts(&env)).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    wait_until(|| srv.probe.agent_answers.lock().unwrap().len() == 1).await;
+    assert_eq!(*srv.probe.agent_answers.lock().unwrap(), [None]);
+    assert_eq!(srv.probe.agent_requests.load(Ordering::SeqCst), 0);
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert_eq!(seen.closed.unwrap().kind, ErrorKind::ClosedByUser);
+}
+
+/// No local agent: channels are refused, one notice, the session goes on.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_forwarding_without_agent_notices_once() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let mut c = conn(srv.port);
+    c.forward_agent = true;
+    let mut o = opts(&env);
+    o.agent_pipe = Some(format!(r"\\.\pipe\rift-test-none-{}", uuid::Uuid::new_v4()));
+    let (h, mut rx) = connect(c, pw(), (80, 24), o).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    wait_until(|| srv.probe.agent_answers.lock().unwrap().len() == 2).await;
+    assert_eq!(*srv.probe.agent_answers.lock().unwrap(), [None, None]);
+    pump(&mut rx, &script, &mut seen, |s| {
+        !s.forward_errors.is_empty()
+    })
+    .await;
+    h.write(b"still here".to_vec());
+    pump(&mut rx, &script, &mut seen, |s| {
+        s.output().contains("still here")
+    })
+    .await;
+    assert_eq!(seen.forward_errors.len(), 1, "{seen:?}");
+    assert_eq!(seen.forward_errors[0].kind, ErrorKind::Forward);
+    assert!(seen.closed.is_none(), "{seen:?}");
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+}
+
+/// Forwarding reaches the target only: the jump host is never asked and
+/// its own agent channel is refused.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_forwarding_skips_jump_hosts() {
+    let agent = fake_agent();
+    let jump = serve(
+        vec![ed_host()],
+        TestServer {
+            push_agent: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let target = start(None, false).await;
+    let env = env(jump.port, Some(&jump.host_key));
+    trust(&env, &target);
+    let mut hop = hop(jump.port);
+    // Even with the setting on the jump host's own connection.
+    hop.conn.forward_agent = true;
+    let mut c = conn(target.port);
+    c.forward_agent = true;
+    let mut o = opts(&env);
+    o.agent_pipe = Some(agent.pipe.clone());
+    let (h, mut rx) = connect_via(vec![hop], c, pw(), (80, 24), o).await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    wait_until(|| {
+        jump.probe.agent_answers.lock().unwrap().len() == 1
+            && target.probe.agent_answers.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(*jump.probe.agent_answers.lock().unwrap(), [None]);
+    assert_eq!(jump.probe.agent_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(target.probe.agent_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *target.probe.agent_answers.lock().unwrap(),
+        [Some(NO_KEYS.to_vec()), Some(NO_KEYS.to_vec())]
+    );
     h.close();
     pump(&mut rx, &script, &mut seen, |_| false).await;
 }

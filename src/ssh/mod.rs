@@ -1,6 +1,7 @@
 //! SSH support: host key verification shared with OpenSSH, sessions, auth.
 
 pub mod agent;
+mod agent_forward;
 mod auth;
 pub mod error;
 mod forward;

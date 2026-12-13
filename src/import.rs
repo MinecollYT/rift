@@ -109,6 +109,9 @@ pub enum Reason {
     /// `ProxyJump` (as written) matches no imported or saved connection, or
     /// the chain cannot be built from them; imported without jump host.
     JumpUnresolved(String),
+    /// `ForwardAgent` is on in the config. Never taken over: the user turns
+    /// it on per connection after deciding to trust that server's root.
+    AgentForwardOff,
 }
 
 impl Reason {
@@ -124,6 +127,7 @@ impl Reason {
             Reason::PpkKey => t!("import.reason.ppk").to_string(),
             Reason::Duplicate => t!("import.reason.duplicate").to_string(),
             Reason::JumpUnresolved(j) => t!("import.reason.jump_unresolved", jump = j).to_string(),
+            Reason::AgentForwardOff => t!("import.reason.agent_forward_off").to_string(),
         }
     }
 }
@@ -389,6 +393,10 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
             p.skip(alias, Reason::Unsupported(opt.to_string()));
         }
     }
+    // `yes`, a socket path or `$VAR` all turn it on in OpenSSH.
+    if first("forwardagent").is_some_and(|v| !v.eq_ignore_ascii_case("no")) {
+        p.skip(alias, Reason::AgentForwardOff);
+    }
     let proxy_jump = first("proxyjump")
         .filter(|v| !v.eq_ignore_ascii_case("none"))
         .map(str::to_string);
@@ -588,6 +596,8 @@ pub struct PuttySession {
     pub user: Option<String>,
     pub protocol: Option<String>,
     pub key_file: Option<String>,
+    /// `AgentFwd` (1 = agent forwarding on). Only reported, never taken over.
+    pub agent_fwd: Option<u32>,
 }
 
 /// Maps PuTTY sessions to an import preview.
@@ -637,6 +647,9 @@ pub fn putty(sessions: Vec<PuttySession>) -> Preview {
             }
             k => k.map(PathBuf::from),
         };
+        if s.agent_fwd == Some(1) {
+            p.skip(name.clone(), Reason::AgentForwardOff);
+        }
         p.items.push(Candidate {
             name,
             host,
@@ -1125,6 +1138,22 @@ HOST=\"my host\" plain
         );
     }
 
+    #[test]
+    fn forward_agent_is_reported_and_stays_off() {
+        let cfg = "Host a\n ForwardAgent yes\nHost b\n ForwardAgent no\nHost c\n ForwardAgent ~/agent.sock\n";
+        let mut profile = Profile::default();
+        let p = import_into(cfg, &mut profile);
+        assert_eq!(
+            reasons(&p),
+            vec![
+                ("a".into(), Reason::AgentForwardOff),
+                ("c".into(), Reason::AgentForwardOff),
+            ]
+        );
+        assert_eq!(profile.connections.len(), 3);
+        assert!(profile.connections.iter().all(|c| !c.forward_agent));
+    }
+
     /// Parses `cfg`, prepares it against `profile` and applies it.
     fn import_into(cfg: &str, profile: &mut Profile) -> Preview {
         let (mut p, _h) = parse(cfg);
@@ -1412,9 +1441,20 @@ HOST=\"my host\" plain
                 protocol: None,
                 ..sess("noproto", "n.lan")
             },
+            PuttySession {
+                agent_fwd: Some(1),
+                ..sess("fwd", "f.lan")
+            },
+            PuttySession {
+                agent_fwd: Some(0),
+                ..sess("nofwd", "g.lan")
+            },
         ]);
         let names: Vec<_> = p.items.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["My Server ä", "at", "ppk", "noproto"]);
+        assert_eq!(
+            names,
+            ["My Server ä", "at", "ppk", "noproto", "fwd", "nofwd"]
+        );
         let s = &p.items[0];
         assert_eq!(
             (s.host.as_str(), s.port, s.user.as_str()),
@@ -1433,8 +1473,13 @@ HOST=\"my host\" plain
                 ("nohost".into(), Reason::NoHost),
                 ("ppk".into(), Reason::PpkKey),
                 ("bigport".into(), Reason::BadPort("70000".into())),
+                ("fwd".into(), Reason::AgentForwardOff),
             ]
         );
+        // Imported, but forwarding stays off (Candidate has no such field).
+        let mut profile = Profile::default();
+        apply(&mut profile, &p, 0);
+        assert!(profile.connections.iter().all(|c| !c.forward_agent));
     }
 
     #[test]

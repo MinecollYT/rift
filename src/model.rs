@@ -265,6 +265,8 @@ pub struct Settings {
     pub ftps_pin_mode: PinMode,
     /// Cleartext warning before a plain FTP connect.
     pub plain_ftp_warning: PlainFtpWarning,
+    /// Agent forwarding preset for new connections. Off by default.
+    pub forward_agent_default: bool,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
@@ -308,6 +310,7 @@ impl Default for Settings {
             confirm_close: true,
             ftps_pin_mode: PinMode::default(),
             plain_ftp_warning: PlainFtpWarning::default(),
+            forward_agent_default: false,
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
@@ -522,6 +525,11 @@ pub struct Connection {
     /// Port forwards that run while the session is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    /// `ssh -A`: the server may use the local SSH agent while connected
+    /// (target only, never jump hosts; SSH only). Off unless the user
+    /// turned it on; imports reset it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forward_agent: bool,
 }
 
 impl Default for Connection {
@@ -544,6 +552,7 @@ impl Default for Connection {
             macros: Vec::new(),
             jump_host: None,
             forwards: Vec::new(),
+            forward_agent: false,
         }
     }
 }

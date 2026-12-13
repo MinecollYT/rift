@@ -524,6 +524,9 @@ impl Render for PreviewForm {
                     AutoRun::Jump { connection, via } => {
                         t!("share.auto_jump", name = connection, via = via)
                     }
+                    AutoRun::AgentForward { connection } => {
+                        t!("share.auto_agent_forward", name = connection)
+                    }
                 };
                 item(text.to_string())
             });
