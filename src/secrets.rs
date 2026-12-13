@@ -105,10 +105,12 @@ fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<
         },
         Err(e) => return Err(e).context("reading credential"),
     };
+    // Validate in place: `String::from_utf8(b.to_vec())` would hand an
+    // unwiped copy of the secret to the error on invalid UTF-8.
     bytes
         .map(|b| {
-            String::from_utf8(b.to_vec())
-                .map(Zeroizing::new)
+            std::str::from_utf8(&b)
+                .map(|s| Zeroizing::new(s.to_owned()))
                 .context("secret is not valid UTF-8")
         })
         .transpose()

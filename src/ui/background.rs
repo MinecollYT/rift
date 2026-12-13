@@ -64,8 +64,20 @@ fn remove_except(dir: &Path, keep: Option<&str>) {
     }
 }
 
+/// `name` is a copy [`import`] made: a plain file name in the config folder.
+/// `Settings::background_image` comes from a hand-editable `config.toml`, so a
+/// path ("..\\x", "C:\\x") must never reach `dir.join`.
+fn is_copy_name(name: &str) -> bool {
+    name.starts_with(COPY_PREFIX)
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains("..")
+}
+
 /// The cached picture, if it exists and is not older than the copy `name`.
 pub fn load_cache(dir: &Path, name: &str) -> Option<Arc<RenderImage>> {
+    if !is_copy_name(name) {
+        return None;
+    }
     let cache = dir.join(CACHE_FILE);
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     if modified(&cache)? < modified(&dir.join(name))? {
@@ -84,6 +96,9 @@ pub fn build_cache(
     blur: u8,
     screen: (u32, u32),
 ) -> anyhow::Result<Arc<RenderImage>> {
+    if !is_copy_name(name) {
+        bail!("invalid background picture name");
+    }
     let src = ImageReader::open(dir.join(name))?
         .with_guessed_format()?
         .decode()?
@@ -243,6 +258,24 @@ mod tests {
         remove(&dir);
         assert!(!dir.join(&second).exists());
         assert!(!dir.join(CACHE_FILE).exists());
+    }
+
+    #[test]
+    fn only_copy_names_are_opened() {
+        assert!(is_copy_name("background-image-1.png"));
+        for bad in [
+            "..\\..\\secret.png",
+            "background-image-..\\..\\x.png",
+            "background-image-1/../x.png",
+            "C:\\Windows\\x.png",
+            "background-image-C:x.png",
+            "other.png",
+        ] {
+            assert!(!is_copy_name(bad), "{bad}");
+        }
+        let tmp = TempDir::new().unwrap();
+        assert!(load_cache(tmp.path(), "..\\x.png").is_none());
+        assert!(build_cache(tmp.path(), "..\\x.png", 0, (8, 8)).is_err());
     }
 
     #[test]
