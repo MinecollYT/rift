@@ -403,6 +403,42 @@ fn log_menu(menu: Menu, term: &Entity<TerminalView>, cx: &App) -> Menu {
     )
 }
 
+/// Red "recording" dot for a tab or pane whose terminal writes a session
+/// log to `file`. `pulse`: fades in and out once a second (static with
+/// reduced motion, see `App::reduce_motion`).
+fn log_dot(id: gpui::ElementId, file: &std::path::Path, pulse: bool) -> AnyElement {
+    use gpui::{Animation, AnimationExt as _};
+    let tip: SharedString = t!("log.indicator", file = file.display())
+        .to_string()
+        .into();
+    let dot = div().size(px(7.)).rounded_full().bg(rgb(0xef4444));
+    let dot = if pulse {
+        dot.with_animation(
+            id.clone(),
+            Animation::new(std::time::Duration::from_secs(1))
+                .repeat()
+                // A slow pulse needs few frames; keeps the window redraws cheap.
+                .with_max_fps(20.),
+            // Full at t = 0 (the static frame), dimmest halfway.
+            |d, t| d.opacity(0.65 + 0.35 * (t * std::f32::consts::TAU).cos()),
+        )
+        .into_any_element()
+    } else {
+        dot.into_any_element()
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .p_0p5()
+        .role(gpui::Role::Image)
+        .aria_label(tip.clone())
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .child(dot)
+        .into_any_element()
+}
+
 /// Swatch color of a connection color tag (tab dot, sidebar dot).
 pub fn tag_color(c: TagColor) -> Hsla {
     rgb(match c {
@@ -941,6 +977,24 @@ impl TabsView {
             .ok()
     }
 
+    /// Log file of the first of `panes` whose terminal writes a session log.
+    fn log_file_of(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Option<std::path::PathBuf> {
+        panes.into_iter().find_map(|p| {
+            let term = self
+                .panes
+                .get(&p)?
+                .view
+                .clone()?
+                .downcast::<TerminalView>()
+                .ok()?;
+            term.read(cx).log_file()
+        })
+    }
+
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.focused != pane
@@ -1067,6 +1121,7 @@ impl TabsView {
             let menu_tabs = this.clone();
             let log_term = self.terminal_of(tab);
             let count = tab.root.pane_count();
+            let log_file = self.log_file_of(tab.root.leaves(), cx);
             div()
                 .id(("tab", ix))
                 .group(group.clone())
@@ -1153,6 +1208,10 @@ impl TabsView {
                         .truncate()
                         .child(meta.title.clone()),
                 )
+                // Any pane of the tab writes a session log.
+                .when_some(log_file, |d, file| {
+                    d.child(log_dot(("tab-log", ix).into(), &file, true))
+                })
                 // A split tab says how many panes it holds.
                 .when(count > 1, |d| {
                     d.child(
@@ -1380,6 +1439,7 @@ impl TabsView {
         }
         .to_string();
         let grip_tip = t!("tabs.pane_drag").to_string();
+        let log_file = self.log_file_of([pane], cx);
         div()
             .id(("pane-head", pane.0))
             .h_flex()
@@ -1412,6 +1472,10 @@ impl TabsView {
             )
             .child(meta.icon_element().xsmall().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(title))
+            // Static: the tab already pulses.
+            .when_some(log_file, |d, file| {
+                d.child(log_dot(("pane-log", pane.0).into(), &file, false))
+            })
             .child(
                 Button::new(("pane-zoom", pane.0))
                     .ghost()

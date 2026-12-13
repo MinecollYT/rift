@@ -679,6 +679,14 @@ impl TerminalView {
         lock_log(&self.log).is_some()
     }
 
+    /// Where the session log goes while logging: the file, or its folder
+    /// until the writer has created the file. `None`: not logging.
+    pub fn log_file(&self) -> Option<std::path::PathBuf> {
+        let log = lock_log(&self.log);
+        let log = log.as_ref()?;
+        Some(log.path().unwrap_or_else(|| self.log_config.folder.clone()))
+    }
+
     /// Starts or stops the session log (tab context menu).
     pub fn toggle_log(&mut self, cx: &mut Context<Self>) {
         if self.is_logging() {

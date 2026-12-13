@@ -119,7 +119,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   length, bell (off, flash, sound).
 - Session logs like PuTTY: per connection or for all sessions, start and stop from the tab's
   right-click menu, plain text (colors stripped) or raw. Rift's own login prompts never reach the
-  log, but echoed input does.
+  log, but echoed input does. A logging tab shows a pulsing red dot (static with Windows
+  animations off; also on the pane header in a split), its tooltip names the file.
 - Highlighting rules: words or regular expressions in a color of your choice (error, warning, ok
   preset). Display only, copy and search see the plain text.
 - Server widgets for the active tab: CPU with history, RAM and swap, load, disks, network, uptime

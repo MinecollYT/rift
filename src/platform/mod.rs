@@ -15,6 +15,8 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 #[cfg(windows)]
+pub use windows::animations_enabled;
+#[cfg(windows)]
 pub use windows::apply_backdrop;
 #[cfg(windows)]
 pub use windows::beep;
