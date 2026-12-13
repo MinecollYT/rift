@@ -14,7 +14,7 @@ mod tcp;
 pub use error::ConnectError;
 #[allow(unused_imports)]
 // consumed by the terminal view (Task 8) and the main window (Task 10)
-pub use session::{ConnectOptions, SessionEvent, SessionHandle, connect};
+pub use session::{ConnectOptions, ExecError, SessionEvent, SessionHandle, connect};
 
 #[cfg(test)]
 mod tests;

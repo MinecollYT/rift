@@ -93,8 +93,27 @@ impl ConnectOptions {
 enum Command {
     Write(Vec<u8>),
     Resize(u16, u16),
+    Exec(String, oneshot::Sender<Result<String, ExecError>>),
     Close,
 }
+
+/// Why a one-off command (`SessionHandle::exec`) gave no output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    /// The session is not (or no longer) connected.
+    NotConnected,
+    /// The server refused the extra channel or the exec request.
+    Refused,
+    /// No answer within [`EXEC_TIMEOUT`].
+    Timeout,
+    /// The command failed: exit status and the first line of its stderr.
+    Exit(u32, String),
+}
+
+/// Limit for one `exec` (channel open, run, output).
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Output of one `exec` beyond this is dropped.
+const MAX_EXEC_OUTPUT: usize = 256 * 1024;
 
 /// Control side of a running session. Cheap to clone; when the last clone is
 /// dropped the session disconnects.
@@ -109,6 +128,7 @@ impl std::fmt::Debug for Command {
         match self {
             Self::Write(b) => write!(f, "Write({} bytes)", b.len()),
             Self::Resize(c, r) => write!(f, "Resize({c}x{r})"),
+            Self::Exec(..) => f.write_str("Exec"),
             Self::Close => f.write_str("Close"),
         }
     }
@@ -123,6 +143,19 @@ impl SessionHandle {
     /// Terminal size changed (columns, rows).
     pub fn resize(&self, cols: u16, rows: u16) {
         let _ = self.tx.send(Command::Resize(cols, rows));
+    }
+
+    /// Runs `command` on an extra channel of this connection (no PTY, no
+    /// new login) and returns its stdout. Several can run at once; the
+    /// terminal channel is not touched.
+    pub fn exec(&self, command: String) -> oneshot::Receiver<Result<String, ExecError>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::Exec(_, tx))) =
+            self.tx.send(Command::Exec(command, tx))
+        {
+            let _ = tx.send(Err(ExecError::NotConnected));
+        }
+        rx
     }
 
     /// Ends the session; a `Closed` event follows.
@@ -184,6 +217,9 @@ async fn run(
                     Some(Command::Resize(c, r)) => size = (c, r),
                     // Nothing to type into yet.
                     Some(Command::Write(_)) => {}
+                    Some(Command::Exec(_, reply)) => {
+                        let _ = reply.send(Err(ExecError::NotConnected));
+                    }
                 },
             }
         }
@@ -192,6 +228,8 @@ async fn run(
         Ok(v) => v,
         Err(reason) => return reason,
     };
+    // Shared with running `exec` tasks.
+    let handle = Arc::new(handle);
 
     if events.send(SessionEvent::Connected).await.is_err() {
         disconnect(&handle).await;
@@ -252,6 +290,12 @@ async fn run(
                 Some(Command::Resize(c, r)) => {
                     let _ = channel.window_change(u32::from(c), u32::from(r), 0, 0).await;
                 }
+                Some(Command::Exec(command, reply)) => {
+                    let handle = handle.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(exec_once(&handle, command).await);
+                    });
+                }
                 None | Some(Command::Close) => break ConnectError::by_user(),
             },
         }
@@ -262,6 +306,56 @@ async fn run(
 
 async fn disconnect(handle: &Handle<ClientHandler>) {
     let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+}
+
+/// Opens a session channel, runs `command` and collects its stdout.
+async fn exec_once(handle: &Handle<ClientHandler>, command: String) -> Result<String, ExecError> {
+    let mut ch = match tokio::time::timeout(EXEC_TIMEOUT, handle.channel_open_session()).await {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(_)) if handle.is_closed() => return Err(ExecError::NotConnected),
+        Ok(Err(_)) => return Err(ExecError::Refused),
+        Err(_) => return Err(ExecError::Timeout),
+    };
+    let result = tokio::time::timeout(EXEC_TIMEOUT, run_exec(&mut ch, command))
+        .await
+        .unwrap_or(Err(ExecError::Timeout));
+    let _ = ch.close().await;
+    result
+}
+
+async fn run_exec(
+    ch: &mut russh::Channel<client::Msg>,
+    command: String,
+) -> Result<String, ExecError> {
+    ch.exec(true, command)
+        .await
+        .map_err(|_| ExecError::Refused)?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut status = None;
+    loop {
+        match ch.wait().await {
+            Some(ChannelMsg::Data { data }) => {
+                let room = MAX_EXEC_OUTPUT.saturating_sub(out.len());
+                out.extend_from_slice(&data[..data.len().min(room)]);
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                let room = 4096usize.saturating_sub(err.len());
+                err.extend_from_slice(&data[..data.len().min(room)]);
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+            Some(ChannelMsg::Failure) => return Err(ExecError::Refused),
+            Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    match status {
+        Some(s) if s != 0 && out.iter().all(u8::is_ascii_whitespace) => {
+            let err = String::from_utf8_lossy(&err);
+            let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            Err(ExecError::Exit(s, line.trim().chars().take(200).collect()))
+        }
+        _ => Ok(String::from_utf8_lossy(&out).into_owned()),
+    }
 }
 
 type Established = (

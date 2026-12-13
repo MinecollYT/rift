@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::widgets::config::{CustomWidget, WidgetSettings};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -220,6 +222,8 @@ pub struct Settings {
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
+    /// Server widgets (sidebar area, status bar).
+    pub widgets: WidgetSettings,
 }
 
 impl Default for Settings {
@@ -249,6 +253,7 @@ impl Default for Settings {
             confirm_close: true,
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
+            widgets: WidgetSettings::default(),
         }
     }
 }
@@ -441,6 +446,9 @@ pub struct Profile {
     pub folders: Vec<Folder>,
     pub identities: Vec<Identity>,
     pub connections: Vec<Connection>,
+    /// The user's command widgets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_widgets: Vec<CustomWidget>,
     /// (from, to) secret owners whose secrets must be copied after a
     /// version 1 file was converted (see [`migrate_v1`]). Not stored.
     #[serde(skip)]
@@ -454,6 +462,7 @@ impl Default for Profile {
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
+            custom_widgets: Vec::new(),
             migrated_secrets: Vec::new(),
         }
     }
@@ -467,6 +476,7 @@ struct ProfileFile {
     folders: Vec<Folder>,
     identities: Vec<Identity>,
     connections: Vec<Connection>,
+    custom_widgets: Vec<CustomWidget>,
 }
 
 impl Default for ProfileFile {
@@ -477,6 +487,7 @@ impl Default for ProfileFile {
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
+            custom_widgets: Vec::new(),
         }
     }
 }
@@ -501,6 +512,7 @@ impl<'de> Deserialize<'de> for Profile {
             folders: f.folders,
             identities: f.identities,
             connections: f.connections,
+            custom_widgets: f.custom_widgets,
             migrated_secrets,
         })
     }

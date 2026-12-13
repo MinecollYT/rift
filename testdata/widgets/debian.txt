@@ -1,0 +1,52 @@
+@@rift:stat
+cpu  10132153 290696 3084719 46828483 16271 0 25195 0 0 0
+@@rift:meminfo
+MemTotal:        4026120 kB
+MemFree:          512344 kB
+MemAvailable:    2794452 kB
+Buffers:          120000 kB
+Cached:          2100000 kB
+SwapCached:            0 kB
+SwapTotal:       1048572 kB
+SwapFree:        1046268 kB
+@@rift:loadavg
+0.42 0.31 0.25 1/245 31337
+@@rift:netdev
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  123456     1000    0    0    0     0          0         0   123456     1000    0    0    0     0       0          0
+  eth0: 987654321  700000    0    0    0     0          0         0 123456789  500000    0    0    0     0       0          0
+docker0:   55555      40    0    0    0     0          0         0    66666      50    0    0    0     0       0          0
+veth1a2b:      0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+@@rift:uptime
+352861.53 1400000.20
+@@rift:osrelease
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+ID=debian
+@@rift:kernel
+6.1.0-18-amd64
+@@rift:mounts
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+udev /dev devtmpfs rw,nosuid,relatime 0 0
+tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0
+/dev/sda1 / ext4 rw,relatime,errors=remount-ro 0 0
+tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
+/dev/sda15 /boot/efi vfat rw,relatime 0 0
+/dev/loop0 /snap/core22/1122 squashfs ro,nodev,relatime 0 0
+overlay /var/lib/docker/overlay2/abc/merged overlay rw,relatime 0 0
+/dev/sdb1 /srv/my\040data xfs rw,relatime 0 0
+@@rift:df
+Filesystem     1024-blocks     Used Available Capacity Mounted on
+udev               1990000        0   1990000       0% /dev
+tmpfs               402612     1000    401612       1% /run
+/dev/sda1         40970464 12345678  26500000      32% /
+tmpfs              2013060        0   2013060       0% /dev/shm
+/dev/sda15          126678    11840    114838      10% /boot/efi
+/dev/loop0           75776    75776         0     100% /snap/core22/1122
+overlay           40970464 12345678  26500000      32% /var/lib/docker/overlay2/abc/merged
+/dev/sdb1        104857600 52428800  52428800      50% /srv/my data
+@@rift:end

@@ -14,6 +14,7 @@ mod store;
 mod term;
 mod ui;
 mod update;
+mod widgets;
 
 use gpui::{App, AppContext, TaskExt, WindowBackgroundAppearance, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeRegistry, TitleBar};

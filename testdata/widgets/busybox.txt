@@ -1,0 +1,37 @@
+@@rift:stat
+cpu  2255 34 2290 22625563 6290 127 456 0 0 0
+@@rift:meminfo
+MemTotal:         500000 kB
+MemFree:          100000 kB
+Buffers:           10000 kB
+Cached:            50000 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+@@rift:loadavg
+0.00 0.01 0.05 1/60 812
+@@rift:netdev
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0:5000 50 0 0 0 0 0 0 7000 70 0 0 0 0 0 0
+@@rift:uptime
+1234.56 4000.00
+@@rift:osrelease
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.20.1
+PRETTY_NAME="Alpine Linux v3.20"
+@@rift:kernel
+6.6.31-0-virt
+@@rift:mounts
+/dev/vda3 / ext4 rw,relatime 0 0
+devtmpfs /dev devtmpfs rw,nosuid 0 0
+shm /dev/shm tmpfs rw,nosuid,nodev,noexec,relatime 0 0
+/dev/vdb /data ext4 rw,relatime 0 0
+@@rift:df
+Filesystem           1024-blocks    Used Available Capacity Mounted on
+/dev/vda3              8000000   2000000   5600000  26% /
+devtmpfs                 10240         0     10240   0% /dev
+shm                     250000         0    250000   0% /dev/shm
+/dev/vdb               1000000    100000    900000  10% /data
+@@rift:end

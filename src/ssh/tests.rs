@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use super::auth::{AgentOutcome, AuthFallback, Tried};
 use super::error::{ConnectError, ErrorKind};
 use super::known_hosts::{self, HostKeyStatus};
-use super::session::{ConnectOptions, SessionEvent, connect};
+use super::session::{ConnectOptions, ExecError, SessionEvent, connect};
 use crate::credentials::Resolved;
 use crate::model::{Auth as LoginAuth, Connection, Identity, KeySource, Login};
 use crate::secrets::{self, SecretKind};
@@ -210,6 +210,32 @@ impl server::Handler for TestServer {
         if self.drop_on_shell {
             session.close(channel)?;
         }
+        Ok(())
+    }
+
+    /// `fail` writes to stderr and exits 3, anything else prints
+    /// `ran <command>`.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        match data {
+            b"fail" => {
+                session.extended_data(channel, 1, b"boom\n".to_vec())?;
+                session.exit_status_request(channel, 3)?;
+            }
+            cmd => {
+                let mut out = b"ran ".to_vec();
+                out.extend_from_slice(cmd);
+                session.data(channel, out)?;
+                session.exit_status_request(channel, 0)?;
+            }
+        }
+        session.eof(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 
@@ -483,6 +509,40 @@ async fn password_auth_opens_pty_and_echoes() {
     h.close();
     pump(&mut rx, &script, &mut seen, |_| false).await;
     assert!(seen.closed.is_some());
+}
+
+/// Extra exec channels run next to the shell, which keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_runs_beside_the_shell() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let (h, mut rx) = connect(conn(srv.port), pw(), (80, 24), opts(&env)).await;
+    // Before the login there is nothing to run on.
+    assert_eq!(
+        h.exec("early".into()).await.unwrap(),
+        Err(ExecError::NotConnected)
+    );
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+
+    let (a, b) = (h.exec("uptime".into()), h.exec("fail".into()));
+    assert_eq!(a.await.unwrap(), Ok("ran uptime".into()));
+    assert_eq!(b.await.unwrap(), Err(ExecError::Exit(3, "boom".into())));
+
+    h.write(b"still here".to_vec());
+    pump(&mut rx, &script, &mut seen, |s| {
+        s.output().contains("still here")
+    })
+    .await;
+    assert!(seen.output().contains("still here"), "{seen:?}");
+
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert_eq!(
+        h.exec("late".into()).await.unwrap(),
+        Err(ExecError::NotConnected)
+    );
 }
 
 /// `PasswordAuthentication no` + keyboard-interactive (FreeBSD default, PAM).
