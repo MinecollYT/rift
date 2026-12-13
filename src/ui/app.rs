@@ -33,6 +33,7 @@ use super::panes::{Axis, Direction};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
+use super::tools::{OpenTools, ToolsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
 use crate::keymap::cmd;
@@ -788,6 +789,8 @@ pub struct RiftApp {
     /// The settings tab, while it is open.
     settings: Option<WeakEntity<SettingsView>>,
     _settings_sub: Option<Subscription>,
+    /// The tools tab, while it is open.
+    tools: Option<WeakEntity<ToolsView>>,
     /// Shown instead of the sidebar and tabs (first run, Settings > About).
     welcome: Option<Entity<WelcomeView>>,
     /// Release found by the startup check; the banner shows while it is set.
@@ -870,6 +873,9 @@ impl RiftApp {
         let widgets = cx.new(|cx| WidgetHub::new(workspace.clone(), window, cx));
         let side_area = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::Sidebar, cx));
         sidebar.update(cx, |s, cx| s.set_widgets(side_area.into(), cx));
+        // Only a timer until the setting is on; no network on startup.
+        let reach = cx.new(|cx| super::reach::Reachability::new(workspace.clone(), window, cx));
+        sidebar.update(cx, |s, cx| s.set_reachability(reach, cx));
         let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));
         let subs = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
@@ -919,6 +925,7 @@ impl RiftApp {
             status_bar,
             settings: None,
             _settings_sub: None,
+            tools: None,
             welcome: None,
             update: None,
             painted: Rc::new(Cell::new(false)),
@@ -976,6 +983,12 @@ impl RiftApp {
             SidebarEvent::NewConnection(folder) => self.new_connection(*folder, window, cx),
             SidebarEvent::ManageProfiles => {
                 self.open_settings(Some(SettingsPage::Profiles), window, cx)
+            }
+            SidebarEvent::CheckPort(id) => {
+                if let Some(conn) = self.connection(*id, cx) {
+                    let tools = self.open_tools(window, cx);
+                    tools.update(cx, |t, cx| t.check_port(&conn.host, conn.port, window, cx));
+                }
             }
         }
     }
@@ -1083,6 +1096,33 @@ impl RiftApp {
                 cx,
             );
         });
+    }
+
+    /// Opens the tools tab (or switches to it if it is open).
+    fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ToolsView> {
+        if let Some(view) = self.tools.as_ref().and_then(WeakEntity::upgrade) {
+            let any: AnyView = view.clone().into();
+            if self
+                .tabs
+                .update(cx, |tabs, cx| tabs.activate_view(&any, cx))
+            {
+                return view;
+            }
+        }
+        let workspace = self.workspace.clone();
+        let view = cx.new(|cx| ToolsView::new(workspace, window, cx));
+        self.tools = Some(view.downgrade());
+        self.tabs.update(cx, |tabs, cx| {
+            tabs.open_tab(
+                t!("tools.title").to_string(),
+                TabKind::Tools,
+                None,
+                None,
+                Some(view.clone().into()),
+                cx,
+            );
+        });
+        view
     }
 
     fn on_settings(
@@ -1892,6 +1932,9 @@ impl Render for RiftApp {
             }))
             .on_action(cx.listener(|this, _: &cmd::OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenTools, window, cx| {
+                this.open_tools(window, cx);
             }))
             .on_action(cx.listener(|this, _: &cmd::SplitRight, window, cx| {
                 this.split(Axis::Horizontal, window, cx)

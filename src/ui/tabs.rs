@@ -48,6 +48,7 @@ fn path_id(path: &[bool]) -> u64 {
 pub enum TabKind {
     Terminal,
     Settings,
+    Tools,
 }
 
 impl TabKind {
@@ -55,6 +56,7 @@ impl TabKind {
         match self {
             TabKind::Terminal => Icon::new(IconName::SquareTerminal),
             TabKind::Settings => Icon::new(IconName::Settings),
+            TabKind::Tools => super::conn_icons::connection_icon(Some("wrench")),
         }
     }
 }

@@ -44,6 +44,7 @@ use crate::model::{
 };
 use crate::{i18n, platform, store, update};
 
+mod tools_page;
 mod widgets_page;
 
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
@@ -1891,6 +1892,7 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
             .desc("settings.confirm_close_desc")
             .field(field!(confirm_close)),
         ),
+        tools_page::tools_section(),
     ])
 }
 

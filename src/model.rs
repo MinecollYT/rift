@@ -271,6 +271,8 @@ pub struct Settings {
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
     /// Server widgets (sidebar area, status bar).
     pub widgets: WidgetSettings,
+    /// Tools tab and sidebar reachability dots.
+    pub tools: crate::tools::ToolSettings,
 }
 
 impl Default for Settings {
@@ -305,6 +307,7 @@ impl Default for Settings {
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
+            tools: crate::tools::ToolSettings::default(),
         }
     }
 }
