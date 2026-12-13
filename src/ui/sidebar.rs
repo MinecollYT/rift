@@ -335,6 +335,8 @@ pub enum SidebarEvent {
     /// New connection, in this folder (`None` = top level).
     NewConnection(Option<Uuid>),
     ManageProfiles,
+    /// "Is the port open": port check of this connection in the tools tab.
+    CheckPort(Uuid),
 }
 
 pub struct SidebarView {
@@ -358,6 +360,8 @@ pub struct SidebarView {
     widgets: Option<AnyView>,
     /// Quick connect field, drawn above the search box.
     quick: Option<AnyView>,
+    /// Reachability dots (tools setting, off by default).
+    reach: Option<Entity<super::reach::Reachability>>,
     _subs: Vec<Subscription>,
 }
 
@@ -402,6 +406,7 @@ impl SidebarView {
             scroll: UniformListScrollHandle::new(),
             widgets: None,
             quick: None,
+            reach: None,
             _subs: subs,
         };
         this.rebuild(cx);
@@ -418,6 +423,16 @@ impl SidebarView {
     pub fn set_quick(&mut self, view: AnyView, cx: &mut Context<Self>) {
         self.quick = Some(view);
         cx.notify();
+    }
+
+    /// Source of the reachability dots on connection rows.
+    pub fn set_reachability(
+        &mut self,
+        reach: Entity<super::reach::Reachability>,
+        cx: &mut Context<Self>,
+    ) {
+        self._subs.push(cx.observe(&reach, |_, _, cx| cx.notify()));
+        self.reach = Some(reach);
     }
 
     pub fn list_focus(&self) -> &FocusHandle {
@@ -1051,6 +1066,7 @@ impl SidebarView {
                 ..
             } => {
                 let row = row.clone();
+                let reach = self.reach.as_ref().and_then(|r| r.read(cx).status(id));
                 // One marker per row: plain FTP has no jump host to break.
                 let warning = if *plain {
                     Some(t!("transfer.plain_marker").to_string())
@@ -1087,6 +1103,7 @@ impl SidebarView {
                                     .child(detail.clone()),
                             ),
                     )
+                    .when_some(reach, |row, up| reach_dot(row, id, up, cx))
                     .when_some(warning, |row, label| {
                         row.child(
                             div()
@@ -1109,6 +1126,33 @@ impl SidebarView {
             }
         }
     }
+}
+
+/// Green or red dot after a connection's name: reachable or not.
+fn reach_dot(
+    row: gpui::Stateful<gpui::Div>,
+    id: Uuid,
+    up: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = cx.theme();
+    let (color, label) = if up {
+        (theme.success, t!("tools.reach.up").to_string())
+    } else {
+        (theme.danger, t!("tools.reach.down").to_string())
+    };
+    row.child(
+        div()
+            .id(("conn-reach", id.as_u64_pair().0))
+            .flex_none()
+            .size(px(8.))
+            .rounded_full()
+            .bg(color)
+            .aria_label(label.clone())
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+            }),
+    )
 }
 
 /// Menu entry that runs `f` on the sidebar. `shortcut` is a locale key.
@@ -1244,6 +1288,14 @@ fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bo
         this,
         writable,
         move |_, _, cx| cx.emit(SidebarEvent::Duplicate(id)),
+    ))
+    .item(entry(
+        t!("tools.check_port").to_string(),
+        conn_icons::connection_icon(Some("ethernet-port")),
+        None,
+        this,
+        true,
+        move |_, _, cx| cx.emit(SidebarEvent::CheckPort(id)),
     ))
     .separator()
     .item(entry(
@@ -1722,6 +1774,18 @@ impl Render for SidebarView {
                             }),
                     )
                     .child(div().flex_1())
+                    .child(
+                        Button::new("sidebar-tools")
+                            .ghost()
+                            .small()
+                            .size(px(super::style::BAR_CONTROL_H))
+                            .icon(conn_icons::connection_icon(Some("wrench")))
+                            .tooltip(t!("tools.title").to_string())
+                            .accessibility_label(t!("tools.title").to_string())
+                            .on_click(|_: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(super::tools::OpenTools), cx)
+                            }),
+                    )
                     .child(
                         Button::new("sidebar-settings")
                             .ghost()

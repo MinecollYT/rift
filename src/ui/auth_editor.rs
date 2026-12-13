@@ -458,9 +458,38 @@ impl Render for AuthEditor {
                 )
                 .when(self.save_password, |form| {
                     form.child(
-                        field()
-                            .label(l("editor.password"))
-                            .child(Input::new(&self.password).aria_label(l("editor.password"))),
+                        field().label(l("editor.password")).child(
+                            div()
+                                .h_flex()
+                                .gap_2()
+                                .child(
+                                    div().flex_1().child(
+                                        Input::new(&self.password)
+                                            .mask_toggle()
+                                            .aria_label(l("editor.password")),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("password-generate")
+                                        .outline()
+                                        .icon(IconName::Redo)
+                                        .label(l("tools.password.generate"))
+                                        .tooltip(l("tools.password.generate_hint"))
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                let opts =
+                                                    crate::tools::passgen::Options::default();
+                                                if let Ok(pw) =
+                                                    crate::tools::passgen::generate(&opts)
+                                                {
+                                                    this.password.update(cx, |s, cx| {
+                                                        s.set_value(pw.as_str(), window, cx)
+                                                    });
+                                                }
+                                            },
+                                        )),
+                                ),
+                        ),
                     )
                 })
                 .when(!self.save_password, |form| {

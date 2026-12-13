@@ -285,6 +285,8 @@ pub struct Settings {
     pub hello_idle_minutes: u32,
     /// Rift is registered as the `ssh://` link handler (HKCU). Off by default.
     pub ssh_link_handler: bool,
+    /// Tools tab and sidebar reachability dots.
+    pub tools: crate::tools::ToolSettings,
 }
 
 impl Default for Settings {
@@ -324,6 +326,7 @@ impl Default for Settings {
             hello_on_start: false,
             hello_idle_minutes: 15,
             ssh_link_handler: false,
+            tools: crate::tools::ToolSettings::default(),
         }
     }
 }
