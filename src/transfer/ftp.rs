@@ -166,8 +166,29 @@ async fn connect_inner(
         }
         Err(e) => return Err(remote(e)),
     }
+    if target.security == Security::Implicit {
+        protect_data(&mut ftp).await?;
+    }
     ftp.transfer_type(FileType::Binary).await.map_err(remote)?;
     Ok(FtpTransfer { ftp, mlsd: None })
+}
+
+/// Implicit FTPS: asks for encrypted data connections (`PBSZ 0`, `PROT P`).
+/// suppaftp sends these only after `AUTH TLS`, yet it wraps every data
+/// connection in TLS either way; without them the server sends the data in
+/// clear (the handshake then fails) or refuses with 522.
+async fn protect_data(ftp: &mut AsyncRustlsFtpStream) -> Result<(), TransferError> {
+    for cmd in ["PBSZ 0", "PROT P"] {
+        ftp.custom_command(cmd, &[Status::CommandOk])
+            .await
+            .map_err(|e| match e {
+                FtpError::UnexpectedResponse(r) => {
+                    TransferError::Tls(clean_server_text(&String::from_utf8_lossy(&r.body)))
+                }
+                other => remote(other),
+            })?;
+    }
+    Ok(())
 }
 
 /// Maps a failed greeting / TLS setup. A certificate the verifier refused
