@@ -635,11 +635,23 @@ fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
         .count()
 }
 
+/// Backdrop and dark tint last set on the main window (Rift has one window).
+#[derive(PartialEq)]
+struct AppliedBackdrop(Backdrop, bool);
+
+impl gpui::Global for AppliedBackdrop {}
+
 /// Theme setting and accent, Mica tint to match, then Rift's translucency.
 pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App) {
     settings::apply_theme(settings, Some(window), cx);
-    platform::apply_backdrop(window, settings.backdrop);
-    platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
+    // The DWM backdrop only when it changed: re-applying it on every setting
+    // (an accent pick) makes DWM rebuild the window's material.
+    let backdrop = AppliedBackdrop(settings.backdrop, cx.theme().mode.is_dark());
+    if cx.try_global::<AppliedBackdrop>() != Some(&backdrop) {
+        platform::apply_backdrop(window, settings.backdrop);
+        platform::set_dark_backdrop(window, cx.theme().mode.is_dark());
+        cx.set_global(backdrop);
+    }
     crate::make_theme_translucent(cx, settings.backdrop);
     super::menu::apply_popup_theme(settings.backdrop, cx);
 }
