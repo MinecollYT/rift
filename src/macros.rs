@@ -170,6 +170,31 @@ pub fn expand(text: &str, vars: &Vars, inputs: &HashMap<String, String>) -> Stri
     out
 }
 
+/// True if running `mac` first shows the final text and waits for "Run".
+/// Asked after the `{input:...}` values, so the text shown is the one sent.
+pub fn needs_confirm(mac: &Macro) -> bool {
+    mac.confirm
+}
+
+/// What the run confirmation shows: `text` expanded for every target
+/// (name, its placeholder values), targets that get the same text grouped,
+/// in order of first appearance.
+pub fn preview(
+    text: &str,
+    targets: &[(String, Vars)],
+    inputs: &HashMap<String, String>,
+) -> Vec<(Vec<String>, String)> {
+    let mut out: Vec<(Vec<String>, String)> = Vec::new();
+    for (name, vars) in targets {
+        let t = expand(text, vars, inputs);
+        match out.iter_mut().find(|(_, x)| *x == t) {
+            Some((names, _)) => names.push(name.clone()),
+            None => out.push((vec![name.clone()], t)),
+        }
+    }
+    out
+}
+
 /// The bytes sent for an expanded macro text: typed line by line, each
 /// line break as Enter (CR), like typing it, not as a bracketed paste.
 /// `enter` adds a final Enter.
@@ -312,6 +337,44 @@ mod tests {
     #[test]
     fn placeholder_never_spans_lines() {
         assert_eq!(unknown_placeholders("a {\nhost}"), vec!["{"]);
+    }
+
+    #[test]
+    fn confirm_is_per_macro_and_off_by_default() {
+        let mut mac = m("deploy");
+        assert!(!needs_confirm(&mac));
+        mac.confirm = true;
+        assert!(needs_confirm(&mac));
+    }
+
+    #[test]
+    fn preview_expands_per_target_and_groups_equal_texts() {
+        let a = ("a".to_string(), vars());
+        let b = ("b".to_string(), vars());
+        let c = (
+            "c".to_string(),
+            Vars {
+                host: "web".into(),
+                ..vars()
+            },
+        );
+        let mut values = HashMap::new();
+        values.insert("Unit".to_string(), "nginx".to_string());
+        let text = "systemctl restart {input:Unit}\necho {host}";
+        assert_eq!(
+            preview(text, &[a, c, b], &values),
+            vec![
+                (
+                    vec!["a".to_string(), "b".to_string()],
+                    "systemctl restart nginx\necho db1.example".to_string()
+                ),
+                (
+                    vec!["c".to_string()],
+                    "systemctl restart nginx\necho web".to_string()
+                ),
+            ]
+        );
+        assert!(preview(text, &[], &values).is_empty());
     }
 
     #[test]

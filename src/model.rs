@@ -569,6 +569,10 @@ pub struct Macro {
     /// Icon id from `ui::conn_icons`; `None` = the macro icon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Show the final text and ask before typing it (see
+    /// `macros::needs_confirm`). Off by default; older files load without it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
 }
 
 impl Default for Macro {
@@ -579,6 +583,7 @@ impl Default for Macro {
             enter: true,
             shortcut: None,
             icon: None,
+            confirm: false,
         }
     }
 }
@@ -1470,6 +1475,9 @@ identity = "99999999-9999-9999-9999-999999999999"
         assert!(!text.contains("macros"), "{text}");
         let partial: Macro = toml::from_str("name = \"x\"").unwrap();
         assert!(partial.enter);
+        assert!(!partial.confirm);
+        // Off is not written, so unchanged macros keep their old form.
+        assert!(!toml::to_string(&partial).unwrap().contains("confirm"));
 
         let mac = |name: &str| Macro {
             name: name.into(),
@@ -1477,6 +1485,7 @@ identity = "99999999-9999-9999-9999-999999999999"
             enter: false,
             shortcut: Some("ctrl-alt-l".into()),
             icon: Some("linux".into()),
+            confirm: true,
         };
         let folder = Folder {
             name: "f".into(),

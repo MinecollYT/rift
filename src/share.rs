@@ -1037,6 +1037,7 @@ mod tests {
             macros: vec![Macro {
                 name: "logs".into(),
                 text: "journalctl -f".into(),
+                confirm: true,
                 ..Macro::default()
             }],
             ..Connection::default()
@@ -1097,6 +1098,7 @@ mod tests {
         assert!(saved_flags(&b.profile).iter().all(|s| !s));
         assert_eq!(b.profile.connections.len(), 2);
         assert_eq!(b.profile.connections[1].port, 2222);
+        assert!(b.profile.connections[1].macros[0].confirm);
         assert_eq!(
             b.profile.identities[0].login.auth,
             Auth::Key {
@@ -1614,7 +1616,10 @@ save_password = true
             ..Default::default()
         });
         let bytes = export(&p, None, None).unwrap();
-        let v = prepare(read(&bytes, None).unwrap(), "x", &[]).preview;
+        let prepared = prepare(read(&bytes, None).unwrap(), "x", &[]);
+        // "Ask before running" survives the import.
+        assert!(prepared.profile.connections[1].macros[0].confirm);
+        let v = prepared.preview;
         assert_eq!(
             (v.folders, v.connections, v.identities, v.macros),
             (1, 2, 2, 1)
