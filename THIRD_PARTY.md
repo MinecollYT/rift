@@ -92,3 +92,11 @@ connections and implies no endorsement.
 
 None yet. Code taken from termy (MIT) or gpui-terminal (MIT/Apache-2.0) gets
 a header comment naming origin and license, and an entry here.
+
+## Test data
+
+`testdata/keys/ppk/` holds key files from the test suite of the `ssh-key`
+crate 0.7.0-rc.13 (MIT OR Apache-2.0, https://github.com/RustCrypto/SSH,
+`ssh-key/tests/examples`): OpenSSH keys made with ssh-keygen and their PuTTY
+`.ppk` (v2 and v3, plain and encrypted with "123") made with PuTTYgen. Only
+used by tests, not shipped.

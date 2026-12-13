@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 pub mod instance;
+pub mod netpath;
 #[cfg(windows)]
 pub mod ssh_handler;
 #[cfg(windows)]

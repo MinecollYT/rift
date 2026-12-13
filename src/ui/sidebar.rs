@@ -824,9 +824,15 @@ impl SidebarView {
             Source::Putty => t!("import.title_putty"),
         }
         .to_string();
+        let allow_network = self
+            .workspace
+            .read(cx)
+            .config
+            .settings
+            .allow_network_key_paths;
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let has_items = !preview.items.is_empty();
-            let body = import_preview_body(&preview, cx);
+            let body = import_preview_body(&preview, allow_network, cx);
             let (this, preview) = (this.clone(), preview.clone());
             alert
                 .bg(dialog_bg(cx))
@@ -1294,7 +1300,7 @@ fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool) -> M
 }
 
 /// Lists what an import adds and what it skips.
-fn import_preview_body(p: &Preview, cx: &App) -> gpui::AnyElement {
+fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
     let heading = |text: String| div().pt_2().text_sm().font_semibold().child(text);
     let mut list = div()
@@ -1349,6 +1355,34 @@ fn import_preview_body(p: &Preview, cx: &App) -> gpui::AnyElement {
                 div()
                     .text_sm()
                     .child(format!("{}: {}", s.name, s.reason.text())),
+            );
+        }
+        let ppk: Vec<std::path::PathBuf> = p
+            .skipped
+            .iter()
+            .filter_map(|s| match &s.reason {
+                crate::import::Reason::PpkKey(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !ppk.is_empty() {
+            list = list.child(
+                div().pt_1().child(
+                    Button::new("import-convert-ppk")
+                        .small()
+                        .label(t!("import.convert_ppk", count = ppk.len()).to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            // The preview closes; the import is run again
+                            // after converting and then uses the new files.
+                            window.close_dialog(cx);
+                            super::key_manager::convert_ppk_for_import(
+                                ppk.clone(),
+                                allow_network,
+                                window,
+                                cx,
+                            );
+                        }),
+                ),
             );
         }
     }

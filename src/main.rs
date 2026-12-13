@@ -6,6 +6,7 @@ mod hello;
 mod i18n;
 mod import;
 mod keymap;
+mod keymgr;
 mod keys;
 mod link;
 mod macros;

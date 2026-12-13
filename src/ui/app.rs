@@ -964,6 +964,7 @@ impl RiftApp {
     ) -> Self {
         let sidebar = cx.new(|cx| SidebarView::new(workspace.clone(), window, cx));
         let tabs = cx.new(TabsView::new);
+        cx.set_global(super::key_manager::LiveTabs(tabs.downgrade()));
         let widgets = cx.new(|cx| WidgetHub::new(workspace.clone(), window, cx));
         let side_area = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::Sidebar, cx));
         sidebar.update(cx, |s, cx| s.set_widgets(side_area.into(), cx));

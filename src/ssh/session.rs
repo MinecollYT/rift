@@ -110,6 +110,8 @@ enum Command {
     Write(Vec<u8>),
     Resize(u16, u16),
     Exec(String, oneshot::Sender<Result<String, ExecError>>),
+    /// Like `Exec`, with bytes for the command's stdin (then EOF).
+    ExecInput(String, Vec<u8>, oneshot::Sender<Result<String, ExecError>>),
     Sftp(oneshot::Sender<Result<SftpChannel, ExecError>>),
     Close,
 }
@@ -149,6 +151,7 @@ impl std::fmt::Debug for Command {
             Self::Write(b) => write!(f, "Write({} bytes)", b.len()),
             Self::Resize(c, r) => write!(f, "Resize({c}x{r})"),
             Self::Exec(..) => f.write_str("Exec"),
+            Self::ExecInput(..) => f.write_str("ExecInput"),
             Self::Sftp(_) => f.write_str("Sftp"),
             Self::Close => f.write_str("Close"),
         }
@@ -173,6 +176,22 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         if let Err(mpsc::error::SendError(Command::Exec(_, tx))) =
             self.tx.send(Command::Exec(command, tx))
+        {
+            let _ = tx.send(Err(ExecError::NotConnected));
+        }
+        rx
+    }
+
+    /// [`exec`](Self::exec) with `input` sent to the command's stdin,
+    /// followed by EOF. For data that must not be part of the command line.
+    pub fn exec_input(
+        &self,
+        command: String,
+        input: Vec<u8>,
+    ) -> oneshot::Receiver<Result<String, ExecError>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::ExecInput(_, _, tx))) =
+            self.tx.send(Command::ExecInput(command, input, tx))
         {
             let _ = tx.send(Err(ExecError::NotConnected));
         }
@@ -294,7 +313,7 @@ async fn run(
                     Some(Command::Resize(c, r)) => size = (c, r),
                     // Nothing to type into yet.
                     Some(Command::Write(_)) => {}
-                    Some(Command::Exec(_, reply)) => {
+                    Some(Command::Exec(_, reply)) | Some(Command::ExecInput(_, _, reply)) => {
                         let _ = reply.send(Err(ExecError::NotConnected));
                     }
                     Some(Command::Sftp(reply)) => {
@@ -392,7 +411,13 @@ async fn run(
                 Some(Command::Exec(command, reply)) => {
                     let handle = handle.clone();
                     tokio::spawn(async move {
-                        let _ = reply.send(exec_once(&handle, command).await);
+                        let _ = reply.send(exec_once(&handle, command, Vec::new()).await);
+                    });
+                }
+                Some(Command::ExecInput(command, input, reply)) => {
+                    let handle = handle.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(exec_once(&handle, command, input).await);
                     });
                 }
                 Some(Command::Sftp(reply)) => {
@@ -423,15 +448,20 @@ async fn disconnect(handle: &Handle<ClientHandler>) {
     let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
 }
 
-/// Opens a session channel, runs `command` and collects its stdout.
-async fn exec_once(handle: &Handle<ClientHandler>, command: String) -> Result<String, ExecError> {
+/// Opens a session channel, runs `command` (with `input` on stdin, if any)
+/// and collects its stdout.
+async fn exec_once(
+    handle: &Handle<ClientHandler>,
+    command: String,
+    input: Vec<u8>,
+) -> Result<String, ExecError> {
     let mut ch = match tokio::time::timeout(EXEC_TIMEOUT, handle.channel_open_session()).await {
         Ok(Ok(ch)) => ch,
         Ok(Err(_)) if handle.is_closed() => return Err(ExecError::NotConnected),
         Ok(Err(_)) => return Err(ExecError::Refused),
         Err(_) => return Err(ExecError::Timeout),
     };
-    let result = tokio::time::timeout(EXEC_TIMEOUT, run_exec(&mut ch, command))
+    let result = tokio::time::timeout(EXEC_TIMEOUT, run_exec(&mut ch, command, &input))
         .await
         .unwrap_or(Err(ExecError::Timeout));
     let _ = ch.close().await;
@@ -474,10 +504,15 @@ async fn open_sftp(handle: &Handle<ClientHandler>) -> Result<SftpChannel, ExecEr
 async fn run_exec(
     ch: &mut russh::Channel<client::Msg>,
     command: String,
+    input: &[u8],
 ) -> Result<String, ExecError> {
     ch.exec(true, command)
         .await
         .map_err(|_| ExecError::Refused)?;
+    if !input.is_empty() {
+        ch.data(input).await.map_err(|_| ExecError::Refused)?;
+        ch.eof().await.map_err(|_| ExecError::Refused)?;
+    }
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut status = None;
     loop {
