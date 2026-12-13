@@ -35,7 +35,7 @@ use super::quick_connect::{self, QuickConnectEvent, QuickConnectView, SavedMatch
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{PaneContent, PaneKind, PaneMeta, Place, TabsEvent, TabsView};
-use super::tools::{OpenTools, ToolsView};
+use super::tools::{OpenTools, OpenToolsBelow, OpenToolsRight, ToolsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
 use crate::keymap::cmd;
@@ -2388,6 +2388,12 @@ impl Render for RiftApp {
             }))
             .on_action(cx.listener(|this, _: &OpenTools, window, cx| {
                 this.open_tools(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenToolsRight, window, cx| {
+                this.open_tools_at(Place::Split(Axis::Horizontal), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenToolsBelow, window, cx| {
+                this.open_tools_at(Place::Split(Axis::Vertical), window, cx);
             }))
             .on_action(cx.listener(|this, _: &cmd::SplitRight, window, cx| {
                 this.split(Axis::Horizontal, window, cx)

@@ -89,8 +89,8 @@ impl RiftApp {
 /// Opens an entry of the "+" dropdown at a place.
 type OpenAt = Rc<dyn Fn(Place, &mut Window, &mut App)>;
 
-/// The tab bar's "+" dropdown: local shells and the tools, each in a new
-/// tab, split right or split down.
+/// The tab bar's "+" dropdown: local shells, each in a new tab, split right
+/// or split down.
 fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> LocalMenu {
     Rc::new(move |menu: Menu, _: &mut Window, cx: &mut App| {
         local::detect_in_background(cx);
@@ -147,16 +147,6 @@ fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> L
                 }
             }
         }
-        let tools_app = app.clone();
-        menu = menu.separator().item(sides(
-            MenuItem::new(t!("tools.title").to_string())
-                .icon(crate::ui::conn_icons::connection_icon(Some("wrench"))),
-            Rc::new(move |place, window, cx| {
-                tools_app
-                    .update(cx, |app, cx| app.open_tools_at(place, window, cx))
-                    .ok();
-            }),
-        ));
         let app = app.clone();
         menu.separator().item(
             MenuItem::new(t!("local.menu_settings").to_string())

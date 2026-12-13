@@ -1231,6 +1231,35 @@ impl TabsView {
                         .dropdown_menu(move |m, window, cx| menu(m, window, cx)),
                 )
             })
+            .child(
+                // Wrapper: the right-click menu needs a plain element.
+                div()
+                    .context_menu(|menu, _, _| {
+                        use super::tools::{OpenToolsBelow, OpenToolsRight};
+                        menu.action(
+                            t!("local.menu_split_right").to_string(),
+                            IconName::PanelRight,
+                            Box::new(OpenToolsRight),
+                        )
+                        .action(
+                            t!("local.menu_split_down").to_string(),
+                            IconName::PanelBottom,
+                            Box::new(OpenToolsBelow),
+                        )
+                    })
+                    .child(
+                        Button::new("tab-bar-tools")
+                            .ghost()
+                            .small()
+                            .size(px(super::style::BAR_CONTROL_H))
+                            .icon(super::conn_icons::connection_icon(Some("wrench")))
+                            .tooltip(t!("tools.title").to_string())
+                            .accessibility_label(t!("tools.title").to_string())
+                            .on_click(|_: &ClickEvent, window, cx| {
+                                window.dispatch_action(Box::new(super::tools::OpenTools), cx)
+                            }),
+                    ),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("toggle-files")

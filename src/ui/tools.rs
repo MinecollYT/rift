@@ -33,7 +33,7 @@ use crate::tools::ping::{self, LostReason, PingStats, Reply};
 use crate::tools::ports::{self, PortError, PortState};
 use crate::tools::{ToolSettings, dns, resolve};
 
-gpui::actions!(rift_tools, [OpenTools]);
+gpui::actions!(rift_tools, [OpenTools, OpenToolsRight, OpenToolsBelow]);
 
 /// Ping series length without "continuous".
 const PING_COUNT: u32 = 4;
