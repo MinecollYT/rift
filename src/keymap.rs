@@ -433,7 +433,14 @@ pub fn normalize_input(text: &str) -> String {
 fn normalize_stroke(stroke: &str) -> String {
     // `+` separates when the stroke has no `-` separator ("ctrl+alt+d",
     // "ctrl++" for the plus character); "ctrl-+" keeps `+` as the key.
-    let dash_sep = stroke.len() > 1 && stroke[..stroke.len() - 1].contains('-');
+    // Everything but the last character, cut on a char boundary: the key
+    // may be multi-byte ("ctrl-ä", "strg+€").
+    let body = stroke
+        .char_indices()
+        .last()
+        .map_or("", |(i, _)| &stroke[..i]);
+    let multi = stroke.chars().nth(1).is_some();
+    let dash_sep = multi && body.contains('-');
     let swap = |s: &str| -> String {
         s.chars()
             .map(|c| match c {
@@ -443,7 +450,7 @@ fn normalize_stroke(stroke: &str) -> String {
             })
             .collect()
     };
-    let (mods, key) = if stroke.len() > 1 && stroke.contains('+') && !dash_sep {
+    let (mods, key) = if multi && stroke.contains('+') && !dash_sep {
         let swapped = swap(stroke);
         let (m, k) = split_stroke(&swapped);
         (m.to_string(), swap(k))
@@ -940,6 +947,69 @@ mod tests {
         assert_eq!(normalize_input("hyper-d"), "hyper-d");
         assert_eq!(normalize_input("ctrl-"), "ctrl-");
         assert!(!is_valid_binding(&normalize_input("hyper-d")));
+    }
+
+    #[test]
+    fn non_ascii_shortcuts_never_panic() {
+        for (typed, want) in [
+            ("ctrl-ä", Some("ctrl-ä")),
+            ("strg+ö", Some("ctrl-ö")),
+            ("Strg+Alt+ü", Some("ctrl-alt-ü")),
+            ("ctrl-ß", Some("ctrl-ß")),
+            ("ctrl-alt-€", Some("ctrl-alt-€")),
+            ("strg+€", Some("ctrl-€")),
+            ("ctrl-😀", Some("ctrl-😀")),
+            ("ä", Some("ä")),
+            ("€", Some("€")),
+            ("😀", Some("😀")),
+            ("ctrl-b ä", Some("ctrl-b ä")),
+        ] {
+            let norm = normalize_input(typed);
+            assert_eq!(Some(norm.as_str()), want, "{typed:?}");
+            assert!(is_valid_binding(&norm), "{norm:?}");
+        }
+        // Odd input: any result is fine, a panic is not.
+        let odd = [
+            "-ä",
+            "ä-",
+            "ä+",
+            "+ä",
+            "€-",
+            "-€",
+            "ctrl-ä-",
+            "ä--",
+            "+😀",
+            "😀+",
+            "ÄÖÜ",
+            "strg+ß+",
+            "ctrl-Ü",
+            "ä ö ü ß € 😀",
+            "-",
+            "+",
+            "--",
+            "++",
+        ];
+        for s in odd {
+            let norm = normalize_input(s);
+            let _ = is_valid_binding(s);
+            let _ = is_valid_binding(&norm);
+            let _ = to_gpui(s);
+            let _ = altgr_chars(s, layout_altgr_char);
+            let _ = altgr_chars(&norm, layout_altgr_char);
+        }
+        // A loaded config with such overrides must still build its keymap.
+        let mut s = Settings::default();
+        for (i, keys) in odd.iter().chain(&["ctrl-ä", "ctrl-😀"]).enumerate() {
+            let action = *preset(KeymapPreset::WindowsTerminal).keys().nth(i).unwrap();
+            s.keymap_overrides.insert(action, Some(keys.to_string()));
+        }
+        let map = effective(&s);
+        let _ = conflicts(&map);
+        let _ = prefix_conflicts(&map);
+        for keys in map.values().flatten() {
+            let _ = to_gpui(keys);
+            let _ = is_valid_binding(keys);
+        }
     }
 
     #[test]
