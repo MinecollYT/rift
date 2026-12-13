@@ -37,6 +37,7 @@ const ACTIONS: &[Action] = &[
     Action::SplitRight,
     Action::SplitDown,
     Action::NewConnection,
+    Action::NewLocalTab,
     Action::FocusSearch,
     Action::RunMacro,
     Action::OpenSettings,
@@ -96,6 +97,16 @@ impl RiftApp {
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
+        cmds.add(
+            PaletteCommand::new(
+                "tools",
+                t!("palette.open_tools"),
+                on_app(&this, |app, window, cx| {
+                    app.open_tools(window, cx);
+                }),
+            )
+            .icon(gpui_component::IconName::Settings2),
+        );
         let tabs = self.tabs.downgrade();
         cmds.add(
             PaletteCommand::new(
