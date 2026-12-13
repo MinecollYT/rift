@@ -17,3 +17,4 @@ pub mod sidebar;
 pub mod style;
 pub mod tabs;
 pub mod welcome;
+pub mod widgets;

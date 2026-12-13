@@ -42,6 +42,8 @@ use crate::model::{
 };
 use crate::{i18n, platform, store, update};
 
+mod widgets_page;
+
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
 pub const RIFT_PURPLE: u32 = 0x8344ff;
 
@@ -387,6 +389,7 @@ pub enum SettingsPage {
     Appearance,
     Terminal,
     Connections,
+    Widgets,
     Identities,
     Keyboard,
     Profiles,
@@ -396,10 +399,11 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 9] = [
+    const ALL: [SettingsPage; 10] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
         SettingsPage::Connections,
+        SettingsPage::Widgets,
         SettingsPage::Identities,
         SettingsPage::Keyboard,
         SettingsPage::Profiles,
@@ -413,6 +417,7 @@ impl SettingsPage {
             SettingsPage::Appearance => "settings.page.appearance",
             SettingsPage::Terminal => "settings.page.terminal",
             SettingsPage::Connections => "settings.page.connections",
+            SettingsPage::Widgets => "settings.page.widgets",
             SettingsPage::Identities => "settings.page.identities",
             SettingsPage::Keyboard => "settings.page.keyboard",
             SettingsPage::Profiles => "settings.page.profiles",
@@ -428,6 +433,7 @@ impl SettingsPage {
             SettingsPage::Appearance => Icon::new(IconName::Palette),
             SettingsPage::Terminal => Icon::new(IconName::SquareTerminal),
             SettingsPage::Connections => Icon::new(IconName::Network),
+            SettingsPage::Widgets => Icon::new(RiftIcon::Gauge),
             SettingsPage::Identities => Icon::new(RiftIcon::KeyRound),
             SettingsPage::Keyboard => Icon::new(RiftIcon::Keyboard),
             SettingsPage::Profiles => Icon::new(RiftIcon::Users),
@@ -529,6 +535,13 @@ impl SettingsView {
         self
     }
 
+    /// Switches to `page` (the settings tab was already open).
+    pub fn show_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.select_page(page, window, cx);
+        }
+    }
+
     /// The search field, rendered by the window's title bar.
     pub fn search_input(&self) -> &Entity<InputState> {
         &self.search
@@ -571,6 +584,7 @@ impl SettingsView {
             SettingsPage::Appearance => appearance_page(m, cx),
             SettingsPage::Terminal => terminal_page(m),
             SettingsPage::Connections => connections_page(m),
+            SettingsPage::Widgets => widgets_page::widgets_page(m),
             SettingsPage::Identities => identities_page(&self.identities),
             SettingsPage::Keyboard => keyboard_page(m, &self.bindings, cx),
             SettingsPage::Profiles => profiles_page(m),

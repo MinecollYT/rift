@@ -32,11 +32,13 @@ use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
+use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
 use crate::keymap::cmd;
 use crate::model::{Auth, Backdrop, Config, Connection, Identity, KeySource, Profile, Settings};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
 use crate::term::view::{EditConnection, Target, TerminalView};
+use crate::widgets::config::WidgetPlace;
 use crate::{i18n, platform, update};
 
 /// Why a file is shown in a banner.
@@ -625,6 +627,10 @@ pub struct RiftApp {
     workspace: Entity<Workspace>,
     sidebar: Entity<SidebarView>,
     tabs: Entity<TabsView>,
+    /// Server widgets of the active terminal; the sidebar holds the
+    /// sidebar area, `status_bar` is drawn under the tabs.
+    widgets: Entity<WidgetHub>,
+    status_bar: Entity<WidgetArea>,
     /// The settings tab, while it is open.
     settings: Option<WeakEntity<SettingsView>>,
     _settings_sub: Option<Subscription>,
@@ -663,9 +669,29 @@ impl RiftApp {
         let workspace = cx.new(|_| Workspace::new(dir, config));
         let sidebar = cx.new(|cx| SidebarView::new(workspace.clone(), window, cx));
         let tabs = cx.new(TabsView::new);
+        let widgets = cx.new(|cx| WidgetHub::new(workspace.clone(), window, cx));
+        let side_area = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::Sidebar, cx));
+        sidebar.update(cx, |s, cx| s.set_widgets(side_area.into(), cx));
+        let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));
         let subs = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &widgets,
+                window,
+                |this, _, _: &CustomizeWidgets, window, cx| {
+                    this.open_settings(Some(SettingsPage::Widgets), window, cx)
+                },
+            ),
+            // The widgets follow the terminal of the active tab's focused pane.
+            cx.observe(&tabs, |this, tabs, cx| {
+                let term = tabs
+                    .read(cx)
+                    .focused_view()
+                    .and_then(|v| v.clone().downcast::<TerminalView>().ok());
+                this.widgets
+                    .update(cx, |hub, cx| hub.set_terminal(term, cx));
+            }),
         ];
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -677,6 +703,8 @@ impl RiftApp {
             workspace,
             sidebar,
             tabs,
+            widgets,
+            status_bar,
             settings: None,
             _settings_sub: None,
             welcome: None,
@@ -799,11 +827,14 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
-            let view: AnyView = view.into();
+            let any: AnyView = view.clone().into();
             if self
                 .tabs
-                .update(cx, |tabs, cx| tabs.activate_view(&view, cx))
+                .update(cx, |tabs, cx| tabs.activate_view(&any, cx))
             {
+                if let Some(p) = page {
+                    view.update(cx, |v, cx| v.show_page(p, window, cx));
+                }
                 return;
             }
         }
@@ -1506,7 +1537,15 @@ impl Render for RiftApp {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar.clone())
-                    .child(div().flex_1().min_w_0().h_full().child(self.tabs.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .v_flex()
+                            .child(div().flex_1().min_h_0().child(self.tabs.clone()))
+                            .child(self.status_bar.clone()),
+                    ),
             )
             .child(probe)
             .into_any_element()

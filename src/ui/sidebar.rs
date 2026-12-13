@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    AnyView, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
@@ -323,6 +323,8 @@ pub struct SidebarView {
     /// cannot open from the keyboard).
     keyboard_menu: Rc<Cell<bool>>,
     scroll: UniformListScrollHandle,
+    /// Server widget area, drawn above the bottom bar.
+    widgets: Option<AnyView>,
     _subs: Vec<Subscription>,
 }
 
@@ -365,10 +367,17 @@ impl SidebarView {
             list_focus: cx.focus_handle().tab_stop(true),
             keyboard_menu: Rc::default(),
             scroll: UniformListScrollHandle::new(),
+            widgets: None,
             _subs: subs,
         };
         this.rebuild(cx);
         this
+    }
+
+    /// Puts the server widget area at the bottom of the sidebar.
+    pub fn set_widgets(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.widgets = Some(view);
+        cx.notify();
     }
 
     pub fn list_focus(&self) -> &FocusHandle {
@@ -1365,6 +1374,7 @@ impl Render for SidebarView {
                         }
                     }),
             )
+            .children(self.widgets.clone())
             .child(
                 div()
                     .flex_none()

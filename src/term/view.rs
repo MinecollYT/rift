@@ -288,6 +288,10 @@ fn spawn_pump(
     });
 }
 
+/// Emitted when the session connects, closes or reconnects (server widgets
+/// follow the active terminal's session).
+pub struct SessionChanged;
+
 pub struct TerminalView {
     term: Arc<SharedTerm>,
     session: SessionHandle,
@@ -328,6 +332,8 @@ pub struct TerminalView {
     #[cfg(debug_assertions)]
     frames: Rc<Cell<FrameStats>>,
 }
+
+impl gpui::EventEmitter<SessionChanged> for TerminalView {}
 
 impl TerminalView {
     /// View for a running session. `title` names the host in the
@@ -407,6 +413,11 @@ impl TerminalView {
     /// What this view connects to (set when opened through `connect`).
     pub fn target(&self) -> Option<&Target> {
         self.target.as_ref()
+    }
+
+    /// The session while it is connected (for extra exec channels).
+    pub fn live_session(&self) -> Option<&SessionHandle> {
+        self.connected().then_some(&self.session)
     }
 
     /// Whether the session is still connecting or connected.
@@ -552,6 +563,7 @@ impl TerminalView {
             SessionEvent::Connected => {
                 self.phase = Phase::Connected;
                 self.prompt = None;
+                cx.emit(SessionChanged);
                 // Take the keys back from the prompt, but never from another tab.
                 if self.focus.contains_focused(window, cx) {
                     window.focus(&self.focus, cx);
@@ -562,6 +574,7 @@ impl TerminalView {
                 self.selecting = false;
                 self.details_open = false;
                 self.phase = Phase::Closed { reason };
+                cx.emit(SessionChanged);
             }
             // Output is fed into the terminal by the pump.
             SessionEvent::Output(_) => {}
@@ -654,6 +667,7 @@ impl TerminalView {
         self.prompt = None;
         self.blocked = None;
         self.details_open = false;
+        cx.emit(SessionChanged);
         self.sync_blink(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
