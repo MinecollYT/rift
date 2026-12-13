@@ -25,6 +25,20 @@ impl Source {
             Source::Putty => t!("import.folder_putty").to_string(),
         }
     }
+
+    /// The folder name in every UI language, so a re-import after a language
+    /// switch reuses the existing folder instead of making a second one.
+    fn folder_names(self) -> Vec<String> {
+        let key = match self {
+            Source::SshConfig => "import.folder_ssh_config",
+            Source::Putty => "import.folder_putty",
+        };
+        // ponytail: matches the two shipped locales; add here when a language is added
+        ["en", "de"]
+            .into_iter()
+            .map(|l: &str| t!(key, locale = l).to_string())
+            .collect()
+    }
 }
 
 /// One connection that will be created.
@@ -585,10 +599,11 @@ pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> u
         return 0;
     }
     let folder_name = p.source.folder_name();
+    let known = p.source.folder_names();
     let folder = match profile
         .folders
         .iter()
-        .find(|f| f.parent.is_none() && f.name == folder_name)
+        .find(|f| f.parent.is_none() && known.contains(&f.name))
     {
         Some(f) => f.id,
         None => {
