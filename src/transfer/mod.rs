@@ -15,7 +15,7 @@ pub mod listing;
 pub mod path;
 pub mod remote;
 pub mod sftp;
-mod tls;
+pub mod tls;
 
 #[cfg(test)]
 pub(crate) mod tests;

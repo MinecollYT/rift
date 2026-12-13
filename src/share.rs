@@ -1107,6 +1107,28 @@ mod tests {
     }
 
     #[test]
+    fn rdp_options_travel_and_the_pin_stays_home() {
+        let mut p = sample();
+        let c = &mut p.connections[1];
+        c.protocol = crate::model::Protocol::Rdp;
+        c.tls_pin = Some("AA:BB".into());
+        c.rdp = crate::model::RdpOptions {
+            domain: "CORP".into(),
+            width: 1920,
+            height: 1080,
+            color_depth: 16,
+            clipboard: false,
+        };
+        let want = c.rdp.clone();
+        let b = read(&export(&p, None, None).unwrap(), None).unwrap();
+        let prep = prepare(b, "work", &[]);
+        let c = &prep.profile.connections[1];
+        assert_eq!(c.protocol, crate::model::Protocol::Rdp);
+        assert_eq!(c.rdp, want);
+        assert_eq!(c.tls_pin, None);
+    }
+
+    #[test]
     fn export_leaves_out_session_log_choice() {
         let mut p = sample();
         p.connections[0].session_log = crate::model::LogMode::On;

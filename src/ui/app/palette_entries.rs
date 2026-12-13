@@ -163,7 +163,7 @@ impl RiftApp {
         };
         for split in [false, true] {
             for c in conns {
-                if split && c.protocol.is_ftp() {
+                if split && !c.protocol.is_ssh() {
                     continue;
                 }
                 let (id, name) = (c.id, display_name(c));

@@ -656,8 +656,8 @@ impl Workspace {
             .iter()
             .find(|c| c.id == id)?
             .clone();
-        // FTP never uses an identity without a password (see resolve_ftp).
-        let login = if conn.protocol.is_ftp() {
+        // FTP and RDP never use an identity without a password (see resolve_ftp).
+        let login = if conn.protocol.password_only() {
             crate::credentials::resolve_ftp(&conn, &self.profile.identities)
         } else {
             crate::credentials::resolve(&conn, &self.profile.identities)
@@ -746,13 +746,17 @@ fn write_config_later(write: Option<io::Result<ConfigWrite>>, cx: &App) {
     }
 }
 
-/// Live SSH sessions (connecting or connected) and running local shells in
+/// Live SSH and RDP sessions (connecting or connected) and running local shells in
 /// all tabs: what the close confirmation counts.
 pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
         .views()
-        .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
-        .filter(|t| t.read(cx).is_open())
+        .filter(|&v| match v.clone().downcast::<TerminalView>() {
+            Ok(t) => t.read(cx).is_open(),
+            Err(v) => v
+                .downcast::<super::rdp_view::RdpView>()
+                .is_ok_and(|r| r.read(cx).is_open()),
+        })
         .count()
 }
 
@@ -1831,6 +1835,10 @@ impl RiftApp {
             self.open_files(&target.conn, window, cx);
             return;
         }
+        if target.conn.protocol.is_rdp() {
+            self.open_rdp(target, window, cx);
+            return;
+        }
         let title = display_name(&target.conn).to_string();
         let color = target.conn.color;
         let icon = target.conn.icon.clone();
@@ -1847,6 +1855,22 @@ impl RiftApp {
             if let Some(pane) = pane {
                 tabs.set_pane_focus(pane, focus);
             }
+        });
+    }
+
+    /// A remote desktop in a new tab (never a split: it wants the room).
+    fn open_rdp(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let title = display_name(&target.conn).to_string();
+        let (color, icon) = (target.conn.color, target.conn.icon.clone());
+        let workspace = self.workspace.clone();
+        let view = cx.new(|cx| {
+            super::rdp_view::RdpView::new(target.conn, target.login, workspace, window, cx)
+        });
+        let focus = view.read(cx).focus_handle().clone();
+        let view: AnyView = view.into();
+        self.tabs.update(cx, |tabs, cx| {
+            let pane = tabs.open_tab(title, TabKind::Rdp, color, icon, Some(view), cx);
+            tabs.set_pane_focus(pane, focus);
         });
     }
 
