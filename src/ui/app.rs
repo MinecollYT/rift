@@ -650,7 +650,12 @@ impl Workspace {
             .iter()
             .find(|c| c.id == id)?
             .clone();
-        let login = crate::credentials::resolve(&conn, &self.profile.identities);
+        // FTP never uses an identity without a password (see resolve_ftp).
+        let login = if conn.protocol.is_ftp() {
+            crate::credentials::resolve_ftp(&conn, &self.profile.identities)
+        } else {
+            crate::credentials::resolve(&conn, &self.profile.identities)
+        };
         let jumps = crate::model::jump_chain(&conn, &self.profile.connections)
             .map(|chain| {
                 chain
@@ -2693,6 +2698,33 @@ identity = "{shared}"
         assert_eq!(t.login.owner, ident.id);
         assert_eq!(t.login.login, ident.login);
         assert!(ws.target(Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn ftp_target_skips_identity_without_password() {
+        use crate::model::Protocol;
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        let mut ident = crate::model::Identity::default();
+        ident.login.username = "deploy".into();
+        ident.login.auth = Auth::Agent;
+        let mut c = conn("x");
+        c.protocol = Protocol::Ftps;
+        c.credentials = Credentials::Identity { id: ident.id };
+        let id = c.id;
+        ws.edit_profile(|p| {
+            p.identities.push(ident.clone());
+            p.connections.push(c);
+        })
+        .unwrap();
+        let t = ws.target(id).unwrap();
+        assert_eq!(t.login.owner, id, "never the identity's secrets");
+        assert_eq!(t.login.login.username, "deploy");
+        assert_eq!(t.login.login.auth, Auth::Password { save: false });
+        // With a password the identity is used as is.
+        ws.edit_profile(|p| p.identities[0].login.auth = Auth::Password { save: true })
+            .unwrap();
+        assert_eq!(ws.target(id).unwrap().login.owner, ident.id);
     }
 
     #[test]
