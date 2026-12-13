@@ -30,7 +30,7 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 <table align="center">
   <tr>
-    <td align="center" width="25%"><h3>~290 ms</h3>cold start to first frame<br><sub>with 500 connections in 20 folders</sub></td>
+    <td align="center" width="25%"><h3>~260 ms</h3>cold start to first frame<br><sub>with 500 connections in 20 folders</sub></td>
     <td align="center" width="25%"><h3>~435 ms</h3>key login at 50 ms latency<br><sub>OpenSSH for Windows: ~540 ms</sub></td>
     <td align="center" width="25%"><h3>0</h3>secrets in config files<br><sub>Windows Credential Manager only</sub></td>
     <td align="center" width="25%"><h3>0</h3>telemetry, accounts<br>or cloud<br><sub>only an update check, can be turned off</sub></td>
@@ -39,8 +39,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 ## Why Rift
 
-- **It starts fast and stays out of the way.** One native exe, no runtime, no web view. Nothing slow
-  runs on the startup path.
+- **It is fast, measurably.** About 260 ms to the first frame with 500 connections, a key login
+  about 100 ms faster than OpenSSH at 50 ms latency, and about 0.5 % CPU when idle. See
+  [Performance](#performance).
 - **It keeps secrets where Windows keeps them.** Passwords, passphrases and imported keys live in
   Windows Credential Manager. The config holds host names, not credentials.
 - **It is strict about host keys.** Unknown keys are shown before you trust them, changed keys block
@@ -159,36 +160,25 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 ## Performance
 
-**Start.** Measured with the release build on the development PC (Windows 11): cold start to the
-first painted frame with **500 connections in 20 folders** takes **about 260 ms** (median of 11
-runs). About 11 ms of that is Rift's own code, the rest is Direct3D and GPU driver setup inside
-GPUI. Nothing slow runs on the startup path (no network, no key decryption, no disk scan); the
-update check starts 5 s later in the background. Start `rift.exe` from a console to see the
-`first frame after N ms` line.
+Release build on Windows 11, medians:
 
-**Idle.** About 0.3 to 0.6 % of one CPU core and 22 to 25 MB private working set, with 0 to 5
-open sessions. The cursor only blinks in the active window.
+| | |
+|---|---|
+| Cold start to first frame, 500 connections in 20 folders | **~260 ms** (Rift's own code: ~11 ms) |
+| Key login at 50 ms latency until the shell is ready | **~435 ms** (OpenSSH for Windows: ~540 ms) |
+| Password login at 50 ms latency | **~370 ms** |
+| Host whose IPv6 address does not answer | **~265 ms** instead of a 2 s timeout |
+| Echo round trip, key to screen buffer | **~66 µs**, keys never wait for the terminal |
+| Output throughput | **~100 MiB/s**, parsed off the UI thread, drawn with the next frame |
+| Idle with 5 open sessions | **~0.5 %** of one CPU core, **~25 MB** private memory |
+| Installer | **9 MiB**, one exe, no runtime to install |
 
-**Typing and output.** Typed keys go to the network without waiting for the terminal parser;
-echo round trip over loopback is about 70 µs. Output is parsed at about 100 MiB/s off the UI
-thread and drawn with the next frame.
+How: nothing slow on the startup path, the tab opens in the same click as the connect, happy
+eyeballs (RFC 8305) for IPv6/IPv4, terminal and shell requests sent together, RSA without waiting
+for the server's algorithm list, key decryption off the network threads, and the cursor only
+blinks in the active window.
 
-All numbers, before/after and how to reproduce: [docs/perf.md](docs/perf.md).
-
-**Connect.** The tab opens in the click that starts the connection. With 50 ms network latency a
-password login takes about 370 ms and an Ed25519 key login about 435 ms until the shell is ready
-(OpenSSH for Windows: about 540 ms for the key login, most of it process start). What makes the
-difference:
-
-- Happy eyeballs (RFC 8305): IPv6 and IPv4 addresses are tried in parallel with a 250 ms stagger, so
-  a host whose IPv6 address does not answer no longer waits 2 s per address.
-- The terminal request and the shell request are sent together, which saves one round trip.
-- RSA keys try `rsa-sha2-512` right away instead of waiting for the server's algorithm list.
-- Modern key exchange first (ML-KEM hybrid, curve25519), no SHA-1 groups.
-- Key decoding and the passphrase KDF run off the network threads, so one slow key does not stall
-  other sessions.
-
-Details, method and all numbers: [docs/perf-connect.md](docs/perf-connect.md).
+All numbers and how to reproduce them: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Install
 
