@@ -171,7 +171,6 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - Keyboard (including Win key and AltGr) and mouse go to the remote desktop while it has focus;
   Ctrl+Alt+Home gives the keyboard back to Rift, Ctrl+Alt+Del is a button. Text clipboard both
   ways. RDP tabs can move to their own window.
-- Not yet: audio, drive redirection, RD Gateway, Kerberos. The local mouse cursor is still shown on
   top of the remote one.
 ### Keys and tools
 

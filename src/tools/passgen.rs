@@ -9,6 +9,24 @@ use zeroize::Zeroizing;
 
 pub const MIN_LEN: usize = 4;
 pub const MAX_LEN: usize = 128;
+pub const MIN_WORDS: usize = 4;
+pub const MAX_WORDS: usize = 12;
+
+/// EFF short wordlist 1 (1296 words, 4 dice; CC BY 3.0, see THIRD_PARTY.md).
+/// Lines are `1111<TAB>word`.
+static WORDLIST: &str = include_str!("../../assets/wordlists/eff_short_wordlist_1.txt");
+
+fn words() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        WORDLIST
+            .lines()
+            .filter_map(|l| l.split('\t').nth(1))
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .collect()
+    })
+}
 
 const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -27,6 +45,11 @@ pub struct Options {
     pub digits: bool,
     pub symbols: bool,
     pub exclude_similar: bool,
+    /// Words from the EFF list instead of characters. `upper` then
+    /// capitalizes each word, `digits` adds one digit to one word; the
+    /// other classes do not apply.
+    pub passphrase: bool,
+    pub words: usize,
 }
 
 impl Default for Options {
@@ -38,6 +61,8 @@ impl Default for Options {
             digits: true,
             symbols: true,
             exclude_similar: false,
+            passphrase: false,
+            words: 6,
         }
     }
 }
@@ -69,6 +94,15 @@ impl Options {
     /// lowers it slightly; the difference is far below one bit for sane
     /// lengths. 0 without any class.
     pub fn entropy_bits(&self) -> f64 {
+        if self.passphrase {
+            let n = self.words.clamp(MIN_WORDS, MAX_WORDS) as f64;
+            let digit = if self.digits {
+                10f64.log2() + n.log2()
+            } else {
+                0.0
+            };
+            return n * (words().len() as f64).log2() + digit;
+        }
         let pool: usize = self.classes().iter().map(Vec::len).sum();
         if pool == 0 {
             return 0.0;
@@ -90,6 +124,9 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
     opts: &Options,
     rng: &mut R,
 ) -> Result<Zeroizing<String>, NoClasses> {
+    if opts.passphrase {
+        return Ok(passphrase(opts, rng));
+    }
     let classes = opts.classes();
     if classes.is_empty() {
         return Err(NoClasses);
@@ -112,6 +149,33 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
         }
     }
     Ok(out)
+}
+
+/// Words joined by `-`; capitalized and with one digit if chosen.
+fn passphrase<R: rand::Rng + ?Sized>(opts: &Options, rng: &mut R) -> Zeroizing<String> {
+    let list = words();
+    let n = opts.words.clamp(MIN_WORDS, MAX_WORDS);
+    let digit_at = opts.digits.then(|| rng.random_range(0..n));
+    let mut out = Zeroizing::new(String::with_capacity(n * 8));
+    for i in 0..n {
+        if i > 0 {
+            out.push('-');
+        }
+        let w = list[rng.random_range(0..list.len())];
+        let mut chars = w.chars();
+        if opts.upper
+            && let Some(first) = chars.next()
+        {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        } else {
+            out.push_str(w);
+        }
+        if digit_at == Some(i) {
+            out.push(char::from(b'0' + rng.random_range(0..10u8)));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -152,6 +216,7 @@ mod tests {
             digits: true,
             symbols: false,
             exclude_similar: false,
+            ..Options::default()
         };
         for _ in 0..500 {
             let p = generate_with(&opts, &mut r).unwrap();
@@ -218,6 +283,7 @@ mod tests {
             digits: true,
             symbols: false,
             exclude_similar: false,
+            ..Options::default()
         };
         let mut counts = [0usize; 10];
         for _ in 0..2000 {
@@ -244,11 +310,53 @@ mod tests {
             digits: true,
             symbols: false,
             exclude_similar: false,
+            ..Options::default()
         };
         assert!((opts.entropy_bits() - 10.0 * 10f64.log2()).abs() < 1e-9);
         let all = Options::default();
         let pool = (26 + 26 + 10 + SYMBOLS.len()) as f64;
         assert!((all.entropy_bits() - 20.0 * pool.log2()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wordlist_is_complete() {
+        assert_eq!(words().len(), 1296);
+        assert!(words().contains(&"yo-yo"));
+    }
+
+    #[test]
+    fn passphrase_words_digit_and_caps() {
+        let mut r = rng();
+        let opts = Options {
+            passphrase: true,
+            words: 5,
+            upper: true,
+            digits: true,
+            ..Options::default()
+        };
+        for _ in 0..200 {
+            let p = generate_with(&opts, &mut r).unwrap();
+            // `yo-yo` contains the separator itself, so count digits and
+            // capitals instead of splitting.
+            assert_eq!(p.chars().filter(char::is_ascii_digit).count(), 1, "{}", *p);
+            assert_eq!(
+                p.chars().filter(char::is_ascii_uppercase).count(),
+                5,
+                "{}",
+                *p
+            );
+        }
+        let plain = Options {
+            passphrase: true,
+            words: 1,
+            upper: false,
+            digits: false,
+            ..Options::default()
+        };
+        let p = generate_with(&plain, &mut r).unwrap();
+        assert!(p.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+        let expected = MIN_WORDS as f64 * 1296f64.log2();
+        assert!((plain.entropy_bits() - expected).abs() < 1e-9);
     }
 
     #[test]

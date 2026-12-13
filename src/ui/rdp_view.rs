@@ -955,7 +955,11 @@ impl Render for RdpView {
                     .track_focus(&self.focus)
                     .child(self.render_desktop(cx))
                     .children(overlay)
-                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, _| {
+                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, _| {
+                        // The server cursor is drawn into the picture; hide ours.
+                        if matches!(v.state, State::Connected(_)) {
+                            crate::platform::hide_cursor(crate::platform::window_handle(w));
+                        }
                         let p = to_desktop(e.position, v.placement);
                         let mut ops = vec![Operation::MouseMove(p)];
                         // Released outside the desktop: let go there too.

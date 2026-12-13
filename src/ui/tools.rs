@@ -174,6 +174,7 @@ pub struct ToolsView {
     dns_query: Entity<InputState>,
     dns: DnsRun,
     pass_len: Entity<InputState>,
+    pass_words: Entity<InputState>,
     pass_opts: Options,
     password: Option<Zeroizing<String>>,
     _subs: Vec<Subscription>,
@@ -202,6 +203,13 @@ impl ToolsView {
                 .max(passgen::MAX_LEN as f64)
                 .step(1.)
                 .default_value(pass_opts.length.to_string())
+        });
+        let pass_words = cx.new(|cx| {
+            InputState::new(window, cx)
+                .min(passgen::MIN_WORDS as f64)
+                .max(passgen::MAX_WORDS as f64)
+                .step(1.)
+                .default_value(pass_opts.words.to_string())
         });
         let enter = |input: &Entity<InputState>,
                      f: fn(&mut Self, &mut Window, &mut Context<Self>),
@@ -233,6 +241,16 @@ impl ToolsView {
                     this.generate(cx);
                 }
             }),
+            cx.subscribe(&pass_words, |this, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Ok(n) = input.read(cx).value().trim().parse::<usize>()
+                    && (passgen::MIN_WORDS..=passgen::MAX_WORDS).contains(&n)
+                    && n != this.pass_opts.words
+                {
+                    this.pass_opts.words = n;
+                    this.generate(cx);
+                }
+            }),
         ];
         let mut this = Self {
             workspace,
@@ -249,6 +267,7 @@ impl ToolsView {
             dns_query,
             dns: DnsRun::default(),
             pass_len,
+            pass_words,
             pass_opts,
             password: None,
             _subs: subs,
@@ -631,9 +650,15 @@ impl ToolsView {
                     .child(
                         Icon::new(IconName::TriangleAlert)
                             .small()
+                            .flex_none()
                             .text_color(warning),
                     )
-                    .child(t!("tools.ports.hint").to_string()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(t!("tools.ports.hint").to_string()),
+                    ),
             )
             .child(labeled(
                 t!("tools.host").to_string(),
@@ -966,48 +991,79 @@ impl ToolsView {
                             ),
                     ),
             )
-            .child(labeled(
-                t!("tools.password.length").to_string(),
-                div().w(px(140.)).child(
-                    NumberInput::new(&self.pass_len)
-                        .small()
-                        .accessibility_label(t!("tools.password.length").to_string()),
-                ),
+            .child(class(
+                "pw-passphrase",
+                "tools.password.passphrase",
+                o.passphrase,
+                |o, v| o.passphrase = v,
             ))
+            .child(if o.passphrase {
+                labeled(
+                    t!("tools.password.words").to_string(),
+                    div().w(px(140.)).child(
+                        NumberInput::new(&self.pass_words)
+                            .small()
+                            .accessibility_label(t!("tools.password.words").to_string()),
+                    ),
+                )
+                .into_any_element()
+            } else {
+                labeled(
+                    t!("tools.password.length").to_string(),
+                    div().w(px(140.)).child(
+                        NumberInput::new(&self.pass_len)
+                            .small()
+                            .accessibility_label(t!("tools.password.length").to_string()),
+                    ),
+                )
+                .into_any_element()
+            })
             .child(
                 div()
                     .v_flex()
                     .gap_2()
-                    .child(class(
-                        "pw-lower",
-                        "tools.password.lower",
-                        o.lower,
-                        |o, v| o.lower = v,
-                    ))
+                    .when(!o.passphrase, |d| {
+                        d.child(class(
+                            "pw-lower",
+                            "tools.password.lower",
+                            o.lower,
+                            |o, v| o.lower = v,
+                        ))
+                    })
                     .child(class(
                         "pw-upper",
-                        "tools.password.upper",
+                        if o.passphrase {
+                            "tools.password.capitalize"
+                        } else {
+                            "tools.password.upper"
+                        },
                         o.upper,
                         |o, v| o.upper = v,
                     ))
                     .child(class(
                         "pw-digits",
-                        "tools.password.digits",
+                        if o.passphrase {
+                            "tools.password.add_digit"
+                        } else {
+                            "tools.password.digits"
+                        },
                         o.digits,
                         |o, v| o.digits = v,
                     ))
-                    .child(class(
-                        "pw-symbols",
-                        "tools.password.symbols",
-                        o.symbols,
-                        |o, v| o.symbols = v,
-                    ))
-                    .child(class(
-                        "pw-similar",
-                        "tools.password.exclude_similar",
-                        o.exclude_similar,
-                        |o, v| o.exclude_similar = v,
-                    )),
+                    .when(!o.passphrase, |d| {
+                        d.child(class(
+                            "pw-symbols",
+                            "tools.password.symbols",
+                            o.symbols,
+                            |o, v| o.symbols = v,
+                        ))
+                        .child(class(
+                            "pw-similar",
+                            "tools.password.exclude_similar",
+                            o.exclude_similar,
+                            |o, v| o.exclude_similar = v,
+                        ))
+                    }),
             )
             .child(
                 div()

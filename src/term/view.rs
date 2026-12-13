@@ -1733,7 +1733,25 @@ impl TerminalView {
                     .as_ref()
                     .filter(|t| reason.can_edit() && !t.quick)
                     .map(|t| t.conn.id);
-                Some(
+                let notice = notice::notice(
+                    "closed",
+                    reason,
+                    tone,
+                    self.details_open,
+                    self.look.font_family.clone(),
+                    self.toggle_details(cx),
+                    cx,
+                );
+                let failure = reason.is_failure();
+                // A failure (login cancelled or refused, connect error, lost
+                // connection) is a centered dialog like the prompts; a normal
+                // end stays a bar so the output below remains readable.
+                let frame = if failure {
+                    card()
+                        .min_w(px(320.))
+                        .border_color(danger)
+                        .child(notice.w_full())
+                } else {
                     div()
                         .absolute()
                         .top_0()
@@ -1746,59 +1764,61 @@ impl TerminalView {
                         .py_2()
                         .bg(popover)
                         .border_b_1()
-                        .border_color(if reason.is_failure() { danger } else { border })
-                        .child(
-                            notice::notice(
-                                "closed",
-                                reason,
-                                tone,
-                                self.details_open,
-                                self.look.font_family.clone(),
-                                self.toggle_details(cx),
-                                cx,
-                            )
-                            .flex_1(),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .flex_none()
-                                .when_some(edit, |d, id| {
-                                    d.child(
-                                        Button::new("edit-connection")
-                                            .small()
-                                            .outline()
-                                            .label(t!("terminal.edit_connection").to_string())
-                                            .on_click(move |_: &ClickEvent, window, cx| {
-                                                window.dispatch_action(
-                                                    Box::new(EditConnection { id }),
-                                                    cx,
-                                                )
-                                            }),
-                                    )
-                                })
-                                .when(self.target.is_some() || self.local.is_some(), |d| {
-                                    let label = if self.local.is_some() {
-                                        t!("local.restart")
-                                    } else {
-                                        t!("terminal.reconnect")
-                                    };
-                                    d.child(
-                                        Button::new("reconnect")
-                                            .primary()
-                                            .small()
-                                            .label(label.to_string())
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    this.reconnect(window, cx)
-                                                },
-                                            )),
-                                    )
-                                }),
-                        )
-                        .into_any_element(),
-                )
+                        .border_color(border)
+                        .child(notice.flex_1())
+                };
+                let el = frame
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .flex_none()
+                            .when(failure, |d| d.justify_end())
+                            .when(failure, |d| {
+                                d.child(
+                                    Button::new("closed-close")
+                                        .small()
+                                        .label(t!("terminal.close").to_string())
+                                        .on_click(|_: &ClickEvent, window, cx| {
+                                            window.dispatch_action(Box::new(cmd::ClosePane), cx)
+                                        }),
+                                )
+                            })
+                            .when_some(edit, |d, id| {
+                                d.child(
+                                    Button::new("edit-connection")
+                                        .small()
+                                        .outline()
+                                        .label(t!("terminal.edit_connection").to_string())
+                                        .on_click(move |_: &ClickEvent, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(EditConnection { id }),
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(self.target.is_some() || self.local.is_some(), |d| {
+                                let label = if self.local.is_some() {
+                                    t!("local.restart")
+                                } else {
+                                    t!("terminal.reconnect")
+                                };
+                                d.child(
+                                    Button::new("reconnect")
+                                        .primary()
+                                        .small()
+                                        .label(label.to_string())
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.reconnect(window, cx)
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                    .into_any_element();
+                Some(if failure { centered(el) } else { el })
             }
             (None, Phase::Connected) if !self.forward_errors.is_empty() => Some(
                 div()

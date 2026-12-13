@@ -2193,21 +2193,38 @@ impl FilePanelView {
                 .text_color(muted)
                 .child(t!("files.connecting", name = self.name.as_str()).to_string())
                 .into_any_element(),
+            // Centered dialog like the login prompts.
             Phase::Failed(msg) => div()
-                .p_3()
-                .v_flex()
-                .gap_2()
-                .text_sm()
-                .child(div().text_color(danger).child(msg.clone()))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
                 .child(
-                    div().child(
-                        Button::new("files-retry")
-                            .small()
-                            .label(t!("files.retry").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.connect(window, cx)
-                            })),
-                    ),
+                    div()
+                        .v_flex()
+                        .gap_3()
+                        .p_4()
+                        .min_w(px(280.))
+                        .max_w(px(520.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(danger)
+                        .bg(theme.popover)
+                        .shadow(super::menu::flyout_shadow(cx))
+                        .text_sm()
+                        .child(div().text_color(danger).child(msg.clone()))
+                        .child(
+                            div().h_flex().justify_end().child(
+                                Button::new("files-retry")
+                                    .primary()
+                                    .small()
+                                    .label(t!("files.retry").to_string())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.connect(window, cx)
+                                    })),
+                            ),
+                        ),
                 )
                 .into_any_element(),
             Phase::Blocked(msg) => div()

@@ -57,6 +57,7 @@ and the standard license text appears in the same file.
 |---|---|---|---|
 | Lucide icons in `assets/icons/` (all SVGs directly in that folder except `rift-logo*.svg`) | 1.43.0 | ISC | https://github.com/lucide-icons/lucide |
 | Simple Icons logos in `assets/icons/brands/` (all except `windows.svg`) | 16.40.0 (npm `simple-icons`) | CC0-1.0, exceptions below | https://github.com/simple-icons/simple-icons |
+| EFF short wordlist 1 in `assets/wordlists/eff_short_wordlist_1.txt` (password generator passphrase mode), unmodified | 2016 | CC BY 3.0 (Electronic Frontier Foundation) | https://www.eff.org/dice |
 
 The SVGs are copied unmodified from the Lucide set that gpui-kit-assets
 bundles and are compiled into `rift.exe`. ISC License, Copyright (c) 2026

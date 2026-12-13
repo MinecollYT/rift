@@ -220,6 +220,59 @@ pub fn window_handle(window: &Window) -> isize {
     }
 }
 
+/// Window whose cursor is hidden over the client area (0 = none): the RDP
+/// desktop draws the server's cursor itself. One at a time is enough, the
+/// mouse is over one window.
+static HIDE_CURSOR_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Hides the mouse cursor over `hwnd` until the mouse moves again: call it
+/// from every mouse move over the area that should hide it. GPUI has no
+/// hidden cursor style, so a window subclass answers `WM_SETCURSOR`; each
+/// `WM_MOUSEMOVE` clears the flag before GPUI dispatches the move, so the
+/// cursor comes back as soon as the next move is not over that area.
+pub fn hide_cursor(hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursor;
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is a live Rift window; the same proc/id pair is only
+    // replaced by itself, so installing it on every move is harmless.
+    unsafe { SetWindowSubclass(hwnd as _, Some(cursor_subclass), 0x5249_4654, 0) };
+    HIDE_CURSOR_IN.store(hwnd, Ordering::Relaxed);
+    // SAFETY: a null cursor hides it until the next WM_SETCURSOR.
+    unsafe { SetCursor(std::ptr::null_mut()) };
+}
+
+unsafe extern "system" fn cursor_subclass(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    /// `WM_MOUSELEAVE` (winuser.h); not exported by windows-sys 0.101.
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTCLIENT, SetCursor, WM_MOUSEMOVE, WM_SETCURSOR,
+    };
+    if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
+        let _ =
+            HIDE_CURSOR_IN.compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let hidden = HIDE_CURSOR_IN.load(Ordering::Relaxed) == hwnd as isize;
+    if msg == WM_SETCURSOR && hidden && (lparam & 0xffff) as u32 == HTCLIENT {
+        // SAFETY: plain Win32 call on the UI thread.
+        unsafe { SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
+    // SAFETY: forwards the message unchanged to the next window procedure.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
 /// Whether Windows Hello (face, fingerprint or PIN) is set up for this
 /// user. `Err` says why not. Blocking WinRT call: never on the UI thread.
 pub fn hello_available() -> Result<(), String> {

@@ -950,7 +950,7 @@ impl Render for ConnectionEditor {
                         .id("plain-ftp-warning")
                         .h_flex()
                         .gap_2()
-                        .items_start()
+                        .items_center()
                         .p_2()
                         .rounded_md()
                         .border_1()
@@ -960,7 +960,13 @@ impl Render for ConnectionEditor {
                                 .flex_none()
                                 .text_color(warning),
                         )
-                        .child(div().text_sm().child(l("transfer.plain_warning"))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .child(l("transfer.plain_warning")),
+                        ),
                 )
             })
             .child(
@@ -1170,7 +1176,7 @@ impl Render for ConnectionEditor {
                             .id("forward-agent-warning")
                             .h_flex()
                             .gap_2()
-                            .items_start()
+                            .items_center()
                             .p_2()
                             .rounded_md()
                             .border_1()
@@ -1180,7 +1186,13 @@ impl Render for ConnectionEditor {
                                     .flex_none()
                                     .text_color(warning),
                             )
-                            .child(div().text_sm().child(l("agent_forward.warning"))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(l("agent_forward.warning")),
+                            ),
                     )
                 })
                 .child(field().label(l("editor.startup_command")).child(input(

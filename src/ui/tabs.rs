@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
-    EventEmitter, FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px, relative, rgb,
+    EventEmitter, FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
+    rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -1538,10 +1539,13 @@ impl TabsView {
                     })
                     .bg(if session { surf.terminal } else { surf.layer })
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| this.focus_pane(pane, window, cx)),
-            )
+            // Capture phase: the pane takes focus first, then the clicked
+            // control (an input in Tools, Files, Settings) can take it from there.
+            .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if ev.button == MouseButton::Left {
+                    this.focus_pane(pane, window, cx)
+                }
+            }))
             .on_drag_move(
                 cx.listener(move |this, ev: &DragMoveEvent<PaneDrag>, _, cx| {
                     this.track_drop(pane, ev.bounds, ev.event.position, cx)
