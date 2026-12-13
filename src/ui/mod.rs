@@ -15,6 +15,7 @@ pub mod menu;
 pub mod notice;
 pub mod panes;
 pub mod profile_share;
+pub mod quick_connect;
 pub mod settings;
 pub mod sidebar;
 pub mod style;

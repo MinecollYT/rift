@@ -30,6 +30,7 @@ use super::dialogs;
 use super::icons;
 use super::macros::{self as macros_ui, RunItem};
 use super::panes::{Axis, Direction};
+use super::quick_connect::{self, QuickConnectEvent, QuickConnectView, SavedMatch};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
@@ -43,7 +44,7 @@ use crate::model::{
 };
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
-use crate::term::view::{EditConnection, Target, TerminalView};
+use crate::term::view::{EditConnection, SaveQuickConnection, Target, TerminalView};
 use crate::widgets::config::WidgetPlace;
 use crate::{i18n, platform, update};
 
@@ -672,7 +673,71 @@ impl Workspace {
             login,
             opts: ConnectOptions::from_settings(&self.config.settings),
             jumps,
+            quick: false,
         })
+    }
+
+    /// An unsaved connection to `spec` (quick connect, link): defaults
+    /// from the settings, agent keys first, then the password is asked.
+    /// Nothing is saved: the fresh id owns no secrets.
+    pub fn quick_target(&self, spec: &crate::link::HostSpec) -> Target {
+        let s = &self.config.settings;
+        let conn = Connection {
+            host: spec.host.clone(),
+            port: spec.port_or(s),
+            credentials: crate::model::Credentials::Own(crate::model::Login {
+                username: spec.user_or(s),
+                auth: Auth::Agent,
+                public_key: None,
+            }),
+            keepalive_secs: s.default_keepalive_secs,
+            ..Connection::default()
+        };
+        Target {
+            login: crate::credentials::resolve(&conn, &[]),
+            conn,
+            opts: ConnectOptions::from_settings(s),
+            jumps: Ok(Vec::new()),
+            quick: true,
+        }
+    }
+
+    /// Puts `entry` first in the quick connect history (in config.toml).
+    /// `None` if nothing changed; run the write like [`Self::edit_settings`].
+    pub fn push_quick_history(&mut self, entry: String) -> Option<io::Result<ConfigWrite>> {
+        let before = self.config.quick_connect_history.clone();
+        crate::link::push_history(
+            &mut self.config.quick_connect_history,
+            entry,
+            QUICK_HISTORY_LEN,
+        );
+        (self.config.quick_connect_history != before).then(|| self.queue_config())
+    }
+
+    /// Empties the quick connect history.
+    pub fn clear_quick_history(&mut self) -> Option<io::Result<ConfigWrite>> {
+        if self.config.quick_connect_history.is_empty() {
+            return None;
+        }
+        self.config.quick_connect_history.clear();
+        Some(self.queue_config())
+    }
+}
+
+/// Entries kept in the quick connect history.
+pub const QUICK_HISTORY_LEN: usize = 10;
+
+/// Runs a queued config.toml write off the UI thread; failures are logged
+/// (the value stays in memory for this session).
+fn write_config_later(write: Option<io::Result<ConfigWrite>>, cx: &App) {
+    if let Some(Ok(write)) = write {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = write.run() {
+                    eprintln!("could not save config.toml: {e}");
+                }
+            })
+            .detach();
     }
 }
 
@@ -802,6 +867,14 @@ pub struct RiftApp {
     /// Plain FTP connections whose cleartext warning was accepted since
     /// Rift started (with [`PlainFtpWarning::OncePerRun`]; never stored).
     plain_ftp_confirmed: HashSet<Uuid>,
+    /// Quick connect field (drawn by the sidebar).
+    quick: Entity<QuickConnectView>,
+    /// `ssh://` link from the command line, handled once the window is up.
+    pending_link: Option<String>,
+    /// `ssh_link_handler` as last applied to the registry.
+    link_handler: bool,
+    /// Receives links handed over by later starts (see `platform::instance`).
+    _link_task: Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -871,7 +944,10 @@ impl RiftApp {
         let side_area = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::Sidebar, cx));
         sidebar.update(cx, |s, cx| s.set_widgets(side_area.into(), cx));
         let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));
+        let quick = cx.new(|cx| QuickConnectView::new(workspace.clone(), window, cx));
+        sidebar.update(cx, |s, cx| s.set_quick(quick.clone().into(), cx));
         let subs = vec![
+            cx.subscribe_in(&quick, window, Self::on_quick),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe(&workspace, |_, ws, cx| {
                 sync_macro_keys(&ws, cx);
@@ -911,6 +987,8 @@ impl RiftApp {
                 .unwrap_or(true)
         });
         Self::check_for_update(cx);
+        let link_task = Self::listen_for_links(window, cx);
+        let link_handler = workspace.read(cx).config.settings.ssh_link_handler;
         let mut app = Self {
             workspace,
             sidebar,
@@ -926,6 +1004,10 @@ impl RiftApp {
             term_font: String::new(),
             _term_font_task: None,
             plain_ftp_confirmed: HashSet::new(),
+            quick,
+            pending_link: None,
+            link_handler,
+            _link_task: link_task,
             _subs: subs,
         };
         app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
@@ -942,6 +1024,135 @@ impl RiftApp {
         match &self.welcome {
             Some(w) => w.focus_handle(cx),
             None => self.sidebar.read(cx).list_focus().clone(),
+        }
+    }
+
+    /// An `ssh://` link from the command line; its confirm dialog opens
+    /// with the first frame (dialogs need the window's root).
+    pub fn queue_link(&mut self, url: String) {
+        self.pending_link = Some(url);
+    }
+
+    /// Starts the single-instance pipe (background thread) and hands its
+    /// links to [`Self::handle_link`], with the window brought to the front.
+    fn listen_for_links(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        platform::instance::serve(move |url| {
+            let _ = tx.send(url);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = rx.recv().await {
+                let alive = this.update_in(cx, |app, window, cx| {
+                    window.activate_window();
+                    app.handle_link(&url, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_quick(
+        &mut self,
+        _: &Entity<QuickConnectView>,
+        ev: &QuickConnectEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            QuickConnectEvent::Connect(text) => match crate::link::parse(text) {
+                Ok(spec) => self.quick_connect(&spec, window, cx),
+                Err(e) => window
+                    .push_notification(t!("quick.invalid", reason = t!(e.key())).to_string(), cx),
+            },
+            QuickConnectEvent::ClearHistory => {
+                let write = self.workspace.update(cx, |ws, cx| {
+                    cx.notify();
+                    ws.clear_quick_history()
+                });
+                write_config_later(write, cx);
+            }
+        }
+    }
+
+    /// Opens an unsaved session to `spec` and remembers it in the history.
+    fn quick_connect(
+        &mut self,
+        spec: &crate::link::HostSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.workspace.read(cx).quick_target(spec);
+        let write = self.workspace.update(cx, |ws, cx| {
+            cx.notify();
+            ws.push_quick_history(spec.canonical())
+        });
+        write_config_later(write, cx);
+        self.open(target, false, window, cx);
+    }
+
+    /// An `ssh://` link (start argument or handed over): never connects
+    /// without a click. Invalid links only get a notification.
+    fn handle_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = match crate::link::parse(url) {
+            Ok(spec) => spec,
+            Err(e) => {
+                window.push_notification(
+                    t!("quick.link_invalid", reason = t!(e.key())).to_string(),
+                    cx,
+                );
+                return;
+            }
+        };
+        let ws = self.workspace.read(cx);
+        let settings = &ws.config.settings;
+        let target = spec.effective(settings);
+        let saved = spec
+            .matches(&ws.profile, settings)
+            .first()
+            .map(|c| SavedMatch {
+                id: c.id,
+                name: display_name(c).to_string(),
+            });
+        let (this, this2) = (cx.weak_entity(), cx.weak_entity());
+        quick_connect::confirm_link(
+            window,
+            cx,
+            target,
+            saved,
+            move |window, cx| {
+                this.update(cx, |app, cx| app.quick_connect(&spec, window, cx))
+                    .ok();
+            },
+            move |id, window, cx| {
+                this2
+                    .update(cx, |app, cx| {
+                        if let Some(target) = app.workspace.read(cx).target(id) {
+                            app.open(target, false, window, cx);
+                        }
+                    })
+                    .ok();
+            },
+        );
+    }
+
+    /// Registers or removes the `ssh://` handler when the setting changed.
+    fn sync_link_handler(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if on == self.link_handler {
+            return;
+        }
+        self.link_handler = on;
+        let result = if on {
+            std::env::current_exe().and_then(|exe| platform::ssh_handler::register(&exe))
+        } else {
+            platform::ssh_handler::unregister()
+        };
+        if let Err(e) = result {
+            window.push_notification(
+                t!("quick.handler_error", error = e.to_string()).to_string(),
+                cx,
+            );
         }
     }
 
@@ -1103,6 +1314,7 @@ impl RiftApp {
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         apply_window_theme(s, window, cx);
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
+        self.sync_link_handler(s.ssh_link_handler, window, cx);
         self.sync_background(s, false, window, cx);
         let keys = macros::shortcuts(&self.workspace.read(cx).profile);
         crate::keymap::rebind(s, &keys, cx);
@@ -1842,7 +2054,12 @@ fn log_first_frame() {
 }
 
 impl Render for RiftApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(url) = self.pending_link.take() {
+            cx.defer_in(window, move |this, window, cx| {
+                this.handle_link(&url, window, cx)
+            });
+        }
         let probe = first_frame_probe(self.painted.clone());
         if let Some(welcome) = self.welcome.clone() {
             // No window shortcuts while the welcome page is up.
@@ -1887,6 +2104,12 @@ impl Render for RiftApp {
             .on_action(
                 cx.listener(|this, _: &cmd::RunMacro, window, cx| this.run_macro_popup(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &cmd::QuickConnect, window, cx| {
+                this.quick.update(cx, |q, cx| q.focus(window, cx))
+            }))
+            .on_action(cx.listener(|this, a: &SaveQuickConnection, window, cx| {
+                this.open_editor(a.conn.clone(), true, None, None, window, cx)
+            }))
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)
             }))

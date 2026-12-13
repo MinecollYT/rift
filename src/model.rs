@@ -192,6 +192,8 @@ pub enum Action {
     DuplicateTab,
     /// Opens the macro list ("Run macro...").
     RunMacro,
+    /// Focuses the quick connect field.
+    QuickConnect,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -271,6 +273,8 @@ pub struct Settings {
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
     /// Server widgets (sidebar area, status bar).
     pub widgets: WidgetSettings,
+    /// Rift is registered as the `ssh://` link handler (HKCU). Off by default.
+    pub ssh_link_handler: bool,
 }
 
 impl Default for Settings {
@@ -305,6 +309,7 @@ impl Default for Settings {
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
+            ssh_link_handler: false,
         }
     }
 }
@@ -316,6 +321,9 @@ pub struct Config {
     pub version: u32,
     pub settings: Settings,
     pub active_profile: String,
+    /// Last quick connect targets (`user@host:port`), newest first. No secrets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quick_connect_history: Vec<String>,
 }
 
 impl Default for Config {
@@ -324,6 +332,7 @@ impl Default for Config {
             version: 1,
             settings: Settings::default(),
             active_profile: "default".into(),
+            quick_connect_history: Vec::new(),
         }
     }
 }

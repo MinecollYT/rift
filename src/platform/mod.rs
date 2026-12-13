@@ -6,6 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
+pub mod instance;
+#[cfg(windows)]
+pub mod ssh_handler;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows as sys;
