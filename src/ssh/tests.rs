@@ -468,6 +468,7 @@ fn opts(env: &Env) -> ConnectOptions {
         connect_timeout: Duration::from_secs(5),
         known_hosts: env.known_hosts.clone(),
         remember_unlocked_keys: false,
+        allow_network_key_paths: false,
     }
 }
 
@@ -1582,6 +1583,7 @@ async fn login_time(
             connect_timeout: Duration::from_secs(10),
             known_hosts: kh,
             remember_unlocked_keys: false,
+            allow_network_key_paths: false,
         };
         let mut c = conn(port);
         c.host = host.into();

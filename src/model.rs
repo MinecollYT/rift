@@ -231,6 +231,10 @@ pub struct Settings {
     /// Keep decrypted private keys in memory until Rift exits so later
     /// connects skip the passphrase and the KDF. Never on disk. Off by default.
     pub remember_unlocked_keys: bool,
+    /// Allow key files on UNC paths (`\\server\share\key`). Off by default:
+    /// opening such a path makes Windows send the user's NTLM credentials to
+    /// that server.
+    pub allow_network_key_paths: bool,
     pub confirm_close: bool,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
@@ -265,6 +269,7 @@ impl Default for Settings {
             default_keepalive_secs: 30,
             connect_timeout_secs: 10,
             remember_unlocked_keys: false,
+            allow_network_key_paths: false,
             confirm_close: true,
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),

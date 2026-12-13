@@ -281,6 +281,40 @@ pub(super) async fn authenticate<H: Handler>(
     password_auth(h, &user, host, owner, false, Some(why), events).await
 }
 
+/// A UNC or device path (`\\server\share`, `\\?\UNC\...`, `\\.\...`); a
+/// long local path (`\\?\C:\...`) is fine. Opening a UNC path makes Windows
+/// log in to that server with the user's NTLM credentials. Mapped drive
+/// letters count as local: the user connected that drive on purpose.
+fn is_network_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let Some(rest) = s.strip_prefix("\\\\") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    let long_local =
+        b.len() >= 4 && b[0] == b'?' && b[1] == b'\\' && b[2].is_ascii_alphabetic() && b[3] == b':';
+    !long_local
+}
+
+/// `path` or a symlink chain starting at it points to a network path.
+/// `read_link` does not open the target, so the check itself sends nothing.
+// ponytail: follows links of the file itself only, a junction on a parent
+// folder to a share is not seen; walk the ancestors if that ever matters.
+fn reaches_network(path: &std::path::Path) -> bool {
+    let mut p = path.to_path_buf();
+    for _ in 0..8 {
+        if is_network_path(&p) {
+            return true;
+        }
+        match std::fs::read_link(&p) {
+            Ok(target) if target.is_absolute() => p = target,
+            Ok(target) => p = p.parent().map_or(target.clone(), |d| d.join(&target)),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// `Ok(None)`: the key could not be tried.
 async fn key_auth<H: Handler>(
     h: &mut Handle<H>,
@@ -295,6 +329,13 @@ async fn key_auth<H: Handler>(
     let (text, source_text) = match source {
         KeySource::File { path } => {
             let shown = path.display().to_string();
+            if !opts.allow_network_key_paths && reaches_network(path) {
+                return Err(
+                    ConnectError::new(ErrorKind::KeyFile, t!("ssh.err.key_network"))
+                        .hint(t!("ssh.hint.key_network"))
+                        .detail(label.clone(), &shown),
+                );
+            }
             let text = std::fs::read_to_string(path).map_err(|e| {
                 let headline = if e.kind() == std::io::ErrorKind::NotFound {
                     t!("ssh.err.key_not_found")
@@ -753,5 +794,49 @@ impl RsaHash {
             }
         };
         (server != tried).then_some(server)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_network_path, reaches_network};
+    use std::path::Path;
+
+    #[test]
+    fn network_paths() {
+        for p in [
+            r"\\server\share\id",
+            r"\\?\UNC\server\share\id",
+            r"\\.\pipe\x",
+            "//server/share/id",
+        ] {
+            assert!(is_network_path(Path::new(p)), "{p}");
+        }
+        for p in [
+            r"C:\Users\a\.ssh\id",
+            r"\\?\C:\long\id",
+            r"Z:\keys\id",
+            "id",
+        ] {
+            assert!(!is_network_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn symlink_to_a_share_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("id");
+        // Creating symlinks needs developer mode or admin on Windows.
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(r"\\server\share\id", &link);
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink("//server/share/id", &link);
+        if made.is_err() {
+            return;
+        }
+        assert!(reaches_network(&link));
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        assert!(!reaches_network(&plain));
     }
 }

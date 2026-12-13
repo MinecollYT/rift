@@ -86,6 +86,8 @@ pub struct ConnectOptions {
     /// Keep decrypted private keys in memory for later connects
     /// (`Settings::remember_unlocked_keys`, see `key_cache`).
     pub remember_unlocked_keys: bool,
+    /// `Settings::allow_network_key_paths`.
+    pub allow_network_key_paths: bool,
 }
 
 impl ConnectOptions {
@@ -94,6 +96,7 @@ impl ConnectOptions {
             connect_timeout: Duration::from_secs(u64::from(settings.connect_timeout_secs.max(1))),
             known_hosts: crate::platform::known_hosts_path(),
             remember_unlocked_keys: settings.remember_unlocked_keys,
+            allow_network_key_paths: settings.allow_network_key_paths,
         }
     }
 }

@@ -927,3 +927,7 @@ transfer.err.sftp_unavailable: "Der Server bietet auf dieser Verbindung kein SFT
 transfer.err.cert_untrusted: "Dem Serverzertifikat wird nicht vertraut (%{reason}). Prüfe den Fingerabdruck, bevor du ihm vertraust."
 transfer.err.cert_mismatch: "Das Serverzertifikat hat sich geändert, seit du ihm vertraut hast. Die Verbindung wurde blockiert."
 transfer.err.tls: "Die Verschlüsselung ließ sich nicht aufbauen: %{error}"
+settings.allow_network_key_paths: "Schlüsseldateien auf Netzwerkfreigaben erlauben"
+settings.allow_network_key_paths_desc: "Erlaubt Schlüsseldateien unter einem UNC-Pfad wie \\\\server\\freigabe\\id_ed25519. Standardmäßig aus: Beim Öffnen so eines Pfads schickt Windows deine Windows-Anmeldung an diesen Server. Verbundene Laufwerksbuchstaben (Z:) gehen immer."
+ssh.err.key_network: "Schlüsseldatei liegt auf einer Netzwerkfreigabe"
+ssh.hint.key_network: "Kopiere den Schlüssel auf diesen PC oder erlaube Netzwerk-Schlüsseldateien unter Einstellungen > Sicherheit, wenn du der Freigabe vertraust."

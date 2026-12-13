@@ -1815,19 +1815,34 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
                 )
                 .field(field!(connect_timeout_secs)),
             ),
-        Section::new().title("settings.group.security").row(
-            Row::new(
-                "remember-unlocked-keys",
-                RiftIcon::Lock,
-                "settings.remember_unlocked_keys",
-                Control::Switch(
-                    |s| s.remember_unlocked_keys,
-                    |s, v| s.remember_unlocked_keys = v,
-                ),
+        Section::new()
+            .title("settings.group.security")
+            .row(
+                Row::new(
+                    "remember-unlocked-keys",
+                    RiftIcon::Lock,
+                    "settings.remember_unlocked_keys",
+                    Control::Switch(
+                        |s| s.remember_unlocked_keys,
+                        |s, v| s.remember_unlocked_keys = v,
+                    ),
+                )
+                .desc("settings.remember_unlocked_keys_desc")
+                .field(field!(remember_unlocked_keys)),
             )
-            .desc("settings.remember_unlocked_keys_desc")
-            .field(field!(remember_unlocked_keys)),
-        ),
+            .row(
+                Row::new(
+                    "allow-network-key-paths",
+                    RiftIcon::ShieldAlert,
+                    "settings.allow_network_key_paths",
+                    Control::Switch(
+                        |s| s.allow_network_key_paths,
+                        |s, v| s.allow_network_key_paths = v,
+                    ),
+                )
+                .desc("settings.allow_network_key_paths_desc")
+                .field(field!(allow_network_key_paths)),
+            ),
         Section::new().title("settings.group.closing").row(
             Row::new(
                 "confirm-close",
