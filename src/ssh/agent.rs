@@ -42,6 +42,27 @@ pub async fn connect_all() -> Vec<Client> {
     found
 }
 
+/// One fresh agent connection for a forwarded agent channel. `pipe`:
+/// only this named pipe (tests); `None`: the OpenSSH pipe, then Pageant.
+pub async fn connect_one(pipe: Option<&str>) -> Option<Client> {
+    #[cfg(windows)]
+    {
+        use tokio::time::timeout;
+        let path = pipe.unwrap_or(OPENSSH_PIPE);
+        if let Ok(Ok(c)) = timeout(CONNECT_TIMEOUT, AgentClient::connect_named_pipe(path)).await {
+            return Some(c.dynamic());
+        }
+        if pipe.is_none()
+            && let Ok(Ok(c)) = timeout(CONNECT_TIMEOUT, AgentClient::connect_pageant()).await
+        {
+            return Some(c.dynamic());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pipe;
+    None
+}
+
 /// Plain public keys (no certificates) of every reachable agent, deduplicated,
 /// with the agent's comment. For the welcome page, never on the startup path.
 pub async fn list_keys() -> Vec<(PublicKey, String)> {

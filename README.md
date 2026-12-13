@@ -83,6 +83,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - Keys: import a file, paste a key (OpenSSH or PEM), generate an Ed25519 key, or point to a key file
   on disk (only the path is stored). Optional saved passphrase. Copy the public key with one click.
 - SSH agent: Windows OpenSSH agent or Pageant, optionally limited to one public key.
+- Agent forwarding (`ssh -A`): per connection, off by default, only to the target (never to jump
+  hosts). Root on that server can use your keys while you are connected; the editor warns. Profile
+  and ssh config imports never turn it on.
 - An empty user name is asked on connect. Identities can be edited, duplicated and deleted; the page
   shows how many connections use each one.
 - Optional "Remember unlocked keys": a key unlocked once stays decrypted in memory until Rift closes,

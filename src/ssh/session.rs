@@ -17,6 +17,7 @@ use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use super::agent_forward::AgentForward;
 use super::auth::AuthFallback;
 use super::error::{ConnectError, ErrorKind, duration_text};
 use super::forward::{self, Remote};
@@ -88,6 +89,9 @@ pub struct ConnectOptions {
     pub remember_unlocked_keys: bool,
     /// `Settings::allow_network_key_paths`.
     pub allow_network_key_paths: bool,
+    /// Agent that forwarded agent channels go to: `None` = the OpenSSH
+    /// pipe, then Pageant; `Some` = only this named pipe (tests).
+    pub agent_pipe: Option<String>,
 }
 
 impl ConnectOptions {
@@ -97,6 +101,7 @@ impl ConnectOptions {
             known_hosts: crate::platform::known_hosts_path(),
             remember_unlocked_keys: settings.remember_unlocked_keys,
             allow_network_key_paths: settings.allow_network_key_paths,
+            agent_pipe: None,
         }
     }
 }
@@ -273,9 +278,13 @@ async fn run(
 ) -> ConnectError {
     // Remote forwards the target's server accepted (filled by `forward::run`).
     let remote = Arc::new(Remote::default());
+    // Agent forwarding, only when the user turned it on (target only).
+    let agent = conn
+        .forward_agent
+        .then(|| AgentForward::new(opts.agent_pipe.clone(), events.clone()));
     // Connect and log in, while still honouring Close and remembering resizes.
     let established = {
-        let setup = establish(&jumps, &conn, &login, size, &opts, events, &remote);
+        let setup = establish(&jumps, &conn, &login, size, &opts, events, &remote, &agent);
         tokio::pin!(setup);
         loop {
             tokio::select! {
@@ -326,6 +335,8 @@ async fn run(
             opts.connect_timeout,
         )))
     });
+    // Aborted with the session, so a late notice never follows `Closed`.
+    let _agent_probe = agent.clone().map(|a| AbortOnDrop(tokio::spawn(a.probe())));
     if size != opened_size {
         let _ = channel
             .window_change(u32::from(size.0), u32::from(size.1), 0, 0)
@@ -531,7 +542,9 @@ pub(super) const KEX_ORDER: &[russh::kex::Name] = &[
 
 /// Every hop in turn (TCP to the first, then a tunnel through the one
 /// before), each with its own host key check and login; then PTY + shell
-/// on the target.
+/// on the target. `agent`: forward the agent to the target (never to a
+/// jump host).
+#[allow(clippy::too_many_arguments)]
 async fn establish(
     jumps: &[Hop],
     conn: &Connection,
@@ -540,6 +553,7 @@ async fn establish(
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
     remote: &Arc<Remote>,
+    agent: &Option<Arc<AgentForward>>,
 ) -> Result<Established, ConnectError> {
     let hops = jumps
         .iter()
@@ -576,8 +590,10 @@ async fn establish(
         } else {
             Arc::new(Remote::default())
         };
+        // Jump hosts only relay; they never see the agent.
+        let hop_agent = if last { agent.clone() } else { None };
         let result = match stream {
-            Ok(stream) => log_in(stream, hop, hop_login, opts, events, forwards).await,
+            Ok(stream) => log_in(stream, hop, hop_login, opts, events, forwards, hop_agent).await,
             Err(e) => Err(e),
         };
         match result {
@@ -616,6 +632,12 @@ async fn establish(
                 .detail(t!("ssh.detail.error"), e)
         })?;
         step.store(1, Ordering::Relaxed);
+        // Before pty-req, without a reply, as OpenSSH does.
+        if agent.is_some() {
+            ch.agent_forward(false)
+                .await
+                .map_err(|e| ConnectError::lost(&e))?;
+        }
         // pty-req and shell go out back to back (as OpenSSH does): one round
         // trip less. Replies come in request order (RFC 4254 5.4), and any
         // Failure closes the session, so the counting below is enough.
@@ -703,6 +725,7 @@ async fn log_in(
     opts: &ConnectOptions,
     events: &mpsc::Sender<SessionEvent>,
     remote: Arc<Remote>,
+    agent: Option<Arc<AgentForward>>,
 ) -> Result<(Handle<ClientHandler>, Vec<u8>), ConnectError> {
     let host = conn.host.trim();
     let port = conn.port;
@@ -730,6 +753,7 @@ async fn log_in(
         events: events.clone(),
         shared: shared.clone(),
         remote,
+        agent: agent.clone(),
     };
 
     let handshake = client::connect_stream(config, stream, handler);
@@ -760,6 +784,9 @@ async fn log_in(
         }
     };
     let server = banner();
+    if let Some(agent) = &agent {
+        agent.bind(handle.agent_session_binding());
+    }
 
     if let Err(reason) = auth::authenticate(
         &mut handle,
@@ -840,6 +867,8 @@ struct ClientHandler {
     shared: Arc<Shared>,
     /// Remote forwards of this session (empty for a jump host).
     remote: Arc<Remote>,
+    /// Agent forwarding; `None` (off, or a jump host) refuses agent channels.
+    agent: Option<Arc<AgentForward>>,
 }
 
 impl ClientHandler {
@@ -959,6 +988,20 @@ impl client::Handler for ClientHandler {
         if let Some((host, port)) = self.remote.destination(connected_port) {
             reply.accept().await;
             tokio::spawn(forward::serve_remote(channel, host, port));
+        }
+        Ok(())
+    }
+
+    /// The server wants the agent. russh accepts by default; here only a
+    /// session with forwarding on does (dropping `reply` refuses).
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(agent) = &self.agent {
+            agent.clone().serve(channel, reply);
         }
         Ok(())
     }

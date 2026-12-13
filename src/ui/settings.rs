@@ -1854,6 +1854,19 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
                 )
                 .desc("settings.allow_network_key_paths_desc")
                 .field(field!(allow_network_key_paths)),
+            )
+            .row(
+                Row::new(
+                    "forward-agent-default",
+                    RiftIcon::ShieldAlert,
+                    "settings.forward_agent_default",
+                    Control::Switch(
+                        |s| s.forward_agent_default,
+                        |s, v| s.forward_agent_default = v,
+                    ),
+                )
+                .desc("settings.forward_agent_default_desc")
+                .field(field!(forward_agent_default)),
             ),
         Section::new()
             .title("settings.group.file_transfer")

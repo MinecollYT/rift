@@ -206,6 +206,8 @@ pub enum AutoRun {
     Forward { connection: String, spec: String },
     /// Connection `connection` is routed through the saved connection `via`.
     Jump { connection: String, via: String },
+    /// Connection `connection` forwards the local SSH agent to its server.
+    AgentForward { connection: String },
 }
 
 fn forward_spec(f: &crate::model::Forward) -> String {
@@ -826,6 +828,13 @@ fn auto_run(p: &Profile) -> Vec<AutoRun> {
             via,
         })
     });
+    let agents = p
+        .connections
+        .iter()
+        .filter(|c| c.forward_agent)
+        .map(|c| AutoRun::AgentForward {
+            connection: label(c),
+        });
     let widgets = p
         .custom_widgets
         .iter()
@@ -844,14 +853,16 @@ fn auto_run(p: &Profile) -> Vec<AutoRun> {
     startup
         .chain(forwards)
         .chain(jumps)
+        .chain(agents)
         .chain(widgets)
         .chain(shortcuts)
         .collect()
 }
 
-/// Imports without the user's opt-in: startup commands, port forwards and
-/// jump hosts are left out (a remote forward reaches into this PC's network,
-/// a jump host sees the first connect to a new target), command widgets
+/// Imports without the user's opt-in: startup commands, port forwards,
+/// jump hosts and agent forwarding are left out (a remote forward reaches
+/// into this PC's network, a jump host sees the first connect to a new
+/// target, a forwarded agent signs for the server), command widgets
 /// switched off, macro shortcuts removed (the macros stay and can be run
 /// from the macro list).
 pub fn disable_auto_run(p: &mut Profile) {
@@ -859,6 +870,7 @@ pub fn disable_auto_run(p: &mut Profile) {
         c.startup_command.clear();
         c.forwards.clear();
         c.jump_host = None;
+        c.forward_agent = false;
     }
     for w in &mut p.custom_widgets {
         w.enabled = false;
@@ -1514,6 +1526,28 @@ save_password = true
                 .iter()
                 .all(|c| c.forwards.is_empty() && c.jump_host.is_none())
         );
+    }
+
+    #[test]
+    fn imported_agent_forwarding_needs_the_opt_in() {
+        let mut p = sample();
+        p.connections[0].forward_agent = true;
+        let mut prep = prepare(
+            Bundle {
+                profile: p,
+                secrets: vec![],
+            },
+            "work",
+            &[],
+        );
+        let name = prep.profile.connections[0].name.clone();
+        assert!(
+            prep.preview
+                .auto_run
+                .contains(&AutoRun::AgentForward { connection: name })
+        );
+        disable_auto_run(&mut prep.profile);
+        assert!(prep.profile.connections.iter().all(|c| !c.forward_agent));
     }
 
     #[test]

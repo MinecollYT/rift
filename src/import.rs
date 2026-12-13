@@ -109,6 +109,9 @@ pub enum Reason {
     /// `ProxyJump` (as written) matches no imported or saved connection, or
     /// the chain cannot be built from them; imported without jump host.
     JumpUnresolved(String),
+    /// `ForwardAgent` is on in the config. Never taken over: the user turns
+    /// it on per connection after deciding to trust that server's root.
+    AgentForwardOff,
 }
 
 impl Reason {
@@ -124,6 +127,7 @@ impl Reason {
             Reason::PpkKey => t!("import.reason.ppk").to_string(),
             Reason::Duplicate => t!("import.reason.duplicate").to_string(),
             Reason::JumpUnresolved(j) => t!("import.reason.jump_unresolved", jump = j).to_string(),
+            Reason::AgentForwardOff => t!("import.reason.agent_forward_off").to_string(),
         }
     }
 }
@@ -388,6 +392,10 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
         if first(&opt.to_lowercase()).is_some_and(|v| !v.eq_ignore_ascii_case("none")) {
             p.skip(alias, Reason::Unsupported(opt.to_string()));
         }
+    }
+    // `yes`, a socket path or `$VAR` all turn it on in OpenSSH.
+    if first("forwardagent").is_some_and(|v| !v.eq_ignore_ascii_case("no")) {
+        p.skip(alias, Reason::AgentForwardOff);
     }
     let proxy_jump = first("proxyjump")
         .filter(|v| !v.eq_ignore_ascii_case("none"))
@@ -1123,6 +1131,22 @@ HOST=\"my host\" plain
                 ("inner".into(), Reason::Unsupported("LocalForward".into())),
             ]
         );
+    }
+
+    #[test]
+    fn forward_agent_is_reported_and_stays_off() {
+        let cfg = "Host a\n ForwardAgent yes\nHost b\n ForwardAgent no\nHost c\n ForwardAgent ~/agent.sock\n";
+        let mut profile = Profile::default();
+        let p = import_into(cfg, &mut profile);
+        assert_eq!(
+            reasons(&p),
+            vec![
+                ("a".into(), Reason::AgentForwardOff),
+                ("c".into(), Reason::AgentForwardOff),
+            ]
+        );
+        assert_eq!(profile.connections.len(), 3);
+        assert!(profile.connections.iter().all(|c| !c.forward_agent));
     }
 
     /// Parses `cfg`, prepares it against `profile` and applies it.
