@@ -105,6 +105,20 @@ pub fn font_family_installed(family: &str) -> bool {
         || find(DWRITE_FACTORY_TYPE_ISOLATED, true).unwrap_or(false)
 }
 
+/// Whether Windows "Show animations in Windows" is on
+/// (`SPI_GETCLIENTAREAANIMATION`). Off means reduced motion. On if the call
+/// fails.
+pub fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: i32 = 1;
+    // SAFETY: the out pointer is a valid BOOL for the duration of the call.
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    ok == 0 || on != 0
+}
+
 /// Plays the default system sound (terminal bell).
 pub fn beep() {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;

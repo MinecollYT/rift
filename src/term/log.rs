@@ -10,9 +10,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -172,6 +172,8 @@ fn create_unique(dir: &Path, stem: &str) -> io::Result<(File, PathBuf)> {
 pub struct SessionLog {
     tx: SyncSender<Vec<u8>>,
     dropped: Arc<AtomicU64>,
+    /// The log file, once the writer has created it.
+    path: Arc<OnceLock<PathBuf>>,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "only tests wait for the writer")
@@ -192,10 +194,13 @@ impl SessionLog {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
+        let path = Arc::new(OnceLock::new());
+        let created = path.clone();
         let stem = file_stem(name, &time);
         let run = move || -> io::Result<()> {
             fs::create_dir_all(&dir)?;
-            let (file, _) = create_unique(&dir, &stem)?;
+            let (file, file_path) = create_unique(&dir, &stem)?;
+            let _ = created.set(file_path);
             let mut out = BufWriter::with_capacity(64 * 1024, file);
             let mut strip = (format == LogFormat::Plain).then(Stripper::default);
             loop {
@@ -230,8 +235,14 @@ impl SessionLog {
         Self {
             tx,
             dropped,
+            path,
             writer,
         }
+    }
+
+    /// The log file; `None` until the writer has created it.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.path.get().cloned()
     }
 
     /// Queues output for the file; never blocks.
@@ -350,6 +361,7 @@ mod tests {
             let log = SessionLog::start(logs.clone(), "srv:1", T, format, tx);
             log.write(b"\x1b[32mhello\x1b[0m\r\n");
             log.write(b"world");
+            let path = log.path.clone();
             log.finish();
             assert!(rx.try_recv().is_err(), "no error");
             let mut files: Vec<_> = fs::read_dir(&logs)
@@ -359,6 +371,7 @@ mod tests {
             files.sort();
             let last = files.last().unwrap();
             assert_eq!(fs::read(last).unwrap(), want);
+            assert_eq!(path.get(), Some(last), "path() names the file");
         }
         // Same name and second: the second file got a suffix.
         let mut names: Vec<String> = fs::read_dir(&logs)
