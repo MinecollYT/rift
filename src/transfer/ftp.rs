@@ -24,7 +24,7 @@ use super::tls::{self, PinningVerifier};
 use super::{
     Entry, EntryKind, FileTransfer, Progress, TransferError, clean_server_text, copy, path,
 };
-use crate::model::{Connection, Protocol};
+use crate::model::{Connection, PinMode, Protocol};
 use crate::ssh::ConnectError;
 use crate::ssh::tcp;
 
@@ -47,6 +47,8 @@ pub struct FtpTarget {
     pub username: String,
     /// Pinned certificate fingerprint (`Connection::tls_pin`).
     pub tls_pin: Option<String>,
+    /// How `tls_pin` is used (setting `ftps_pin_mode`).
+    pub pin_mode: PinMode,
     /// For the TCP connect, the TLS handshake and the login together.
     pub timeout: Duration,
     pub roots: Arc<RootCertStore>,
@@ -55,7 +57,12 @@ pub struct FtpTarget {
 impl FtpTarget {
     /// Target for an FTP connection (`None` for SSH). `username` comes from
     /// the resolved login (or a prompt).
-    pub fn from_connection(conn: &Connection, username: String, timeout: Duration) -> Option<Self> {
+    pub fn from_connection(
+        conn: &Connection,
+        username: String,
+        timeout: Duration,
+        pin_mode: PinMode,
+    ) -> Option<Self> {
         let security = match conn.protocol {
             Protocol::Ssh => return None,
             Protocol::Ftps => Security::Explicit,
@@ -68,6 +75,7 @@ impl FtpTarget {
             security,
             username,
             tls_pin: conn.tls_pin.clone(),
+            pin_mode,
             timeout,
             roots: tls::default_roots(),
         })
@@ -120,8 +128,12 @@ async fn connect_inner(
     // TLS name: the host without IPv6 brackets.
     let domain = host.trim_start_matches('[').trim_end_matches(']');
     let secure = || -> Result<(AsyncRustlsConnector, Arc<PinningVerifier>), TransferError> {
-        let (config, verifier) = tls::client_config(target.roots.clone(), target.tls_pin.clone())
-            .map_err(|e| TransferError::Tls(e.to_string()))?;
+        let (config, verifier) = tls::client_config(
+            target.roots.clone(),
+            target.tls_pin.clone(),
+            target.pin_mode,
+        )
+        .map_err(|e| TransferError::Tls(e.to_string()))?;
         Ok((
             AsyncRustlsConnector::from(TlsConnector::from(config)),
             verifier,
@@ -154,8 +166,29 @@ async fn connect_inner(
         }
         Err(e) => return Err(remote(e)),
     }
+    if target.security == Security::Implicit {
+        protect_data(&mut ftp).await?;
+    }
     ftp.transfer_type(FileType::Binary).await.map_err(remote)?;
     Ok(FtpTransfer { ftp, mlsd: None })
+}
+
+/// Implicit FTPS: asks for encrypted data connections (`PBSZ 0`, `PROT P`).
+/// suppaftp sends these only after `AUTH TLS`, yet it wraps every data
+/// connection in TLS either way; without them the server sends the data in
+/// clear (the handshake then fails) or refuses with 522.
+async fn protect_data(ftp: &mut AsyncRustlsFtpStream) -> Result<(), TransferError> {
+    for cmd in ["PBSZ 0", "PROT P"] {
+        ftp.custom_command(cmd, &[Status::CommandOk])
+            .await
+            .map_err(|e| match e {
+                FtpError::UnexpectedResponse(r) => {
+                    TransferError::Tls(clean_server_text(&String::from_utf8_lossy(&r.body)))
+                }
+                other => remote(other),
+            })?;
+    }
+    Ok(())
 }
 
 /// Maps a failed greeting / TLS setup. A certificate the verifier refused
@@ -433,11 +466,13 @@ mod unit {
             tls_pin: Some("AA".into()),
             ..Connection::default()
         };
-        let t = FtpTarget::from_connection(&c, "u".into(), Duration::from_secs(3)).unwrap();
+        let secs = Duration::from_secs(3);
+        let t = FtpTarget::from_connection(&c, "u".into(), secs, PinMode::Strict).unwrap();
         assert_eq!(t.host, "files.example");
         assert_eq!(t.security, Security::Implicit);
         assert_eq!(t.tls_pin.as_deref(), Some("AA"));
+        assert_eq!(t.pin_mode, PinMode::Strict);
         c.protocol = Protocol::Ssh;
-        assert!(FtpTarget::from_connection(&c, "u".into(), Duration::from_secs(3)).is_none());
+        assert!(FtpTarget::from_connection(&c, "u".into(), secs, PinMode::Lenient).is_none());
     }
 }

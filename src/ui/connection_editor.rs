@@ -26,8 +26,10 @@ use super::auth_editor::AuthEditor;
 use super::forward_list::ForwardList;
 use super::macros::{Keymap, MacroList};
 use super::{conn_icons, icon_picker};
+use crate::credentials;
 use crate::model::{
-    Connection, Credentials, JumpError, Login, Profile, Protocol, Settings, TagColor, jump_chain,
+    Connection, Credentials, Identity, JumpError, Login, Profile, Protocol, Settings, TagColor,
+    jump_chain,
 };
 
 /// The form field an error belongs to.
@@ -104,6 +106,55 @@ impl<V: Clone + PartialEq> SearchableListItem for Choice<V> {
 }
 
 pub type ChoiceSelect<V> = Entity<SelectState<Vec<Choice<V>>>>;
+
+/// A credentials option: own credentials or an identity. Identities FTP
+/// cannot use (key or agent) are shown disabled while FTP is chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredChoice {
+    pub label: SharedString,
+    pub value: Option<Uuid>,
+    pub disabled: bool,
+}
+
+impl SearchableListItem for CredChoice {
+    type Value = Option<Uuid>;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Option<Uuid> {
+        &self.value
+    }
+
+    fn disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+/// Credentials options for `protocol`: own credentials first, then the
+/// identities; for FTP the ones without a password are disabled and say why.
+pub fn credential_choices(identities: &[Identity], protocol: Protocol) -> Vec<CredChoice> {
+    let mut choices = vec![CredChoice {
+        label: t!("editor.own_credentials").to_string().into(),
+        value: None,
+        disabled: false,
+    }];
+    choices.extend(identities.iter().map(|i| {
+        let disabled = protocol.is_ftp() && !credentials::ftp_usable(&i.login);
+        let label = if disabled {
+            t!("transfer.identity_no_password", name = i.name)
+        } else {
+            t!("editor.identity_choice", name = i.name)
+        };
+        CredChoice {
+            label: label.to_string().into(),
+            value: Some(i.id),
+            disabled,
+        }
+    }));
+    choices
+}
 
 /// New `Select` state over `choices` with `current` preselected (first entry if absent).
 pub fn choice_select<V: Clone + PartialEq + 'static>(
@@ -183,8 +234,12 @@ pub struct ConnectionEditor {
     last_protocol: Protocol,
     /// Pinned FTPS certificate; cleared by "Forget".
     tls_pin: Option<String>,
+    /// Plain FTP "don't ask again"; cleared by "Ask again".
+    skip_plain_warning: bool,
     /// `None`: own credentials.
-    credentials: ChoiceSelect<Option<Uuid>>,
+    credentials: Entity<SelectState<Vec<CredChoice>>>,
+    /// The profile's identities (credentials choices, FTP check).
+    identities: Vec<Identity>,
     auth: Entity<AuthEditor>,
     folder: ChoiceSelect<Option<Uuid>>,
     color: ChoiceSelect<Option<TagColor>>,
@@ -320,19 +375,13 @@ impl ConnectionEditor {
         let note = text(conn.note.clone(), window, cx);
         let startup_command = text(conn.startup_command.clone(), window, cx);
         let keepalive = text(conn.keepalive_secs.to_string(), window, cx);
-        let mut choices = vec![Choice {
-            label: t!("editor.own_credentials").to_string().into(),
-            value: None,
-        }];
-        choices.extend(profile.identities.iter().map(|i| {
-            Choice {
-                label: t!("editor.identity_choice", name = i.name)
-                    .to_string()
-                    .into(),
-                value: Some(i.id),
-            }
-        }));
-        let credentials = choice_select(choices, &conn.identity(), window, cx);
+        let choices = credential_choices(&profile.identities, conn.protocol);
+        let ix = choices
+            .iter()
+            .position(|c| c.value == conn.identity() && !c.disabled)
+            .unwrap_or(0);
+        let credentials =
+            cx.new(|cx| SelectState::new(choices, Some(IndexPath::new(ix)), window, cx));
         let identity_users: Vec<(Uuid, String)> = profile
             .identities
             .iter()
@@ -341,7 +390,7 @@ impl ConnectionEditor {
         let _credentials_changed = cx.subscribe_in(
             &credentials,
             window,
-            |this, _, _: &SelectEvent<Vec<Choice<Option<Uuid>>>>, window, cx| {
+            |this, _, _: &SelectEvent<Vec<CredChoice>>, window, cx| {
                 let now = this.identity(cx);
                 // Identity -> own credentials: start with the identity's user.
                 if now.is_none()
@@ -393,6 +442,16 @@ impl ConnectionEditor {
                 }
                 this.auth
                     .update(cx, |a, cx| a.set_password_only(now.is_ftp(), cx));
+                // FTP disables identities without a password; one of those
+                // that was picked falls back to own credentials.
+                let current = this.identity(cx);
+                let choices = credential_choices(&this.identities, now);
+                let keep = choices.iter().any(|c| c.value == current && !c.disabled);
+                this.credentials.update(cx, |s, cx| {
+                    s.set_items(choices, window, cx);
+                    s.set_selected_value(&if keep { current } else { None }, window, cx);
+                });
+                this.last_identity = this.identity(cx);
                 cx.notify();
             },
         );
@@ -418,6 +477,7 @@ impl ConnectionEditor {
         let color = choice_select(colors, &conn.color, window, cx);
         let icon = conn.icon.clone();
         let (last_protocol, tls_pin) = (conn.protocol, conn.tls_pin.clone());
+        let skip_plain_warning = conn.skip_plain_warning;
         let no_save: Option<fn(&[crate::model::Macro], &mut Window, &mut App)> = None;
         let macros = cx.new(|_| MacroList::new(conn.macros.clone(), keymap, no_save));
         let mut jumps = vec![Choice {
@@ -468,8 +528,10 @@ impl ConnectionEditor {
             port,
             last_protocol,
             tls_pin,
+            skip_plain_warning,
             protocol,
             credentials,
+            identities: profile.identities.clone(),
             auth,
             folder,
             color,
@@ -522,9 +584,10 @@ impl ConnectionEditor {
                 Protocol::Ftps | Protocol::FtpsImplicit => self.tls_pin.clone(),
                 Protocol::Ssh | Protocol::Ftp => None,
             },
+            skip_plain_warning: protocol.is_plain() && self.skip_plain_warning,
             credentials: match self.identity(cx) {
-                // FTP logs in with its own user name and password.
-                Some(id) if !protocol.is_ftp() => Credentials::Identity { id },
+                // FTP takes identities with a password only.
+                Some(id) if !ftp || self.ftp_identity(id) => Credentials::Identity { id },
                 // Filled in by `save` from the login form.
                 _ => Credentials::Own(Login::default()),
             },
@@ -580,6 +643,13 @@ impl ConnectionEditor {
             .selected_value()
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether identity `id` can log in to FTP.
+    fn ftp_identity(&self, id: Uuid) -> bool {
+        self.identities
+            .iter()
+            .any(|i| i.id == id && credentials::ftp_usable(&i.login))
     }
 
     /// Selected identity; `None` means own credentials.
@@ -724,7 +794,10 @@ impl Render for ConnectionEditor {
         let l = |key: &str| t!(key).to_string();
         let protocol = self.protocol(cx);
         let ftp = protocol.is_ftp();
-        let own = ftp || self.identity(cx).is_none();
+        let own = match self.identity(cx) {
+            None => true,
+            Some(id) => ftp && !self.ftp_identity(id),
+        };
         let warning = cx.theme().warning;
         let pin = matches!(protocol, Protocol::Ftps | Protocol::FtpsImplicit)
             .then(|| self.tls_pin.clone())
@@ -782,6 +855,21 @@ impl Render for ConnectionEditor {
                         .children(err(self.error(Field::Port))),
                 ),
             )
+            .when(protocol.is_plain() && self.skip_plain_warning, |form| {
+                form.child(
+                    field()
+                        .label(l("transfer.plain_skip_label"))
+                        .description(l("transfer.plain_skip_hint"))
+                        .child(
+                            Button::new("ask-plain-again")
+                                .label(l("transfer.plain_skip_reset"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.skip_plain_warning = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(pin, |form, pin| {
                 form.child(
                     field()
@@ -810,19 +898,21 @@ impl Render for ConnectionEditor {
                         ),
                 )
             })
-            .when(!ftp, |form| {
-                form.child(
-                    field()
-                        .label(l("editor.credentials"))
-                        .description(l("editor.credentials_hint"))
-                        .child(
-                            Select::new(&self.credentials)
-                                .id("credentials")
-                                .accessibility_label(l("editor.credentials")),
-                        ),
-                )
-            })
-            .when(ftp, |form| {
+            .child(
+                field()
+                    .label(l("editor.credentials"))
+                    .description(if ftp {
+                        l("transfer.identity_hint")
+                    } else {
+                        l("editor.credentials_hint")
+                    })
+                    .child(
+                        Select::new(&self.credentials)
+                            .id("credentials")
+                            .accessibility_label(l("editor.credentials")),
+                    ),
+            )
+            .when(ftp && own, |form| {
                 form.child(
                     div()
                         .text_sm()
@@ -1008,6 +1098,42 @@ mod tests {
         // A custom port stays.
         assert_eq!(port_after_switch("2222", Ssh, Ftp), None);
         assert_eq!(port_after_switch("2121", Ftp, Ftps), None);
+    }
+
+    #[test]
+    fn ftp_disables_identities_without_password() {
+        use crate::model::{Auth, KeySource};
+        let ident = |name: &str, auth: Auth| Identity {
+            name: name.into(),
+            login: Login {
+                username: "u".into(),
+                auth,
+                public_key: None,
+            },
+            ..Identity::default()
+        };
+        let ids = [
+            ident("pw", Auth::Password { save: false }),
+            ident(
+                "key",
+                Auth::Key {
+                    source: KeySource::Imported,
+                    save_passphrase: false,
+                },
+            ),
+            ident("agent", Auth::Agent),
+        ];
+        let ssh = credential_choices(&ids, Protocol::Ssh);
+        assert_eq!(ssh.len(), 4);
+        assert!(ssh.iter().all(|c| !c.disabled));
+        for p in [Protocol::Ftps, Protocol::FtpsImplicit, Protocol::Ftp] {
+            let ftp = credential_choices(&ids, p);
+            let disabled: Vec<bool> = ftp.iter().map(|c| c.disabled).collect();
+            assert_eq!(disabled, [false, false, true, true], "{p:?}");
+            // The reason is in the label, translated.
+            assert!(!ftp[2].label.contains("transfer."), "{}", ftp[2].label);
+            assert_ne!(ftp[2].label, ssh[2].label);
+        }
     }
 
     #[test]

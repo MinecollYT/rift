@@ -39,8 +39,8 @@ use super::profile_share;
 use super::style;
 use crate::keymap;
 use crate::model::{
-    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Rgba, SearchDirection,
-    Settings, Theme as ThemeSetting,
+    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, PinMode,
+    PlainFtpWarning, Rgba, SearchDirection, Settings, Theme as ThemeSetting,
 };
 use crate::{i18n, platform, store, update};
 
@@ -1376,6 +1376,18 @@ const BELLS: &[(Bell, &str)] = &[
     (Bell::Visual, "settings.bell.visual"),
     (Bell::Sound, "settings.bell.sound"),
 ];
+const PIN_MODES: &[(PinMode, &str)] = &[
+    (PinMode::Lenient, "settings.ftps_pin_mode.lenient"),
+    (PinMode::Strict, "settings.ftps_pin_mode.strict"),
+];
+const PLAIN_FTP_WARNINGS: &[(PlainFtpWarning, &str)] = &[
+    (PlainFtpWarning::Always, "settings.plain_ftp_warning.always"),
+    (
+        PlainFtpWarning::OncePerRun,
+        "settings.plain_ftp_warning.once_per_run",
+    ),
+    (PlainFtpWarning::Never, "settings.plain_ftp_warning.never"),
+];
 const PRESETS: &[(KeymapPreset, &str)] = &[
     (
         KeymapPreset::WindowsTerminal,
@@ -1842,6 +1854,32 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
                 )
                 .desc("settings.allow_network_key_paths_desc")
                 .field(field!(allow_network_key_paths)),
+            ),
+        Section::new()
+            .title("settings.group.file_transfer")
+            .row(
+                Row::new(
+                    "ftps-pin-mode",
+                    RiftIcon::Lock,
+                    "settings.ftps_pin_mode",
+                    choice(PIN_MODES, |s| s.ftps_pin_mode, |s, v| s.ftps_pin_mode = v),
+                )
+                .desc("settings.ftps_pin_mode_desc")
+                .field(field!(ftps_pin_mode)),
+            )
+            .row(
+                Row::new(
+                    "plain-ftp-warning",
+                    RiftIcon::ShieldAlert,
+                    "settings.plain_ftp_warning",
+                    choice(
+                        PLAIN_FTP_WARNINGS,
+                        |s| s.plain_ftp_warning,
+                        |s, v| s.plain_ftp_warning = v,
+                    ),
+                )
+                .desc("settings.plain_ftp_warning_desc")
+                .field(field!(plain_ftp_warning)),
             ),
         Section::new().title("settings.group.closing").row(
             Row::new(

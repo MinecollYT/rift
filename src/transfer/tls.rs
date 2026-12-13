@@ -4,14 +4,21 @@
 //! SHA-256 fingerprint equals the one pinned on the connection. Anything
 //! else fails the handshake; the verifier remembers what it saw so the
 //! caller can ask the user (no pin) or block (pin differs).
+//!
+//! [`PinMode::Strict`]: once a pin exists, only that certificate passes,
+//! even a different one that is CA-valid.
 
 use std::sync::{Arc, Mutex};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
 use sha2::{Digest, Sha256};
+
+use crate::model::PinMode;
 
 /// SHA-256 of the DER certificate as colon-separated upper-case hex, the
 /// form `openssl x509 -fingerprint -sha256` and browsers show.
@@ -39,6 +46,7 @@ pub struct Rejected {
 pub struct PinningVerifier {
     inner: Arc<WebPkiServerVerifier>,
     pin: Option<String>,
+    mode: PinMode,
     rejected: Mutex<Option<Rejected>>,
 }
 
@@ -46,6 +54,21 @@ impl PinningVerifier {
     /// The certificate of the last failed check, if any.
     pub fn rejected(&self) -> Option<Rejected> {
         self.rejected.lock().ok()?.clone()
+    }
+
+    fn pinned(&self, fp: &str) -> bool {
+        self.pin
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(fp))
+    }
+
+    fn reject(&self, fingerprint: String, reason: String) {
+        if let Ok(mut slot) = self.rejected.lock() {
+            *slot = Some(Rejected {
+                fingerprint,
+                reason,
+            });
+        }
     }
 }
 
@@ -58,6 +81,16 @@ impl ServerCertVerifier for PinningVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if self.mode == PinMode::Strict && self.pin.is_some() {
+            let fp = fingerprint(end_entity.as_ref());
+            if self.pinned(&fp) {
+                return Ok(ServerCertVerified::assertion());
+            }
+            self.reject(fp, "certificate differs from the pinned one".into());
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
         match self.inner.verify_server_cert(
             end_entity,
             intermediates,
@@ -68,19 +101,10 @@ impl ServerCertVerifier for PinningVerifier {
             Ok(v) => Ok(v),
             Err(e) => {
                 let fp = fingerprint(end_entity.as_ref());
-                if self
-                    .pin
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&fp))
-                {
+                if self.pinned(&fp) {
                     return Ok(ServerCertVerified::assertion());
                 }
-                if let Ok(mut slot) = self.rejected.lock() {
-                    *slot = Some(Rejected {
-                        fingerprint: fp,
-                        reason: e.to_string(),
-                    });
-                }
+                self.reject(fp, e.to_string());
                 Err(e)
             }
         }
@@ -124,13 +148,14 @@ pub fn default_roots() -> Arc<RootCertStore> {
 }
 
 /// Client config (ring, TLS 1.2 + 1.3) with a [`PinningVerifier`] over
-/// `roots` and `pin`. The verifier is returned too, to read what it rejected.
+/// `roots`, `pin` and `mode`. The verifier is returned too, to read what it rejected.
 /// ring because aws-lc-rs needs NASM; its deprecation only notes the
 /// missing post-quantum key exchange (same choice as the updater).
 #[allow(deprecated)]
 pub fn client_config(
     roots: Arc<RootCertStore>,
     pin: Option<String>,
+    mode: PinMode,
 ) -> Result<(Arc<ClientConfig>, Arc<PinningVerifier>), rustls::Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
@@ -139,6 +164,7 @@ pub fn client_config(
     let verifier = Arc::new(PinningVerifier {
         inner,
         pin,
+        mode,
         rejected: Mutex::new(None),
     });
     let config = ClientConfig::builder_with_provider(provider)

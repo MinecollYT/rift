@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use super::ftp::{self, FtpTarget, Security};
 use super::sftp::SftpTransfer;
 use super::{Cancel, EntryKind, FileTransfer, PART_SUFFIX, TransferError, download, upload};
+use crate::model::PinMode;
 
 // ------------------------------------------------------------ SFTP server
 
@@ -341,6 +342,27 @@ fn pki(dir: &Path) -> TestPki {
     }
 }
 
+/// Passive data ports from the OS (port 0) instead of a fixed range.
+/// libunftp tries only 9 random ports of its range and then answers PASV
+/// with "425 No data connection established". On Windows, Hyper-V, WSL and
+/// Docker reserve large blocks of the dynamic range (here 50000-50912 of
+/// the old 50000-50999), so most PASV commands failed: the flaky tests.
+#[derive(Debug)]
+struct AnyFreePort;
+
+#[async_trait::async_trait]
+impl libunftp::options::Binder for AnyFreePort {
+    async fn bind(
+        &mut self,
+        local_addr: std::net::IpAddr,
+        _: std::ops::RangeInclusive<u16>,
+    ) -> std::io::Result<tokio::net::TcpSocket> {
+        let s = tokio::net::TcpSocket::new_v4()?;
+        s.bind(std::net::SocketAddr::new(local_addr, 0))?;
+        Ok(s)
+    }
+}
+
 /// libunftp on 127.0.0.1 serving `root`; FTPS (explicit) when `tls` is set,
 /// plain FTP allowed either way.
 async fn ftp_server(root: &Path, tls: Option<&TestPki>) -> u16 {
@@ -350,7 +372,7 @@ async fn ftp_server(root: &Path, tls: Option<&TestPki>) -> u16 {
         Arc::new(PwAuth),
     )
     .greeting("rift test")
-    .passive_ports(50000..=50999);
+    .binder(AnyFreePort);
     if let Some(p) = tls {
         builder = builder.ftps(p.cert_file.clone(), p.key_file.clone());
     }
@@ -368,6 +390,7 @@ fn target(port: u16, security: Security, roots: Arc<rustls::RootCertStore>) -> F
         security,
         username: FTP_USER.into(),
         tls_pin: None,
+        pin_mode: PinMode::Lenient,
         timeout: Duration::from_secs(10),
         roots,
     }
@@ -679,6 +702,57 @@ async fn ftps_untrusted_cert_pin_and_mismatch() {
     }
 }
 
+/// Lenient (default): a pin only stands in for a failed CA check, so a
+/// CA-valid certificate passes whatever is pinned. Strict: with a pin, only
+/// the pinned certificate passes, CA-valid or not; without one, the normal
+/// check and the trust question stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn ftps_strict_pin_mode_blocks_other_ca_valid_cert() {
+    let server = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let pki = pki(certs.path());
+    let port = ftp_server(server.path(), Some(&pki)).await;
+    let other = "00:".repeat(31) + "00";
+
+    let mut tgt = target(port, Security::Explicit, pki.roots.clone());
+    tgt.tls_pin = Some(other.clone());
+    let t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("lenient: CA-valid passes");
+    t.quit().await;
+
+    tgt.pin_mode = PinMode::Strict;
+    match ftp::connect(&tgt, &pass()).await {
+        Err(TransferError::CertMismatch { pinned, presented }) => {
+            assert_eq!(pinned, other);
+            assert_eq!(presented, pki.fingerprint);
+        }
+        r => panic!("expected CertMismatch, got {r:?}"),
+    }
+
+    tgt.tls_pin = Some(pki.fingerprint.to_lowercase());
+    let mut t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("strict: pin matches");
+    // Data connections go through the same strict check.
+    assert!(t.list("/").await.unwrap().is_empty());
+    t.quit().await;
+
+    tgt.tls_pin = None;
+    let t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("strict, no pin: CA check");
+    t.quit().await;
+
+    let mut untrusted = target(port, Security::Explicit, no_roots());
+    untrusted.pin_mode = PinMode::Strict;
+    let r = ftp::connect(&untrusted, &pass()).await;
+    assert!(
+        matches!(r, Err(TransferError::CertUntrusted { .. })),
+        "{r:?}"
+    );
+}
+
 /// A server without FTPS refuses AUTH TLS: a TLS error, never a silent
 /// fallback to plain FTP.
 #[tokio::test(flavor = "multi_thread")]
@@ -724,5 +798,124 @@ fn error_messages_exist_in_locales() {
     for e in errors {
         let m = e.message();
         assert!(!m.starts_with("transfer."), "missing locale key: {m}");
+    }
+}
+
+// ------------------------------------------------------------ real server
+
+/// Against vsftpd in Docker (`scripts/ftps-docker.ps1`, which builds and
+/// starts the container, runs these with `--ignored ftps_docker` and
+/// removes it). Port 21021: explicit FTPS and plain FTP, 21990: implicit
+/// FTPS. `RIFT_FTPS_DOCKER_CA` names the PEM file of the container's test CA.
+mod docker {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+
+    use super::*;
+
+    const EXPLICIT_PORT: u16 = 21021;
+    const IMPLICIT_PORT: u16 = 21990;
+
+    /// Roots holding only the container's test CA.
+    fn ca_roots() -> Arc<rustls::RootCertStore> {
+        let path = std::env::var("RIFT_FTPS_DOCKER_CA")
+            .expect("RIFT_FTPS_DOCKER_CA not set: run scripts/ftps-docker.ps1");
+        let ca = CertificateDer::from_pem_file(&path).expect("CA PEM");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).unwrap();
+        Arc::new(roots)
+    }
+
+    /// Full round trip in a fresh folder under the login folder.
+    async fn round_trip_in(t: &mut ftp::FtpTransfer, name: &str) {
+        let local = tempfile::tempdir().unwrap();
+        let home = t.home().await.unwrap();
+        let dir = crate::transfer::path::remote_join(&home, name).unwrap();
+        let _ = t.remove_dir(&dir).await;
+        t.mkdir(&dir).await.unwrap();
+        round_trip(t, &dir, local.path()).await;
+        cancel_cleans_up(t, &dir, local.path()).await;
+        t.remove_dir(&dir).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Docker test server"]
+    async fn ftps_docker_plain_ftp() {
+        let tgt = target(EXPLICIT_PORT, Security::None, no_roots());
+        let mut t = ftp::connect(&tgt, &pass()).await.unwrap();
+        round_trip_in(&mut t, "plain").await;
+        t.quit().await;
+        let r = ftp::connect(&tgt, &Zeroizing::new("wrong".into())).await;
+        assert!(matches!(r, Err(TransferError::Login)), "{r:?}");
+    }
+
+    /// Explicit and implicit FTPS: a CA-trusted certificate in both pin
+    /// modes, and the trust-on-first-use flow for an untrusted one.
+    async fn tls_checks(port: u16, security: Security, folder: &str) {
+        let ca = ca_roots();
+        let other = "00:".repeat(31) + "00";
+
+        // CA-trusted, no pin: works, with the full round trip.
+        let mut tgt = target(port, security, ca.clone());
+        let mut t = ftp::connect(&tgt, &pass()).await.unwrap();
+        round_trip_in(&mut t, folder).await;
+        t.quit().await;
+
+        // Untrusted: the fingerprint comes back to ask the user.
+        let mut untrusted = target(port, security, no_roots());
+        let r = ftp::connect(&untrusted, &pass()).await;
+        let Err(TransferError::CertUntrusted { fingerprint, .. }) = r else {
+            panic!("expected CertUntrusted, got {r:?}");
+        };
+        // Pinned: accepted in both modes, data connections included.
+        for mode in [PinMode::Lenient, PinMode::Strict] {
+            untrusted.tls_pin = Some(fingerprint.clone());
+            untrusted.pin_mode = mode;
+            let mut t = ftp::connect(&untrusted, &pass())
+                .await
+                .unwrap_or_else(|e| panic!("{mode:?}: {e:?}"));
+            let home = t.home().await.unwrap();
+            t.list(&home).await.unwrap();
+            t.quit().await;
+            // Another pin on an untrusted cert blocks in both modes.
+            untrusted.tls_pin = Some(other.clone());
+            let r = ftp::connect(&untrusted, &pass()).await;
+            assert!(
+                matches!(r, Err(TransferError::CertMismatch { .. })),
+                "{mode:?}: {r:?}"
+            );
+        }
+
+        // CA-trusted with another pin: lenient passes, strict blocks.
+        tgt.tls_pin = Some(other.clone());
+        let t = ftp::connect(&tgt, &pass()).await.expect("lenient");
+        t.quit().await;
+        tgt.pin_mode = PinMode::Strict;
+        match ftp::connect(&tgt, &pass()).await {
+            Err(TransferError::CertMismatch { pinned, presented }) => {
+                assert_eq!(pinned, other);
+                assert_eq!(presented, fingerprint);
+            }
+            r => panic!("strict: expected CertMismatch, got {r:?}"),
+        }
+        tgt.tls_pin = Some(fingerprint);
+        let mut t = ftp::connect(&tgt, &pass())
+            .await
+            .expect("strict, pin matches");
+        let home = t.home().await.unwrap();
+        t.list(&home).await.unwrap();
+        t.quit().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Docker test server"]
+    async fn ftps_docker_explicit() {
+        tls_checks(EXPLICIT_PORT, Security::Explicit, "explicit").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the Docker test server"]
+    async fn ftps_docker_implicit() {
+        tls_checks(IMPLICIT_PORT, Security::Implicit, "implicit").await;
     }
 }

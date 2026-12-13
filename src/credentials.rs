@@ -35,6 +35,31 @@ pub fn resolve(conn: &Connection, identities: &[Identity]) -> Resolved {
     }
 }
 
+/// Whether `login` can log in to FTP, which knows only user name and
+/// password: password logins (saved or asked), not keys or the agent.
+pub fn ftp_usable(login: &Login) -> bool {
+    matches!(login.auth, Auth::Password { .. })
+}
+
+/// The login of an FTP connection. Like [`resolve`], but an identity
+/// without a password (switched to a key after it was picked) is not used:
+/// its user name stays and the password is asked on connect. Its secrets
+/// are never read for FTP.
+pub fn resolve_ftp(conn: &Connection, identities: &[Identity]) -> Resolved {
+    let r = resolve(conn, identities);
+    if ftp_usable(&r.login) {
+        return r;
+    }
+    Resolved {
+        owner: conn.id,
+        login: Login {
+            username: r.login.username,
+            auth: Auth::Password { save: false },
+            public_key: None,
+        },
+    }
+}
+
 /// User name of `conn` for display ("user@host"); empty if none is set.
 pub fn username<'a>(conn: &'a Connection, identities: &'a [Identity]) -> &'a str {
     match &conn.credentials {
@@ -131,6 +156,49 @@ mod tests {
         assert_eq!(r.owner, conn.id);
         assert_eq!(r.login, login);
         assert_eq!(username(&conn, &[]), "pi");
+    }
+
+    #[test]
+    fn ftp_uses_password_identities_only() {
+        let pw = Identity {
+            login: Login {
+                username: "web".into(),
+                auth: Auth::Password { save: true },
+                public_key: None,
+            },
+            ..Identity::default()
+        };
+        let keyed = Identity {
+            login: Login {
+                username: "deploy".into(),
+                auth: key(KeySource::Imported, true),
+                public_key: Some("ssh-ed25519 AAAA".into()),
+            },
+            ..Identity::default()
+        };
+        assert!(ftp_usable(&pw.login));
+        assert!(!ftp_usable(&keyed.login));
+        assert!(!ftp_usable(&Login {
+            auth: Auth::Agent,
+            ..Login::default()
+        }));
+        let ids = [pw.clone(), keyed.clone()];
+        let conn = |id| Connection {
+            protocol: crate::model::Protocol::Ftps,
+            credentials: Credentials::Identity { id },
+            ..Connection::default()
+        };
+        // A password identity: its own id, so its saved password is used.
+        let c = conn(pw.id);
+        assert_eq!(resolve_ftp(&c, &ids), resolve(&c, &ids));
+        assert_eq!(resolve_ftp(&c, &ids).owner, pw.id);
+        // A key identity: never its secrets, the password is asked.
+        let c = conn(keyed.id);
+        let r = resolve_ftp(&c, &ids);
+        assert_eq!(r.owner, c.id);
+        assert_eq!(r.login.username, "deploy");
+        assert_eq!(r.login.auth, Auth::Password { save: false });
+        assert!(secret_kinds(&r.login.auth).is_empty());
     }
 
     #[test]
