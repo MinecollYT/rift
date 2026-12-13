@@ -20,9 +20,11 @@ use zeroize::Zeroizing;
 use super::auth::{AgentOutcome, AuthFallback, Tried};
 use super::error::{ConnectError, ErrorKind};
 use super::known_hosts::{self, HostKeyStatus};
-use super::session::{ConnectOptions, ExecError, SessionEvent, connect};
+use super::session::{ConnectOptions, ExecError, Hop, SessionEvent, connect, connect_via};
 use crate::credentials::Resolved;
-use crate::model::{Auth as LoginAuth, Connection, Identity, KeySource, Login};
+use crate::model::{
+    Auth as LoginAuth, Connection, Forward, ForwardKind, Identity, KeySource, Login,
+};
 use crate::secrets::{self, SecretKind};
 
 const PASSWORD: &str = "test";
@@ -40,6 +42,8 @@ struct Probe {
     offered: Arc<Mutex<Vec<String>>>,
     /// User name of every password attempt.
     password_users: Arc<Mutex<Vec<String>>>,
+    /// Destination of every `direct-tcpip` channel request, in order.
+    direct: Arc<Mutex<Vec<(String, u32)>>>,
 }
 
 impl Probe {
@@ -69,12 +73,17 @@ struct TestServer {
     /// Input `B` makes the shell send this many bytes of `yes`-like output
     /// (throughput timing); other input is echoed.
     bulk: usize,
+    /// Channels of this client that carry forwarded TCP (not echoed).
+    tunnels: Arc<Mutex<std::collections::HashSet<ChannelId>>>,
 }
 
 impl server::Server for TestServer {
     type Handler = Self;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
-        self.clone()
+        Self {
+            tunnels: Default::default(),
+            ..self.clone()
+        }
     }
 }
 
@@ -239,12 +248,82 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    /// Like OpenSSH: connects to the destination, refuses the channel when
+    /// that fails.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.probe
+            .direct
+            .lock()
+            .unwrap()
+            .push((host.to_string(), port));
+        let Ok(mut sock) = TcpStream::connect((host, port as u16)).await else {
+            return Ok(());
+        };
+        self.tunnels.lock().unwrap().insert(channel.id());
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+        });
+        Ok(())
+    }
+
+    /// Listens on the requested address and hands every connection to the
+    /// client as a `forwarded-tcpip` channel.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let Ok(listener) = TcpListener::bind((address, *port as u16)).await else {
+            return Ok(false);
+        };
+        let bound = listener.local_addr().unwrap().port();
+        *port = u32::from(bound);
+        let (handle, address, tunnels) =
+            (session.handle(), address.to_string(), self.tunnels.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                let (handle, address, tunnels) = (handle.clone(), address.clone(), tunnels.clone());
+                tokio::spawn(async move {
+                    let opened = handle
+                        .channel_open_forwarded_tcpip(
+                            address,
+                            u32::from(bound),
+                            peer.ip().to_string(),
+                            u32::from(peer.port()),
+                        )
+                        .await;
+                    if let Ok(ch) = opened {
+                        tunnels.lock().unwrap().insert(ch.id());
+                        let mut stream = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                    }
+                });
+            }
+        });
+        Ok(true)
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.tunnels.lock().unwrap().contains(&channel) {
+            return Ok(());
+        }
         if self.bulk > 0 && data == b"B" {
             let (handle, total) = (session.handle(), self.bulk);
             tokio::spawn(async move {
@@ -423,6 +502,9 @@ struct Seen {
     connected: bool,
     output: Vec<u8>,
     closed: Option<ConnectError>,
+    /// `host:port` of every `HopStarted`.
+    hops: Vec<String>,
+    forward_errors: Vec<ConnectError>,
 }
 
 impl Seen {
@@ -452,6 +534,8 @@ fn answer(ev: SessionEvent, script: &Script, seen: &mut Seen) -> bool {
             seen.username_prompts += 1;
             let _ = reply.send(script.username.map(|u| Zeroizing::new(u.to_string())));
         }
+        SessionEvent::HopStarted { host, .. } => seen.hops.push(host),
+        SessionEvent::ForwardFailed { reason } => seen.forward_errors.push(reason),
         SessionEvent::Connected => seen.connected = true,
         SessionEvent::Output(b) => seen.output.extend(b),
         SessionEvent::Closed { reason } => {
@@ -2090,4 +2174,412 @@ async fn data_path_timing() {
         (BULK >> 20) as f64 / secs,
         events
     );
+}
+
+// ---------------------------------------------------------------- jump hosts
+
+fn hop(port: u16) -> Hop {
+    Hop {
+        conn: conn(port),
+        login: pw(),
+    }
+}
+
+/// Adds `srv`'s host key to the known_hosts of `env`.
+fn trust(env: &Env, srv: &Running) {
+    known_hosts::add(&env.known_hosts, "127.0.0.1", srv.port, &srv.host_key).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jump_through_one_hop() {
+    let jump = start(None, false).await;
+    let target = start(None, false).await;
+    let env = env(jump.port, Some(&jump.host_key));
+    trust(&env, &target);
+    let (h, mut rx) = connect_via(
+        vec![hop(jump.port)],
+        conn(target.port),
+        pw(),
+        (80, 24),
+        opts(&env),
+    )
+    .await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    // One login per hop, each announced first.
+    assert_eq!(seen.password_prompts, 2);
+    assert_eq!(
+        seen.hops,
+        [
+            format!("127.0.0.1:{}", jump.port),
+            format!("127.0.0.1:{}", target.port)
+        ]
+    );
+    assert_eq!(
+        *jump.probe.direct.lock().unwrap(),
+        [("127.0.0.1".to_string(), u32::from(target.port))]
+    );
+    // The shell runs on the target, not on the jump host.
+    assert!(jump.probe.pty.lock().unwrap().is_none());
+    assert_eq!(*target.probe.pty.lock().unwrap(), Some((80, 24)));
+
+    h.write(b"via jump".to_vec());
+    pump(&mut rx, &script, &mut seen, |s| {
+        s.output().contains("via jump")
+    })
+    .await;
+    assert!(target.probe.received().contains("via jump"), "{seen:?}");
+    h.close();
+    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert_eq!(seen.closed.unwrap().kind, ErrorKind::ClosedByUser);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jump_through_two_hops_asks_unknown_target_key() {
+    let a = start(None, false).await;
+    let b = start(None, false).await;
+    let c = start(None, false).await;
+    let env = env(a.port, Some(&a.host_key));
+    trust(&env, &b);
+    // `c` is unknown: asked once, then saved like any direct host.
+    let (h, mut rx) = connect_via(
+        vec![hop(a.port), hop(b.port)],
+        conn(c.port),
+        pw(),
+        (80, 24),
+        opts(&env),
+    )
+    .await;
+    let script = password_script();
+    let mut seen = Seen::default();
+    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    assert_eq!(seen.password_prompts, 3);
+    assert_eq!(seen.hops.len(), 3);
+    assert_eq!(seen.host_key_prompts, [HostKeyStatus::Unknown]);
+    assert_eq!(
+        known_hosts::check(&env.known_hosts, "127.0.0.1", c.port, &c.host_key).unwrap(),
+        HostKeyStatus::Known
+    );
+    assert_eq!(
+        *a.probe.direct.lock().unwrap(),
+        [("127.0.0.1".to_string(), u32::from(b.port))]
+    );
+    assert_eq!(
+        *b.probe.direct.lock().unwrap(),
+        [("127.0.0.1".to_string(), u32::from(c.port))]
+    );
+    h.write(b"two hops".to_vec());
+    pump(&mut rx, &script, &mut seen, |s| {
+        s.output().contains("two hops")
+    })
+    .await;
+    assert!(c.probe.received().contains("two hops"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_key_mismatch_on_jump_host_blocks() {
+    let jump = start(None, false).await;
+    let target = start(None, false).await;
+    let other = client_key().public_key().clone();
+    let env = env(jump.port, Some(&other));
+    trust(&env, &target);
+    let before = std::fs::read(&env.known_hosts).unwrap();
+    let (_h, mut rx) = connect_via(
+        vec![hop(jump.port)],
+        conn(target.port),
+        pw(),
+        (80, 24),
+        opts(&env),
+    )
+    .await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    assert!(seen.host_key_prompts.is_empty(), "mismatch must not ask");
+    assert!(matches!(
+        seen.blocked.as_slice(),
+        [HostKeyStatus::Mismatch { .. }]
+    ));
+    assert_eq!(seen.password_prompts, 0);
+    assert_eq!(jump.probe.auth_calls.load(Ordering::SeqCst), 0);
+    // Nothing reached the target.
+    assert!(jump.probe.direct.lock().unwrap().is_empty());
+    assert_eq!(target.probe.auth_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&env.known_hosts).unwrap(), before);
+    let reason = seen.closed.unwrap();
+    assert_eq!(reason.kind, ErrorKind::HostKeyChanged, "{reason:?}");
+    let jump_label = rust_i18n::t!("jump.detail.jump_host");
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|(l, v)| *l == jump_label && *v == format!("127.0.0.1:{}", jump.port)),
+        "{}",
+        reason.details_text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_key_mismatch_on_target_behind_jump_blocks() {
+    let jump = start(None, false).await;
+    let target = start(None, false).await;
+    let env = env(jump.port, Some(&jump.host_key));
+    let other = client_key().public_key().clone();
+    known_hosts::add(&env.known_hosts, "127.0.0.1", target.port, &other).unwrap();
+    let (_h, mut rx) = connect_via(
+        vec![hop(jump.port)],
+        conn(target.port),
+        pw(),
+        (80, 24),
+        opts(&env),
+    )
+    .await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    assert!(!seen.connected);
+    assert!(matches!(
+        seen.blocked.as_slice(),
+        [HostKeyStatus::Mismatch { .. }]
+    ));
+    // Only the jump host's login happened.
+    assert_eq!(seen.password_prompts, 1);
+    assert_eq!(target.probe.auth_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.closed.unwrap().kind, ErrorKind::HostKeyChanged);
+}
+
+/// A port nothing listens on.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_next_hop_is_a_tunnel_error() {
+    let jump = start(None, false).await;
+    let env = env(jump.port, Some(&jump.host_key));
+    let dead = free_port();
+    let (_h, mut rx) =
+        connect_via(vec![hop(jump.port)], conn(dead), pw(), (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    let reason = seen.closed.unwrap();
+    assert_eq!(reason.kind, ErrorKind::JumpTunnel, "{reason:?}");
+    assert!(reason.can_edit());
+}
+
+// ---------------------------------------------------------------- forwards
+
+/// Plain TCP echo service on 127.0.0.1.
+async fn echo_service() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = sock.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+/// Connects to a forward that starts shortly after `Connected`.
+async fn dial(port: u16) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => return s,
+            Err(e) if Instant::now() > deadline => panic!("port {port}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// Sends `msg` and expects it back.
+async fn round_trip(s: &mut TcpStream, msg: &[u8]) {
+    s.write_all(msg).await.unwrap();
+    let mut back = vec![0; msg.len()];
+    timeout(Duration::from_secs(5), s.read_exact(&mut back))
+        .await
+        .expect("echo timed out")
+        .unwrap();
+    assert_eq!(back, msg);
+}
+
+/// Connects to `srv` with `forwards`; returns once logged in.
+async fn with_forwards(
+    srv: &Running,
+    env: &Env,
+    forwards: Vec<Forward>,
+) -> (super::SessionHandle, mpsc::Receiver<SessionEvent>, Seen) {
+    let mut c = conn(srv.port);
+    c.forwards = forwards;
+    let (h, mut rx) = connect(c, pw(), (80, 24), opts(env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(seen.connected, "{seen:?}");
+    (h, rx, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_forward_end_to_end() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let echo = echo_service().await;
+    let local = free_port();
+    let fwd = Forward {
+        bind_port: local,
+        host: "127.0.0.1".into(),
+        port: echo,
+        ..Forward::default()
+    };
+    let (h, mut rx, mut seen) = with_forwards(&srv, &env, vec![fwd]).await;
+    let mut s = dial(local).await;
+    round_trip(&mut s, b"through -L").await;
+    // A second connection at the same time.
+    let mut s2 = dial(local).await;
+    round_trip(&mut s2, b"second").await;
+    round_trip(&mut s, b"still there").await;
+    assert_eq!(
+        *srv.probe.direct.lock().unwrap(),
+        [
+            ("127.0.0.1".to_string(), u32::from(echo)),
+            ("127.0.0.1".to_string(), u32::from(echo))
+        ]
+    );
+    // The shell is unaffected.
+    h.write(b"shell".to_vec());
+    pump(&mut rx, &password_script(), &mut seen, |s| {
+        s.output().contains("shell")
+    })
+    .await;
+    assert!(seen.forward_errors.is_empty(), "{seen:?}");
+
+    // Forwards stop with the session.
+    h.close();
+    pump(&mut rx, &password_script(), &mut seen, |_| false).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", local)).await.is_ok() {
+        assert!(Instant::now() < deadline, "listener still open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// SOCKS5 CONNECT to `addr` (`atyp`, address bytes) on proxy `port`.
+async fn socks_connect(port: u16, atyp: u8, addr: &[u8], to: u16) -> (TcpStream, u8) {
+    let mut s = dial(port).await;
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    let mut choice = [0; 2];
+    s.read_exact(&mut choice).await.unwrap();
+    assert_eq!(choice, [5, 0]);
+    let mut req = vec![5, 1, 0, atyp];
+    req.extend_from_slice(addr);
+    req.extend_from_slice(&to.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut reply = [0; 10];
+    timeout(Duration::from_secs(5), s.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply[0], 5);
+    (s, reply[1])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_forward_socks5_end_to_end() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let echo = echo_service().await;
+    let proxy = free_port();
+    let fwd = Forward {
+        kind: ForwardKind::Dynamic,
+        bind_port: proxy,
+        ..Forward::default()
+    };
+    let (_h, _rx, _seen) = with_forwards(&srv, &env, vec![fwd]).await;
+    let (mut s, code) = socks_connect(proxy, 1, &[127, 0, 0, 1], echo).await;
+    assert_eq!(code, 0);
+    round_trip(&mut s, b"through -D").await;
+    let mut name = vec![9u8];
+    name.extend_from_slice(b"127.0.0.1");
+    let (mut s, code) = socks_connect(proxy, 3, &name, echo).await;
+    assert_eq!(code, 0);
+    round_trip(&mut s, b"by name").await;
+    // Nothing listens there: the server refuses, the client hears so.
+    let (_, code) = socks_connect(proxy, 1, &[127, 0, 0, 1], free_port()).await;
+    assert_eq!(code, 5);
+    let direct = srv.probe.direct.lock().unwrap();
+    assert_eq!(direct.len(), 3);
+    assert_eq!(direct[0], ("127.0.0.1".to_string(), u32::from(echo)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_forward_end_to_end() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let echo = echo_service().await;
+    let remote = free_port();
+    let fwd = Forward {
+        kind: ForwardKind::Remote,
+        bind_port: remote,
+        host: "127.0.0.1".into(),
+        port: echo,
+        ..Forward::default()
+    };
+    let (_h, _rx, seen) = with_forwards(&srv, &env, vec![fwd]).await;
+    assert!(seen.forward_errors.is_empty());
+    let mut s = dial(remote).await;
+    round_trip(&mut s, b"through -R").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_bind_error_is_reported_and_session_goes_on() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let busy = Forward {
+        bind_port: port,
+        host: "127.0.0.1".into(),
+        port: 1,
+        ..Forward::default()
+    };
+    // Non-loopback without the explicit permission is never bound.
+    let public_port = free_port();
+    let public = Forward {
+        kind: ForwardKind::Dynamic,
+        bind_address: "0.0.0.0".into(),
+        bind_port: public_port,
+        ..Forward::default()
+    };
+    let (h, mut rx, mut seen) = with_forwards(&srv, &env, vec![busy, public]).await;
+    pump(&mut rx, &password_script(), &mut seen, |s| {
+        s.forward_errors.len() == 2
+    })
+    .await;
+    let kinds: Vec<_> = seen.forward_errors.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [ErrorKind::Forward, ErrorKind::Forward]);
+    let texts: Vec<_> = seen.forward_errors.iter().map(|e| e.report()).collect();
+    assert!(texts[0].contains(&format!("127.0.0.1:{port}")), "{texts:?}");
+    assert!(texts[1].contains("0.0.0.0"), "{texts:?}");
+    assert!(
+        TcpStream::connect(("127.0.0.1", public_port))
+            .await
+            .is_err(),
+        "public forward must not listen"
+    );
+    // The shell still works.
+    h.write(b"alive".to_vec());
+    pump(&mut rx, &password_script(), &mut seen, |s| {
+        s.output().contains("alive")
+    })
+    .await;
+    assert!(seen.closed.is_none());
 }

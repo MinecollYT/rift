@@ -23,9 +23,12 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use super::auth_editor::AuthEditor;
+use super::forward_list::ForwardList;
 use super::macros::{Keymap, MacroList};
 use super::{conn_icons, icon_picker};
-use crate::model::{Connection, Credentials, Login, Profile, Settings, TagColor};
+use crate::model::{
+    Connection, Credentials, JumpError, Login, Profile, Settings, TagColor, jump_chain,
+};
 
 /// The form field an error belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub enum Field {
     Host,
     Port,
     Keepalive,
+    JumpHost,
+    Forwards,
 }
 
 /// One validation error: the field and the `t!()` key of its message.
@@ -60,6 +65,17 @@ pub fn validate(conn: &Connection) -> Vec<FieldError> {
         errors.push(FieldError::new(Field::Port, "editor.error.port_range"));
     }
     errors
+}
+
+/// Checks the jump host of `conn` against the profile's connections.
+pub fn validate_jump(conn: &Connection, conns: &[Connection]) -> Option<FieldError> {
+    let key = match jump_chain(conn, conns) {
+        Ok(_) => return None,
+        Err(JumpError::Cycle(_)) => "jump.error.cycle",
+        Err(JumpError::Missing) => "jump.error.missing",
+        Err(JumpError::TooLong) => "jump.error.too_long",
+    };
+    Some(FieldError::new(Field::JumpHost, key))
 }
 
 /// Port from the text field: 1-65535, surrounding spaces ignored.
@@ -150,6 +166,11 @@ pub struct ConnectionEditor {
     keepalive: Entity<InputState>,
     /// The connection's own macros.
     macros: Entity<MacroList>,
+    /// Saved connection to tunnel through; `None`: direct.
+    jump_host: ChoiceSelect<Option<Uuid>>,
+    forwards: Entity<ForwardList>,
+    /// The profile's connections, to check the jump host chain.
+    connections: Vec<Connection>,
     errors: Vec<FieldError>,
     /// Error from the login form, saving the profile or the Credential
     /// Manager, shown at the bottom of the form.
@@ -335,6 +356,28 @@ impl ConnectionEditor {
         let icon = conn.icon.clone();
         let no_save: Option<fn(&[crate::model::Macro], &mut Window, &mut App)> = None;
         let macros = cx.new(|_| MacroList::new(conn.macros.clone(), keymap, no_save));
+        let mut jumps = vec![Choice {
+            label: t!("jump.none").to_string().into(),
+            value: None,
+        }];
+        jumps.extend(
+            profile
+                .connections
+                .iter()
+                .filter(|c| c.id != conn.id)
+                .map(|c| Choice {
+                    label: format!(
+                        "{} ({}:{})",
+                        super::sidebar::display_name(c),
+                        c.host.trim(),
+                        c.port
+                    )
+                    .into(),
+                    value: Some(c.id),
+                }),
+        );
+        let jump_host = choice_select(jumps, &conn.jump_host, window, cx);
+        let forwards = cx.new(|cx| ForwardList::new(&conn.forwards, window, cx));
 
         Self {
             original: conn,
@@ -351,6 +394,9 @@ impl ConnectionEditor {
             startup_command,
             keepalive,
             macros,
+            jump_host,
+            forwards,
+            connections: profile.connections.clone(),
             errors: Vec::new(),
             secret_error: None,
             identity_users,
@@ -403,9 +449,20 @@ impl ConnectionEditor {
             startup_command: value(&self.startup_command),
             keepalive_secs,
             macros: self.macros.read(cx).macros().to_vec(),
+            jump_host: self
+                .jump_host
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or(None),
+            forwards: self.forwards.read(cx).forwards(cx),
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
+        errors.extend(validate_jump(&conn, &self.connections));
+        if conn.forwards.iter().any(|f| f.problem().is_some()) {
+            errors.push(FieldError::new(Field::Forwards, "forward.error.invalid"));
+        }
         if errors.is_empty() {
             Ok(conn)
         } else {
@@ -426,6 +483,7 @@ impl ConnectionEditor {
     /// `None` keeps the dialog open with errors shown.
     fn save(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
         self.secret_error = None;
+        self.forwards.update(cx, |f, cx| f.validate(cx));
         let mut conn = match self.collect(cx) {
             Ok(c) => c,
             Err(errors) => {
@@ -606,6 +664,24 @@ impl Render for ConnectionEditor {
                             .child(field().label(l("editor.icon")).child(self.icon_button(cx))),
                     ),
             )
+            .child(
+                field()
+                    .label(l("jump.label"))
+                    .description(l("jump.hint"))
+                    .child(
+                        Select::new(&self.jump_host)
+                            .id("jump-host")
+                            .accessibility_label(l("jump.label")),
+                    )
+                    .children(err(self.error(Field::JumpHost))),
+            )
+            .child(
+                field()
+                    .label(l("forward.section"))
+                    .description(l("forward.section_hint"))
+                    .child(self.forwards.clone())
+                    .children(err(self.error(Field::Forwards))),
+            )
             .child(field().label(l("editor.startup_command")).child(input(
                 "startup",
                 &self.startup_command,
@@ -683,6 +759,26 @@ mod tests {
     }
 
     #[test]
+    fn jump_host_cycle_is_a_field_error() {
+        let mut a = conn("a", 22);
+        let mut b = conn("b", 22);
+        b.jump_host = Some(a.id);
+        let conns = vec![a.clone(), b.clone()];
+        // Editing `a` to jump through `b`, which jumps through `a`.
+        a.jump_host = Some(b.id);
+        let e = validate_jump(&a, &conns).unwrap();
+        assert_eq!(e.field, Field::JumpHost);
+        assert_eq!(e.message, "jump.error.cycle");
+        a.jump_host = None;
+        assert!(validate_jump(&a, &conns).is_none());
+        a.jump_host = Some(Uuid::new_v4());
+        assert_eq!(
+            validate_jump(&a, &conns).unwrap().message,
+            "jump.error.missing"
+        );
+    }
+
+    #[test]
     fn port_text_range() {
         assert_eq!(parse_port("22"), Some(22));
         assert_eq!(parse_port(" 65535 "), Some(65535));
@@ -699,6 +795,15 @@ mod tests {
             "editor.error.host_spaces",
             "editor.error.port_range",
             "editor.error.keepalive_number",
+            "jump.error.cycle",
+            "jump.error.missing",
+            "jump.error.too_long",
+            "forward.error.invalid",
+            "forward.error.bind_port",
+            "forward.error.bind_address",
+            "forward.error.public",
+            "forward.error.host",
+            "forward.error.port",
         ] {
             for locale in ["en", "de"] {
                 let text = t!(key, locale = locale);

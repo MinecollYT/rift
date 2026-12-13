@@ -618,10 +618,22 @@ impl Workspace {
             .find(|c| c.id == id)?
             .clone();
         let login = crate::credentials::resolve(&conn, &self.profile.identities);
+        let jumps = crate::model::jump_chain(&conn, &self.profile.connections)
+            .map(|chain| {
+                chain
+                    .into_iter()
+                    .map(|c| crate::ssh::Hop {
+                        conn: c.clone(),
+                        login: crate::credentials::resolve(c, &self.profile.identities),
+                    })
+                    .collect()
+            })
+            .map_err(|e| crate::ssh::error::jump_error(&e));
         Some(Target {
             conn,
             login,
             opts: ConnectOptions::from_settings(&self.config.settings),
+            jumps,
         })
     }
 }
@@ -2499,5 +2511,47 @@ identity = "{shared}"
         assert_eq!(t.login.owner, ident.id);
         assert_eq!(t.login.login, ident.login);
         assert!(ws.target(Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn target_resolves_jump_hosts_and_rejects_cycles() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        let ident = crate::model::Identity::default();
+        let mut bastion = conn("bastion");
+        bastion.credentials = Credentials::Identity { id: ident.id };
+        let mut db = conn("db");
+        db.jump_host = Some(bastion.id);
+        let (bastion_id, db_id) = (bastion.id, db.id);
+        ws.edit_profile(|p| {
+            p.identities.push(ident.clone());
+            p.connections.push(bastion);
+            p.connections.push(db);
+        })
+        .unwrap();
+        let t = ws.target(db_id).unwrap();
+        let jumps = t.jumps.as_ref().unwrap();
+        assert_eq!(jumps.len(), 1);
+        assert_eq!(jumps[0].conn.id, bastion_id);
+        // Each hop logs in with its own credentials.
+        assert_eq!(jumps[0].login.owner, ident.id);
+
+        ws.edit_profile(|p| p.connections[0].jump_host = Some(db_id))
+            .unwrap();
+        let t = ws.target(db_id).unwrap();
+        let reason = t.jumps.as_ref().unwrap_err();
+        assert_eq!(reason.kind, crate::ssh::error::ErrorKind::JumpConfig);
+        // Starting it fails at once, without a runtime or network.
+        let (_h, mut rx) = t.start((80, 24));
+        match rx.try_recv() {
+            Ok(crate::ssh::SessionEvent::Closed { reason }) => {
+                assert_eq!(reason.kind, crate::ssh::error::ErrorKind::JumpConfig);
+                assert!(
+                    reason.details_text().contains("db -> bastion -> db"),
+                    "{reason:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

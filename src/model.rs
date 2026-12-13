@@ -411,6 +411,13 @@ pub struct Connection {
     /// The connection's own macros (listed before its folder's).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<Macro>,
+    /// Saved connection to tunnel through (ProxyJump). It may have a jump
+    /// host of its own; see [`jump_chain`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<Uuid>,
+    /// Port forwards that run while the session is open.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 impl Default for Connection {
@@ -428,6 +435,8 @@ impl Default for Connection {
             keepalive_secs: 30,
             icon: None,
             macros: Vec::new(),
+            jump_host: None,
+            forwards: Vec::new(),
         }
     }
 }
@@ -440,6 +449,166 @@ impl Connection {
             Credentials::Own(_) => None,
         }
     }
+}
+
+/// Direction of a port forward, named after the OpenSSH flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardKind {
+    /// `-L`: a local port reaches `host:port` through the server.
+    #[default]
+    Local,
+    /// `-R`: a port on the server reaches `host:port` on this PC's side.
+    Remote,
+    /// `-D`: a local SOCKS5 proxy (CONNECT only, no auth) through the server.
+    Dynamic,
+}
+
+/// Address a forward listens on when none is given.
+pub const LOOPBACK: &str = "127.0.0.1";
+
+/// One port forward of a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Forward {
+    pub kind: ForwardKind,
+    /// Listen address: on this PC for local and dynamic, on the server for
+    /// remote. Empty = [`LOOPBACK`].
+    pub bind_address: String,
+    pub bind_port: u16,
+    /// Destination (unused for dynamic): seen from the server for local,
+    /// from this PC for remote.
+    pub host: String,
+    pub port: u16,
+    /// The user explicitly allowed a non-loopback `bind_address` (other
+    /// machines can then use the forward).
+    pub allow_public: bool,
+}
+
+impl Default for Forward {
+    fn default() -> Self {
+        Self {
+            kind: ForwardKind::Local,
+            bind_address: LOOPBACK.into(),
+            bind_port: 0,
+            host: String::new(),
+            port: 0,
+            allow_public: false,
+        }
+    }
+}
+
+/// Loopback names and addresses (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback(addr: &str) -> bool {
+    let a = addr.trim().trim_start_matches('[').trim_end_matches(']');
+    a.is_empty()
+        || a.eq_ignore_ascii_case("localhost")
+        || a.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl Forward {
+    /// The listen address, [`LOOPBACK`] when empty.
+    pub fn bind(&self) -> &str {
+        match self.bind_address.trim() {
+            "" => LOOPBACK,
+            a => a,
+        }
+    }
+
+    /// `t!()` key of the first problem, `None` when the forward can start.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.bind_port == 0 {
+            return Some("forward.error.bind_port");
+        }
+        if self.bind().chars().any(char::is_whitespace) {
+            return Some("forward.error.bind_address");
+        }
+        if !is_loopback(self.bind()) && !self.allow_public {
+            return Some("forward.error.public");
+        }
+        if self.kind != ForwardKind::Dynamic {
+            let host = self.host.trim();
+            if host.is_empty() || host.chars().any(char::is_whitespace) {
+                return Some("forward.error.host");
+            }
+            if self.port == 0 {
+                return Some("forward.error.port");
+            }
+        }
+        None
+    }
+
+    /// Short form for messages: `L 127.0.0.1:8080 -> db:5432`.
+    pub fn summary(&self) -> String {
+        let bind = format!("{}:{}", self.bind(), self.bind_port);
+        let to = format!("{}:{}", self.host.trim(), self.port);
+        match self.kind {
+            ForwardKind::Local => format!("L {bind} -> {to}"),
+            ForwardKind::Remote => format!("R {bind} -> {to}"),
+            ForwardKind::Dynamic => format!("D {bind}"),
+        }
+    }
+}
+
+/// Longest jump host chain [`jump_chain`] accepts.
+pub const MAX_JUMPS: usize = 8;
+
+/// Why the jump hosts of a connection cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpError {
+    /// The chain leads back to a connection already in it: the names in
+    /// order, the repeated one last.
+    Cycle(Vec<String>),
+    /// A referenced jump host does not exist (deleted, hand-edited file).
+    Missing,
+    /// More than [`MAX_JUMPS`] hops.
+    TooLong,
+}
+
+/// The jump hosts of `conn`, the one Rift connects to directly first.
+/// `conns` are the profile's connections; an entry with `conn.id` is
+/// ignored in favour of `conn` (the editor checks unsaved changes).
+pub fn jump_chain<'a>(
+    conn: &'a Connection,
+    conns: &'a [Connection],
+) -> Result<Vec<&'a Connection>, JumpError> {
+    let name = |c: &Connection| {
+        if c.name.trim().is_empty() {
+            c.host.clone()
+        } else {
+            c.name.clone()
+        }
+    };
+    let mut chain: Vec<&Connection> = Vec::new();
+    let mut next = conn.jump_host;
+    while let Some(id) = next {
+        if id == conn.id || chain.iter().any(|c| c.id == id) {
+            let mut names: Vec<String> = std::iter::once(conn)
+                .chain(chain.iter().copied())
+                .map(name)
+                .collect();
+            names.push(
+                std::iter::once(conn)
+                    .chain(chain.iter().copied())
+                    .find(|c| c.id == id)
+                    .map(name)
+                    .unwrap_or_default(),
+            );
+            return Err(JumpError::Cycle(names));
+        }
+        if chain.len() == MAX_JUMPS {
+            return Err(JumpError::TooLong);
+        }
+        let hop = conns
+            .iter()
+            .find(|c| c.id == id && c.id != conn.id)
+            .ok_or(JumpError::Missing)?;
+        chain.push(hop);
+        next = hop.jump_host;
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -781,6 +950,7 @@ impl Profile {
                 *id = *new;
             }
             remap(&mut c.folder);
+            remap(&mut c.jump_host);
         }
         owners
     }
@@ -958,6 +1128,207 @@ identity = "99999999-9999-9999-9999-999999999999"
         let text = toml::to_string_pretty(&p).unwrap();
         let again: Profile = toml::from_str(&text).unwrap();
         assert_eq!(again, p, "{text}");
+    }
+
+    #[test]
+    fn jump_hosts_and_forwards_are_optional_and_round_trip() {
+        // A file from before jump hosts and forwards loads without them and
+        // is written back without the new keys.
+        let old: Profile = toml::from_str(V1).unwrap();
+        assert!(
+            old.connections
+                .iter()
+                .all(|c| c.jump_host.is_none() && c.forwards.is_empty())
+        );
+        let text = toml::to_string_pretty(&old).unwrap();
+        assert!(
+            !text.contains("jump_host") && !text.contains("forwards"),
+            "{text}"
+        );
+        assert_eq!(old.version, PROFILE_VERSION);
+
+        let jump = Connection {
+            host: "bastion".into(),
+            ..Connection::default()
+        };
+        let target = Connection {
+            host: "db".into(),
+            jump_host: Some(jump.id),
+            forwards: vec![
+                Forward {
+                    bind_port: 5432,
+                    host: "localhost".into(),
+                    port: 5432,
+                    ..Forward::default()
+                },
+                Forward {
+                    kind: ForwardKind::Dynamic,
+                    bind_address: "0.0.0.0".into(),
+                    bind_port: 1080,
+                    allow_public: true,
+                    ..Forward::default()
+                },
+                Forward {
+                    kind: ForwardKind::Remote,
+                    bind_port: 9000,
+                    host: "127.0.0.1".into(),
+                    port: 3000,
+                    ..Forward::default()
+                },
+            ],
+            ..Connection::default()
+        };
+        let p = Profile {
+            connections: vec![jump, target],
+            ..Profile::default()
+        };
+        let text = toml::to_string_pretty(&p).unwrap();
+        let again: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(again, p, "{text}");
+        // A partial forward table takes the defaults (loopback).
+        let f: Forward = toml::from_str("bind_port = 8080").unwrap();
+        assert_eq!(f.bind(), LOOPBACK);
+        assert_eq!(f.kind, ForwardKind::Local);
+    }
+
+    fn named(name: &str) -> Connection {
+        Connection {
+            name: name.into(),
+            host: format!("{name}.example"),
+            ..Connection::default()
+        }
+    }
+
+    #[test]
+    fn jump_chain_orders_hops_outermost_first() {
+        let a = named("a");
+        let mut b = named("b");
+        b.jump_host = Some(a.id);
+        let mut c = named("c");
+        c.jump_host = Some(b.id);
+        let conns = vec![a.clone(), b.clone(), c.clone()];
+        let ids = |v: Vec<&Connection>| v.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(jump_chain(&c, &conns).unwrap()), vec![a.id, b.id]);
+        assert_eq!(ids(jump_chain(&b, &conns).unwrap()), vec![a.id]);
+        assert!(jump_chain(&a, &conns).unwrap().is_empty());
+    }
+
+    #[test]
+    fn jump_chain_rejects_cycles_and_missing_hosts() {
+        let mut a = named("a");
+        let mut b = named("b");
+        b.jump_host = Some(a.id);
+        a.jump_host = Some(b.id);
+        let conns = vec![a.clone(), b.clone()];
+        assert_eq!(
+            jump_chain(&a, &conns),
+            Err(JumpError::Cycle(vec!["a".into(), "b".into(), "a".into()]))
+        );
+        // Self reference.
+        let mut s = named("s");
+        s.jump_host = Some(s.id);
+        assert_eq!(
+            jump_chain(&s, std::slice::from_ref(&s)),
+            Err(JumpError::Cycle(vec!["s".into(), "s".into()]))
+        );
+        // A cycle further up the chain that does not include `c`.
+        let mut c = named("c");
+        c.jump_host = Some(a.id);
+        assert_eq!(
+            jump_chain(&c, &conns),
+            Err(JumpError::Cycle(vec![
+                "c".into(),
+                "a".into(),
+                "b".into(),
+                "a".into()
+            ]))
+        );
+        // Unsaved edit: `b` no longer jumps through `a`, the stored copy does.
+        let mut edited = b.clone();
+        edited.jump_host = None;
+        let mut a2 = a.clone();
+        a2.jump_host = Some(b.id);
+        assert!(
+            jump_chain(&edited, &[a2.clone(), b.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        let mut d = named("d");
+        d.jump_host = Some(Uuid::new_v4());
+        assert_eq!(jump_chain(&d, &conns), Err(JumpError::Missing));
+    }
+
+    #[test]
+    fn jump_chain_has_a_length_limit() {
+        let mut conns: Vec<Connection> = Vec::new();
+        for i in 0..=MAX_JUMPS + 1 {
+            let mut c = named(&i.to_string());
+            c.jump_host = conns.last().map(|p: &Connection| p.id);
+            conns.push(c);
+        }
+        let last = conns.last().unwrap();
+        assert_eq!(jump_chain(last, &conns), Err(JumpError::TooLong));
+        assert_eq!(
+            jump_chain(&conns[MAX_JUMPS], &conns).unwrap().len(),
+            MAX_JUMPS
+        );
+    }
+
+    #[test]
+    fn renew_ids_remaps_jump_hosts() {
+        let a = named("a");
+        let mut b = named("b");
+        b.jump_host = Some(a.id);
+        let mut p = Profile {
+            connections: vec![a, b],
+            ..Profile::default()
+        };
+        p.renew_ids();
+        assert_eq!(p.connections[1].jump_host, Some(p.connections[0].id));
+    }
+
+    #[test]
+    fn forward_problems() {
+        let ok = Forward {
+            bind_port: 8080,
+            host: "db".into(),
+            port: 5432,
+            ..Forward::default()
+        };
+        assert_eq!(ok.problem(), None);
+        let with = |f: fn(&mut Forward)| {
+            let mut x = ok.clone();
+            f(&mut x);
+            x.problem()
+        };
+        assert_eq!(with(|f| f.bind_port = 0), Some("forward.error.bind_port"));
+        assert_eq!(with(|f| f.port = 0), Some("forward.error.port"));
+        assert_eq!(with(|f| f.host = " ".into()), Some("forward.error.host"));
+        assert_eq!(
+            with(|f| f.bind_address = "0.0.0.0".into()),
+            Some("forward.error.public")
+        );
+        assert_eq!(
+            with(|f| {
+                f.bind_address = "0.0.0.0".into();
+                f.allow_public = true;
+            }),
+            None
+        );
+        assert_eq!(
+            with(|f| {
+                f.kind = ForwardKind::Dynamic;
+                f.host.clear();
+                f.port = 0;
+            }),
+            None
+        );
+        for a in ["", "localhost", "127.0.0.1", "127.1.2.3", "::1", "[::1]"] {
+            assert!(is_loopback(a), "{a}");
+        }
+        for a in ["0.0.0.0", "::", "192.168.1.5", "example.com"] {
+            assert!(!is_loopback(a), "{a}");
+        }
     }
 
     #[test]

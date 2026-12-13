@@ -57,6 +57,12 @@ pub enum ErrorKind {
     TooMuchEarlyOutput,
     /// The server never confirmed PTY/shell.
     ShellTimeout,
+    /// The jump host setting cannot be used (cycle, deleted jump host).
+    JumpConfig,
+    /// A jump host could not open the tunnel to the next hop.
+    JumpTunnel,
+    /// A port forward could not start. The session itself goes on.
+    Forward,
 }
 
 /// A session's end reason with everything the warning shows.
@@ -151,6 +157,8 @@ impl ConnectError {
                 | WrongPassphrase
                 | KeyFile
                 | AgentUnavailable
+                | JumpConfig
+                | JumpTunnel
         )
     }
 
@@ -328,6 +336,19 @@ impl ConnectError {
             Some(v) => self.set(t!("ssh.detail.server_version"), v),
             None => self,
         }
+    }
+}
+
+/// Why the jump hosts of a connection cannot be used, for the tab.
+pub fn jump_error(e: &crate::model::JumpError) -> ConnectError {
+    use crate::model::JumpError;
+    let err = ConnectError::new(ErrorKind::JumpConfig, t!("jump.err.config"));
+    match e {
+        JumpError::Cycle(names) => err
+            .hint(t!("jump.hint.cycle"))
+            .detail(t!("jump.detail.cycle"), names.join(" -> ")),
+        JumpError::Missing => err.hint(t!("jump.hint.missing")),
+        JumpError::TooLong => err.hint(t!("jump.hint.too_long", max = crate::model::MAX_JUMPS)),
     }
 }
 
