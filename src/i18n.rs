@@ -116,4 +116,80 @@ mod tests {
         assert!(!en.is_empty());
         assert_eq!(en, de);
     }
+
+    /// Text of every `.rs` file under `src/`.
+    fn sources() -> Vec<String> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&p).unwrap());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
+        out
+    }
+
+    /// Keys written as a literal in a `t!` call.
+    fn literal_keys(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, _) in src.match_indices("t!(") {
+            let before = src[..i].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '"') {
+                continue; // format!(, print!(, inside a string
+            }
+            let rest = src[i + 3..].trim_start();
+            if let Some(rest) = rest.strip_prefix('"')
+                && let Some(end) = rest.find('"')
+            {
+                out.push(rest[..end].to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_literal_key_exists() {
+        let en = keys("en.yml");
+        let missing: BTreeSet<String> = sources()
+            .iter()
+            .flat_map(|s| literal_keys(s))
+            .filter(|k| !en.contains(k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "t!() keys missing in locales: {missing:?}"
+        );
+    }
+
+    /// Every key is used: quoted somewhere in `src/` (also keys passed
+    /// around before `t!(key)`), or built at runtime from an action or
+    /// a connection icon id.
+    #[test]
+    fn no_unused_keys() {
+        let all = sources().concat();
+        let actions: BTreeSet<String> =
+            crate::keymap::preset(crate::model::KeymapPreset::default())
+                .into_keys()
+                .map(crate::ui::settings::action_key)
+                .collect();
+        let icons: BTreeSet<String> = crate::ui::conn_icons::CATALOG
+            .iter()
+            .map(|i| format!("conn_icon.{}", i.id))
+            .collect();
+        let unused: Vec<String> = keys("en.yml")
+            .into_iter()
+            .filter(|k| {
+                !all.contains(&format!("\"{k}\"")) && !actions.contains(k) && !icons.contains(k)
+            })
+            .collect();
+        assert!(unused.is_empty(), "locale keys used nowhere: {unused:?}");
+    }
 }

@@ -68,9 +68,7 @@ fn remove_except(dir: &Path, keep: Option<&str>) {
 /// `Settings::background_image` comes from a hand-editable `config.toml`, so a
 /// path ("..\\x", "C:\\x") must never reach `dir.join`.
 fn is_copy_name(name: &str) -> bool {
-    name.starts_with(COPY_PREFIX)
-        && !name.contains(['/', '\\', ':'])
-        && !name.contains("..")
+    name.starts_with(COPY_PREFIX) && !name.contains(['/', '\\', ':']) && !name.contains("..")
 }
 
 /// The cached picture, if it exists and is not older than the copy `name`.
