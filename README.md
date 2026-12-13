@@ -12,12 +12,6 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="License: PolyForm Strict 1.0.0"></a>
 </p>
 
-<!--
-  Screenshots: docs/screenshots/, 1280x800, light and dark variants, fake
-  example.com data from examples/demo_server.rs. hero-image.png uses the
-  "Image" window background with a generated gradient.
-  Animations: docs/animations/, 960 px wide GIFs recorded from the running app.
--->
 <img src="docs/screenshots/hero-image.png" alt="Rift with an image as window background: connection list in folders, two tabs, a split pane with fastfetch, a log and htop">
 
 <div align="center">
@@ -303,9 +297,7 @@ cargo test
 `cargo run --example echo_server` starts a local SSH test server on port 2222 (password `test`) for
 trying the terminal. `cargo run --example demo_server` is the server behind the screenshots: it
 listens on 127.0.0.2 to 127.0.0.5 port 22, accepts any user with password `test` or any key, and
-answers a few commands (`fastfetch`, `htop`, `df -h`, ...). `scripts\release.ps1 -Version x.y.z`
-builds the installer (Inno Setup), signs it and publishes a release; it is run by the maintainer only,
-`-DryRun` stops before publishing.
+answers a few commands (`fastfetch`, `htop`, `df -h`, ...).
 
 ## Credits
 
