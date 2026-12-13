@@ -28,8 +28,10 @@ use crate::term::input as keys;
 const QUIET: Duration = Duration::from_millis(400);
 /// Give up on the automatic setup after this long.
 const SETUP_DEADLINE: Duration = Duration::from_secs(20);
-/// Wait this long for the probe's answer.
+/// Wait this long for the probe's report, then set up nothing.
 const READY_DEADLINE: Duration = Duration::from_secs(8);
+/// A report this late still gets an empty line, so the probe never hangs.
+const LATE_DEADLINE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(120);
 
 /// Shell integration state of one terminal view.
@@ -43,8 +45,8 @@ pub(super) struct ShellUi {
     pub(super) session: u64,
     /// The user typed into the current session (no automatic setup then).
     pub(super) typed: bool,
-    /// A probe line was typed and its answer is due.
-    awaiting_ready: bool,
+    /// When a probe line was typed; its answer is due.
+    probe: Option<Instant>,
     /// Block under the mouse (hover badge).
     hovered: Option<u64>,
     /// Block under the last right click (context menu target).
@@ -63,7 +65,7 @@ impl ShellUi {
             command_in_system: settings.command_in_system_notifications,
             session: history::new_session(),
             typed: false,
-            awaiting_ready: false,
+            probe: None,
             hovered: None,
             menu_block: None,
             spans: Vec::new(),
@@ -351,11 +353,20 @@ impl TerminalView {
         for (key, value) in props {
             // Answered once per probe Rift typed itself; a server printing
             // the property on its own gets nothing.
-            if key == READY && std::mem::take(&mut self.shell.awaiting_ready) {
-                let nonce = shell_integration::new_nonce();
-                self.term.ui().set_shell_nonce(nonce.clone());
-                self.session
-                    .write(shell_integration::answer(&value, &nonce).into_bytes());
+            if key != READY {
+                continue;
+            }
+            match self.shell.probe.take().map(|sent| sent.elapsed()) {
+                Some(age) if age <= READY_DEADLINE => {
+                    let nonce = shell_integration::new_nonce();
+                    self.term.ui().set_shell_nonce(nonce.clone());
+                    self.session
+                        .write(shell_integration::answer(&value, &nonce).into_bytes());
+                }
+                // Too late for the setup, but the probe's `head` waits for
+                // a line: an empty one lets the shell go on.
+                Some(age) if age <= LATE_DEADLINE => self.session.write(b"\n".to_vec()),
+                _ => {}
             }
         }
     }
@@ -525,7 +536,7 @@ impl TerminalView {
     pub(super) fn start_shell_setup(&mut self, cx: &mut Context<Self>) {
         self.shell.setup = None;
         self.shell.typed = false;
-        self.shell.awaiting_ready = false;
+        self.shell.probe = None;
         if self.shell.mode != ShellIntegration::Automatic || self.local.is_some() {
             return;
         }
@@ -581,19 +592,16 @@ impl TerminalView {
             let line = shell.probe_line();
             let sent = this.update(cx, |v, _| {
                 v.term.ui().arm_erase(Some(line.trim_end().chars().count()));
-                v.shell.awaiting_ready = true;
+                v.shell.probe = Some(Instant::now());
+                // Raw keys, never a bracketed paste.
                 v.session.write(line.as_bytes().to_vec());
             });
             if sent.is_err() {
                 return;
             }
             cx.background_executor().timer(READY_DEADLINE).await;
-            this.update(cx, |v, _| {
-                if std::mem::take(&mut v.shell.awaiting_ready) {
-                    v.term.ui().arm_erase(None);
-                }
-            })
-            .ok();
+            // No report yet: keep the echo of whatever ran instead.
+            this.update(cx, |v, _| v.term.ui().arm_erase(None)).ok();
         }));
     }
 }
