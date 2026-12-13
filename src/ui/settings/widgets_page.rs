@@ -22,7 +22,7 @@ use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 use crate::ui::widgets::{kind_icon, kind_label};
 use crate::widgets::config::{
-    self, CustomWidget, MAX_LINES, MIN_CUSTOM_SECS, POLL_SECS, WidgetKind, WidgetPlace,
+    self, CustomWidget, MAX_LINES, MIN_CUSTOM_SECS, POLL_CHOICES, WidgetKind, WidgetPlace,
 };
 
 pub(super) fn widgets_page(m: &Entity<SettingsModel>) -> Page {
@@ -40,23 +40,6 @@ pub(super) fn widgets_page(m: &Entity<SettingsModel>) -> Page {
     customs.wide = Some(element(move |_, cx| custom_list(&custom, cx)));
     customs.bare = true;
     let mut page = Page::new(vec![
-        Section::new().row(
-            Row::new(
-                "widgets-poll",
-                RiftIcon::Timer,
-                "widgets.settings.poll",
-                Control::Number {
-                    range: (f64::from(POLL_SECS.0), f64::from(POLL_SECS.1), 1.),
-                    get: |s| f64::from(s.widgets.poll_secs),
-                    set: |s, v| s.widgets.poll_secs = v as u32,
-                },
-            )
-            .desc("widgets.settings.poll_desc")
-            .field(Some(Field {
-                changed: |s, d| s.widgets.poll_secs != d.widgets.poll_secs,
-                reset: |s, d| s.widgets.poll_secs = d.widgets.poll_secs,
-            })),
-        ),
         builtins,
         customs,
         Section::new().row(Row::new(
@@ -133,6 +116,50 @@ fn place_button(
                             .on_click(move |_, cx| set(p, cx)),
                     )
                 })
+        })
+        .into_any_element()
+}
+
+fn interval_label(secs: u32) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        t!("widgets.interval.mins", n = secs / 60).to_string()
+    } else {
+        t!("widgets.interval.secs", n = secs).to_string()
+    }
+}
+
+/// Dropdown for a built-in widget's read interval. A value from the config
+/// file that is not a choice still shows on the button.
+fn interval_button(
+    ix: usize,
+    name: &str,
+    current: u32,
+    set: impl Fn(u32, &mut App) + 'static,
+) -> AnyElement {
+    let set = Rc::new(set);
+    let label = interval_label(current);
+    Button::new(("widget-interval", ix))
+        .outline()
+        .small()
+        .min_w(px(84.))
+        .justify_between()
+        .icon(RiftIcon::Timer)
+        .label(label.clone())
+        .dropdown_caret(true)
+        .tooltip(t!("widgets.settings.interval").to_string())
+        .accessibility_label(format!(
+            "{name}: {} {label}",
+            t!("widgets.settings.interval")
+        ))
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+            POLL_CHOICES.into_iter().fold(menu, |menu, secs| {
+                let set = set.clone();
+                menu.item(
+                    MenuItem::new(interval_label(secs))
+                        .checked(secs == current)
+                        .on_click(move |_, cx| set(secs, cx)),
+                )
+            })
         })
         .into_any_element()
 }
@@ -245,13 +272,16 @@ fn builtin_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                     },
                 )
             };
-            let (e1, e2, e3) = (edit.clone(), edit.clone(), edit);
+            let (e1, e2, e3, e4) = (edit.clone(), edit.clone(), edit.clone(), edit);
             div()
                 .child(title_block(kind_icon(kind), name.clone(), None, cx))
                 .child(
                     div()
                         .h_flex()
                         .gap_2()
+                        .child(interval_button(ix, &name, slot.secs(), move |v, cx| {
+                            set_slot(&e4, cx, kind, |s| s.poll_secs = v)
+                        }))
                         .child(place_button(
                             ("widget-place", ix),
                             &name,

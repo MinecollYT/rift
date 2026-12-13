@@ -124,7 +124,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   preset). Display only, copy and search see the plain text.
 - Server widgets for the active tab: CPU with history, RAM and swap, load, disks, network, uptime
   and OS, plus your own command widgets, in the sidebar or a status bar. Read over the open SSH
-  connection, nothing to install on the server.
+  connection, nothing to install on the server. Each built-in widget has its own refresh interval
+  (1 s to 5 min); due values share one command per tick.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Two tabs, the active one split into a web server and a database pane"></picture>
 

@@ -123,7 +123,7 @@ impl WidgetHub {
         let ws = self.workspace.read(cx);
         let w = &ws.config.settings.widgets;
         PollConfig {
-            builtin: w.any_enabled().then(|| w.poll_interval()),
+            builtin: w.polls(),
             custom: ws
                 .profile
                 .custom_widgets
@@ -172,7 +172,7 @@ impl WidgetHub {
         self.data
             .custom
             .retain(|id, _| cfg.custom.iter().any(|c| c.id == *id));
-        if cfg.builtin.is_none() {
+        if cfg.builtin.is_empty() {
             self.data.stats = None;
             self.data.error = None;
             self.data.unsupported = false;

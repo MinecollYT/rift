@@ -1,6 +1,7 @@
-//! Polls one session on the SSH runtime: the built-in snippet every
-//! `interval`, each command widget on its own interval. Results go to the
-//! UI through a channel. Dropping the [`Poller`] stops every task.
+//! Polls one session on the SSH runtime: the built-in values in one exec
+//! per second at most, each read only when its widget's interval is due
+//! ([`due`]), and each command widget on its own interval. Results go to
+//! the UI through a channel. Dropping the [`Poller`] stops every task.
 
 use std::time::{Duration, Instant};
 
@@ -9,14 +10,15 @@ use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
-use super::stats::{Parsed, SNIPPET, Stats, Tracker, parse};
+use super::config::WidgetKind;
+use super::stats::{Parsed, Stats, Tracker, parse, snippet};
 use crate::ssh::{ExecError, SessionHandle, runtime};
 
 /// What to poll.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PollConfig {
-    /// Interval of the built-in values; `None` = no built-in widget is on.
-    pub builtin: Option<Duration>,
+    /// Enabled built-in widgets with their interval in seconds (at least 1).
+    pub builtin: Vec<(WidgetKind, u32)>,
     pub custom: Vec<CustomPoll>,
 }
 
@@ -30,7 +32,7 @@ pub struct CustomPoll {
 
 impl PollConfig {
     pub fn is_empty(&self) -> bool {
-        self.builtin.is_none() && self.custom.is_empty()
+        self.builtin.is_empty() && self.custom.is_empty()
     }
 }
 
@@ -72,9 +74,9 @@ pub fn start(
 ) -> Poller {
     let rt = runtime::get();
     let mut tasks = Vec::new();
-    if let Some(every) = cfg.builtin {
-        let (session, tx) = (session.clone(), tx.clone());
-        tasks.push(rt.spawn(builtin_loop(session, every, tx)).abort_handle());
+    if !cfg.builtin.is_empty() {
+        let (session, tx, kinds) = (session.clone(), tx.clone(), cfg.builtin.clone());
+        tasks.push(rt.spawn(builtin_loop(session, kinds, tx)).abort_handle());
     }
     for c in &cfg.custom {
         let (session, tx, c) = (session.clone(), tx.clone(), c.clone());
@@ -97,22 +99,38 @@ async fn run(session: &SessionHandle, command: &str) -> Result<String, ExecError
         .unwrap_or(Err(ExecError::NotConnected))
 }
 
-async fn builtin_loop(session: SessionHandle, every: Duration, tx: mpsc::UnboundedSender<Update>) {
+/// Built-in kinds to read at second `t` since polling started: those whose
+/// interval divides `t` (all at 0). Rates (CPU, network) need two reads, so
+/// they are read again at second 1 instead of a whole interval later.
+pub fn due(kinds: &[(WidgetKind, u32)], t: u64) -> Vec<WidgetKind> {
+    kinds
+        .iter()
+        .filter(|(k, secs)| {
+            t.is_multiple_of(u64::from((*secs).max(1)))
+                || (t == 1 && matches!(k, WidgetKind::Cpu | WidgetKind::Network))
+        })
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+async fn builtin_loop(
+    session: SessionHandle,
+    kinds: Vec<(WidgetKind, u32)>,
+    tx: mpsc::UnboundedSender<Update>,
+) {
     let mut tracker = Tracker::default();
-    let mut tick = ticker(every);
-    let mut polls = 0u32;
-    loop {
-        // The second poll comes after a second, so the CPU share (a
-        // difference of two polls) shows without waiting a whole interval.
-        if polls == 1 {
-            tokio::time::sleep(every.min(Duration::from_secs(1))).await;
-        } else {
-            tick.tick().await;
+    // Wakes every second but execs only when something is due; a slow exec
+    // pushes the schedule back instead of bunching reads up.
+    let mut tick = ticker(Duration::from_secs(1));
+    for t in 0u64.. {
+        tick.tick().await;
+        let now = due(&kinds, t);
+        if now.is_empty() {
+            continue;
         }
-        polls = polls.saturating_add(1);
-        let update = match run(&session, SNIPPET).await {
+        let update = match run(&session, &snippet(&now)).await {
             Ok(out) => match parse(&out) {
-                Some(Parsed::Sample(s)) => Update::Stats(Ok(tracker.push(s, Instant::now()))),
+                Some(Parsed::Sample(s)) => Update::Stats(Ok(tracker.push(s, &now, Instant::now()))),
                 Some(Parsed::Unsupported) => {
                     let _ = tx.send(Update::Unsupported);
                     return;
@@ -204,6 +222,24 @@ fn strip_escapes(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_by_interval() {
+        use WidgetKind::*;
+        let kinds = [(Cpu, 2), (Memory, 10), (Disks, 60), (Network, 2), (Os, 0)];
+        // Everything at the start; `Os` with 0 counts as every second.
+        assert_eq!(due(&kinds, 0), [Cpu, Memory, Disks, Network, Os]);
+        // Second read of the rates right after the first.
+        assert_eq!(due(&kinds, 1), [Cpu, Network, Os]);
+        assert_eq!(due(&kinds, 2), [Cpu, Network, Os]);
+        assert_eq!(due(&kinds, 10), [Cpu, Memory, Network, Os]);
+        assert_eq!(due(&kinds, 60), [Cpu, Memory, Disks, Network, Os]);
+        let slow = [(Disks, 60), (Uptime, 30)];
+        assert!(due(&slow, 1).is_empty());
+        assert!(due(&slow, 45).is_empty());
+        assert_eq!(due(&slow, 30), [Uptime]);
+        assert_eq!(due(&slow, 120), [Disks, Uptime]);
+    }
 
     #[test]
     fn first_lines_trims_and_cleans() {

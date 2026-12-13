@@ -50,6 +50,18 @@ impl WidgetKind {
         Self::ALL.into_iter().find(|k| k.key() == key)
     }
 
+    /// Default seconds between two reads: rates (CPU, network) fast,
+    /// slow-moving values slow. All are multiples of 2, so the defaults
+    /// fall on the same ticks and share one exec.
+    pub fn default_secs(self) -> u32 {
+        match self {
+            WidgetKind::Cpu | WidgetKind::Network => 2,
+            WidgetKind::Memory | WidgetKind::Load => 10,
+            WidgetKind::Disks | WidgetKind::Uptime => 60,
+            WidgetKind::Os => 300,
+        }
+    }
+
     /// On out of the box.
     fn default_on(self) -> bool {
         matches!(
@@ -79,20 +91,39 @@ impl<'de> Deserialize<'de> for WidgetPlace {
     }
 }
 
-/// One built-in widget: on/off and where.
+/// One built-in widget: on/off, where and how often it is read.
+// ponytail: intervals are global only. A per-connection override (per kind)
+// would add seven dropdowns to the connection editor; add it when a slow
+// or busy server really needs other rates than the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WidgetSlot {
     pub kind: WidgetKind,
     pub enabled: bool,
     pub place: WidgetPlace,
+    /// Seconds between two reads of this widget's values.
+    pub poll_secs: u32,
+}
+
+impl WidgetSlot {
+    fn new(kind: WidgetKind) -> Self {
+        Self {
+            kind,
+            enabled: kind.default_on(),
+            place: WidgetPlace::Sidebar,
+            poll_secs: kind.default_secs(),
+        }
+    }
+
+    /// `poll_secs` within [`POLL_SECS`].
+    pub fn secs(&self) -> u32 {
+        self.poll_secs.clamp(POLL_SECS.0, POLL_SECS.1)
+    }
 }
 
 /// Widget part of `Settings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WidgetSettings {
-    /// Seconds between two polls of the built-in values.
-    pub poll_secs: u32,
     /// The sidebar widget area is folded to its header.
     pub sidebar_collapsed: bool,
     /// Every built-in widget exactly once, in display order.
@@ -100,13 +131,15 @@ pub struct WidgetSettings {
     pub items: Vec<WidgetSlot>,
 }
 
-/// Bounds of `poll_secs`.
-pub const POLL_SECS: (u32, u32) = (1, 300);
+/// Bounds of a built-in widget's `poll_secs`. The lower one keeps a
+/// misedited config from hammering the server.
+pub const POLL_SECS: (u32, u32) = (1, 3600);
+/// Intervals offered in Settings > Widgets.
+pub const POLL_CHOICES: [u32; 7] = [1, 2, 5, 10, 30, 60, 300];
 
 impl Default for WidgetSettings {
     fn default() -> Self {
         Self {
-            poll_secs: 3,
             sidebar_collapsed: false,
             items: normalize(Vec::new()),
         }
@@ -114,8 +147,16 @@ impl Default for WidgetSettings {
 }
 
 impl WidgetSettings {
-    pub fn poll_interval(&self) -> Duration {
-        Duration::from_secs(u64::from(self.poll_secs.clamp(POLL_SECS.0, POLL_SECS.1)))
+    /// Enabled built-ins with their clamped interval in seconds, in
+    /// [`WidgetKind::ALL`] order. What the poller reads.
+    pub fn polls(&self) -> Vec<(WidgetKind, u32)> {
+        WidgetKind::ALL
+            .into_iter()
+            .filter_map(|k| {
+                let s = self.items.iter().find(|s| s.kind == k)?;
+                s.enabled.then(|| (k, s.secs()))
+            })
+            .collect()
     }
 
     /// Enabled built-ins shown in `place`, in order.
@@ -124,11 +165,6 @@ impl WidgetSettings {
             .iter()
             .filter(move |s| s.enabled && s.place == place)
             .map(|s| s.kind)
-    }
-
-    /// Whether any built-in widget is on.
-    pub fn any_enabled(&self) -> bool {
-        self.items.iter().any(|s| s.enabled)
     }
 
     pub fn slot_mut(&mut self, kind: WidgetKind) -> Option<&mut WidgetSlot> {
@@ -159,6 +195,8 @@ struct RawSlot {
     enabled: bool,
     #[serde(default)]
     place: WidgetPlace,
+    /// Missing in configs from before per-widget intervals.
+    poll_secs: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -170,10 +208,12 @@ fn slots<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<WidgetSlot>, D::Error> {
     Ok(normalize(
         raw.into_iter()
             .filter_map(|r| {
+                let kind = WidgetKind::from_key(&r.kind)?;
                 Some(WidgetSlot {
-                    kind: WidgetKind::from_key(&r.kind)?,
+                    kind,
                     enabled: r.enabled,
                     place: r.place,
+                    poll_secs: r.poll_secs.unwrap_or(kind.default_secs()),
                 })
             })
             .collect(),
@@ -190,11 +230,7 @@ fn normalize(mut items: Vec<WidgetSlot>) -> Vec<WidgetSlot> {
     });
     for kind in WidgetKind::ALL {
         if !seen.contains(&kind) {
-            items.push(WidgetSlot {
-                kind,
-                enabled: kind.default_on(),
-                place: WidgetPlace::Sidebar,
-            });
+            items.push(WidgetSlot::new(kind));
         }
     }
     items
@@ -256,7 +292,14 @@ mod tests {
     #[test]
     fn defaults_cpu_ram_disk_in_sidebar() {
         let w = WidgetSettings::default();
-        assert_eq!(w.poll_secs, 3);
+        assert_eq!(
+            w.polls(),
+            [
+                (WidgetKind::Cpu, 2),
+                (WidgetKind::Memory, 10),
+                (WidgetKind::Disks, 60)
+            ]
+        );
         let side: Vec<_> = w.shown(WidgetPlace::Sidebar).collect();
         assert_eq!(
             side,
@@ -269,7 +312,7 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let mut s = Settings::default();
-        s.widgets.poll_secs = 7;
+        s.widgets.slot_mut(WidgetKind::Disks).unwrap().poll_secs = 30;
         s.widgets.sidebar_collapsed = true;
         s.widgets.shift(WidgetKind::Os, -1);
         let slot = s.widgets.slot_mut(WidgetKind::Network).unwrap();
@@ -307,6 +350,45 @@ mod tests {
         assert_eq!(w.items[0].place, WidgetPlace::StatusBar);
         assert_eq!(w.items[1].kind, WidgetKind::Uptime);
         assert_eq!(w.items[1].place, WidgetPlace::Sidebar);
+    }
+
+    #[test]
+    fn per_kind_interval_resolution() {
+        // Old config: a global `poll_secs` (ignored) and slots without
+        // their own interval get each kind's default.
+        let text = r#"
+            [widgets]
+            poll_secs = 5
+            [[widgets.items]]
+            kind = "network"
+            [[widgets.items]]
+            kind = "cpu"
+            poll_secs = 0
+            [[widgets.items]]
+            kind = "os"
+            poll_secs = 99999
+            [[widgets.items]]
+            kind = "memory"
+            enabled = false
+            poll_secs = 1
+        "#;
+        let s: Settings = toml::from_str(text).unwrap();
+        let w = &s.widgets;
+        let secs = |k| w.items.iter().find(|s| s.kind == k).unwrap().poll_secs;
+        assert_eq!(secs(WidgetKind::Network), 2);
+        assert_eq!(secs(WidgetKind::Uptime), 60);
+        // Clamped when read, kept as written in the file.
+        assert_eq!(secs(WidgetKind::Cpu), 0);
+        // Enabled ones only, clamped, in ALL order (not display order).
+        assert_eq!(
+            w.polls(),
+            [
+                (WidgetKind::Cpu, POLL_SECS.0),
+                (WidgetKind::Disks, 60),
+                (WidgetKind::Network, 2),
+                (WidgetKind::Os, POLL_SECS.1),
+            ]
+        );
     }
 
     #[test]

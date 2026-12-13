@@ -1,32 +1,53 @@
 //! Server values for the built-in widgets: one shell snippet per poll reads
-//! /proc and `df`, [`parse`] turns its output into a [`Sample`], and
-//! [`Tracker`] turns successive samples into rates ([`Stats`]).
+//! the parts of /proc and `df` that are due, [`parse`] turns its output
+//! into a [`Sample`], and [`Tracker`] merges the samples into what the
+//! widgets show ([`Stats`]), with rates where values are counters.
 //!
-//! The snippet is a constant: nothing from the server or the user is ever
-//! put into it.
+//! The snippet is put together from constant pieces only: nothing from the
+//! server or the user is ever put into it.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
+use super::config::WidgetKind;
+
 /// Start of a section marker line in the snippet's output.
 const MARK: &str = "@@rift:";
 
-/// Runs under `sh` whatever the login shell is (fish, csh). POSIX only, no
-/// single quotes inside. `df` gets `timeout` where there is one, so a hung
-/// network mount cannot stall the poll.
-pub const SNIPPET: &str = "sh -c '\
-export LC_ALL=C; \
-if [ ! -r /proc/stat ]; then echo @@rift:unsupported; exit 0; fi; \
-echo @@rift:stat; read -r l < /proc/stat; echo \"$l\"; \
-echo @@rift:meminfo; cat /proc/meminfo; \
-echo @@rift:loadavg; cat /proc/loadavg; \
-echo @@rift:netdev; cat /proc/net/dev; \
-echo @@rift:uptime; cat /proc/uptime; \
-echo @@rift:osrelease; cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null; \
-echo @@rift:kernel; uname -r; \
-echo @@rift:mounts; cat /proc/mounts; \
-echo @@rift:df; timeout 5 df -P 2>/dev/null || df -P 2>/dev/null; \
-echo @@rift:end' 2>/dev/null";
+/// Shell piece that reads `kind`'s values. POSIX only, no single quotes.
+/// `df` gets `timeout` where there is one, so a hung network mount cannot
+/// stall the poll.
+fn piece(kind: WidgetKind) -> &'static str {
+    match kind {
+        WidgetKind::Cpu => "echo @@rift:stat; read -r l < /proc/stat; echo \"$l\"; ",
+        WidgetKind::Memory => "echo @@rift:meminfo; cat /proc/meminfo; ",
+        WidgetKind::Load => "echo @@rift:loadavg; cat /proc/loadavg; ",
+        WidgetKind::Network => "echo @@rift:netdev; cat /proc/net/dev; ",
+        WidgetKind::Uptime => "echo @@rift:uptime; cat /proc/uptime; ",
+        WidgetKind::Os => {
+            "echo @@rift:osrelease; cat /etc/os-release 2>/dev/null || cat /usr/lib/os-release 2>/dev/null; \
+             echo @@rift:kernel; uname -r; "
+        }
+        WidgetKind::Disks => {
+            "echo @@rift:mounts; cat /proc/mounts; \
+             echo @@rift:df; timeout 5 df -P 2>/dev/null || df -P 2>/dev/null; "
+        }
+    }
+}
+
+/// One command that reads the values of `kinds`. Runs under `sh` whatever
+/// the login shell is (fish, csh).
+pub fn snippet(kinds: &[WidgetKind]) -> String {
+    let mut s = String::from(
+        "sh -c 'export LC_ALL=C; \
+         if [ ! -r /proc/stat ]; then echo @@rift:unsupported; exit 0; fi; ",
+    );
+    for k in WidgetKind::ALL.into_iter().filter(|k| kinds.contains(k)) {
+        s.push_str(piece(k));
+    }
+    s.push_str("echo @@rift:end' 2>/dev/null");
+    s
+}
 
 /// File systems that are not disks (memory, overlays, images, kernel views).
 const SKIP_FS: &[&str] = &[
@@ -134,11 +155,12 @@ pub fn parse(out: &str) -> Option<Parsed> {
     if sections.contains_key("unsupported") {
         return Some(Parsed::Unsupported);
     }
-    let stat = sections.get("stat")?;
+    // The end marker shows the snippet ran through.
+    sections.get("end")?;
     let get = |k: &str| sections.get(k).map(String::as_str).unwrap_or("");
     let mounts = mount_types(get("mounts"));
     Some(Parsed::Sample(Sample {
-        cpu: parse_cpu(stat),
+        cpu: parse_cpu(get("stat")),
         mem: parse_meminfo(get("meminfo")),
         load: parse_loadavg(get("loadavg")),
         net: parse_netdev(get("netdev")),
@@ -347,72 +369,81 @@ pub struct Stats {
 /// Points in the CPU sparkline.
 pub const HISTORY: usize = 30;
 
-/// Turns counters into rates between polls.
+/// Merges samples that each carry only some kinds' values, and turns
+/// counters into rates between two reads of the same kind.
 #[derive(Default)]
 pub struct Tracker {
-    last: Option<(Instant, Sample)>,
+    stats: Stats,
+    last_cpu: Option<CpuTimes>,
+    last_net: Option<(Instant, Vec<NetCounters>)>,
     history: VecDeque<f32>,
-    /// Last CPU share, kept when a poll gives none (counters went back).
-    cpu: Option<f32>,
 }
 
 impl Tracker {
-    pub fn push(&mut self, sample: Sample, at: Instant) -> Stats {
-        let prev = self.last.take();
-        let secs = prev
-            .as_ref()
-            .map(|(t, _)| at.saturating_duration_since(*t).as_secs_f64())
-            .filter(|s| *s > 0.0);
-        let prev = prev.map(|(_, s)| s);
-        let cpu = match (prev.as_ref().and_then(|p| p.cpu), sample.cpu) {
-            (Some(a), Some(b)) if b.total > a.total && b.idle >= a.idle => {
-                let busy = (b.total - a.total).saturating_sub(b.idle - a.idle);
-                Some((busy as f64 * 100.0 / (b.total - a.total) as f64) as f32)
-            }
-            _ => None,
-        };
-        if let Some(c) = cpu {
-            if self.history.len() == HISTORY {
-                self.history.pop_front();
-            }
-            self.history.push_back(c);
-            self.cpu = Some(c);
-        }
-        let cpu = self.cpu;
-        let net = sample
-            .net
-            .iter()
-            .filter(|n| n.name != "lo" && !n.name.starts_with("veth") && n.rx + n.tx > 0)
-            .map(|n| {
-                let before = prev
-                    .as_ref()
-                    .and_then(|p| p.net.iter().find(|o| o.name == n.name));
-                let rate = match (before, secs) {
-                    // A counter that went back (reset, wrap) has no rate.
-                    (Some(o), Some(s)) if n.rx >= o.rx && n.tx >= o.tx => {
-                        Some(((n.rx - o.rx) as f64 / s, (n.tx - o.tx) as f64 / s))
+    /// Takes a sample that read `fetched`; values of other kinds stay.
+    pub fn push(&mut self, sample: Sample, fetched: &[WidgetKind], at: Instant) -> Stats {
+        let s = &mut self.stats;
+        for kind in fetched {
+            match kind {
+                WidgetKind::Cpu => {
+                    let Some(b) = sample.cpu else { continue };
+                    if let Some(a) = self.last_cpu.replace(b)
+                        && b.total > a.total
+                        && b.idle >= a.idle
+                    {
+                        // The share stays when the counters went back.
+                        let busy = (b.total - a.total).saturating_sub(b.idle - a.idle);
+                        let c = (busy as f64 * 100.0 / (b.total - a.total) as f64) as f32;
+                        if self.history.len() == HISTORY {
+                            self.history.pop_front();
+                        }
+                        self.history.push_back(c);
+                        s.cpu = Some(c);
+                        s.cpu_history = self.history.iter().copied().collect();
                     }
-                    _ => None,
-                };
-                NetRate {
-                    name: n.name.clone(),
-                    rate,
                 }
-            })
-            .collect();
-        let stats = Stats {
-            cpu,
-            cpu_history: self.history.iter().copied().collect(),
-            mem: sample.mem,
-            load: sample.load,
-            disks: sample.disks.clone(),
-            net,
-            uptime_secs: sample.uptime_secs,
-            os: sample.os.clone(),
-            kernel: sample.kernel.clone(),
-        };
-        self.last = Some((at, sample));
-        stats
+                WidgetKind::Memory => s.mem = sample.mem,
+                WidgetKind::Load => s.load = sample.load,
+                WidgetKind::Disks => s.disks.clone_from(&sample.disks),
+                WidgetKind::Uptime => s.uptime_secs = sample.uptime_secs,
+                WidgetKind::Os => {
+                    s.os.clone_from(&sample.os);
+                    s.kernel.clone_from(&sample.kernel);
+                }
+                WidgetKind::Network => {
+                    let prev = self.last_net.take();
+                    let secs = prev
+                        .as_ref()
+                        .map(|(t, _)| at.saturating_duration_since(*t).as_secs_f64())
+                        .filter(|s| *s > 0.0);
+                    s.net = sample
+                        .net
+                        .iter()
+                        .filter(|n| {
+                            n.name != "lo" && !n.name.starts_with("veth") && n.rx + n.tx > 0
+                        })
+                        .map(|n| {
+                            let before = prev
+                                .as_ref()
+                                .and_then(|(_, p)| p.iter().find(|o| o.name == n.name));
+                            let rate = match (before, secs) {
+                                // A counter that went back (reset, wrap) has no rate.
+                                (Some(o), Some(s)) if n.rx >= o.rx && n.tx >= o.tx => {
+                                    Some(((n.rx - o.rx) as f64 / s, (n.tx - o.tx) as f64 / s))
+                                }
+                                _ => None,
+                            };
+                            NetRate {
+                                name: n.name.clone(),
+                                rate,
+                            }
+                        })
+                        .collect();
+                    self.last_net = Some((at, sample.net.clone()));
+                }
+            }
+        }
+        self.stats.clone()
     }
 }
 
@@ -434,7 +465,8 @@ mod tests {
 
     #[test]
     fn snippet_has_no_inner_single_quotes() {
-        let inner = SNIPPET
+        let all = snippet(&WidgetKind::ALL);
+        let inner = all
             .strip_prefix("sh -c '")
             .and_then(|s| s.strip_suffix("' 2>/dev/null"))
             .unwrap();
@@ -446,9 +478,43 @@ mod tests {
             "netdev",
             "uptime",
             "osrelease",
+            "kernel",
+            "mounts",
+            "df",
         ] {
             assert!(inner.contains(&format!("{MARK}{section};")), "{section}");
         }
+    }
+
+    #[test]
+    fn snippet_reads_only_what_is_due() {
+        let s = snippet(&[WidgetKind::Network, WidgetKind::Cpu]);
+        assert!(s.contains("@@rift:stat;") && s.contains("@@rift:netdev;"));
+        assert!(!s.contains("df -P") && !s.contains("meminfo"));
+        // The /proc check and the end marker are always there.
+        assert!(s.contains("@@rift:unsupported") && s.contains("@@rift:end"));
+        assert!(snippet(&[]).contains("@@rift:end"));
+    }
+
+    #[test]
+    fn partial_samples_merge() {
+        let mut t = Tracker::default();
+        let t0 = Instant::now();
+        let full = sample(DEBIAN);
+        let first = t.push(full.clone(), &WidgetKind::ALL, t0);
+        assert!(first.mem.is_some() && !first.disks.is_empty());
+        // A CPU-only read keeps memory and disks from before.
+        let cpu_only = Sample {
+            cpu: full.cpu,
+            ..Sample::default()
+        };
+        let second = t.push(cpu_only, &[WidgetKind::Cpu], t0 + Duration::from_secs(1));
+        assert_eq!(second.mem, first.mem);
+        assert_eq!(second.disks, first.disks);
+        assert_eq!(second.os, first.os);
+        // A fetched kind with no value clears it.
+        let third = t.push(Sample::default(), &[WidgetKind::Memory], t0);
+        assert_eq!(third.mem, None);
     }
 
     #[test]
@@ -529,7 +595,7 @@ mod tests {
         let mut t = Tracker::default();
         let t0 = Instant::now();
         let mut a = sample(DEBIAN);
-        let first = t.push(a.clone(), t0);
+        let first = t.push(a.clone(), &WidgetKind::ALL, t0);
         assert_eq!(first.cpu, None);
         assert!(first.net.iter().all(|n| n.rate.is_none()));
         // lo is left out
@@ -543,7 +609,7 @@ mod tests {
         let eth = a.net.iter_mut().find(|n| n.name == "eth0").unwrap();
         eth.rx += 2000;
         eth.tx += 500;
-        let second = t.push(a.clone(), t0 + Duration::from_secs(2));
+        let second = t.push(a.clone(), &WidgetKind::ALL, t0 + Duration::from_secs(2));
         assert_eq!(second.cpu, Some(25.0));
         assert_eq!(second.cpu_history, [25.0]);
         let eth = second.net.iter().find(|n| n.name == "eth0").unwrap();
@@ -552,7 +618,7 @@ mod tests {
         // A counter reset gives no rate instead of a huge one.
         let eth = a.net.iter_mut().find(|n| n.name == "eth0").unwrap();
         eth.rx = 0;
-        let third = t.push(a, t0 + Duration::from_secs(4));
+        let third = t.push(a, &WidgetKind::ALL, t0 + Duration::from_secs(4));
         // The CPU share stays.
         assert_eq!(third.cpu, Some(25.0));
         let eth = third.net.iter().find(|n| n.name == "eth0").unwrap();
@@ -573,7 +639,7 @@ mod tests {
                 }),
                 ..Sample::default()
             };
-            t.push(s, t0 + Duration::from_secs(i));
+            t.push(s, &WidgetKind::ALL, t0 + Duration::from_secs(i));
         }
         let last = t.push(
             Sample {
@@ -583,6 +649,7 @@ mod tests {
                 }),
                 ..Sample::default()
             },
+            &WidgetKind::ALL,
             t0 + Duration::from_secs(100),
         );
         assert_eq!(last.cpu_history.len(), HISTORY);
