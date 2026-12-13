@@ -299,7 +299,7 @@ fn import_failed(e: &ShareError, window: &mut Window, cx: &mut App) {
 }
 
 /// Asks the password of an encrypted file, then decodes.
-fn open(
+pub(crate) fn open(
     ws: Entity<Workspace>,
     stem: String,
     bytes: Arc<Vec<u8>>,

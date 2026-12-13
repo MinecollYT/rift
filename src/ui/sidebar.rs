@@ -877,7 +877,7 @@ impl SidebarView {
     }
 
     /// Preview of an import; nothing changes until "Import".
-    fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_import(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let preview = Rc::new(preview);
         let title = t!(preview.source.title_key()).to_string();

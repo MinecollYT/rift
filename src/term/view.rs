@@ -984,6 +984,29 @@ impl TerminalView {
         }
     }
 
+    /// Screenshot tour only: answers the open prompt (host key: trust when
+    /// `text` is set; secret: types `text`, cancels on `None`).
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_answer(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.prompt {
+            Some(Prompt::HostKey { .. }) => self.answer_host_key(text.is_some(), cx),
+            Some(Prompt::Secret { input, .. }) => {
+                if let Some(t) = text {
+                    let t = t.to_string();
+                    input.update(cx, |s, cx| s.set_value(t, window, cx));
+                }
+                self.answer_secret(text.is_some(), window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Screenshot tour only: whether a prompt is open.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_has_prompt(&self) -> bool {
+        self.prompt.is_some()
+    }
+
     fn answer_host_key(&mut self, trust: bool, cx: &mut Context<Self>) {
         if let Some(Prompt::HostKey { reply, .. }) = self.prompt.take() {
             let _ = reply.send(trust);

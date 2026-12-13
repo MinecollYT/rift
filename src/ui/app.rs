@@ -52,6 +52,8 @@ use crate::{i18n, platform, update};
 
 mod local_tabs;
 mod palette_entries;
+#[cfg(feature = "audit-tour")]
+mod tour;
 
 /// Why a file is shown in a banner.
 #[derive(Debug, Clone, PartialEq)]
@@ -1080,6 +1082,10 @@ impl RiftApp {
         app.init_local_shells(cx);
         if first_run {
             app.open_welcome(true, window, cx);
+        }
+        #[cfg(feature = "audit-tour")]
+        if first_window {
+            tour::maybe_start(window, cx);
         }
         app
     }

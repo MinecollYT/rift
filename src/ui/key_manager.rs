@@ -1126,7 +1126,7 @@ impl Render for GenerateForm {
     }
 }
 
-fn generate_dialog(
+pub(crate) fn generate_dialog(
     view: WeakEntity<KeyManagerView>,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
