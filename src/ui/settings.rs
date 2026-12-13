@@ -429,7 +429,7 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [SettingsPage; 11] = [
+    pub(crate) const ALL: [SettingsPage; 11] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
         SettingsPage::Connections,
@@ -443,7 +443,7 @@ impl SettingsPage {
         SettingsPage::About,
     ];
 
-    fn title(self) -> String {
+    pub(crate) fn title(self) -> String {
         t!(match self {
             SettingsPage::Appearance => "settings.page.appearance",
             SettingsPage::Terminal => "settings.page.terminal",
@@ -460,7 +460,7 @@ impl SettingsPage {
         .to_string()
     }
 
-    fn icon(self) -> Icon {
+    pub(crate) fn icon(self) -> Icon {
         match self {
             SettingsPage::Appearance => Icon::new(IconName::Palette),
             SettingsPage::Terminal => Icon::new(IconName::SquareTerminal),

@@ -716,7 +716,12 @@ impl SidebarView {
         }
     }
 
-    fn switch_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_profile(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let r = self.workspace.update(cx, |ws, cx| {
             let r = ws.switch_profile(&name);
             cx.notify();
@@ -764,7 +769,12 @@ impl SidebarView {
     }
 
     /// Reads the import source off the UI thread, then shows the preview.
-    fn start_import(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_import(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let read = cx.background_spawn(async move {
             match source {
                 Source::SshConfig => {

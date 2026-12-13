@@ -55,6 +55,7 @@ pub mod cmd {
             NewConnection,
             DuplicateTab,
             RunMacro,
+            CommandPalette,
         ]
     );
 
@@ -171,6 +172,17 @@ const TABLE: &[(Action, [&str; 5])] = &[
     (Action::NewConnection, ["", "", "", "", ""]),
     (Action::DuplicateTab, ["ctrl-shift-d", "", "", "", ""]),
     (Action::RunMacro, ["ctrl-shift-m", "", "", "", ""]),
+    // Rift's own; bound in every preset so the palette is always reachable.
+    (
+        Action::CommandPalette,
+        [
+            "ctrl-shift-p",
+            "ctrl-shift-p",
+            "ctrl-shift-p",
+            "ctrl-shift-p",
+            "ctrl-shift-p",
+        ],
+    ),
 ];
 
 /// Every action with its documented binding in `p`, `None` where the origin
@@ -359,6 +371,7 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::NewConnection => Box::new(NewConnection),
         Action::DuplicateTab => Box::new(DuplicateTab),
         Action::RunMacro => Box::new(RunMacro),
+        Action::CommandPalette => Box::new(CommandPalette),
     }
 }
 

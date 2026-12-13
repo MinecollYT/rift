@@ -47,6 +47,8 @@ use crate::term::view::{EditConnection, Target, TerminalView};
 use crate::widgets::config::WidgetPlace;
 use crate::{i18n, platform, update};
 
+mod palette_entries;
+
 /// Why a file is shown in a banner.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Issue {
@@ -1891,6 +1893,9 @@ impl Render for RiftApp {
             )
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &cmd::CommandPalette, window, cx| {
+                this.open_palette(window, cx)
             }))
             .on_action(cx.listener(|this, _: &cmd::OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)

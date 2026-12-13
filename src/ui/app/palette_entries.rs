@@ -1,0 +1,375 @@
+//! Entries of the command palette (`ui::palette`). Every entry calls a
+//! handler that already exists (window methods, sidebar, profile sharing,
+//! the GPUI action of a shortcut); nothing here decides what a command does.
+//!
+//! To add a command, add it in [`RiftApp::palette_commands`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{App, Context, FocusHandle, Global, WeakEntity, Window};
+use gpui_component::{ActiveTheme as _, WindowExt as _};
+use rust_i18n::t;
+
+use super::{RiftApp, macros_ui, origin_label};
+use crate::i18n;
+use crate::import::Source;
+use crate::keymap;
+use crate::macros;
+use crate::model::{Action, Language, Settings, Theme};
+use crate::palette::Recent;
+use crate::ui::conn_icons;
+use crate::ui::icons::RiftIcon;
+use crate::ui::palette::{self, PaletteCommand, PaletteCommands};
+use crate::ui::profile_share;
+use crate::ui::settings::{self, SettingsPage};
+use crate::ui::sidebar::display_name;
+
+/// Shortcut actions offered in the palette, in this order. Tab numbers,
+/// pane focus/resize and page scrolling are left out (shortcut-only).
+const ACTIONS: &[Action] = &[
+    Action::NewTab,
+    Action::DuplicateTab,
+    Action::CloseTab,
+    Action::ClosePane,
+    Action::NextTab,
+    Action::PrevTab,
+    Action::SplitRight,
+    Action::SplitDown,
+    Action::NewConnection,
+    Action::FocusSearch,
+    Action::RunMacro,
+    Action::OpenSettings,
+    Action::ToggleFullscreen,
+];
+
+/// Shortcut actions that only a focused terminal handles.
+const TERMINAL_ACTIONS: &[Action] = &[
+    Action::Find,
+    Action::Copy,
+    Action::Paste,
+    Action::ZoomIn,
+    Action::ZoomOut,
+    Action::ZoomReset,
+];
+
+/// Palette commands run during this app run, shared by every opening.
+#[derive(Default)]
+struct PaletteRecent(Rc<RefCell<Recent>>);
+
+impl Global for PaletteRecent {}
+
+/// A palette action that runs `f` on the window, if it is still open.
+fn on_app(
+    this: &WeakEntity<RiftApp>,
+    f: impl Fn(&mut RiftApp, &mut Window, &mut Context<RiftApp>) + 'static,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let this = this.clone();
+    move |window, cx| {
+        this.update(cx, |app, cx| f(app, window, cx)).ok();
+    }
+}
+
+impl RiftApp {
+    /// Ctrl+Shift+P.
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Shortcut actions go to the element that had the focus, like the
+        // shortcut itself would (the sidebar list if nothing had it).
+        let focus = window
+            .focused(cx)
+            .unwrap_or_else(|| self.sidebar.read(cx).list_focus().clone());
+        let cmds = self.palette_commands(focus, cx);
+        let recent = cx.default_global::<PaletteRecent>().0.clone();
+        palette::open(cmds, recent, window, cx);
+    }
+
+    /// Every palette entry, built fresh on each opening. **Hook:** new
+    /// commands go here, via `cmds.add(...)` (fixed entries, matched against
+    /// the query) or `cmds.add_for_query(...)` (entries made from the typed
+    /// text, e.g. quick connect `user@host`).
+    fn palette_commands(&self, focus: FocusHandle, cx: &mut Context<Self>) -> PaletteCommands {
+        let mut cmds = PaletteCommands::default();
+        let this = cx.weak_entity();
+        self.connection_commands(&mut cmds, &this, cx);
+        self.macro_commands(&mut cmds, &this, cx);
+        self.action_commands(&mut cmds, &focus, cx);
+        self.settings_commands(&mut cmds, &this);
+        self.profile_commands(&mut cmds, cx);
+        self.look_commands(&mut cmds, &this, cx);
+        cmds
+    }
+
+    /// "Connect: name" per saved connection, "Connect in split: name" for
+    /// terminal (SSH) ones.
+    fn connection_commands(
+        &self,
+        cmds: &mut PaletteCommands,
+        this: &WeakEntity<RiftApp>,
+        cx: &App,
+    ) {
+        let conns = &self.workspace.read(cx).profile.connections;
+        let detail = |c: &crate::model::Connection| {
+            if c.host.is_empty() {
+                t!("palette.detail.connection").to_string()
+            } else {
+                c.host.clone()
+            }
+        };
+        for split in [false, true] {
+            for c in conns {
+                if split && c.protocol.is_ftp() {
+                    continue;
+                }
+                let (id, name) = (c.id, display_name(c));
+                let (key, label) = if split {
+                    (
+                        format!("conn-split:{id}"),
+                        t!("palette.connect_split", name = name),
+                    )
+                } else {
+                    (format!("conn:{id}"), t!("palette.connect", name = name))
+                };
+                let icon = if split {
+                    RiftIcon::Columns2.into()
+                } else {
+                    conn_icons::connection_icon(c.icon.as_deref())
+                };
+                cmds.add(
+                    PaletteCommand::new(
+                        key,
+                        label,
+                        on_app(this, move |app, window, cx| {
+                            if let Some(target) = app.workspace.read(cx).target(id) {
+                                app.open(target, split, window, cx);
+                            }
+                        }),
+                    )
+                    .detail(detail(c))
+                    .icon(icon),
+                );
+            }
+        }
+    }
+
+    /// The focused session's macros (or the global ones), run like Enter in
+    /// the "Run macro" list.
+    fn macro_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
+        let conn = self
+            .focused_terminal(cx)
+            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let p = &self.workspace.read(cx).profile;
+        for (scope, m) in macros::for_connection(p, conn) {
+            let name = macros_ui::label(m);
+            let mac = m.clone();
+            cmds.add(
+                PaletteCommand::new(
+                    format!("macro:{name}:{}", m.text),
+                    t!("palette.macro", name = name),
+                    on_app(this, move |app, window, cx| {
+                        app.start_macro(mac.clone(), false, window, cx)
+                    }),
+                )
+                .detail(origin_label(p, scope))
+                .keys(m.shortcut.clone())
+                .icon(conn_icons::macro_icon(m.icon.as_deref())),
+            );
+        }
+    }
+
+    /// Shortcut actions, dispatched to `focus` so their usual handlers run.
+    fn action_commands(&self, cmds: &mut PaletteCommands, focus: &FocusHandle, cx: &App) {
+        let keymap = keymap::effective(&self.workspace.read(cx).config.settings);
+        let terminal = self.focused_terminal(cx).is_some();
+        let actions = ACTIONS
+            .iter()
+            .chain(terminal.then_some(TERMINAL_ACTIONS).into_iter().flatten());
+        for &action in actions {
+            let key = settings::action_key(action);
+            let focus = focus.clone();
+            cmds.add(
+                PaletteCommand::new(
+                    key.clone(),
+                    t!(&key).trim_end_matches("...").to_string(),
+                    move |window, cx| {
+                        focus.dispatch_action(keymap::gpui_action(action).as_ref(), window, cx)
+                    },
+                )
+                .keys(keymap.get(&action).cloned().flatten())
+                .icon(RiftIcon::Command),
+            );
+        }
+    }
+
+    /// "Settings: page" per settings page (Identities, Macros, Profiles...).
+    fn settings_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>) {
+        let detail = t!("palette.detail.settings").to_string();
+        for page in SettingsPage::ALL {
+            cmds.add(
+                PaletteCommand::new(
+                    format!("settings:{page:?}"),
+                    t!("palette.settings_page", page = page.title()),
+                    on_app(this, move |app, window, cx| {
+                        app.open_settings(Some(page), window, cx)
+                    }),
+                )
+                .detail(detail.clone())
+                .icon(page.icon()),
+            );
+        }
+    }
+
+    /// Imports, export of the active profile, switching profiles.
+    fn profile_commands(&self, cmds: &mut PaletteCommands, cx: &App) {
+        let ws = self.workspace.read(cx);
+        let detail = t!("palette.detail.profile").to_string();
+        let sidebar = self.sidebar.downgrade();
+        if ws.profile_writable() {
+            for (source, key) in [
+                (Source::SshConfig, "import.menu_ssh_config"),
+                (Source::Putty, "import.menu_putty"),
+            ] {
+                let sidebar = sidebar.clone();
+                cmds.add(
+                    PaletteCommand::new(
+                        format!("import:{key}"),
+                        t!(key).trim_end_matches("...").to_string(),
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |s, cx| s.start_import(source, window, cx))
+                                .ok();
+                        },
+                    )
+                    .icon(RiftIcon::Download),
+                );
+            }
+        }
+        let workspace = self.workspace.clone();
+        cmds.add(
+            PaletteCommand::new("profile-import", t!("share.import"), move |window, cx| {
+                profile_share::import(workspace.clone(), window, cx)
+            })
+            .detail(detail.clone())
+            .icon(RiftIcon::Download),
+        );
+        let (workspace, name) = (self.workspace.clone(), ws.profile_name.clone());
+        cmds.add(
+            PaletteCommand::new(
+                "profile-export",
+                t!("palette.export_profile", name = name),
+                move |window, cx| {
+                    profile_share::export(workspace.clone(), name.clone(), window, cx)
+                },
+            )
+            .detail(detail.clone())
+            .icon(RiftIcon::Users),
+        );
+        // Reads the profile folder: only here, never at startup.
+        for name in ws.profile_names() {
+            if name == ws.profile_name {
+                continue;
+            }
+            let sidebar = sidebar.clone();
+            cmds.add(
+                PaletteCommand::new(
+                    format!("profile:{name}"),
+                    t!("palette.switch_profile", name = name),
+                    move |window, cx| {
+                        let name = name.clone();
+                        sidebar
+                            .update(cx, |s, cx| s.switch_profile(name, window, cx))
+                            .ok();
+                    },
+                )
+                .detail(detail.clone())
+                .icon(RiftIcon::Users),
+            );
+        }
+    }
+
+    /// Light/dark theme and language toggles.
+    fn look_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
+        let dark = cx.theme().mode.is_dark();
+        let (label, theme) = if dark {
+            (t!("palette.theme_light"), Theme::Light)
+        } else {
+            (t!("palette.theme_dark"), Theme::Dark)
+        };
+        cmds.add(
+            PaletteCommand::new(
+                "look:theme",
+                label,
+                on_app(this, move |app, window, cx| {
+                    app.palette_edit_settings(|s| s.theme = theme, window, cx)
+                }),
+            )
+            .detail(t!("palette.detail.look"))
+            .icon(RiftIcon::SunMoon),
+        );
+        let (label, language) = if &*rust_i18n::locale() == "de" {
+            (t!("palette.language_en"), Language::En)
+        } else {
+            (t!("palette.language_de"), Language::De)
+        };
+        cmds.add(
+            PaletteCommand::new(
+                "look:language",
+                label,
+                on_app(this, move |app, window, cx| {
+                    app.palette_edit_settings(|s| s.language = language, window, cx)
+                }),
+            )
+            .detail(t!("palette.detail.language"))
+            .icon(RiftIcon::Languages),
+        );
+    }
+
+    /// Changes a setting like the settings page does: saves config.toml off
+    /// the UI thread, switches the language, re-applies the settings.
+    fn palette_edit_settings(
+        &mut self,
+        f: impl FnOnce(&mut Settings),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = self.workspace.read(cx).config.settings.language;
+        let result = self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_settings(f);
+            if r.is_some() {
+                cx.notify();
+            }
+            r
+        });
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(write) => cx
+                .spawn_in(window, async move |_, cx| {
+                    let r = cx
+                        .background_executor()
+                        .spawn(async move { write.run() })
+                        .await;
+                    if let Err(e) = r {
+                        cx.update(|window, cx| {
+                            window.push_notification(
+                                t!("settings.error_save", error = e.to_string()).to_string(),
+                                cx,
+                            )
+                        })
+                        .ok();
+                    }
+                })
+                .detach(),
+            Err(e) => window.push_notification(
+                t!("settings.error_save", error = e.to_string()).to_string(),
+                cx,
+            ),
+        }
+        let s = self.workspace.read(cx).config.settings.clone();
+        if s.language != language {
+            i18n::init(i18n::code_for(s.language));
+            cx.refresh_windows();
+        }
+        self.apply_settings(&s, window, cx);
+    }
+}
