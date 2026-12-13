@@ -2,11 +2,13 @@
 //! sessions. Only parsing and mapping live here; reading the registry is in
 //! `platform`. Nothing secret is read: no passwords, no private key content.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rust_i18n::t;
+
+use uuid::Uuid;
 
 use crate::model::{Auth, Connection, Credentials, Folder, KeySource, Login, Profile};
 
@@ -42,7 +44,7 @@ impl Source {
 }
 
 /// One connection that will be created.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Candidate {
     pub name: String,
     pub host: String,
@@ -50,6 +52,37 @@ pub struct Candidate {
     /// Empty: asked on connect.
     pub user: String,
     pub key_file: Option<PathBuf>,
+    /// `ProxyJump` as written; `None` = connects directly.
+    pub proxy_jump: Option<String>,
+    /// The hops of `proxy_jump`, outermost first. Empty while
+    /// `proxy_jump` is set: it could not be parsed.
+    pub hops: Vec<Hop>,
+    /// Jump host the connection gets, set by [`prepare`].
+    pub jump: Option<JumpRef>,
+}
+
+/// One `ProxyJump` hop: `[user@]host[:port]`, a Host alias already
+/// resolved to its address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hop {
+    /// Host part as written (alias or address); also matched against
+    /// connection names.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// `None`: any user.
+    pub user: Option<String>,
+    /// User or port written in the hop itself.
+    pub explicit: bool,
+}
+
+/// What a jump host reference points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpRef {
+    /// Another candidate of the same import, by name.
+    Import(String),
+    /// A connection already in the profile.
+    Existing(Uuid),
 }
 
 /// Why something was skipped or imported only partly.
@@ -73,6 +106,9 @@ pub enum Reason {
     PpkKey,
     /// Same host, port and user already in the profile.
     Duplicate,
+    /// `ProxyJump` (as written) matches no imported or saved connection, or
+    /// the chain cannot be built from them; imported without jump host.
+    JumpUnresolved(String),
 }
 
 impl Reason {
@@ -87,6 +123,7 @@ impl Reason {
             Reason::BadPort(p) => t!("import.reason.bad_port", port = p).to_string(),
             Reason::PpkKey => t!("import.reason.ppk").to_string(),
             Reason::Duplicate => t!("import.reason.duplicate").to_string(),
+            Reason::JumpUnresolved(j) => t!("import.reason.jump_unresolved", jump = j).to_string(),
         }
     }
 }
@@ -116,10 +153,14 @@ impl Preview {
     }
 
     fn skip(&mut self, name: impl Into<String>, reason: Reason) {
-        self.skipped.push(Skipped {
+        let s = Skipped {
             name: name.into(),
             reason,
-        });
+        };
+        // `prepare` runs again before applying; report things once.
+        if !self.skipped.contains(&s) {
+            self.skipped.push(s);
+        }
     }
 }
 
@@ -129,8 +170,7 @@ impl Preview {
 const MAX_DEPTH: usize = 16;
 
 /// Options Rift has no field for yet; reported when set for a host.
-const UNSUPPORTED: [&str; 5] = [
-    "ProxyJump",
+const UNSUPPORTED: [&str; 4] = [
     "ProxyCommand",
     "LocalForward",
     "RemoteForward",
@@ -170,7 +210,76 @@ pub fn ssh_config(path: &Path, home: &Path) -> io::Result<Preview> {
     for alias in &c.aliases {
         resolve(alias, &c.lines, home, &mut p);
     }
+    let aliases: HashMap<String, Candidate> = p
+        .items
+        .iter()
+        .map(|c| (c.name.to_lowercase(), c.clone()))
+        .collect();
+    for c in &mut p.items {
+        if let Some(spec) = &c.proxy_jump {
+            c.hops = parse_hops(spec, &aliases).unwrap_or_default();
+        }
+    }
     Ok(p)
+}
+
+/// The hops of a `ProxyJump` value (`a,b`, each `[user@]host[:port]` or
+/// `ssh://[user@]host[:port]`); `None` if one cannot be parsed. A host
+/// that is a Host alias takes the alias's address, port and user.
+fn parse_hops(spec: &str, aliases: &HashMap<String, Candidate>) -> Option<Vec<Hop>> {
+    spec.split(',')
+        .map(|part| {
+            let part = part.trim();
+            let part = match part.get(..6) {
+                Some(s) if s.eq_ignore_ascii_case("ssh://") => &part[6..],
+                _ => part,
+            };
+            let part = part.trim_end_matches('/');
+            let (user, rest) = match part.rsplit_once('@') {
+                Some((u, r)) if !u.is_empty() => (Some(u), r),
+                Some(_) => return None,
+                None => (None, part),
+            };
+            let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+                let (h, after) = inner.split_once(']')?;
+                match after {
+                    "" => (h, None),
+                    a => (h, Some(a.strip_prefix(':')?)),
+                }
+            } else {
+                match rest.split_once(':') {
+                    // More than one colon: a bare IPv6 address.
+                    Some((h, p)) if !p.contains(':') => (h, Some(p)),
+                    _ => (rest, None),
+                }
+            };
+            let port = match port {
+                None => None,
+                Some(p) => Some(p.parse::<u16>().ok().filter(|p| *p > 0)?),
+            };
+            if host.is_empty() || host.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let explicit = user.is_some() || port.is_some();
+            let user = user.map(str::to_string);
+            Some(match aliases.get(&host.to_lowercase()) {
+                Some(a) => Hop {
+                    name: host.to_string(),
+                    host: a.host.clone(),
+                    port: port.unwrap_or(a.port),
+                    user: user.or_else(|| Some(a.user.clone())),
+                    explicit,
+                },
+                None => Hop {
+                    name: host.to_string(),
+                    host: host.to_string(),
+                    port: port.unwrap_or(22),
+                    user,
+                    explicit,
+                },
+            })
+        })
+        .collect()
 }
 
 /// Walks one file's lines into `c`. `outer` are the conditions the file was
@@ -280,12 +389,17 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
             p.skip(alias, Reason::Unsupported(opt.to_string()));
         }
     }
+    let proxy_jump = first("proxyjump")
+        .filter(|v| !v.eq_ignore_ascii_case("none"))
+        .map(str::to_string);
     p.items.push(Candidate {
         name: alias.to_string(),
         host,
         port,
         user,
         key_file,
+        proxy_jump,
+        ..Default::default()
     });
 }
 
@@ -529,6 +643,7 @@ pub fn putty(sessions: Vec<PuttySession>) -> Preview {
             port,
             user,
             key_file,
+            ..Default::default()
         });
     }
     p
@@ -568,9 +683,17 @@ fn conn_key(host: &str, port: u16, user: &str) -> (String, u16, String) {
     (host.to_lowercase(), port, user.to_string())
 }
 
+/// Checks a preview against `profile`: drops duplicates, then maps the
+/// `ProxyJump` hops to jump hosts. Safe to run again (the profile may have
+/// changed while the preview was open).
+pub fn prepare(p: &mut Preview, profile: &Profile) {
+    drop_duplicates(p, profile);
+    resolve_jumps(p, profile);
+}
+
 /// Moves candidates that already exist in `profile` (same host, port and
 /// user), or twice in the import, to the skipped list.
-pub fn drop_duplicates(p: &mut Preview, profile: &Profile) {
+fn drop_duplicates(p: &mut Preview, profile: &Profile) {
     let mut seen: HashSet<_> = profile
         .connections
         .iter()
@@ -594,7 +717,7 @@ pub fn drop_duplicates(p: &mut Preview, profile: &Profile) {
 /// Returns how many connections were added.
 pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> usize {
     let mut p = preview.clone();
-    drop_duplicates(&mut p, profile);
+    prepare(&mut p, profile);
     if p.items.is_empty() {
         return 0;
     }
@@ -617,19 +740,206 @@ pub fn apply(profile: &mut Profile, preview: &Preview, keepalive_secs: u32) -> u
         }
     };
     let n = p.items.len();
+    let ids: HashMap<String, Uuid> = p
+        .items
+        .iter()
+        .map(|c| (c.name.clone(), Uuid::new_v4()))
+        .collect();
     for c in p.items {
         let credentials = credentials_for(&c, profile);
+        let jump_host = c.jump.map(|j| match j {
+            JumpRef::Import(name) => ids[&name],
+            JumpRef::Existing(id) => id,
+        });
         profile.connections.push(Connection {
+            id: ids[&c.name],
             name: c.name,
             host: c.host,
             port: c.port,
             credentials,
             folder: Some(folder),
             keepalive_secs,
+            jump_host,
             ..Default::default()
         });
     }
     n
+}
+
+/// Sets `jump` of every candidate with a `ProxyJump`. A hop matches, in
+/// this order: a candidate of this import by alias, a saved SSH connection
+/// by name, then either by host, port and user. In a chain `a,b` the hop
+/// `b` must itself jump through `a`: set for a candidate without its own
+/// `ProxyJump`, required of everything else. What cannot be mapped, or
+/// would form a loop, is reported and imported without jump host.
+fn resolve_jumps(p: &mut Preview, profile: &Profile) {
+    struct Known<'a> {
+        name: String,
+        host: String,
+        port: u16,
+        user: &'a str,
+        r: JumpRef,
+    }
+    let mut known: Vec<Known> = p
+        .items
+        .iter()
+        .map(|c| Known {
+            name: c.name.to_lowercase(),
+            host: c.host.to_lowercase(),
+            port: c.port,
+            user: &c.user,
+            r: JumpRef::Import(c.name.clone()),
+        })
+        .collect();
+    let imported = known.len();
+    known.extend(
+        profile
+            .connections
+            .iter()
+            .filter(|c| c.protocol.is_ssh())
+            .map(|c| Known {
+                name: if c.name.trim().is_empty() {
+                    &c.host
+                } else {
+                    &c.name
+                }
+                .to_lowercase(),
+                host: c.host.trim().to_lowercase(),
+                port: c.port,
+                user: crate::credentials::username(c, &profile.identities),
+                r: JumpRef::Existing(c.id),
+            }),
+    );
+    let find = |h: &Hop| -> Option<JumpRef> {
+        let name = h.name.to_lowercase();
+        let host = h.host.to_lowercase();
+        let fits = |k: &Known| {
+            k.host == host && k.port == h.port && h.user.as_deref().is_none_or(|u| u == k.user)
+        };
+        known[..imported]
+            .iter()
+            .find(|k| k.name == name && fits(k))
+            .or_else(|| {
+                known[imported..]
+                    .iter()
+                    .find(|k| !h.explicit && k.name == name)
+            })
+            .or_else(|| known.iter().find(|k| fits(k)))
+            .map(|k| k.r.clone())
+    };
+
+    // Each candidate's own chain, outermost first; `None` = unresolved.
+    let chains: Vec<Option<Vec<JumpRef>>> = p
+        .items
+        .iter()
+        .map(|c| {
+            if c.proxy_jump.is_none() {
+                return Some(Vec::new());
+            }
+            let refs: Option<Vec<JumpRef>> = c.hops.iter().map(&find).collect();
+            refs.filter(|r| !r.is_empty() && !r.contains(&JumpRef::Import(c.name.clone())))
+        })
+        .collect();
+    let index: HashMap<&str, usize> = p
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    let existing_jump = |id: Uuid| {
+        profile
+            .connections
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.jump_host)
+    };
+    let mut jumps: Vec<Option<JumpRef>> = chains
+        .iter()
+        .map(|c| c.as_ref().and_then(|c| c.last().cloned()))
+        .collect();
+    let mut failed: Vec<bool> = chains.iter().map(Option::is_none).collect();
+    for (i, chain) in chains.iter().enumerate() {
+        let Some(chain) = chain else { continue };
+        // Links this chain needs on hops without a ProxyJump of their own.
+        let mut forced: Vec<(usize, JumpRef)> = Vec::new();
+        let ok = chain.windows(2).all(|w| {
+            let (outer, hop) = (&w[0], &w[1]);
+            match hop {
+                JumpRef::Existing(id) => {
+                    matches!(outer, JumpRef::Existing(o) if existing_jump(*id) == Some(*o))
+                }
+                JumpRef::Import(name) => {
+                    let j = index[name.as_str()];
+                    if p.items[j].proxy_jump.is_some() {
+                        jumps[j].as_ref() == Some(outer)
+                    } else {
+                        match &jumps[j] {
+                            Some(set) => set == outer,
+                            None => {
+                                forced.push((j, outer.clone()));
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if ok {
+            for (j, r) in forced {
+                if jumps[j].as_ref().is_none_or(|set| *set == r) {
+                    jumps[j] = Some(r);
+                } else {
+                    failed[i] = true;
+                }
+            }
+        } else {
+            failed[i] = true;
+        }
+    }
+    for (i, f) in failed.iter().enumerate() {
+        if *f {
+            jumps[i] = None;
+        }
+    }
+
+    // Loops (`a` via `b`, `b` via `a`) or chains broken further up.
+    let ids: Vec<Uuid> = p.items.iter().map(|_| Uuid::new_v4()).collect();
+    let mut all: Vec<Connection> = profile.connections.clone();
+    all.extend(
+        p.items
+            .iter()
+            .zip(&jumps)
+            .zip(&ids)
+            .map(|((c, j), id)| Connection {
+                id: *id,
+                name: c.name.clone(),
+                host: c.host.clone(),
+                jump_host: j.as_ref().map(|j| match j {
+                    JumpRef::Import(n) => ids[index[n.as_str()]],
+                    JumpRef::Existing(e) => *e,
+                }),
+                ..Default::default()
+            }),
+    );
+    let problems = crate::model::jump_problems(&all);
+    for (i, id) in ids.iter().enumerate() {
+        if problems.contains_key(id) {
+            failed[i] = true;
+        }
+    }
+
+    let mut report = Vec::new();
+    for (i, c) in p.items.iter_mut().enumerate() {
+        c.jump = if failed[i] { None } else { jumps[i].take() };
+        if failed[i]
+            && let Some(spec) = &c.proxy_jump
+        {
+            report.push((c.name.clone(), spec.clone()));
+        }
+    }
+    for (name, spec) in report {
+        p.skip(name, Reason::JumpUnresolved(spec));
+    }
 }
 
 /// An identity with the same key file and user if there is one, else own
@@ -704,6 +1014,7 @@ mod tests {
                 port: 2222,
                 user: "alice".into(),
                 key_file: None,
+                ..Default::default()
             }]
         );
         assert!(p.skipped.is_empty());
@@ -800,18 +1111,189 @@ HOST=\"my host\" plain
     }
 
     #[test]
-    fn proxyjump_reported_but_imported() {
+    fn unsupported_options_reported_but_imported() {
         let (p, _h) = parse(
-            "Host inner\n ProxyJump bastion\n LocalForward 8080 localhost:80\nHost free\n ProxyCommand none\n",
+            "Host inner\n ProxyCommand nc %h %p\n LocalForward 8080 localhost:80\nHost free\n ProxyCommand none\n",
         );
         assert_eq!(p.items.len(), 2);
         assert_eq!(
             reasons(&p),
             vec![
-                ("inner".into(), Reason::Unsupported("ProxyJump".into())),
+                ("inner".into(), Reason::Unsupported("ProxyCommand".into())),
                 ("inner".into(), Reason::Unsupported("LocalForward".into())),
             ]
         );
+    }
+
+    /// Parses `cfg`, prepares it against `profile` and applies it.
+    fn import_into(cfg: &str, profile: &mut Profile) -> Preview {
+        let (mut p, _h) = parse(cfg);
+        prepare(&mut p, profile);
+        apply(profile, &p, 0);
+        p
+    }
+
+    fn by_name<'a>(profile: &'a Profile, name: &str) -> &'a Connection {
+        profile
+            .connections
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} not imported"))
+    }
+
+    fn jump_of<'a>(profile: &'a Profile, name: &str) -> Option<&'a str> {
+        by_name(profile, name)
+            .jump_host
+            .map(|id| profile.connections.iter().find(|c| c.id == id).unwrap())
+            .map(|c| c.name.as_str())
+    }
+
+    #[test]
+    fn proxyjump_alias_in_same_import() {
+        let mut profile = Profile::default();
+        let p = import_into(
+            "Host inner\n HostName 10.0.0.5\n ProxyJump bastion\nHost bastion\n HostName b.example\n User admin\nHost direct\n ProxyJump none\n",
+            &mut profile,
+        );
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert_eq!(jump_of(&profile, "inner"), Some("bastion"));
+        assert_eq!(jump_of(&profile, "bastion"), None);
+        assert_eq!(jump_of(&profile, "direct"), None);
+    }
+
+    #[test]
+    fn proxyjump_chain_nests_references() {
+        let mut profile = Profile::default();
+        let p = import_into(
+            "Host target\n ProxyJump a,b\nHost a\n HostName a.example\nHost b\n HostName b.example\n",
+            &mut profile,
+        );
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert_eq!(jump_of(&profile, "target"), Some("b"));
+        assert_eq!(jump_of(&profile, "b"), Some("a"));
+        assert_eq!(jump_of(&profile, "a"), None);
+        let chain = crate::model::jump_chain(by_name(&profile, "target"), &profile.connections)
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(chain, ["a", "b"]);
+    }
+
+    #[test]
+    fn proxyjump_user_host_port_and_uri_forms() {
+        let mut profile = Profile::default();
+        let saved = Connection {
+            name: "Office gateway".into(),
+            host: "gw.example".into(),
+            port: 2222,
+            credentials: Credentials::Own(Login {
+                username: "ops".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gw = saved.id;
+        profile.connections.push(saved);
+        let p = import_into(
+            "Host a\n ProxyJump ops@gw.example:2222\n\
+             Host b\n ProxyJump ssh://ops@GW.example:2222\n\
+             Host c\n ProxyJump gw.example:2222\n\
+             Host d\n ProxyJump root@gw.example:2222\n\
+             Host e\n ProxyJump [::1]:2200\n\
+             Host six\n HostName ::1\n Port 2200\n",
+            &mut profile,
+        );
+        for name in ["a", "b", "c"] {
+            assert_eq!(by_name(&profile, name).jump_host, Some(gw), "{name}");
+        }
+        // Wrong user: no match.
+        assert_eq!(by_name(&profile, "d").jump_host, None);
+        assert_eq!(jump_of(&profile, "e"), Some("six"));
+        assert_eq!(
+            reasons(&p),
+            vec![(
+                "d".into(),
+                Reason::JumpUnresolved("root@gw.example:2222".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn proxyjump_matches_saved_connection_by_name_and_duplicate_alias() {
+        let mut profile = Profile::default();
+        let bastion = Connection {
+            name: "Bastion".into(),
+            host: "bastion.example".into(),
+            credentials: Credentials::Own(Login {
+                username: "admin".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = bastion.id;
+        profile.connections.push(bastion);
+        // `jump` is a duplicate of the saved connection and is dropped; the
+        // alias still leads there. `named` uses the saved name.
+        let p = import_into(
+            "Host jump\n HostName bastion.example\n User admin\nHost x\n ProxyJump jump\nHost y\n ProxyJump bastion\n",
+            &mut profile,
+        );
+        assert_eq!(
+            reasons(&p),
+            vec![("jump".into(), Reason::Duplicate)],
+            "{:?}",
+            p.skipped
+        );
+        assert_eq!(by_name(&profile, "x").jump_host, Some(id));
+        assert_eq!(by_name(&profile, "y").jump_host, Some(id));
+    }
+
+    #[test]
+    fn proxyjump_unresolved_loops_and_bad_chains_are_reported() {
+        let mut profile = Profile::default();
+        let p = import_into(
+            "Host lost\n ProxyJump nowhere.example\n\
+             Host bad\n ProxyJump user@host:notaport\n\
+             Host self\n ProxyJump self\n\
+             Host l1\n ProxyJump l2\nHost l2\n ProxyJump l1\n\
+             Host t\n ProxyJump p,q\nHost p\nHost q\n ProxyJump other\nHost other\n",
+            &mut profile,
+        );
+        for name in ["lost", "bad", "self", "l1", "l2", "t"] {
+            assert_eq!(by_name(&profile, name).jump_host, None, "{name}");
+        }
+        // `q` keeps its own jump host; the chain p,q would need q via p.
+        assert_eq!(jump_of(&profile, "q"), Some("other"));
+        let mut got = reasons(&p);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "bad".into(),
+                    Reason::JumpUnresolved("user@host:notaport".into())
+                ),
+                ("l1".into(), Reason::JumpUnresolved("l2".into())),
+                ("l2".into(), Reason::JumpUnresolved("l1".into())),
+                (
+                    "lost".into(),
+                    Reason::JumpUnresolved("nowhere.example".into())
+                ),
+                ("self".into(), Reason::JumpUnresolved("self".into())),
+                ("t".into(), Reason::JumpUnresolved("p,q".into())),
+            ]
+        );
+        assert!(crate::model::jump_problems(&profile.connections).is_empty());
+    }
+
+    #[test]
+    fn prepare_twice_reports_once() {
+        let profile = Profile::default();
+        let (mut p, _h) = parse("Host a\n ProxyJump nowhere\n");
+        prepare(&mut p, &profile);
+        prepare(&mut p, &profile);
+        assert_eq!(p.skipped.len(), 1);
     }
 
     #[test]
@@ -970,6 +1452,7 @@ HOST=\"my host\" plain
             port: 22,
             user: user.into(),
             key_file: key.map(PathBuf::from),
+            ..Default::default()
         }
     }
 

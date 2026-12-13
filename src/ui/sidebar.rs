@@ -777,7 +777,7 @@ impl SidebarView {
             let r = read.await;
             this.update_in(cx, |this, window, cx| match r {
                 Ok(mut preview) => {
-                    import::drop_duplicates(&mut preview, &this.workspace.read(cx).profile);
+                    import::prepare(&mut preview, &this.workspace.read(cx).profile);
                     this.show_import(preview, window, cx);
                 }
                 Err(e) => {
