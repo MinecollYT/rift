@@ -3,6 +3,10 @@
 #
 #   scripts/audit-tour.ps1 -Out C:\shots -Lang de -Theme dark
 #   scripts/audit-tour.ps1 -Out C:\shots -Lang en -Theme light -Only 10_,20_
+#   scripts/audit-tour.ps1 -Out C:\shots -Readme   # README images instead
+#
+# -Readme also starts examples/demo_server (fake hosts on 127.0.0.2 to
+# 127.0.0.5 port 22) and takes the README scenes (src/ui/app/tour/readme.rs).
 #
 # Never touches the real config: Rift runs from a copied exe in portable mode
 # (config next to the exe) with USERPROFILE pointed at a temporary home, so
@@ -15,7 +19,8 @@ param(
     [ValidateSet('dark', 'light')] [string] $Theme = 'dark',
     [string] $Only = '',
     [string] $TargetDir = $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot '..\target' }),
-    [switch] $NoBuild
+    [switch] $NoBuild,
+    [switch] $Readme
 )
 $ErrorActionPreference = 'Stop'
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -23,12 +28,15 @@ $env:CARGO_TARGET_DIR = $TargetDir
 if (-not $NoBuild) {
     cargo build --features audit-tour --manifest-path "$repo\Cargo.toml"
     if ($LASTEXITCODE) { throw 'build failed' }
-    cargo build --example echo_server --example audit_ftp --manifest-path "$repo\Cargo.toml"
+    cargo build --example echo_server --example audit_ftp --example demo_server --manifest-path "$repo\Cargo.toml"
     if ($LASTEXITCODE) { throw 'example build failed' }
 }
 $bin = Join-Path $TargetDir 'debug'
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ("rift-audit-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# README mode: under C:\Users\Public, so paths in the images (key files)
+# carry no user name.
+$base = if ($Readme) { $env:PUBLIC } else { [IO.Path]::GetTempPath() }
+$root = Join-Path $base ($(if ($Readme) { 'rift-demo-' } else { 'rift-audit-' }) + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $app = New-Item -ItemType Directory -Force (Join-Path $root 'app')
 $home_ = New-Item -ItemType Directory -Force (Join-Path $root 'home')
 $ssh = New-Item -ItemType Directory -Force (Join-Path $home_ '.ssh')
@@ -143,6 +151,10 @@ FSProtocol=0
     $procs += Start-Process (Join-Path $bin 'examples\echo_server.exe') -ArgumentList 2222 -PassThru -WindowStyle Hidden
     $procs += Start-Process (Join-Path $bin 'examples\echo_server.exe') -ArgumentList 2223 -PassThru -WindowStyle Hidden
     $procs += Start-Process (Join-Path $bin 'examples\audit_ftp.exe') -ArgumentList "`"$ftpRoot`"", 2121 -PassThru -WindowStyle Hidden
+    if ($Readme) {
+        $procs += Start-Process (Join-Path $bin 'examples\demo_server.exe') -PassThru -WindowStyle Hidden
+        $env:RIFT_TOUR_README = '1'
+    }
     Start-Sleep -Milliseconds 800
 
     $env:USERPROFILE = $home_

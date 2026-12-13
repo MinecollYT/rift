@@ -8,7 +8,10 @@
 //!
 //! Optional: `RIFT_TOUR_ONLY` (comma separated step name prefixes) runs only
 //! matching captures, `RIFT_TOUR_FIXTURES` names a folder with fake import
-//! sources (written by the script).
+//! sources (written by the script). With `RIFT_TOUR_README` set it takes
+//! the README screenshots instead (see `readme.rs`).
+
+mod readme;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,7 +44,11 @@ pub(super) fn maybe_start(window: &mut Window, cx: &mut Context<RiftApp>) {
                 .unwrap_or_default(),
             fixtures: std::env::var_os("RIFT_TOUR_FIXTURES").map(PathBuf::from),
         };
-        t.run(cx).await;
+        if std::env::var_os("RIFT_TOUR_README").is_some() {
+            t.readme(cx).await;
+        } else {
+            t.run(cx).await;
+        }
         let _ = cx.update(|_, cx| cx.quit());
     })
     .detach();

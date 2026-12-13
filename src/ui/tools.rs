@@ -316,6 +316,25 @@ impl ToolsView {
         cx.notify();
     }
 
+    /// Screenshot tour only: a port check of `host` for `ports`.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_scan(
+        &mut self,
+        host: &str,
+        ports: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page = ToolPage::Ports;
+        self.scan_host
+            .update(cx, |s, cx| s.set_value(host, window, cx));
+        self.scan_ports
+            .update(cx, |s, cx| s.set_value(ports, window, cx));
+        self.show_closed = true;
+        self.start_scan(window, cx);
+        cx.notify();
+    }
+
     /// Screenshot tour only: password generator in passphrase mode.
     #[cfg(feature = "audit-tour")]
     pub fn tour_passphrase(&mut self, on: bool, cx: &mut Context<Self>) {

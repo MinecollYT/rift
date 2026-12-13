@@ -1,7 +1,10 @@
 //! Demo SSH server for the README screenshots (`cargo run --example demo_server`).
 //! Listens on 127.0.0.2..=127.0.0.5 port 22, any user, password `test` or any key.
-//! The prompt host name depends on the loopback address dialed.
+//! The prompt host name depends on the loopback address dialed. The shell
+//! sends shell integration marks (OSC 133) and the SFTP subsystem serves a
+//! small fake web root, so the file panel has something to show.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,14 +17,24 @@ const WIDGETS: &str = include_str!("../testdata/widgets/debian.txt");
 
 struct Demo {
     host: &'static str,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    /// SFTP channels: their data belongs to the SFTP server, not the shell.
+    sftp: Vec<ChannelId>,
     user: String,
     line: Vec<u8>,
     alt: bool,
     size: (u32, u32),
 }
 
+/// The prompt between the OSC 133 `A` (prompt start) and `B` (input start)
+/// marks.
 fn prompt(user: &str, host: &str) -> String {
-    format!("\x1b[1;32m{user}@{host}\x1b[0m:\x1b[1;34m~\x1b[0m$ ")
+    format!("\x1b]133;A\x07\x1b[1;32m{user}@{host}\x1b[0m:\x1b[1;34m~\x1b[0m$ \x1b]133;B\x07")
+}
+
+/// OSC 133 `D`: the command finished with `code`.
+fn done(code: i32) -> String {
+    format!("\x1b]133;D;{code}\x07")
 }
 
 fn bar(width: usize, frac: f32, segs: &[(&str, f32)]) -> String {
@@ -232,8 +245,9 @@ fn htop(size: (u32, u32)) -> String {
     o
 }
 
-fn run(cmd: &str, user: &str, host: &str) -> String {
-    match cmd {
+/// Output and exit code of a demo command.
+fn run(cmd: &str, user: &str, host: &str) -> (String, i32) {
+    let out: String = match cmd {
         "" => String::new(),
         "ls -la" | "ll" => "total 48\r\n\
 drwxr-x--- 6 admin admin 4096 Dec 11 09:14 \x1b[1;34m.\x1b[0m\r\n\
@@ -295,8 +309,41 @@ tmpfs           3.8G     0  3.8G   0% /dev/shm\r\n".into(),
 \x1b[1;35m        `Y$$b.             \x1b[0m\r\n\
 \x1b[1;35m           `\"Y$b._        \x1b[0m\r\n"
         ),
-        other => format!("-bash: {}: command not found\r\n", other.split(' ').next().unwrap_or("")),
-    }
+        "cat /etc/shadow" => return ("cat: /etc/shadow: Permission denied\r\n".into(), 1),
+        "journalctl -u nginx -n 80" => {
+            let mut s = String::new();
+            for i in 0..80 {
+                let (path, code) = match i % 7 {
+                    0 => ("/api/v1/orders", 200),
+                    1 => ("/api/v1/cart", 200),
+                    2 => ("/static/app.3f9c.js", 304),
+                    3 => ("/api/v1/login", 200),
+                    4 => ("/api/v1/orders/1182", 404),
+                    5 => ("/healthz", 200),
+                    _ => ("/api/v1/search?q=lamp", 200),
+                };
+                s += &format!(
+                    "Dec 13 09:{:02}:{:02} {host} nginx[1871]: GET {path} {code}\r\n",
+                    i / 6,
+                    (i * 7) % 60
+                );
+            }
+            s
+        }
+        "git pull" => "remote: Enumerating objects: 14, done.\r\n\
+Unpacking objects: 100% (9/9), 2.31 KiB | 790.00 KiB/s, done.\r\n\
+From git.example.com:shop/web\r\n\
+   8c41d2e..a37f90b  main       -> origin/main\r\n\
+Updating 8c41d2e..a37f90b\r\n\
+Fast-forward\r\n\
+ app/Http/Controllers/CartController.php | 12 \x1b[32m+++++++\x1b[31m-----\x1b[0m\r\n\
+ 1 file changed, 7 insertions(+), 5 deletions(-)\r\n".into(),
+        other => {
+            let name = other.split(' ').next().unwrap_or("");
+            return (format!("-bash: {name}: command not found\r\n"), 127);
+        }
+    };
+    (out, 0)
 }
 
 impl server::Handler for Demo {
@@ -331,11 +378,33 @@ impl server::Handler for Demo {
 
     async fn channel_open_session(
         &mut self,
-        _: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    /// SFTP: the fake web root in [`sftp`].
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match (name, self.channels.remove(&channel)) {
+            ("sftp", Some(ch)) => {
+                self.sftp.push(channel);
+                session.channel_success(channel)?;
+                tokio::spawn(russh_sftp::server::run(
+                    ch.into_stream(),
+                    sftp::Fake::default(),
+                ));
+            }
+            _ => session.channel_failure(channel)?,
+        }
         Ok(())
     }
 
@@ -429,10 +498,17 @@ impl server::Handler for Demo {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sftp.contains(&channel) {
+            return Ok(());
+        }
         if self.alt {
             if data == b"q" || data == b"\x1b[21~" {
                 self.alt = false;
-                let s = format!("\x1b[?7h\x1b[?1049l{}", prompt(&self.user, self.host));
+                let s = format!(
+                    "\x1b[?7h\x1b[?1049l{}{}",
+                    done(0),
+                    prompt(&self.user, self.host)
+                );
                 session.data(channel, s.into_bytes())?;
             }
             return Ok(());
@@ -444,6 +520,9 @@ impl server::Handler for Demo {
                 let line = String::from_utf8_lossy(&std::mem::take(&mut self.line))
                     .trim()
                     .to_string();
+                if !line.is_empty() {
+                    out.extend(b"\x1b]133;C\x07");
+                }
                 if line == "htop" {
                     self.alt = true;
                     out.extend(htop(self.size).into_bytes());
@@ -451,8 +530,11 @@ impl server::Handler for Demo {
                 }
                 if line == "clear" {
                     out.extend(b"\x1b[H\x1b[2J");
-                } else {
-                    out.extend(run(&line, &self.user, self.host).into_bytes());
+                    out.extend(done(0).into_bytes());
+                } else if !line.is_empty() {
+                    let (text, code) = run(&line, &self.user, self.host);
+                    out.extend(text.into_bytes());
+                    out.extend(done(code).into_bytes());
                 }
                 out.extend(prompt(&self.user, self.host).into_bytes());
             } else if b == 0x7f || b == 8 {
@@ -478,9 +560,9 @@ async fn main() -> std::io::Result<()> {
         ..Default::default()
     });
     let hosts: [(&str, &'static str); 4] = [
-        ("127.0.0.2", "web1"),
-        ("127.0.0.3", "db1"),
-        ("127.0.0.4", "build-box"),
+        ("127.0.0.2", "web-01"),
+        ("127.0.0.3", "db-01"),
+        ("127.0.0.4", "build-01"),
         ("127.0.0.5", "nas"),
     ];
     let mut tasks = Vec::new();
@@ -496,6 +578,8 @@ async fn main() -> std::io::Result<()> {
                 let handler = Demo {
                     host,
                     user: String::new(),
+                    channels: HashMap::new(),
+                    sftp: Vec::new(),
                     line: Vec::new(),
                     alt: false,
                     size: (80, 24),
@@ -513,4 +597,373 @@ async fn main() -> std::io::Result<()> {
         let _ = t.await;
     }
     Ok(())
+}
+
+/// A read-only fake file system for the SFTP subsystem: a PHP shop under
+/// `/var/www/shop` (the login folder) plus `/etc/passwd` and `/etc/group`,
+/// so the file panel shows owner and group names.
+mod sftp {
+    use std::collections::HashMap;
+
+    use russh_sftp::protocol::{
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
+    };
+
+    const HOME: &str = "/var/www/shop";
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n\
+deploy:x:1000:1000:Deploy:/home/deploy:/bin/bash\n";
+    const GROUP: &str = "root:x:0:\nwww-data:x:33:deploy\ndeploy:x:1000:\n";
+
+    /// (path, is dir, mode, uid, gid, size, mtime)
+    type Entry = (&'static str, bool, u32, u32, u32, u64, u32);
+    const TREE: &[Entry] = &[
+        ("/", true, 0o755, 0, 0, 4096, 1_760_000_000),
+        ("/etc", true, 0o755, 0, 0, 4096, 1_760_000_000),
+        (
+            "/etc/passwd",
+            false,
+            0o644,
+            0,
+            0,
+            PASSWD.len() as u64,
+            1_760_000_000,
+        ),
+        (
+            "/etc/group",
+            false,
+            0o644,
+            0,
+            0,
+            GROUP.len() as u64,
+            1_760_000_000,
+        ),
+        ("/var", true, 0o755, 0, 0, 4096, 1_760_000_000),
+        ("/var/www", true, 0o755, 0, 0, 4096, 1_760_000_000),
+        ("/var/www/shop", true, 0o775, 1000, 33, 4096, 1_765_600_000),
+        (
+            "/var/www/shop/app",
+            true,
+            0o755,
+            1000,
+            33,
+            4096,
+            1_765_540_000,
+        ),
+        (
+            "/var/www/shop/config",
+            true,
+            0o755,
+            1000,
+            33,
+            4096,
+            1_764_800_000,
+        ),
+        (
+            "/var/www/shop/public",
+            true,
+            0o755,
+            1000,
+            33,
+            4096,
+            1_765_590_000,
+        ),
+        (
+            "/var/www/shop/storage",
+            true,
+            0o775,
+            33,
+            33,
+            4096,
+            1_765_610_000,
+        ),
+        (
+            "/var/www/shop/vendor",
+            true,
+            0o755,
+            1000,
+            33,
+            4096,
+            1_763_900_000,
+        ),
+        (
+            "/var/www/shop/.env",
+            false,
+            0o640,
+            1000,
+            33,
+            1_184,
+            1_765_000_000,
+        ),
+        (
+            "/var/www/shop/artisan",
+            false,
+            0o755,
+            1000,
+            33,
+            1_686,
+            1_758_000_000,
+        ),
+        (
+            "/var/www/shop/composer.json",
+            false,
+            0o644,
+            1000,
+            33,
+            2_312,
+            1_764_700_000,
+        ),
+        (
+            "/var/www/shop/composer.lock",
+            false,
+            0o644,
+            1000,
+            33,
+            418_204,
+            1_764_700_000,
+        ),
+        (
+            "/var/www/shop/deploy.sh",
+            false,
+            0o750,
+            1000,
+            1000,
+            1_024,
+            1_765_300_000,
+        ),
+        (
+            "/var/www/shop/nginx.conf",
+            false,
+            0o644,
+            0,
+            0,
+            2_871,
+            1_762_000_000,
+        ),
+        (
+            "/var/www/shop/README.md",
+            false,
+            0o644,
+            1000,
+            33,
+            4_406,
+            1_761_000_000,
+        ),
+    ];
+
+    fn attrs(e: &Entry) -> FileAttributes {
+        let mut a = FileAttributes::empty();
+        let kind = if e.1 { 0o040000 } else { 0o100000 };
+        a.permissions = Some(kind | e.2);
+        a.uid = Some(e.3);
+        a.gid = Some(e.4);
+        a.size = Some(e.5);
+        // The table's times are from late 2025; moved a year on.
+        let t = e.6 + 31_536_000;
+        a.mtime = Some(t);
+        a.atime = Some(t);
+        a
+    }
+
+    fn find(path: &str) -> Result<&'static Entry, StatusCode> {
+        TREE.iter()
+            .find(|e| e.0 == path)
+            .ok_or(StatusCode::NoSuchFile)
+    }
+
+    /// `path` made absolute against the home folder, `.` and `..` resolved.
+    fn norm(path: &str) -> String {
+        let full = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("{HOME}/{path}")
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in full.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        format!("/{}", parts.join("/"))
+    }
+
+    fn ok(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Fake {
+        next: u32,
+        dirs: HashMap<String, Vec<File>>,
+        files: HashMap<String, &'static str>,
+    }
+
+    impl Fake {
+        fn handle(&mut self) -> String {
+            self.next += 1;
+            self.next.to_string()
+        }
+    }
+
+    fn key(h: &russh_sftp::protocol::SftpHandle) -> String {
+        String::from_utf8_lossy(h.as_ref()).into_owned()
+    }
+
+    impl russh_sftp::server::Handler for Fake {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn init(
+            &mut self,
+            _: u32,
+            _: HashMap<String, String>,
+        ) -> Result<Version, Self::Error> {
+            Ok(Version::new())
+        }
+
+        async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+            Ok(Name {
+                id,
+                files: vec![File {
+                    filename: norm(&path),
+                    longname: String::new(),
+                    attrs: FileAttributes::empty(),
+                }],
+            })
+        }
+
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            Ok(Attrs {
+                id,
+                attrs: attrs(find(&norm(&path))?),
+            })
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            self.stat(id, path).await
+        }
+
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+            let dir = norm(&path);
+            if !find(&dir)?.1 {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let prefix = if dir == "/" {
+                "/".to_string()
+            } else {
+                format!("{dir}/")
+            };
+            let list = TREE
+                .iter()
+                .filter_map(|e| {
+                    let name = e.0.strip_prefix(&prefix)?;
+                    (!name.is_empty() && !name.contains('/')).then(|| File {
+                        filename: name.into(),
+                        longname: String::new(),
+                        attrs: attrs(e),
+                    })
+                })
+                .collect();
+            let h = self.handle();
+            self.dirs.insert(h.clone(), list);
+            Ok(Handle {
+                id,
+                handle: h.into(),
+            })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<Name, Self::Error> {
+            let files = self
+                .dirs
+                .get_mut(&key(&handle))
+                .ok_or(StatusCode::Failure)?;
+            if files.is_empty() {
+                return Err(StatusCode::Eof);
+            }
+            Ok(Name {
+                id,
+                files: std::mem::take(files),
+            })
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            flags: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            if flags.contains(OpenFlags::WRITE) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            let text = match norm(&filename).as_str() {
+                "/etc/passwd" => PASSWD,
+                "/etc/group" => GROUP,
+                _ => return Err(StatusCode::PermissionDenied),
+            };
+            let h = self.handle();
+            self.files.insert(h.clone(), text);
+            Ok(Handle {
+                id,
+                handle: h.into(),
+            })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, Self::Error> {
+            let text = self.files.get(&key(&handle)).ok_or(StatusCode::Failure)?;
+            let start = (offset as usize).min(text.len());
+            if start == text.len() {
+                return Err(StatusCode::Eof);
+            }
+            let end = (start + len as usize).min(text.len());
+            Ok(Data {
+                id,
+                data: text.as_bytes()[start..end].to_vec(),
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<Status, Self::Error> {
+            let h = key(&handle);
+            self.dirs.remove(&h);
+            self.files.remove(&h);
+            Ok(ok(id))
+        }
+
+        /// Accepted and dropped: the permissions dialog can be shown, nothing
+        /// changes.
+        async fn setstat(
+            &mut self,
+            id: u32,
+            _: String,
+            _: FileAttributes,
+        ) -> Result<Status, Self::Error> {
+            Ok(ok(id))
+        }
+    }
 }
