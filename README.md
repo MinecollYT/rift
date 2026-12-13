@@ -156,6 +156,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   sort, rename, delete, new folder, chmod, upload by drag and drop, download, transfer queue with
   progress and cancel. Uploads go to a `.rift-part` file first, so a failed upload never destroys
   the old file.
+- SFTP connections as file-only tabs: the full SSH login (keys, agent, jump hosts, host key check),
+  no terminal. Quick connect with `sftp://`. Permissions dialog (also recursive), owner and group
+  columns, toolbar with a follow-folder toggle.
 - FTPS (explicit and implicit) and plain FTP as file-only tabs. Plain FTP warns first (always, once
   per run or never, plus "do not ask again for this connection"). FTPS certificates can be pinned
   (lenient or strict mode).
