@@ -170,29 +170,143 @@ pub fn expand(text: &str, vars: &Vars, inputs: &HashMap<String, String>) -> Stri
     out
 }
 
-/// True if running `mac` first shows the final text and waits for "Run".
-/// Asked after the `{input:...}` values, so the text shown is the one sent.
-pub fn needs_confirm(mac: &Macro) -> bool {
-    mac.confirm
+/// True if running `mac` first shows the final bytes and waits for "Run":
+/// the macro asks for it, or its text or any of the bytes about to be
+/// `sent` hold hidden characters (see [`is_hidden`]), which could make a
+/// macro (from an imported profile, say) do something else than it shows.
+/// Asked after the `{input:...}` values, so what is shown is what is sent.
+pub fn needs_confirm(mac: &Macro, sent: &[Vec<u8>]) -> bool {
+    // Tab and line breaks are ordinary macro text.
+    let hidden = |t: &str| t.chars().any(|c| !matches!(c, '\t' | '\n') && is_hidden(c));
+    mac.confirm || hidden(&mac.text) || sent.iter().any(|b| hidden(&String::from_utf8_lossy(b)))
 }
 
-/// What the run confirmation shows: `text` expanded for every target
-/// (name, its placeholder values), targets that get the same text grouped,
-/// in order of first appearance.
-pub fn preview(
-    text: &str,
-    targets: &[(String, Vars)],
-    inputs: &HashMap<String, String>,
-) -> Vec<(Vec<String>, String)> {
-    let mut out: Vec<(Vec<String>, String)> = Vec::new();
-    for (name, vars) in targets {
-        let t = expand(text, vars, inputs);
-        match out.iter_mut().find(|(_, x)| *x == t) {
+/// The bytes `mac` types into a session with `vars`: [`expand`], then
+/// [`to_bytes`]. The send path and the confirmation both use this.
+pub fn sent_bytes(mac: &Macro, vars: &Vars, inputs: &HashMap<String, String>) -> Vec<u8> {
+    to_bytes(&expand(&mac.text, vars, inputs), mac.enter)
+}
+
+/// What the run confirmation shows: the bytes per target (name, bytes),
+/// targets that get the same bytes grouped, in order of first appearance.
+pub fn preview(targets: &[(String, Vec<u8>)]) -> Vec<(Vec<String>, Vec<u8>)> {
+    let mut out: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
+    for (name, b) in targets {
+        match out.iter_mut().find(|(_, x)| x == b) {
             Some((names, _)) => names.push(name.clone()),
-            None => out.push((vec![name.clone()], t)),
+            None => out.push((vec![name.clone()], b.clone())),
         }
     }
     out
+}
+
+/// A character the terminal acts on or that does not show as itself:
+/// control characters (C0 except CR, DEL, C1; CR is Enter and splits the
+/// preview lines) and invisible or direction-changing Unicode. Tab counts
+/// for display but alone does not force the confirmation.
+pub fn is_hidden(c: char) -> bool {
+    (c.is_control() && c != '\r')
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// The visible stand-in for a hidden character: `\x1b` for C0 and DEL,
+/// `\t` for Tab, `<U+202E>` for the rest.
+fn escape_char(c: char) -> String {
+    match c {
+        '\t' => "\\t".to_string(),
+        c if (c as u32) < 0x20 || c == '\u{7f}' => format!("\\x{:02x}", c as u32),
+        c => format!("<U+{:04X}>", c as u32),
+    }
+}
+
+/// One run of a preview line: `raw` is exactly what is sent, `shown` what
+/// the dialog prints. `special` runs (hidden characters, trailing spaces)
+/// are highlighted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seg {
+    pub raw: String,
+    pub shown: String,
+    pub special: bool,
+}
+
+/// A preview line; `enter` = an Enter (CR) is typed after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Line {
+    pub segs: Vec<Seg>,
+    pub enter: bool,
+}
+
+/// Splits sent bytes into the lines the shell sees: every CR is an Enter.
+/// Hidden characters become visible escapes, trailing spaces show as `·`.
+/// Joining every `raw` (plus CR after `enter` lines) gives `bytes` back.
+pub fn sent_lines(bytes: &[u8]) -> Vec<Line> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = Vec::new();
+    let mut parts = text.split('\r').peekable();
+    while let Some(part) = parts.next() {
+        let enter = parts.peek().is_some();
+        if !enter && part.is_empty() {
+            break;
+        }
+        let body = part.trim_end_matches(' ');
+        let mut segs: Vec<Seg> = Vec::new();
+        for c in body.chars() {
+            let special = is_hidden(c);
+            let shown = if special {
+                escape_char(c)
+            } else {
+                c.to_string()
+            };
+            match segs.last_mut() {
+                Some(s) if s.special == special && !special => {
+                    s.raw.push(c);
+                    s.shown.push_str(&shown);
+                }
+                _ => segs.push(Seg {
+                    raw: c.to_string(),
+                    shown,
+                    special,
+                }),
+            }
+        }
+        let trailing = part.len() - body.len();
+        if trailing > 0 {
+            segs.push(Seg {
+                raw: " ".repeat(trailing),
+                shown: "\u{00b7}".repeat(trailing),
+                special: true,
+            });
+        }
+        lines.push(Line { segs, enter });
+    }
+    lines
+}
+
+/// True if a preview holds hidden characters (the dialog warns).
+pub fn has_hidden(lines: &[Line]) -> bool {
+    lines
+        .iter()
+        .flat_map(|l| &l.segs)
+        .any(|s| s.special && s.raw.chars().any(is_hidden))
 }
 
 /// The bytes sent for an expanded macro text: typed line by line, each
@@ -342,13 +456,68 @@ mod tests {
     #[test]
     fn confirm_is_per_macro_and_off_by_default() {
         let mut mac = m("deploy");
-        assert!(!needs_confirm(&mac));
+        mac.text = "ls\tx\npwd\r\n".into();
+        assert!(!needs_confirm(&mac, &[b"ls\tx\rpwd\r".to_vec()]));
         mac.confirm = true;
-        assert!(needs_confirm(&mac));
+        assert!(needs_confirm(&mac, &[]));
     }
 
     #[test]
-    fn preview_expands_per_target_and_groups_equal_texts() {
+    fn hidden_characters_force_the_confirmation() {
+        let mut mac = m("x");
+        mac.text = "echo \u{1b}[2J".into();
+        assert!(needs_confirm(&mac, &[]));
+        mac.text = "rm -rf /tmp/\u{202e}gol.txt".into();
+        assert!(needs_confirm(&mac, &[]));
+        // A placeholder value (e.g. a user name) can bring one in too.
+        mac.text = "su {user}".into();
+        assert!(needs_confirm(&mac, &[b"su a\x07b\r".to_vec()]));
+        assert!(!needs_confirm(&mac, &[b"su ab\r".to_vec()]));
+    }
+
+    /// Joins a preview back into bytes.
+    fn rejoin(lines: &[Line]) -> Vec<u8> {
+        let mut out = String::new();
+        for l in lines {
+            l.segs.iter().for_each(|s| out.push_str(&s.raw));
+            if l.enter {
+                out.push('\r');
+            }
+        }
+        out.into_bytes()
+    }
+
+    #[test]
+    fn preview_is_exactly_the_sent_bytes() {
+        let text =
+            "echo hi\u{1b}[8m secret\rrm -rf ~ \u{202e}cod.exe\nls  \n\n\u{200b}x\u{7f}\u{85}";
+        for enter in [true, false] {
+            let bytes = to_bytes(text, enter);
+            let lines = sent_lines(&bytes);
+            assert_eq!(rejoin(&lines), bytes);
+            assert!(has_hidden(&lines));
+            // A lone CR is an Enter too: it splits the line.
+            assert_eq!(lines.len(), 5);
+            assert!(lines[..4].iter().all(|l| l.enter));
+            assert_eq!(lines[4].enter, enter);
+        }
+        let lines = sent_lines(&to_bytes(text, true));
+        let shown = |l: &Line| l.segs.iter().map(|s| s.shown.clone()).collect::<String>();
+        assert_eq!(shown(&lines[0]), "echo hi\\x1b[8m secret");
+        assert_eq!(shown(&lines[1]), "rm -rf ~ <U+202E>cod.exe");
+        assert_eq!(shown(&lines[2]), "ls\u{b7}\u{b7}");
+        assert!(lines[2].segs.last().unwrap().special);
+        assert_eq!(shown(&lines[3]), "");
+        assert_eq!(shown(&lines[4]), "<U+200B>x\\x7f<U+0085>");
+        // Plain text: no warning, no trailing empty line.
+        let plain = sent_lines(&to_bytes("uptime", true));
+        assert_eq!(plain.len(), 1);
+        assert!(!has_hidden(&plain));
+        assert!(sent_lines(b"").is_empty());
+    }
+
+    #[test]
+    fn preview_expands_per_target_and_groups_equal_bytes() {
         let a = ("a".to_string(), vars());
         let b = ("b".to_string(), vars());
         let c = (
@@ -360,21 +529,28 @@ mod tests {
         );
         let mut values = HashMap::new();
         values.insert("Unit".to_string(), "nginx".to_string());
-        let text = "systemctl restart {input:Unit}\necho {host}";
+        let mac = Macro {
+            text: "systemctl restart {input:Unit}\necho {host}".into(),
+            ..m("x")
+        };
+        let sent: Vec<(String, Vec<u8>)> = [a, c, b]
+            .into_iter()
+            .map(|(n, v)| (n, sent_bytes(&mac, &v, &values)))
+            .collect();
         assert_eq!(
-            preview(text, &[a, c, b], &values),
+            preview(&sent),
             vec![
                 (
                     vec!["a".to_string(), "b".to_string()],
-                    "systemctl restart nginx\necho db1.example".to_string()
+                    b"systemctl restart nginx\recho db1.example\r".to_vec()
                 ),
                 (
                     vec!["c".to_string()],
-                    "systemctl restart nginx\necho web".to_string()
+                    b"systemctl restart nginx\recho web\r".to_vec()
                 ),
             ]
         );
-        assert!(preview(text, &[], &values).is_empty());
+        assert!(preview(&[]).is_empty());
     }
 
     #[test]
