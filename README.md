@@ -65,6 +65,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   folder, edit folder (name and icon), change icon. Deleting a folder moves its content up one level, no connection is lost.
 - Connection fields: name, host, port, credentials, folder, color tag, note, startup command (runs
   after login) and keepalive interval.
+- Macros: saved commands per connection, per folder or global, typed into the session from the tab
+  bar, the right-click menu, Ctrl+Shift+M or their own shortcut, with placeholders ({host}, {user},
+  {input:...}) and optionally sent to several sessions at once.
 - The tab opens in the same click and shows "Connecting to ..." until the shell is ready. A dropped
   session shows the reason and a Reconnect button.
 

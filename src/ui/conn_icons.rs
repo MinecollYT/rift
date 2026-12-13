@@ -419,6 +419,14 @@ pub fn connection_icon(id: Option<&str>) -> Icon {
     }
 }
 
+/// Icon of a macro: the chosen one, else the lightning bolt.
+pub fn macro_icon(id: Option<&str>) -> Icon {
+    match id.and_then(find) {
+        Some(i) => i.icon(),
+        None => Icon::new(RiftIcon::Zap),
+    }
+}
+
 /// Icon of a folder: the chosen one, else open or closed folder.
 pub fn folder_icon(id: Option<&str>, expanded: bool) -> Icon {
     match id.and_then(find) {

@@ -439,6 +439,19 @@ impl TabsView {
                         window.dispatch_action(Box::new(cmd::NewTab), cx);
                     }),
             )
+            .child(div().flex_1())
+            .child(
+                Button::new("run-macro")
+                    .ghost()
+                    .small()
+                    .size(px(super::style::BAR_CONTROL_H))
+                    .icon(Icon::new(super::icons::RiftIcon::Zap))
+                    .tooltip(t!("macros.run").to_string())
+                    .accessibility_label(t!("macros.run").to_string())
+                    .on_click(|_: &ClickEvent, window, cx| {
+                        window.dispatch_action(Box::new(cmd::RunMacro), cx);
+                    }),
+            )
     }
 
     /// `path` leads from the tab's root to `node` (`false` = `a`, `true` = `b`).

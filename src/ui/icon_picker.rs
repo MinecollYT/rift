@@ -1,4 +1,4 @@
-//! Icon picker dialog for connections and folders: a search field over a
+//! Icon picker dialog for connections, folders and macros: a search field over a
 //! grouped grid of [`conn_icons::CATALOG`], with a "Default" cell first.
 //!
 //! Keyboard: typing filters, Down (or Tab) moves into the grid, arrows,
@@ -27,6 +27,7 @@ use super::conn_icons::{self, CATALOG, ConnIcon, Group};
 pub enum Kind {
     Connection,
     Folder,
+    Macro,
 }
 
 const COLS: usize = 10;
@@ -276,6 +277,7 @@ impl IconPicker {
         match self.kind {
             Kind::Connection => conn_icons::connection_icon(None),
             Kind::Folder => conn_icons::folder_icon(None, false),
+            Kind::Macro => conn_icons::macro_icon(None),
         }
     }
 

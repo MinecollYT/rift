@@ -23,6 +23,7 @@ use rust_i18n::t;
 use uuid::Uuid;
 
 use super::auth_editor::AuthEditor;
+use super::macros::{Keymap, MacroList};
 use super::{conn_icons, icon_picker};
 use crate::model::{Connection, Credentials, Login, Profile, Settings, TagColor};
 
@@ -147,6 +148,8 @@ pub struct ConnectionEditor {
     note: Entity<InputState>,
     startup_command: Entity<InputState>,
     keepalive: Entity<InputState>,
+    /// The connection's own macros.
+    macros: Entity<MacroList>,
     errors: Vec<FieldError>,
     /// Error from the login form, saving the profile or the Credential
     /// Manager, shown at the bottom of the form.
@@ -177,7 +180,9 @@ impl ConnectionEditor {
     /// and folder choices. `secrets_of`: the id whose saved secrets belong
     /// to the own credentials of `conn` (its own id when editing, the
     /// original's for a duplicate). `on_save` gets the validated connection;
-    /// it must store the profile. Needs a `gpui_component::Root` window.
+    /// it must store the profile. `keymap` (the effective one) is what macro
+    /// shortcuts are checked against. Needs a `gpui_component::Root` window.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         window: &mut Window,
         cx: &mut App,
@@ -185,9 +190,10 @@ impl ConnectionEditor {
         is_new: bool,
         secrets_of: Option<Uuid>,
         profile: &Profile,
+        keymap: Keymap,
         on_save: impl Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()> + 'static,
     ) {
-        let editor = cx.new(|cx| Self::new(conn, is_new, secrets_of, profile, window, cx));
+        let editor = cx.new(|cx| Self::new(conn, is_new, secrets_of, profile, keymap, window, cx));
         let on_save: OnSave = Rc::new(on_save);
         let title = if is_new {
             t!("editor.title_new")
@@ -246,6 +252,7 @@ impl ConnectionEditor {
         is_new: bool,
         secrets_of: Option<Uuid>,
         profile: &Profile,
+        keymap: Keymap,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -326,6 +333,8 @@ impl ConnectionEditor {
         }));
         let color = choice_select(colors, &conn.color, window, cx);
         let icon = conn.icon.clone();
+        let no_save: Option<fn(&[crate::model::Macro], &mut Window, &mut App)> = None;
+        let macros = cx.new(|_| MacroList::new(conn.macros.clone(), keymap, no_save));
 
         Self {
             original: conn,
@@ -341,6 +350,7 @@ impl ConnectionEditor {
             note,
             startup_command,
             keepalive,
+            macros,
             errors: Vec::new(),
             secret_error: None,
             identity_users,
@@ -392,6 +402,7 @@ impl ConnectionEditor {
             note: value(&self.note),
             startup_command: value(&self.startup_command),
             keepalive_secs,
+            macros: self.macros.read(cx).macros().to_vec(),
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -612,6 +623,12 @@ impl Render for ConnectionEditor {
                 &self.note,
                 l("editor.note"),
             )))
+            .child(
+                field()
+                    .label(l("macros.section"))
+                    .description(l("macros.connection_hint"))
+                    .child(self.macros.clone()),
+            )
             .children(err(self.secret_error.clone()));
         div()
             .id("editor-scroll")

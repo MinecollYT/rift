@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod icon_picker;
 pub mod icons;
 pub mod identities;
+pub mod macros;
 pub mod menu;
 pub mod notice;
 pub mod panes;

@@ -3,6 +3,7 @@
 //! they work wherever focus is (sidebar, search box, terminal).
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,13 +28,17 @@ use super::background;
 use super::connection_editor::ConnectionEditor;
 use super::dialogs;
 use super::icons;
+use super::macros::{self as macros_ui, RunItem};
 use super::panes::{Axis, Direction};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
 use super::tabs::{TabKind, TabsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use crate::keymap::cmd;
-use crate::model::{Auth, Backdrop, Config, Connection, Identity, KeySource, Profile, Settings};
+use crate::macros::{self, Scope};
+use crate::model::{
+    Auth, Backdrop, Config, Connection, Identity, KeySource, Macro, Profile, Settings,
+};
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
 use crate::term::view::{EditConnection, Target, TerminalView};
@@ -397,6 +402,14 @@ impl Workspace {
         Ok(r)
     }
 
+    /// Replaces the profile's global macros and saves (Settings > Macros).
+    pub fn set_global_macros(&mut self, list: Vec<Macro>) -> io::Result<()> {
+        if self.profile.macros == list {
+            return Ok(());
+        }
+        self.edit_profile(|p| p.macros = list)
+    }
+
     /// Profiles to offer in the switcher: the files on disk plus the active
     /// one (which has no file until its first save).
     pub fn profile_names(&self) -> Vec<String> {
@@ -665,8 +678,12 @@ impl RiftApp {
         let tabs = cx.new(TabsView::new);
         let subs = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
-            cx.observe(&workspace, |_, _, cx| cx.notify()),
+            cx.observe(&workspace, |_, ws, cx| {
+                sync_macro_keys(&ws, cx);
+                cx.notify()
+            }),
         ];
+        sync_macro_keys(&workspace, cx);
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |app, cx| app.should_close(window, cx))
@@ -772,6 +789,7 @@ impl RiftApp {
             return;
         }
         let profile = ws.profile.clone();
+        let keymap = crate::keymap::effective(&ws.config.settings);
         let workspace = self.workspace.downgrade();
         let sidebar = self.sidebar.downgrade();
         let on_save = move |conn: Connection, _: &mut Window, cx: &mut App| {
@@ -787,7 +805,9 @@ impl RiftApp {
             sidebar.update(cx, |s, cx| s.select(id, cx)).ok();
             Ok(())
         };
-        ConnectionEditor::open(window, cx, conn, is_new, secrets_of, &profile, on_save);
+        ConnectionEditor::open(
+            window, cx, conn, is_new, secrets_of, &profile, keymap, on_save,
+        );
     }
 
     /// Opens the settings tab (or switches to it if it is open; `page` then
@@ -854,7 +874,8 @@ impl RiftApp {
         apply_window_theme(s, window, cx);
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
         self.sync_background(s, false, window, cx);
-        crate::keymap::rebind(s, cx);
+        let keys = macros::shortcuts(&self.workspace.read(cx).profile);
+        crate::keymap::rebind(s, &keys, cx);
         // The language may have changed.
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
             let view: AnyView = view.into();
@@ -1247,6 +1268,109 @@ impl RiftApp {
             .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
     }
 
+    /// The terminal in the focused pane, if any.
+    fn focused_terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
+        let view = self.tabs.read(cx).focused_view()?.clone();
+        view.downcast::<TerminalView>().ok()
+    }
+
+    /// "Run macro...": the macros of the focused session (or the global
+    /// ones without a terminal) in a list with search.
+    fn run_macro_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn = self
+            .focused_terminal(cx)
+            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let p = &self.workspace.read(cx).profile;
+        let items: Vec<RunItem> = macros::for_connection(p, conn)
+            .into_iter()
+            .map(|(scope, m)| RunItem {
+                mac: m.clone(),
+                origin: origin_label(p, scope),
+            })
+            .collect();
+        let this = cx.weak_entity();
+        macros_ui::open_runner(window, cx, items, move |mac, several, window, cx| {
+            this.update(cx, |app, cx| app.start_macro(mac, several, window, cx))
+                .ok();
+        });
+    }
+
+    /// A macro shortcut: runs the focused session's macro on that key.
+    /// Without one the keystroke goes on to the terminal.
+    fn macro_shortcut(&mut self, keys: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term) = self.focused_terminal(cx) else {
+            cx.propagate();
+            return;
+        };
+        let conn = term.read(cx).target().map(|t| t.conn.id);
+        let p = &self.workspace.read(cx).profile;
+        let Some(mac) = macros::by_shortcut(&macros::for_connection(p, conn), keys).cloned() else {
+            cx.propagate();
+            return;
+        };
+        if term.read(cx).is_connected() {
+            let focus = term.read(cx).focus_handle().clone();
+            deliver(vec![term], mac, Some(focus), window, cx);
+        }
+    }
+
+    /// Sends `mac` to the focused session, or (`several`, or no session
+    /// focused) to the sessions the user picks, after a confirmation when
+    /// more than one receives it.
+    fn start_macro(
+        &mut self,
+        mac: Macro,
+        several: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self
+            .focused_terminal(cx)
+            .filter(|t| t.read(cx).is_connected());
+        let refocus = focused.as_ref().map(|t| t.read(cx).focus_handle().clone());
+        if !several && let Some(t) = focused {
+            deliver(vec![t], mac, refocus, window, cx);
+            return;
+        }
+        let sessions: Vec<Entity<TerminalView>> = self
+            .tabs
+            .read(cx)
+            .views()
+            .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
+            .filter(|t| t.read(cx).is_connected())
+            .collect();
+        if sessions.is_empty() {
+            window.push_notification(t!("macros.no_session").to_string(), cx);
+            return;
+        }
+        let names = session_names(&sessions, cx);
+        macros_ui::choose_targets(window, cx, names.clone(), move |chosen, window, cx| {
+            let targets: Vec<Entity<TerminalView>> =
+                chosen.iter().map(|i| sessions[*i].clone()).collect();
+            if targets.len() < 2 {
+                deliver(targets, mac.clone(), refocus.clone(), window, cx);
+                return;
+            }
+            let list: Vec<&str> = chosen.iter().map(|i| names[*i].as_str()).collect();
+            let (mac, refocus) = (mac.clone(), refocus.clone());
+            dialogs::confirm(
+                window,
+                cx,
+                t!("macros.confirm_title", count = targets.len()).to_string(),
+                t!(
+                    "macros.confirm_body",
+                    name = macros_ui::label(&mac),
+                    list = list.join(", ")
+                )
+                .to_string(),
+                t!("macros.send").to_string(),
+                move |window, cx| {
+                    deliver(targets.clone(), mac.clone(), refocus.clone(), window, cx)
+                },
+            );
+        });
+    }
+
     /// Custom title bar: logo, title of the active view, the settings
     /// search while the settings tab is shown, window controls.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1426,6 +1550,12 @@ impl Render for RiftApp {
                     this.open_editor(conn, false, None, Some(a.id), window, cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &cmd::RunMacro, window, cx| this.run_macro_popup(window, cx)),
+            )
+            .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
+                this.macro_shortcut(&a.keys, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &cmd::OpenSettings, window, cx| {
                 this.open_settings(None, window, cx)
             }))
@@ -1539,6 +1669,80 @@ fn first_frame_probe(painted: Rc<Cell<bool>>) -> impl IntoElement {
     )
     .absolute()
     .size_0()
+}
+
+/// Binds the macro shortcuts of the profile (only rebinds when they or
+/// the keymap changed).
+fn sync_macro_keys(workspace: &Entity<Workspace>, cx: &mut App) {
+    let ws = workspace.read(cx);
+    let keys = macros::shortcuts(&ws.profile);
+    let settings = ws.config.settings.clone();
+    crate::keymap::rebind(&settings, &keys, cx);
+}
+
+/// Where a macro in the run list comes from.
+fn origin_label(p: &Profile, scope: Scope) -> String {
+    match scope {
+        Scope::Connection(_) => t!("macros.origin.connection").to_string(),
+        Scope::Folder(id) => p
+            .folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default(),
+        Scope::Global => t!("macros.origin.global").to_string(),
+    }
+}
+
+/// "name (user@host)" per session; repeated names get "#2", "#3".
+fn session_names(sessions: &[Entity<TerminalView>], cx: &App) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    sessions
+        .iter()
+        .map(|t| {
+            let v = t.read(cx).macro_vars();
+            let base = if v.user.is_empty() {
+                format!("{} ({})", v.name, v.host)
+            } else {
+                format!("{} ({}@{})", v.name, v.user, v.host)
+            };
+            let n = seen.entry(base.clone()).or_default();
+            *n += 1;
+            if *n > 1 { format!("{base} #{n}") } else { base }
+        })
+        .collect()
+}
+
+/// Asks for the `{input:...}` values (if any), then types `mac` into every
+/// target with its own placeholder values, and gives `refocus` the focus
+/// back (dialogs took it).
+fn deliver(
+    targets: Vec<Entity<TerminalView>>,
+    mac: Macro,
+    refocus: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let labels = macros::inputs(&mac.text);
+    let title = t!("macros.inputs_title", name = macros_ui::label(&mac)).to_string();
+    let send = move |values: &HashMap<String, String>, window: &mut Window, cx: &mut App| {
+        for t in &targets {
+            t.update(cx, |t, cx| {
+                let text = macros::expand(&mac.text, &t.macro_vars(), values);
+                t.send_macro(macros::to_bytes(&text, mac.enter), cx);
+            });
+        }
+        if let Some(f) = refocus.clone() {
+            window.defer(cx, move |window, cx| window.focus(&f, cx));
+        }
+    };
+    if labels.is_empty() {
+        send(&HashMap::new(), window, cx);
+        return;
+    }
+    macros_ui::ask_inputs(window, cx, title, labels, move |values, window, cx| {
+        send(&values, window, cx)
+    });
 }
 
 /// Action listener that forwards to the tabs view.
