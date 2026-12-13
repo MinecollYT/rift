@@ -192,6 +192,8 @@ pub enum Action {
     DuplicateTab,
     /// Opens the macro list ("Run macro...").
     RunMacro,
+    /// Opens the command palette.
+    CommandPalette,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.

@@ -9,6 +9,7 @@ mod keys;
 mod macros;
 mod model;
 mod onboarding;
+mod palette;
 mod platform;
 mod secrets;
 mod share;
