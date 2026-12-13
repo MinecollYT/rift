@@ -454,6 +454,11 @@ impl TerminalView {
         self.connected().then_some(&self.session)
     }
 
+    /// Folder the shell last reported through OSC 7 (file panel follow).
+    pub fn cwd_signal(&self) -> crate::term::osc7::CwdSignal {
+        self.term.ui().cwd_signal()
+    }
+
     /// Whether the session is still connecting or connected.
     pub fn is_open(&self) -> bool {
         !matches!(self.phase, Phase::Closed { .. })

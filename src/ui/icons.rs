@@ -35,6 +35,7 @@ rift_icons! {
     Clipboard => "clipboard.svg",
     Clock => "clock.svg",
     ClipboardPaste => "clipboard-paste.svg",
+    CloudUpload => "cloud-upload.svg",
     Columns2 => "columns-2.svg",
     CopyPlus => "copy-plus.svg",
     Cpu => "cpu.svg",

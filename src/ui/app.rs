@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::background;
 use super::connection_editor::ConnectionEditor;
 use super::dialogs;
+use super::files::FilePanelView;
 use super::icons;
 use super::macros::{self as macros_ui, RunItem};
 use super::panes::{Axis, Direction};
@@ -676,11 +677,6 @@ impl Workspace {
     }
 }
 
-/// Stand-in until the file panel exists.
-fn files_pending(name: &str, window: &mut Window, cx: &mut App) {
-    window.push_notification(t!("transfer.panel_pending", name = name).to_string(), cx);
-}
-
 /// Live SSH sessions (connecting or connected) in all tabs.
 fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
     tabs.read(cx)
@@ -899,6 +895,7 @@ impl RiftApp {
         cx.on_app_quit(|app, cx| {
             let write = app.workspace.read(cx).pending_config_write();
             async move {
+                crate::transfer::edit::remove_process_root();
                 if let Err(e) = write.run() {
                     eprintln!("could not save config.toml: {e}");
                 }
@@ -1511,8 +1508,8 @@ impl RiftApp {
     }
 
     /// A file (FTP/FTPS) connection. Plain FTP asks first as the setting
-    /// says; ticking "don't ask again" stores that on the connection. The
-    /// file panel is not built yet, so this ends in a note.
+    /// says; ticking "don't ask again" stores that on the connection. Then
+    /// its file panel opens as a tab.
     fn open_files(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
         let name = display_name(conn).to_string();
         let mode = self.workspace.read(cx).config.settings.plain_ftp_warning;
@@ -1547,12 +1544,80 @@ impl RiftApp {
                     if let Ok(Err(e)) = saved {
                         window.push_notification(e.to_string(), cx);
                     }
-                    files_pending(&name, window, cx);
+                    this.update(cx, |app, cx| app.open_ftp_tab(id, window, cx))
+                        .ok();
                 },
             );
             return;
         }
-        files_pending(&name, window, cx);
+        self.open_ftp_tab(conn.id, window, cx);
+    }
+
+    /// The file panel of an FTP connection as its own tab.
+    fn open_ftp_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.workspace.read(cx).target(id) else {
+            return;
+        };
+        let (title, color, icon) = (
+            display_name(&target.conn).to_string(),
+            target.conn.color,
+            target.conn.icon.clone(),
+        );
+        let workspace = self.workspace.clone();
+        let view =
+            cx.new(|cx| FilePanelView::for_ftp(target.conn, target.login, workspace, window, cx));
+        let focus = view.read(cx).focus_handle().clone();
+        self.tabs.update(cx, |tabs, cx| {
+            let pane = tabs.open_tab(title, TabKind::Files, color, icon, Some(view.into()), cx);
+            tabs.set_pane_focus(pane, focus);
+        });
+    }
+
+    /// Opens the file panel next to the focused SSH terminal, or closes it
+    /// (also when the panel itself is focused).
+    fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focused) = self.tabs.read(cx).focused_view().cloned() else {
+            return;
+        };
+        if let Ok(panel) = focused.clone().downcast::<FilePanelView>() {
+            // An FTP tab is the panel itself; only side panels toggle.
+            if panel.read(cx).terminal_id().is_none() {
+                return;
+            }
+            self.tabs.update(cx, |tabs, cx| {
+                if tabs.activate_view(&focused, cx) {
+                    tabs.close_focused_pane(cx);
+                }
+            });
+            return;
+        }
+        let Ok(term) = focused.downcast::<TerminalView>() else {
+            return;
+        };
+        let open = self.tabs.read(cx).views().find_map(|v| {
+            let panel = v.clone().downcast::<FilePanelView>().ok()?;
+            (panel.read(cx).terminal_id() == Some(term.entity_id())).then(|| v.clone())
+        });
+        if let Some(panel) = open {
+            self.tabs.update(cx, |tabs, cx| {
+                if tabs.activate_view(&panel, cx) {
+                    tabs.close_focused_pane(cx);
+                }
+            });
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let panel = cx.new(|cx| FilePanelView::for_terminal(&term, workspace, window, cx));
+        let focus = panel.read(cx).focus_handle().clone();
+        self.tabs.update(cx, |tabs, cx| {
+            if let Some(pane) = tabs.split_focused(Axis::Horizontal, Some(panel.into()), cx) {
+                tabs.set_pane_focus(pane, focus);
+                // Terminal 65 %, panel 35 %.
+                for _ in 0..3 {
+                    tabs.resize(Direction::Right, cx);
+                }
+            }
+        });
     }
 
     /// Target of the terminal in the focused pane, if any.
@@ -1886,6 +1951,9 @@ impl Render for RiftApp {
             }))
             .on_action(
                 cx.listener(|this, _: &cmd::RunMacro, window, cx| this.run_macro_popup(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &cmd::ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
             .on_action(cx.listener(|this, a: &cmd::MacroKey, window, cx| {
                 this.macro_shortcut(&a.keys, window, cx)

@@ -192,6 +192,8 @@ pub enum Action {
     DuplicateTab,
     /// Opens the macro list ("Run macro...").
     RunMacro,
+    /// Opens or closes the file panel of the focused SSH terminal.
+    ToggleFiles,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -265,6 +267,12 @@ pub struct Settings {
     pub ftps_pin_mode: PinMode,
     /// Cleartext warning before a plain FTP connect.
     pub plain_ftp_warning: PlainFtpWarning,
+    /// File panel follows the shell's folder (OSC 7). Off by default.
+    pub follow_terminal_dir: bool,
+    /// Largest file "Open in editor" downloads, in MB (0 = no limit).
+    pub edit_max_mb: u32,
+    /// Program for "Open in editor"; empty = the Windows default app.
+    pub editor_path: String,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
@@ -302,6 +310,9 @@ impl Default for Settings {
             confirm_close: true,
             ftps_pin_mode: PinMode::default(),
             plain_ftp_warning: PlainFtpWarning::default(),
+            follow_terminal_dir: false,
+            edit_max_mb: 20,
+            editor_path: String::new(),
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),

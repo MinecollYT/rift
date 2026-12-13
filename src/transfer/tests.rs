@@ -277,7 +277,7 @@ impl russh_sftp::server::Handler for FsSftp {
 }
 
 /// SFTP client and server over an in-memory pipe.
-async fn sftp_pair(root: &Path, evil: bool) -> SftpTransfer {
+pub(crate) async fn sftp_pair(root: &Path, evil: bool) -> SftpTransfer {
     let (client, server) = tokio::io::duplex(256 * 1024);
     russh_sftp::server::run(server, FsSftp::new(root, evil)).await;
     SftpTransfer::over(client).await.unwrap()
@@ -917,5 +917,70 @@ mod docker {
     #[ignore = "needs the Docker test server"]
     async fn ftps_docker_implicit() {
         tls_checks(IMPLICIT_PORT, Security::Implicit, "implicit").await;
+    }
+}
+
+// ------------------------------------------------------------ file panel helpers
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_tree_deletes_nested_folders() {
+    for ftp_server_kind in [false, true] {
+        let server = tempfile::tempdir().unwrap();
+        let root = server.path();
+        std::fs::create_dir_all(root.join("top/a/b")).unwrap();
+        std::fs::write(root.join("top/a/b/f.txt"), "x").unwrap();
+        std::fs::write(root.join("top/g.txt"), "y").unwrap();
+        std::fs::write(root.join("keep.txt"), "z").unwrap();
+        let mut r = if ftp_server_kind {
+            let port = ftp_server(root, None).await;
+            super::remote::Remote::Ftp(
+                ftp::connect(&target(port, Security::None, no_roots()), &pass())
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            super::remote::Remote::Sftp(sftp_pair(root, false).await)
+        };
+        r.remove_tree("/top").await.unwrap();
+        assert!(!root.join("top").exists(), "ftp={ftp_server_kind}");
+        assert!(root.join("keep.txt").exists());
+        r.remove_tree("/keep.txt").await.unwrap();
+        assert!(!root.join("keep.txt").exists());
+        assert!(r.remove_tree("/missing").await.is_err());
+        r.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_to_and_upload_to_use_exact_paths() {
+    let server = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    std::fs::write(server.path().join("we ird.txt"), "data").unwrap();
+    let mut t = sftp_pair(server.path(), false).await;
+    let cancel = Cancel::default();
+    let target = local.path().join("copy.txt");
+    super::download_to(&mut t, "/we ird.txt", &target, &cancel, &mut |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "data");
+    // Never overwrites.
+    assert!(matches!(
+        super::download_to(&mut t, "/we ird.txt", &target, &cancel, &mut |_, _| {}).await,
+        Err(TransferError::LocalExists(_))
+    ));
+    std::fs::write(&target, "edited").unwrap();
+    super::upload_to(&mut t, &target, "/we ird.txt", &cancel, &mut |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("we ird.txt")).unwrap(),
+        "edited"
+    );
+    assert!(!server.path().join("we ird.txt.rift-part").exists());
+    for bad in ["", "/", "/a\nb"] {
+        assert!(matches!(
+            super::upload_to(&mut t, &target, bad, &cancel, &mut |_, _| {}).await,
+            Err(TransferError::BadRemotePath(_))
+        ));
     }
 }

@@ -240,6 +240,20 @@ fn checked(path: &str) -> Result<&str, TransferError> {
     }
 }
 
+/// POSIX permission bits of a listing line; `None` when the line did not
+/// carry them (DOS listings, MLSD without `unix.mode`).
+fn perms(f: &File) -> u32 {
+    use suppaftp::list::PosixPexQuery as Who;
+    let mut bits = 0;
+    for (shift, who) in [(6, Who::Owner), (3, Who::Group), (0, Who::Others)] {
+        let rwx = u32::from(f.can_read(who)) << 2
+            | u32::from(f.can_write(who)) << 1
+            | u32::from(f.can_execute(who));
+        bits |= rwx << shift;
+    }
+    bits
+}
+
 fn entry(f: &File) -> Entry {
     let kind = if f.is_directory() {
         EntryKind::Dir
@@ -255,20 +269,26 @@ fn entry(f: &File) -> Entry {
         kind,
         size: f.size() as u64,
         modified: Some(f.modified()),
+        perms: None,
     }
 }
 
 /// One listing line as an entry; `None` for unparseable lines, `.`, `..`
 /// and names that are not a single path segment.
 fn parse_line(line: &str, mlsx: bool) -> Option<Entry> {
-    let file = if mlsx {
-        ListParser::parse_mlsd(line).ok()?
+    let (file, has_perms) = if mlsx {
+        let f = ListParser::parse_mlsd(line).ok()?;
+        (f, line.to_ascii_lowercase().contains("unix.mode="))
     } else {
-        ListParser::parse_posix(line)
-            .or_else(|_| ListParser::parse_dos(line))
-            .ok()?
+        match ListParser::parse_posix(line) {
+            Ok(f) => (f, true),
+            Err(_) => (ListParser::parse_dos(line).ok()?, false),
+        }
     };
-    let e = entry(&file);
+    let mut e = entry(&file);
+    if has_perms {
+        e.perms = Some(perms(&file));
+    }
     let bad = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains('/');
     (!bad).then_some(e)
 }
@@ -352,6 +372,7 @@ impl FileTransfer for FtpTransfer {
                     kind: EntryKind::File,
                     size: size as u64,
                     modified: None,
+                    perms: None,
                 })
             }
             Err(e) => Err(remote(e)),

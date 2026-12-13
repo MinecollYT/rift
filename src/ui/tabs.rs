@@ -48,6 +48,8 @@ fn path_id(path: &[bool]) -> u64 {
 pub enum TabKind {
     Terminal,
     Settings,
+    /// FTP/FTPS file panel.
+    Files,
 }
 
 impl TabKind {
@@ -55,6 +57,7 @@ impl TabKind {
         match self {
             TabKind::Terminal => Icon::new(IconName::SquareTerminal),
             TabKind::Settings => Icon::new(IconName::Settings),
+            TabKind::Files => Icon::new(IconName::Folder),
         }
     }
 }
@@ -440,6 +443,18 @@ impl TabsView {
                     }),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("toggle-files")
+                    .ghost()
+                    .small()
+                    .size(px(super::style::BAR_CONTROL_H))
+                    .icon(IconName::FolderOpen)
+                    .tooltip(t!("files.toggle").to_string())
+                    .accessibility_label(t!("files.toggle").to_string())
+                    .on_click(|_: &ClickEvent, window, cx| {
+                        window.dispatch_action(Box::new(cmd::ToggleFiles), cx);
+                    }),
+            )
             .child(
                 Button::new("run-macro")
                     .ghost()
