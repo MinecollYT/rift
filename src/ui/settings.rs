@@ -205,11 +205,33 @@ impl SettingsModel {
             i18n::init(i18n::code_for(settings.language));
             cx.refresh_windows();
         }
-        self.error = match result {
-            Ok(()) => None,
-            Err(_) if !writable => Some(t!("settings.error_not_saved").to_string()),
-            Err(e) => Some(t!("settings.error_save", error = e.to_string()).to_string()),
-        };
+        match result {
+            Ok(write) => {
+                self.error = None;
+                // The disk write runs off the UI thread (detached, so closing
+                // the page does not cancel it); a failure shows up here.
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { write.run() })
+                        .await;
+                    if let Err(e) = result {
+                        this.update(cx, |this, cx| {
+                            this.fail(
+                                t!("settings.error_save", error = e.to_string()).to_string(),
+                                cx,
+                            )
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
+            Err(_) if !writable => self.error = Some(t!("settings.error_not_saved").to_string()),
+            Err(e) => {
+                self.error = Some(t!("settings.error_save", error = e.to_string()).to_string())
+            }
+        }
         cx.emit(SettingsEvent::Changed(settings));
         cx.notify();
     }
@@ -249,6 +271,7 @@ impl SettingsModel {
             multiple: false,
             prompt: Some(t!("settings.storage.move").to_string().into()),
         });
+        let pending = self.workspace.read(cx).pending_config_write();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
@@ -256,12 +279,16 @@ impl SettingsModel {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
-            // Everything is saved on change, so the files on disk are current.
+            // Everything is saved on change (a settings write may still be
+            // queued), so the files on disk are current.
             let result = cx
                 .background_executor()
                 .spawn({
                     let dir = dir.clone();
-                    async move { platform::set_config_dir(&dir) }
+                    async move {
+                        pending.run()?;
+                        platform::set_config_dir(&dir)
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| match result {

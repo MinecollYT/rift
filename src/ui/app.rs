@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui::{
@@ -180,6 +180,56 @@ pub struct Workspace {
     /// Update install, shared by the update banner and Settings > Updates
     /// so only one install runs at a time.
     pub install: Option<Install>,
+    config_writer: Arc<ConfigWriter>,
+}
+
+/// config.toml text waiting to be written off the UI thread. Only the newest
+/// text is kept; writes run one at a time, so the file ends up with the
+/// last queued settings whichever thread gets there first.
+#[derive(Default)]
+struct ConfigWriter {
+    pending: Mutex<Option<(PathBuf, String)>>,
+    writing: Mutex<()>,
+}
+
+impl ConfigWriter {
+    fn queue(&self, path: PathBuf, text: String) {
+        *lock(&self.pending) = Some((path, text));
+    }
+
+    fn take(&self) -> Option<(PathBuf, String)> {
+        lock(&self.pending).take()
+    }
+
+    fn lock_writes(&self) -> MutexGuard<'_, ()> {
+        lock(&self.writing)
+    }
+
+    /// Writes the queued text, if any is left.
+    fn flush(&self) -> io::Result<()> {
+        let _order = self.lock_writes();
+        match self.take() {
+            Some((path, text)) => store::save_text(&path, &text),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A poisoned lock only means a write panicked; the data is still usable.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A queued config.toml write ([`Workspace::edit_settings`]). `run` does the
+/// disk I/O; it is `Send` for a background thread.
+#[must_use = "run the write, or the change is only saved later"]
+pub struct ConfigWrite(Arc<ConfigWriter>);
+
+impl ConfigWrite {
+    /// Writes the newest queued config.toml (Ok if a later write already did).
+    pub fn run(self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// State of an update install (see [`request_install`]).
@@ -204,6 +254,7 @@ impl Workspace {
             profile: Profile::default(),
             profile_issue: None,
             install: None,
+            config_writer: Arc::default(),
         };
         let name = ws.config.active_profile.clone();
         ws.load_profile(&name);
@@ -273,21 +324,44 @@ impl Workspace {
         !self.config_issue.as_ref().is_some_and(Issue::blocks_saving)
     }
 
-    /// Writes config.toml. Refused while it is read-only.
+    /// Writes config.toml now. Refused while it is read-only. A queued
+    /// background write ([`Self::edit_settings`]) is dropped: this one is newer.
     pub fn save_config(&self) -> io::Result<()> {
         if !self.config_writable() {
             return Err(read_only_error());
         }
+        let _order = self.config_writer.lock_writes();
+        self.config_writer.take();
         store::save(&self.dir.join("config.toml"), &self.config)
     }
 
-    /// Applies `f` to the settings and saves config.toml. `None` if nothing
+    /// Applies `f` to the settings and queues config.toml for writing; run
+    /// the returned [`ConfigWrite`] off the UI thread (a synced write takes
+    /// milliseconds, more on a slow or synced folder). `None` if nothing
     /// changed. The change stays in memory even if saving fails (the
     /// settings page shows the error), like a setting that is not persisted.
-    pub fn edit_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Option<io::Result<()>> {
+    pub fn edit_settings(
+        &mut self,
+        f: impl FnOnce(&mut Settings),
+    ) -> Option<io::Result<ConfigWrite>> {
         let before = self.config.settings.clone();
         f(&mut self.config.settings);
-        (self.config.settings != before).then(|| self.save_config())
+        (self.config.settings != before).then(|| self.queue_config())
+    }
+
+    fn queue_config(&self) -> io::Result<ConfigWrite> {
+        if !self.config_writable() {
+            return Err(read_only_error());
+        }
+        let text = store::to_text(&self.config)?;
+        self.config_writer.queue(self.dir.join("config.toml"), text);
+        Ok(ConfigWrite(self.config_writer.clone()))
+    }
+
+    /// Writes whatever config.toml is still queued (quit, before the folder
+    /// is copied elsewhere).
+    pub fn pending_config_write(&self) -> ConfigWrite {
+        ConfigWrite(self.config_writer.clone())
     }
 
     /// Renames profile `from`. Renaming the active one saves it first (so
@@ -710,6 +784,16 @@ impl RiftApp {
             }),
         ];
         sync_macro_keys(&workspace, cx);
+        // A settings change right before quitting may still be queued.
+        cx.on_app_quit(|app, cx| {
+            let write = app.workspace.read(cx).pending_config_write();
+            async move {
+                if let Err(e) = write.run() {
+                    eprintln!("could not save config.toml: {e}");
+                }
+            }
+        })
+        .detach();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |app, cx| app.should_close(window, cx))
@@ -2265,9 +2349,43 @@ identity = "{shared}"
         let mut ws = workspace(d.path());
         assert!(ws.edit_settings(|_| {}).is_none());
         assert!(!d.path().join("config.toml").exists());
-        ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        let write = ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        // Queued, not written on the calling (UI) thread.
+        assert!(!d.path().join("config.toml").exists());
+        write.run().unwrap();
         let cfg = store::load::<Config>(&d.path().join("config.toml")).into_value();
         assert_eq!(cfg.settings.font_size, 17.0);
+    }
+
+    #[test]
+    fn queued_config_writes_keep_the_newest() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let mut ws = workspace(d.path());
+        let first = ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        let second = ws.edit_settings(|s| s.font_size = 18.0).unwrap().unwrap();
+        // The older job runs last, as on a busy thread pool: still the newest.
+        second.run().unwrap();
+        first.run().unwrap();
+        let size = |p: &Path| store::load::<Config>(p).into_value().settings.font_size;
+        assert_eq!(size(&path), 18.0);
+        // A direct save drops what is queued, so it is not overwritten later.
+        let stale = ws.edit_settings(|s| s.font_size = 19.0).unwrap().unwrap();
+        ws.config.settings.font_size = 20.0;
+        ws.save_config().unwrap();
+        stale.run().unwrap();
+        assert_eq!(size(&path), 20.0);
+        // Quit: nothing left to write is fine.
+        ws.pending_config_write().run().unwrap();
+    }
+
+    #[test]
+    fn read_only_config_queues_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("config.toml")).unwrap();
+        let mut ws = workspace(d.path());
+        assert!(ws.edit_settings(|s| s.font_size = 17.0).unwrap().is_err());
+        assert_eq!(ws.config.settings.font_size, 17.0);
     }
 
     #[test]

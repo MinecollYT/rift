@@ -129,7 +129,16 @@ fn corrupt<T: Default>(path: &Path, error: String) -> LoadResult<T> {
 
 /// Write `<file>.tmp`, flush to disk, rename over the target.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let text = toml::to_string_pretty(value).map_err(io::Error::other)?;
+    save_text(path, &to_text(value)?)
+}
+
+/// `value` as the TOML text [`save`] writes.
+pub fn to_text<T: Serialize>(value: &T) -> io::Result<String> {
+    toml::to_string_pretty(value).map_err(io::Error::other)
+}
+
+/// [`save`] for text that is already serialized.
+pub fn save_text(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

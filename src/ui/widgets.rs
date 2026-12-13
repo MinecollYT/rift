@@ -264,12 +264,22 @@ impl WidgetHub {
 
     fn toggle_collapsed(&mut self, cx: &mut Context<Self>) {
         self.workspace.update(cx, |ws, cx| {
-            if ws
-                .edit_settings(|s| s.widgets.sidebar_collapsed = !s.widgets.sidebar_collapsed)
-                .is_some()
-            {
-                cx.notify();
+            let Some(result) =
+                ws.edit_settings(|s| s.widgets.sidebar_collapsed = !s.widgets.sidebar_collapsed)
+            else {
+                return;
+            };
+            // Read-only config: the state only lasts for this session.
+            if let Ok(write) = result {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = write.run() {
+                            eprintln!("could not save config.toml: {e}");
+                        }
+                    })
+                    .detach();
             }
+            cx.notify();
         });
     }
 }
