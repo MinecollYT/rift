@@ -105,6 +105,7 @@ impl RiftApp {
         self.connection_commands(&mut cmds, &this, cx);
         self.macro_commands(&mut cmds, &this, cx);
         self.action_commands(&mut cmds, &focus, cx);
+        self.file_panel_commands(&mut cmds, cx);
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
@@ -164,6 +165,34 @@ impl RiftApp {
             ]
         });
         cmds
+    }
+
+    /// Commands of the focused file panel: follow the terminal's folder
+    /// (side panels of a terminal only).
+    fn file_panel_commands(&self, cmds: &mut PaletteCommands, cx: &App) {
+        let Some(panel) = self
+            .tabs
+            .read(cx)
+            .focused_view()
+            .and_then(|v| v.clone().downcast::<crate::ui::files::FilePanelView>().ok())
+        else {
+            return;
+        };
+        if !panel.read(cx).can_follow() {
+            return;
+        }
+        let label = if panel.read(cx).is_following() {
+            t!("palette.follow_off")
+        } else {
+            t!("palette.follow_on")
+        };
+        let weak = panel.downgrade();
+        cmds.add(
+            PaletteCommand::new("files-follow", label, move |_, cx| {
+                weak.update(cx, |p, cx| p.toggle_follow(cx)).ok();
+            })
+            .icon(RiftIcon::Crosshair),
+        );
     }
 
     /// "Connect: name" per saved connection, "Connect in split: name" for

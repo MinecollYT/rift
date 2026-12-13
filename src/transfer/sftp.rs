@@ -63,6 +63,10 @@ fn entry(name: String, attrs: &FileAttributes) -> Entry {
         size: attrs.len(),
         modified: attrs.modified().ok(),
         perms: attrs.permissions.map(|p| p & 0o7777),
+        uid: attrs.uid,
+        gid: attrs.gid,
+        owner: None,
+        group: None,
     }
 }
 
@@ -87,6 +91,22 @@ impl SftpTransfer {
     pub async fn chmod(&mut self, path: &str, mode: u32) -> Result<(), TransferError> {
         let attrs = FileAttributes {
             permissions: Some(mode & 0o7777),
+            ..FileAttributes::empty()
+        };
+        self.session
+            .set_metadata(checked(path)?, attrs)
+            .await
+            .map_err(remote)
+    }
+
+    /// Sets owner and group of `path` (`chown`). SFTP v3 sends both
+    /// together, so the caller passes the current value of the one that
+    /// does not change. Usually only root may do this; the server's
+    /// refusal is passed on.
+    pub async fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), TransferError> {
+        let attrs = FileAttributes {
+            uid: Some(uid),
+            gid: Some(gid),
             ..FileAttributes::empty()
         };
         self.session

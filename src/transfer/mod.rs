@@ -13,6 +13,7 @@ pub mod edit;
 pub mod ftp;
 pub mod listing;
 pub mod path;
+pub mod perms;
 pub mod remote;
 pub mod sftp;
 pub mod tls;
@@ -55,6 +56,12 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// POSIX permission bits (`0o755`), when the server reports them.
     pub perms: Option<u32>,
+    /// Owner and group as numbers (SFTP) and names (FTP listings), when
+    /// the server reports them. Names are server text: display only.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub owner: Option<String>,
+    pub group: Option<String>,
 }
 
 /// Why a transfer action failed. Never carries a password.

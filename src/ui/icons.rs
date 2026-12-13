@@ -39,6 +39,7 @@ rift_icons! {
     Columns2 => "columns-2.svg",
     CopyPlus => "copy-plus.svg",
     Cpu => "cpu.svg",
+    Crosshair => "crosshair.svg",
     Command => "command.svg",
     Download => "download.svg",
     Droplet => "droplet.svg",

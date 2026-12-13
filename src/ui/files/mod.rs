@@ -9,7 +9,9 @@
 //! untrusted: see `transfer::path` and `transfer::edit`.
 
 mod jobs;
+mod perms_dialog;
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,9 +22,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EntityId, ExternalPaths,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
+    ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
+    WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -38,7 +40,7 @@ use self::jobs::{Job, JobKind, JobState, Outcome};
 use super::app::Workspace;
 use super::dialogs;
 use super::icons::RiftIcon;
-use super::menu::{ContextMenuExt as _, Menu, MenuItem};
+use super::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use crate::credentials::Resolved;
 use crate::model::{Auth, Connection};
 use crate::secrets::{self, SecretKind};
@@ -48,7 +50,8 @@ use crate::term::view::{SessionChanged, TerminalView};
 use crate::transfer::edit::{self, LocalStamp, RemoteStamp, SaveWatch};
 use crate::transfer::ftp::FtpTarget;
 use crate::transfer::listing::{self, SortKey};
-use crate::transfer::remote::{Opener, Remote};
+use crate::transfer::perms::{self, Accounts, PermState};
+use crate::transfer::remote::{AttrChange, Opener, Remote};
 use crate::transfer::{Entry, EntryKind, FileTransfer as _, TransferError, path};
 
 const ROW_H: f32 = 26.;
@@ -56,6 +59,10 @@ const ROW_H: f32 = 26.;
 const TICK: Duration = Duration::from_millis(250);
 /// Password prompts before an FTP login gives up.
 const LOGIN_ATTEMPTS: usize = 3;
+/// Width of one toolbar icon button, gap included.
+const TOOL_W: f32 = 30.;
+/// The path bar keeps at least this much of the toolbar.
+const PATH_MIN_W: f32 = 140.;
 
 /// Runs `fut` on the SSH runtime; the receiver can be awaited anywhere.
 fn on_runtime<T: Send + 'static>(
@@ -155,6 +162,14 @@ pub struct FilePanelView {
     follow_host: Option<String>,
     followed: Option<Cwd>,
     ticker: Option<Task<()>>,
+    /// Follow the terminal's folder (side panels; from the setting at first).
+    follow: bool,
+    /// Users and groups of the server (SFTP), read once per connection.
+    accounts: Option<Arc<Accounts>>,
+    /// The open permissions dialog, for new account lists.
+    perms_editor: Option<WeakEntity<perms_dialog::PermsEditor>>,
+    /// Toolbar width of the last frame: how many tools fit.
+    toolbar_w: Rc<Cell<Pixels>>,
     _subs: Vec<Subscription>,
 }
 
@@ -194,6 +209,7 @@ impl FilePanelView {
             cx,
         );
         this.cwd_signal = Some(signal);
+        this.follow = this.workspace.read(cx).config.settings.follow_terminal_dir;
         this.connect(window, cx);
         this
     }
@@ -347,6 +363,10 @@ impl FilePanelView {
             follow_host: None,
             followed: None,
             ticker: None,
+            follow: false,
+            accounts: None,
+            perms_editor: None,
+            toolbar_w: Rc::new(Cell::new(px(10_000.))),
             _subs: subs,
         }
     }
@@ -375,6 +395,7 @@ impl FilePanelView {
         self.browse = None;
         self.opener = None;
         self.xfer = Arc::new(Mutex::new(None));
+        self.accounts = None;
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -670,11 +691,78 @@ impl FilePanelView {
         // Reconnect keeps the folder; the first connect starts at home (or
         // the folder the shell reported already, when following).
         let start = if self.entries.is_empty() && self.cwd == "/" {
-            self.follow_target(cx).unwrap_or(home)
+            self.follow_target().unwrap_or(home)
         } else {
             self.cwd.clone()
         };
         self.load(start, None, cx);
+        // Owner and group names for the listing (SFTP gives only numbers).
+        if let Some(rx) = self.read_accounts() {
+            cx.spawn(async move |this, cx| {
+                let acc = rx.await.ok().map(Arc::new);
+                this.update(cx, |this, cx| {
+                    if this.accounts.is_none() {
+                        this.accounts = acc;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Reads the server's users and groups (SFTP only).
+    fn read_accounts(&self) -> Option<oneshot::Receiver<Accounts>> {
+        let opener = self.opener.as_ref().filter(|o| o.is_sftp())?;
+        let session = opener.session().cloned();
+        self.browse(move |b| async move {
+            let mut r = b.lock().await;
+            crate::transfer::remote::load_accounts(&mut r, session.as_ref()).await
+        })
+    }
+
+    /// The permissions dialog's Refresh: reads the lists again.
+    fn reload_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rx) = self.read_accounts() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let acc = rx.await.ok().map(Arc::new);
+            this.update_in(cx, |this, window, cx| {
+                this.accounts = acc.clone();
+                if let Some(ed) = this.perms_editor.as_ref().and_then(WeakEntity::upgrade) {
+                    ed.update(cx, |ed, cx| ed.set_accounts(acc, window, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Owner and group of `e` as the listing shows them.
+    fn owner_texts(&self, e: &Entry) -> (String, String) {
+        let acc = self.accounts.as_deref();
+        let owner = e
+            .owner
+            .clone()
+            .or_else(|| Some(acc?.user_name(e.uid?)?.to_string()));
+        let group = e
+            .group
+            .clone()
+            .or_else(|| Some(acc?.group_name(e.gid?)?.to_string()));
+        (
+            perms::owner_text(owner.as_deref(), e.uid),
+            perms::owner_text(group.as_deref(), e.gid),
+        )
+    }
+
+    /// Whether the listing has owner information to show.
+    fn has_owners(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|e| e.uid.is_some() || e.owner.is_some())
     }
 
     // ---- listing ----------------------------------------------------
@@ -1085,51 +1173,77 @@ impl FilePanelView {
     }
 
     fn can_chmod(&self) -> bool {
-        self.opener.as_ref().is_some_and(Opener::can_chmod)
+        self.phase == Phase::Ready && self.opener.is_some()
     }
 
+    /// The permissions dialog for the selection: octal and checkboxes,
+    /// owner and group (SFTP), recursive (SFTP folders).
     fn chmod_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
         if sel.is_empty() || !self.can_chmod() {
             return;
         }
-        let initial = sel
-            .first()
-            .and_then(|e| e.perms)
-            .map(|p| format!("{:o}", p & 0o7777))
-            .unwrap_or_default();
-        let label = match sel.as_slice() {
-            [one] => t!("files.chmod_label", name = one.name).to_string(),
-            many => t!("files.chmod_label_many", count = many.len()).to_string(),
+        let sftp = self.opener.as_ref().is_some_and(Opener::is_sftp);
+        let same = |texts: Vec<String>| -> Option<String> {
+            let first = texts.first()?.clone();
+            (!first.is_empty() && texts.iter().all(|t| *t == first)).then_some(first)
         };
-        let paths: Vec<String> = sel.iter().filter_map(|e| self.full_path(&e.name)).collect();
+        let owners: Vec<(String, String)> = sel.iter().map(|e| self.owner_texts(e)).collect();
+        let target = perms_dialog::PermsTarget {
+            state: PermState::merge(sel.iter().filter_map(|e| e.perms)),
+            owner: same(owners.iter().map(|o| o.0.clone()).collect()),
+            group: same(owners.iter().map(|o| o.1.clone()).collect()),
+            can_owner: sftp,
+            can_recurse: sftp && sel.iter().any(|e| e.kind == EntryKind::Dir),
+            has_link: sel.iter().any(|e| e.kind == EntryKind::Symlink),
+        };
+        let title = match sel.as_slice() {
+            [one] => t!("files.perms.title_one", name = one.name).to_string(),
+            many => t!("files.perms.title_many", count = many.len()).to_string(),
+        };
+        let items: Vec<(String, Entry)> = sel
+            .iter()
+            .filter_map(|e| Some((self.full_path(&e.name)?, e.clone())))
+            .collect();
         let keep = self.cursor_entry().map(|e| e.name.clone());
-        let this = cx.entity().downgrade();
-        dialogs::text_prompt(
-            window,
-            cx,
-            dialogs::TextPrompt {
-                title: t!("files.chmod").to_string(),
-                label,
-                initial,
-                masked: false,
-                ok_label: t!("files.apply").to_string(),
-            },
-            move |answer, _, cx| {
-                let Some(text) = answer else { return };
-                let paths = paths.clone();
-                let keep = keep.clone();
-                this.update(cx, |this, cx| {
-                    let Some(mode) = listing::parse_mode(&text) else {
-                        this.fail(t!("files.bad_mode", mode = text.as_str()).to_string(), cx);
-                        return;
-                    };
+        let panel = cx.entity().downgrade();
+        let refresh = {
+            let panel = panel.clone();
+            move |window: &mut Window, cx: &mut App| {
+                panel.update(cx, |p, cx| p.reload_accounts(window, cx)).ok();
+            }
+        };
+        let accounts = self.accounts.clone();
+        let editor =
+            cx.new(|cx| perms_dialog::PermsEditor::new(target, accounts, refresh, window, cx));
+        self.perms_editor = Some(editor.downgrade());
+        let view = editor.downgrade();
+        if sftp && self.accounts.is_none() {
+            self.reload_accounts(window, cx);
+        }
+        let apply = Rc::new(move |cx: &mut App| -> bool {
+            let change = match editor.read(cx).collect(cx) {
+                Ok(c) => c,
+                Err(e) => {
+                    editor.update(cx, |ed, cx| {
+                        ed.error = Some(e);
+                        cx.notify();
+                    });
+                    return false;
+                }
+            };
+            if change == AttrChange::default() {
+                return true;
+            }
+            let (items, keep) = (items.clone(), keep.clone());
+            panel
+                .update(cx, |this, cx| {
                     this.change(
                         keep,
                         move |b| async move {
                             let mut r = b.lock().await;
-                            for p in paths {
-                                r.chmod(&p, mode).await?;
+                            for (p, e) in &items {
+                                r.apply_attrs(p, e, &change).await?;
                             }
                             Ok(())
                         },
@@ -1137,8 +1251,38 @@ impl FilePanelView {
                     );
                 })
                 .ok();
-            },
-        );
+            true
+        });
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let ok = apply.clone();
+            dialog
+                .title(title.clone())
+                .w(px(520.))
+                // The theme background is cleared for Mica.
+                .bg(cx.theme().popover)
+                .children(view.upgrade())
+                .footer(
+                    div()
+                        .h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("perms-cancel")
+                                .label(t!("common.cancel").to_string())
+                                .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("perms-apply")
+                                .primary()
+                                .label(t!("files.apply").to_string())
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    if ok(cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        ),
+                )
+        });
     }
 
     fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -1626,8 +1770,8 @@ impl FilePanelView {
 
     /// The folder the shell reported last, when following is on and it is
     /// from the session's own host.
-    fn follow_target(&mut self, cx: &App) -> Option<String> {
-        if !self.workspace.read(cx).config.settings.follow_terminal_dir {
+    fn follow_target(&mut self) -> Option<String> {
+        if !self.follow {
             return None;
         }
         let cwd = self.cwd_signal.as_ref()?.lock().ok()?.clone()?;
@@ -1651,7 +1795,7 @@ impl FilePanelView {
         if latest.is_none() || latest == self.followed {
             return;
         }
-        if let Some(dir) = self.follow_target(cx)
+        if let Some(dir) = self.follow_target()
             && dir != self.cwd
         {
             self.load(dir, None, cx);
@@ -1662,11 +1806,115 @@ impl FilePanelView {
         shell_help(window, cx);
     }
 
+    /// Side panel of a terminal: following its folder is possible.
+    pub fn can_follow(&self) -> bool {
+        self.attached()
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// The toolbar's and the palette's "Follow terminal folder". Turning
+    /// it on goes to the shell's folder at once, if it reported one.
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        if !self.can_follow() {
+            return;
+        }
+        self.follow = !self.follow;
+        if self.follow {
+            self.followed = None;
+            self.check_follow(cx);
+        }
+        cx.notify();
+    }
+
+    /// The toolbar actions after up, refresh and the path bar, in the
+    /// order they give way to the "more" menu on a narrow pane (last first).
+    fn tools(&self) -> Vec<Tool> {
+        let ready = self.phase == Phase::Ready;
+        let has_sel = !self.selected.is_empty();
+        let cursor = self.cursor_entry();
+        let one_file = self.selected.len() == 1 && cursor.is_some_and(|e| e.kind != EntryKind::Dir);
+        let mut tools = vec![Tool {
+            id: "files-hidden",
+            icon: if self.show_hidden {
+                IconName::Eye.into()
+            } else {
+                IconName::EyeOff.into()
+            },
+            label: t!("files.show_hidden").to_string(),
+            enabled: true,
+            pressed: Some(self.show_hidden),
+            run: |this, _, cx| this.toggle_hidden(cx),
+        }];
+        if self.can_follow() {
+            tools.push(Tool {
+                id: "files-follow",
+                icon: RiftIcon::Crosshair.into(),
+                label: t!("files.follow").to_string(),
+                enabled: true,
+                pressed: Some(self.follow),
+                run: |this, _, cx| this.toggle_follow(cx),
+            });
+        }
+        tools.extend([
+            Tool {
+                id: "files-new-folder",
+                icon: RiftIcon::FolderPlus.into(),
+                label: t!("files.new_folder").to_string(),
+                enabled: ready,
+                pressed: None,
+                run: |this, window, cx| this.new_folder(window, cx),
+            },
+            Tool {
+                id: "files-upload",
+                icon: RiftIcon::CloudUpload.into(),
+                label: t!("files.upload").to_string(),
+                enabled: ready,
+                pressed: None,
+                run: |this, window, cx| this.pick_upload(window, cx),
+            },
+            Tool {
+                id: "files-download",
+                icon: RiftIcon::Download.into(),
+                label: t!("files.download").to_string(),
+                enabled: ready && self.selection().iter().any(|e| e.kind != EntryKind::Dir),
+                pressed: None,
+                run: |this, window, cx| this.download_selected(false, window, cx),
+            },
+            Tool {
+                id: "files-edit",
+                icon: RiftIcon::SquarePen.into(),
+                label: t!("files.open_in_editor").to_string(),
+                enabled: ready && one_file,
+                pressed: None,
+                run: |this, window, cx| this.edit_selected(window, cx),
+            },
+            Tool {
+                id: "files-perms",
+                icon: RiftIcon::Lock.into(),
+                label: t!("files.chmod").to_string(),
+                enabled: has_sel && self.can_chmod(),
+                pressed: None,
+                run: |this, window, cx| this.chmod_selected(window, cx),
+            },
+            Tool {
+                id: "files-copy-path",
+                icon: IconName::Copy.into(),
+                label: t!("files.copy_path").to_string(),
+                enabled: ready && cursor.is_some(),
+                pressed: None,
+                run: |this, _, cx| this.copy_path(cx),
+            },
+        ]);
+        tools
+    }
+
     // ---- rendering --------------------------------------------------
 
     fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.phase == Phase::Ready;
-        let has_sel = !self.selected.is_empty();
         let tool = |id: &'static str, icon: Icon, label: String| {
             Button::new(id)
                 .ghost()
@@ -1675,12 +1923,31 @@ impl FilePanelView {
                 .tooltip(label.clone())
                 .accessibility_label(label)
         };
-        let follow = self.attached() && self.workspace.read(cx).config.settings.follow_terminal_dir;
+        let tools = self.tools();
+        let fit = tools_that_fit(f32::from(self.toolbar_w.get()), tools.len());
+        let more: Vec<Tool> = tools[fit..].to_vec();
+        let width = self.toolbar_w.clone();
+        let this = cx.entity().downgrade();
         div()
+            .relative()
             .h_flex()
             .gap_1()
             .px_1()
             .py_1()
+            .child(
+                // Measures the toolbar: how many tools fit next frame.
+                canvas(
+                    move |bounds, window, _| {
+                        if width.get() != bounds.size.width {
+                            width.set(bounds.size.width);
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 tool(
                     "files-up",
@@ -1696,7 +1963,7 @@ impl FilePanelView {
                     Icon::new(IconName::RefreshCw),
                     t!("files.refresh").to_string(),
                 )
-                .disabled(!ready)
+                .disabled(matches!(self.phase, Phase::Connecting | Phase::Blocked(_)))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     if this.phase == Phase::Ready {
                         this.refresh(cx);
@@ -1706,62 +1973,44 @@ impl FilePanelView {
                 })),
             )
             .child(self.render_path_bar(window, cx))
-            .child(
-                tool(
-                    "files-hidden",
-                    Icon::new(if self.show_hidden {
-                        IconName::Eye
-                    } else {
-                        IconName::EyeOff
-                    }),
-                    t!("files.show_hidden").to_string(),
-                )
-                .selected(self.show_hidden)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_hidden(cx))),
-            )
-            .child(
-                tool(
-                    "files-new-folder",
-                    Icon::new(RiftIcon::FolderPlus),
-                    t!("files.new_folder").to_string(),
-                )
-                .disabled(!ready)
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.new_folder(window, cx)),
-                ),
-            )
-            .child(
-                tool(
-                    "files-upload",
-                    Icon::new(RiftIcon::CloudUpload),
-                    t!("files.upload").to_string(),
-                )
-                .disabled(!ready)
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.pick_upload(window, cx)),
-                ),
-            )
-            .child(
-                tool(
-                    "files-download",
-                    Icon::new(RiftIcon::Download),
-                    t!("files.download").to_string(),
-                )
-                .disabled(!ready || !has_sel)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.download_selected(false, window, cx)
-                })),
-            )
-            .when(follow, |d| {
-                d.child(
-                    tool(
-                        "files-shell-help",
-                        Icon::new(RiftIcon::Command),
-                        t!("files.shell_help").to_string(),
+            .children(tools.into_iter().take(fit).map(|t| {
+                let run = t.run;
+                tool(t.id, t.icon, t.label)
+                    .disabled(!t.enabled)
+                    .when_some(t.pressed, |b, on| b.selected(on))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)),
                     )
-                    .on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.show_shell_help(window, cx),
-                    )),
+                    .into_any_element()
+            }))
+            .when(!more.is_empty(), |d| {
+                let label = t!("files.more").to_string();
+                d.child(
+                    Button::new("files-more")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Ellipsis)
+                        .tooltip(label.clone())
+                        .accessibility_label(label)
+                        .dropdown_menu_with_anchor(
+                            gpui::Anchor::TopRight,
+                            move |mut menu, _, _| {
+                                for t in &more {
+                                    let (this, run) = (this.clone(), t.run);
+                                    let mut item = MenuItem::new(t.label.clone())
+                                        .icon(t.icon.clone())
+                                        .disabled(!t.enabled)
+                                        .on_click(move |window, cx| {
+                                            this.update(cx, |this, cx| run(this, window, cx)).ok();
+                                        });
+                                    if let Some(on) = t.pressed {
+                                        item = item.checked(on);
+                                    }
+                                    menu = menu.item(item);
+                                }
+                                menu
+                            },
+                        ),
                 )
             })
     }
@@ -1875,6 +2124,22 @@ impl FilePanelView {
                 )
                 .w(px(84.)),
             )
+            .when(self.has_owners(), |d| {
+                d.child(
+                    div()
+                        .id("col-owner")
+                        .role(Role::ColumnHeader)
+                        .w(px(80.))
+                        .child(t!("files.col_owner").to_string()),
+                )
+                .child(
+                    div()
+                        .id("col-group")
+                        .role(Role::ColumnHeader)
+                        .w(px(80.))
+                        .child(t!("files.col_group").to_string()),
+                )
+            })
     }
 
     fn render_row(&self, ix: usize, focused: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1903,7 +2168,11 @@ impl FilePanelView {
             EntryKind::Symlink => t!("files.kind_link"),
             _ => t!("files.kind_file"),
         };
-        let aria = format!("{}, {kind_label}, {size}, {modified}", e.name);
+        let owners = self.has_owners().then(|| self.owner_texts(e));
+        let aria = match &owners {
+            Some((o, g)) => format!("{}, {kind_label}, {size}, {modified}, {o}:{g}", e.name),
+            None => format!("{}, {kind_label}, {size}, {modified}", e.name),
+        };
         div()
             .id(("file-row", ix))
             .role(Role::ListBoxOption)
@@ -1990,6 +2259,18 @@ impl FilePanelView {
                     .text_color(muted)
                     .child(perms),
             )
+            .when_some(owners, |d, (owner, group)| {
+                let cell = |text: String| {
+                    div()
+                        .w(px(80.))
+                        .flex_none()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(text)
+                };
+                d.child(cell(owner)).child(cell(group))
+            })
             .into_any_element()
     }
 
@@ -2295,10 +2576,12 @@ impl Render for FilePanelView {
         let theme = cx.theme();
         let (danger, muted) = (theme.danger, theme.muted_foreground);
         let surf = super::style::surfaces(cx);
-        let follow_hint = self.attached()
-            && self.phase == Phase::Ready
-            && self.workspace.read(cx).config.settings.follow_terminal_dir
-            && self.followed.is_none();
+        let follow_hint = follow_hint(
+            self.attached(),
+            self.phase == Phase::Ready,
+            self.follow,
+            self.followed.is_some(),
+        );
         div()
             .id("file-panel")
             .role(Role::Region)
@@ -2354,7 +2637,14 @@ impl Render for FilePanelView {
                 )
             })
             .child(match self.session_notice(cx) {
-                Some(session) => div().flex_1().min_h_0().child(session).into_any_element(),
+                // The pane's focus lives here until the list shows, so the
+                // session's prompts get the keys.
+                Some(session) => div()
+                    .track_focus(&self.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .child(session)
+                    .into_any_element(),
                 None => self.render_body(window, cx),
             })
             .children(self.render_queue(cx))
@@ -2383,6 +2673,37 @@ impl Drop for FilePanelView {
             }
         });
     }
+}
+
+/// One toolbar action (also an entry of the "more" menu).
+#[derive(Clone)]
+struct Tool {
+    id: &'static str,
+    icon: Icon,
+    label: String,
+    enabled: bool,
+    /// A toggle and whether it is on.
+    pressed: Option<bool>,
+    run: fn(&mut FilePanelView, &mut Window, &mut Context<FilePanelView>),
+}
+
+/// How many of `n` tools fit next to up, refresh and the path bar in a
+/// toolbar `width` wide; the rest go into the "more" menu (which takes a
+/// slot itself).
+fn tools_that_fit(width: f32, n: usize) -> usize {
+    let room = width - 2. * TOOL_W - PATH_MIN_W - 8.;
+    let slots = |room: f32| (room / TOOL_W).floor().max(0.) as usize;
+    if slots(room) >= n {
+        n
+    } else {
+        slots(room - TOOL_W).min(n)
+    }
+}
+
+/// The "waiting for the shell" hint: a side panel that follows, is
+/// connected and has not heard from the shell yet.
+fn follow_hint(attached: bool, ready: bool, follow: bool, seen: bool) -> bool {
+    attached && ready && follow && !seen
 }
 
 /// Answer of a [`three_way`] question.
@@ -2593,4 +2914,34 @@ fn downloads_dir() -> Option<PathBuf> {
     }
     let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
     p.is_dir().then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_toolbars_move_tools_into_the_menu() {
+        let n = 8;
+        // Wide: everything, no menu.
+        assert_eq!(tools_that_fit(2000., n), n);
+        let exact = 2. * TOOL_W + PATH_MIN_W + 8. + n as f32 * TOOL_W;
+        assert_eq!(tools_that_fit(exact, n), n);
+        // One slot short: the menu takes a slot as well.
+        assert_eq!(tools_that_fit(exact - 1., n), n - 2);
+        // Very narrow: only the menu.
+        assert_eq!(tools_that_fit(100., n), 0);
+        assert_eq!(tools_that_fit(0., n), 0);
+    }
+
+    #[test]
+    fn follow_hint_only_while_waiting_for_the_shell() {
+        assert!(follow_hint(true, true, true, false));
+        // Already heard from the shell, following off, not connected yet,
+        // or no terminal (FTP, SFTP tab): no hint.
+        assert!(!follow_hint(true, true, true, true));
+        assert!(!follow_hint(true, true, false, false));
+        assert!(!follow_hint(true, false, true, false));
+        assert!(!follow_hint(false, true, true, false));
+    }
 }

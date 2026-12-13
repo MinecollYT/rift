@@ -30,6 +30,8 @@ pub(crate) struct FsSftp {
     dirs: HashMap<String, Vec<SftpFile>>,
     next: u32,
     evil: bool,
+    /// Every SETSTAT (path, attributes), recorded instead of applied.
+    pub(crate) setstats: Arc<std::sync::Mutex<Vec<(String, FileAttributes)>>>,
 }
 
 pub(crate) const EVIL_NAMES: [&str; 5] = ["../../evil.txt", "..", ".", "a\\..\\b.txt", "/abs.txt"];
@@ -42,6 +44,7 @@ impl FsSftp {
             dirs: HashMap::new(),
             next: 0,
             evil,
+            setstats: Arc::default(),
         }
     }
 
@@ -177,6 +180,17 @@ impl russh_sftp::server::Handler for FsSftp {
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         self.stat(id, path).await
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        self.local(&path)?;
+        self.setstats.lock().unwrap().push((path, attrs));
+        Ok(ok(id))
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
@@ -549,6 +563,122 @@ async fn cancel_cleans_up<T: FileTransfer>(t: &mut T, remote_root: &str, local: 
 }
 
 // ------------------------------------------------------------ SFTP tests
+
+type SetStats = Arc<std::sync::Mutex<Vec<(String, FileAttributes)>>>;
+
+/// [`sftp_pair`] that also hands out the server's SETSTAT record.
+async fn sftp_pair_recording(root: &Path) -> (SftpTransfer, SetStats) {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let fs = FsSftp::new(root, false);
+    let calls = fs.setstats.clone();
+    russh_sftp::server::run(server, fs).await;
+    (SftpTransfer::over(client).await.unwrap(), calls)
+}
+
+/// Recursive permissions: folders get the bits, files keep their execute
+/// bits (`X`), and owner changes keep the other id.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_recursive_permissions_and_owner() {
+    use super::perms::{PermState, Recurse};
+    use super::remote::{AttrChange, Remote};
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("site");
+    std::fs::create_dir_all(site.join("sub")).unwrap();
+    std::fs::write(site.join("a.txt"), b"a").unwrap();
+    std::fs::write(site.join("sub").join("b.sh"), b"b").unwrap();
+    let (t, calls) = sftp_pair_recording(root.path()).await;
+    let mut r = Remote::Sftp(t);
+    let listed = r.stat("/site").await.unwrap();
+    let mut old = HashMap::new();
+    for p in ["/site", "/site/a.txt", "/site/sub", "/site/sub/b.sh"] {
+        let e = r.stat(p).await.unwrap();
+        old.insert(p.to_string(), (e.perms.unwrap_or(0), e.uid, e.gid));
+    }
+
+    let change = AttrChange {
+        perms: Some(PermState::exact(0o750)),
+        recurse: Some(Recurse::default()),
+        ..AttrChange::default()
+    };
+    r.apply_attrs("/site", &listed, &change).await.unwrap();
+    let modes: HashMap<String, u32> = calls
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|(p, a)| (p, a.permissions.unwrap()))
+        .collect();
+    for dir in ["/site", "/site/sub"] {
+        if old[dir].0 != 0o750 {
+            assert_eq!(modes[dir], 0o750, "{dir}");
+        }
+    }
+    for file in ["/site/a.txt", "/site/sub/b.sh"] {
+        let want = (0o750 & !0o111) | (old[file].0 & 0o111);
+        assert_eq!(
+            modes.get(file).copied().unwrap_or(old[file].0),
+            want,
+            "{file}"
+        );
+    }
+
+    // Folders only: no file is touched.
+    let dirs = AttrChange {
+        perms: Some(PermState::exact(0o700)),
+        recurse: Some(Recurse {
+            files: false,
+            ..Recurse::default()
+        }),
+        ..AttrChange::default()
+    };
+    r.apply_attrs("/site", &listed, &dirs).await.unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .drain(..)
+            .all(|(p, _)| !p.ends_with(".txt") && !p.ends_with(".sh"))
+    );
+
+    // Owner only: the group stays what it was.
+    let own = AttrChange {
+        uid: Some(4242),
+        ..AttrChange::default()
+    };
+    let file = r.stat("/site/a.txt").await.unwrap();
+    if file.uid.is_some() && file.gid.is_some() {
+        r.apply_attrs("/site/a.txt", &file, &own).await.unwrap();
+        let got = calls.lock().unwrap().drain(..).collect::<Vec<_>>();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].1.uid, got[0].1.gid), (Some(4242), file.gid));
+        assert_eq!(got[0].1.permissions, None);
+    }
+}
+
+/// The account lists come from /etc/passwd and /etc/group over SFTP.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_read_over_sftp() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("etc")).unwrap();
+    std::fs::write(
+        root.path().join("etc").join("passwd"),
+        b"root:x:0:0:root:/root:/bin/sh\nwww:x:33:33::/var/www:/bin/false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("etc").join("group"),
+        b"root:x:0:\nweb:x:80:www\n",
+    )
+    .unwrap();
+    let mut r = super::remote::Remote::Sftp(sftp_pair(root.path(), false).await);
+    let acc = super::remote::load_accounts(&mut r, None).await;
+    assert_eq!(acc.user_name(33), Some("www"));
+    assert_eq!(acc.group_name(80), Some("web"));
+    // No account files, no session: empty, the dialog takes numbers.
+    let empty = tempfile::tempdir().unwrap();
+    let mut r = super::remote::Remote::Sftp(sftp_pair(empty.path(), false).await);
+    let acc = super::remote::load_accounts(&mut r, None).await;
+    assert!(acc.users.is_empty() && acc.groups.is_empty());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sftp_list_upload_download_rename_delete() {
