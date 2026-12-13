@@ -59,6 +59,21 @@ pub fn set_config_dir(new: &Path) -> io::Result<()> {
     })
 }
 
+/// The user's home folder (`~` in OpenSSH paths).
+pub fn home_dir() -> PathBuf {
+    sys::home_dir()
+}
+
+/// `%USERPROFILE%\.ssh\config`, OpenSSH's client config.
+pub fn ssh_config_path() -> PathBuf {
+    sys::home_dir().join(".ssh").join("config")
+}
+
+/// PuTTY saved sessions (import-relevant values only).
+pub fn putty_sessions() -> io::Result<Vec<crate::import::PuttySession>> {
+    sys::read_putty_sessions(sys::PUTTY_SESSIONS_KEY)
+}
+
 /// `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH.
 pub fn known_hosts_path() -> PathBuf {
     sys::home_dir().join(".ssh").join("known_hosts")
