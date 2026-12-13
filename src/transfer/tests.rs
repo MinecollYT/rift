@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use super::ftp::{self, FtpTarget, Security};
 use super::sftp::SftpTransfer;
 use super::{Cancel, EntryKind, FileTransfer, PART_SUFFIX, TransferError, download, upload};
+use crate::model::PinMode;
 
 // ------------------------------------------------------------ SFTP server
 
@@ -368,6 +369,7 @@ fn target(port: u16, security: Security, roots: Arc<rustls::RootCertStore>) -> F
         security,
         username: FTP_USER.into(),
         tls_pin: None,
+        pin_mode: PinMode::Lenient,
         timeout: Duration::from_secs(10),
         roots,
     }
@@ -677,6 +679,57 @@ async fn ftps_untrusted_cert_pin_and_mismatch() {
         }
         other => panic!("expected CertMismatch, got {other:?}"),
     }
+}
+
+/// Lenient (default): a pin only stands in for a failed CA check, so a
+/// CA-valid certificate passes whatever is pinned. Strict: with a pin, only
+/// the pinned certificate passes, CA-valid or not; without one, the normal
+/// check and the trust question stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn ftps_strict_pin_mode_blocks_other_ca_valid_cert() {
+    let server = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let pki = pki(certs.path());
+    let port = ftp_server(server.path(), Some(&pki)).await;
+    let other = "00:".repeat(31) + "00";
+
+    let mut tgt = target(port, Security::Explicit, pki.roots.clone());
+    tgt.tls_pin = Some(other.clone());
+    let t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("lenient: CA-valid passes");
+    t.quit().await;
+
+    tgt.pin_mode = PinMode::Strict;
+    match ftp::connect(&tgt, &pass()).await {
+        Err(TransferError::CertMismatch { pinned, presented }) => {
+            assert_eq!(pinned, other);
+            assert_eq!(presented, pki.fingerprint);
+        }
+        r => panic!("expected CertMismatch, got {r:?}"),
+    }
+
+    tgt.tls_pin = Some(pki.fingerprint.to_lowercase());
+    let mut t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("strict: pin matches");
+    // Data connections go through the same strict check.
+    assert!(t.list("/").await.unwrap().is_empty());
+    t.quit().await;
+
+    tgt.tls_pin = None;
+    let t = ftp::connect(&tgt, &pass())
+        .await
+        .expect("strict, no pin: CA check");
+    t.quit().await;
+
+    let mut untrusted = target(port, Security::Explicit, no_roots());
+    untrusted.pin_mode = PinMode::Strict;
+    let r = ftp::connect(&untrusted, &pass()).await;
+    assert!(
+        matches!(r, Err(TransferError::CertUntrusted { .. })),
+        "{r:?}"
+    );
 }
 
 /// A server without FTPS refuses AUTH TLS: a TLS error, never a silent

@@ -93,6 +93,18 @@ pub enum Bell {
     Sound,
 }
 
+/// How a pinned FTPS certificate (`Connection::tls_pin`) is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMode {
+    /// The pin only stands in when the normal CA check fails; a later
+    /// CA-valid certificate is accepted without asking.
+    #[default]
+    Lenient,
+    /// Once a pin exists the certificate must match it, CA-valid or not.
+    Strict,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TagColor {
@@ -236,6 +248,8 @@ pub struct Settings {
     /// that server.
     pub allow_network_key_paths: bool,
     pub confirm_close: bool,
+    /// FTPS certificate pinning.
+    pub ftps_pin_mode: PinMode,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
@@ -271,6 +285,7 @@ impl Default for Settings {
             remember_unlocked_keys: false,
             allow_network_key_paths: false,
             confirm_close: true,
+            ftps_pin_mode: PinMode::default(),
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
@@ -1597,5 +1612,19 @@ save = true
             Credentials::Identity { id: other.id }
         );
         assert!(p.remove_identity(ident.id).is_none());
+    }
+
+    #[test]
+    fn ftp_settings_default_for_old_config() {
+        let old =
+            "version = 1\nactive_profile = \"default\"\n\n[settings]\nconfirm_close = false\n";
+        let c: Config = toml::from_str(old).unwrap();
+        assert_eq!(c.settings.ftps_pin_mode, PinMode::Lenient);
+        assert!(!c.settings.confirm_close);
+        let mut c = Config::default();
+        c.settings.ftps_pin_mode = PinMode::Strict;
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("ftps_pin_mode = \"strict\""), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }
 }
