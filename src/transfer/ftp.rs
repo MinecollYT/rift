@@ -240,6 +240,20 @@ fn checked(path: &str) -> Result<&str, TransferError> {
     }
 }
 
+/// POSIX permission bits of a listing line; `None` when the line did not
+/// carry them (DOS listings, MLSD without `unix.mode`).
+fn perms(f: &File) -> u32 {
+    use suppaftp::list::PosixPexQuery as Who;
+    let mut bits = 0;
+    for (shift, who) in [(6, Who::Owner), (3, Who::Group), (0, Who::Others)] {
+        let rwx = u32::from(f.can_read(who)) << 2
+            | u32::from(f.can_write(who)) << 1
+            | u32::from(f.can_execute(who));
+        bits |= rwx << shift;
+    }
+    bits
+}
+
 fn entry(f: &File) -> Entry {
     let kind = if f.is_directory() {
         EntryKind::Dir
@@ -255,22 +269,81 @@ fn entry(f: &File) -> Entry {
         kind,
         size: f.size() as u64,
         modified: Some(f.modified()),
+        perms: None,
     }
 }
 
-/// One listing line as an entry; `None` for unparseable lines, `.`, `..`
-/// and names that are not a single path segment.
-fn parse_line(line: &str, mlsx: bool) -> Option<Entry> {
-    let file = if mlsx {
-        ListParser::parse_mlsd(line).ok()?
+/// MLSD / MLST line made readable for suppaftp, plus whether it carried a
+/// `type` fact. A link reported as `type=OS.unix=symlink` / `slink` (which
+/// suppaftp would drop) or by the link bits of a long `unix.mode` becomes
+/// `type=link`; a long `unix.mode` keeps only its permission digits.
+fn normalize_mlsx(line: &str) -> (String, bool) {
+    let (facts, name) = if let Some(name) = line.strip_prefix(' ') {
+        ("", name)
+    } else if let Some(end) = line.find("; ") {
+        (&line[..end], &line[end + 2..])
     } else {
-        ListParser::parse_posix(line)
-            .or_else(|_| ListParser::parse_dos(line))
-            .ok()?
+        return (line.to_string(), false);
     };
-    let e = entry(&file);
+    let mut typed = false;
+    let mut link = false;
+    let mut out: Vec<String> = Vec::new();
+    for fact in facts.split(';').filter(|f| !f.is_empty()) {
+        let Some((key, value)) = fact.split_once('=') else {
+            out.push(fact.to_string());
+            continue;
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "type" => {
+                typed = true;
+                let v = value.to_ascii_lowercase();
+                if v == "link" || v.starts_with("os.unix=symlink") || v.starts_with("os.unix=slink")
+                {
+                    link = true;
+                } else {
+                    out.push(fact.to_string());
+                }
+            }
+            "unix.mode" => {
+                let Ok(mode) = u32::from_str_radix(value, 8) else {
+                    continue;
+                };
+                if mode & 0o170000 == 0o120000 {
+                    link = true;
+                }
+                out.push(format!("unix.mode={:04o}", mode & 0o7777));
+            }
+            _ => out.push(fact.to_string()),
+        }
+    }
+    if link {
+        // The link wins over any other type fact.
+        out.retain(|f| !f.to_ascii_lowercase().starts_with("type="));
+        out.insert(0, "type=link".into());
+    }
+    (format!("{}; {name}", out.join(";")), typed)
+}
+
+/// One listing line as an entry and whether its kind is known (a `type`
+/// fact or a Unix `LIST` line; DOS lines say nothing about links). `None`
+/// for unparseable lines, `.`, `..` and names that are not one segment.
+fn parse_line(line: &str, mlsx: bool) -> Option<(Entry, bool)> {
+    let (file, has_perms, typed) = if mlsx {
+        let (norm, typed) = normalize_mlsx(line);
+        let f = ListParser::parse_mlsd(&norm).ok()?;
+        (f, norm.to_ascii_lowercase().contains("unix.mode="), typed)
+    } else {
+        match ListParser::parse_posix(line) {
+            Ok(f) => (f, true, true),
+            Err(_) => (ListParser::parse_dos(line).ok()?, false, false),
+        }
+    };
+    let mut e = entry(&file);
+    if has_perms {
+        e.perms = Some(perms(&file));
+    }
     let bad = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains('/');
-    (!bad).then_some(e)
+    (!bad).then_some((e, typed))
 }
 
 /// "425 Can't open data connection": often transient (a busy passive
@@ -319,28 +392,54 @@ impl FtpTransfer {
     }
 }
 
-impl FileTransfer for FtpTransfer {
-    async fn list(&mut self, dir: &str) -> Result<Vec<Entry>, TransferError> {
+impl FtpTransfer {
+    /// Entries of `dir` and whether every one of them says what it is
+    /// (file, folder or link). Without that, a link to a folder can look
+    /// like a folder, so recursive delete refuses to go on.
+    pub async fn list_typed(&mut self, dir: &str) -> Result<(Vec<Entry>, bool), TransferError> {
         let dir = checked(dir)?;
+        let mut parsed = None;
         if self.mlsd != Some(false) {
             match with_data_retry!(self.ftp.mlsd(Some(dir)).await) {
                 Ok(lines) => {
                     self.mlsd = Some(true);
-                    return Ok(lines.iter().filter_map(|l| parse_line(l, true)).collect());
+                    parsed = Some((lines, true));
                 }
                 Err(e) if self.mlsd.is_none() && unsupported(&e) => self.mlsd = Some(false),
                 Err(e) => return Err(remote(e)),
             }
         }
-        let lines = with_data_retry!(self.ftp.list(Some(dir)).await).map_err(remote)?;
-        Ok(lines.iter().filter_map(|l| parse_line(l, false)).collect())
+        let (lines, mlsx) = match parsed {
+            Some(p) => p,
+            None => (
+                with_data_retry!(self.ftp.list(Some(dir)).await).map_err(remote)?,
+                false,
+            ),
+        };
+        let mut all_typed = true;
+        let entries = lines
+            .iter()
+            .filter_map(|l| parse_line(l, mlsx))
+            .map(|(e, typed)| {
+                all_typed &= typed;
+                e
+            })
+            .collect();
+        Ok((entries, all_typed))
+    }
+}
+
+impl FileTransfer for FtpTransfer {
+    async fn list(&mut self, dir: &str) -> Result<Vec<Entry>, TransferError> {
+        self.list_typed(dir).await.map(|(entries, _)| entries)
     }
 
     async fn stat(&mut self, path: &str) -> Result<Entry, TransferError> {
         let path = checked(path)?;
         match self.ftp.mlst(Some(path)).await {
             Ok(line) => {
-                let file = ListParser::parse_mlst(&line)
+                let file = ListParser::parse_mlst(&normalize_mlsx(line.trim_start()).0)
+                    .or_else(|_| ListParser::parse_mlst(&line))
                     .map_err(|_| TransferError::Remote(clean_server_text(&line)))?;
                 Ok(entry(&file))
             }
@@ -352,6 +451,7 @@ impl FileTransfer for FtpTransfer {
                     kind: EntryKind::File,
                     size: size as u64,
                     modified: None,
+                    perms: None,
                 })
             }
             Err(e) => Err(remote(e)),
@@ -429,10 +529,10 @@ mod unit {
     #[test]
     fn listing_lines_drop_dots_and_slashes() {
         let posix = "-rw-r--r--    1 0        0            1024 Jan 01 12:00 a.txt";
-        assert_eq!(parse_line(posix, false).unwrap().name, "a.txt");
-        assert_eq!(parse_line(posix, false).unwrap().size, 1024);
+        assert_eq!(parse_line(posix, false).unwrap().0.name, "a.txt");
+        assert_eq!(parse_line(posix, false).unwrap().0.size, 1024);
         let dir = "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 sub";
-        assert_eq!(parse_line(dir, false).unwrap().kind, EntryKind::Dir);
+        assert_eq!(parse_line(dir, false).unwrap().0.kind, EntryKind::Dir);
         for dots in [
             "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 .",
             "drwxr-xr-x    2 0        0            4096 Jan 01 12:00 ..",
@@ -441,7 +541,7 @@ mod unit {
         ] {
             assert!(parse_line(dots, dots.contains('=')).is_none(), "{dots}");
         }
-        let m = parse_line("type=file;size=5;modify=20240101120000; x.bin", true).unwrap();
+        let (m, _) = parse_line("type=file;size=5;modify=20240101120000; x.bin", true).unwrap();
         assert_eq!(
             (m.name.as_str(), m.size, m.kind),
             ("x.bin", 5, EntryKind::File)
@@ -474,5 +574,64 @@ mod unit {
         assert_eq!(t.pin_mode, PinMode::Strict);
         c.protocol = Protocol::Ssh;
         assert!(FtpTarget::from_connection(&c, "u".into(), secs, PinMode::Lenient).is_none());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn kind(line: &str, mlsx: bool) -> Option<(EntryKind, bool)> {
+        parse_line(line, mlsx).map(|(e, typed)| (e.kind, typed))
+    }
+
+    #[test]
+    fn links_are_recognized_in_every_listing_style() {
+        let m = "modify=20240101000000;size=7";
+        for line in [
+            format!("type=OS.unix=symlink;{m}; l"),
+            format!("Type=OS.unix=slink:/etc;{m}; l"),
+            format!("type=link;{m}; l"),
+            format!("type=file;unix.mode=0120777;{m}; l"),
+            format!("type=dir;UNIX.mode=120755;{m}; l"),
+        ] {
+            assert_eq!(
+                kind(&line, true),
+                Some((EntryKind::Symlink, true)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            kind("lrwxrwxrwx 1 u g 4 Jan 1 2024 l -> /etc", false),
+            Some((EntryKind::Symlink, true))
+        );
+    }
+
+    #[test]
+    fn plain_entries_and_type_knowledge() {
+        let m = "modify=20240101000000;size=7";
+        assert_eq!(
+            kind(&format!("type=dir;unix.mode=0755;{m}; d"), true),
+            Some((EntryKind::Dir, true))
+        );
+        assert_eq!(
+            kind(&format!("type=file;unix.mode=100644;{m}; f"), true),
+            Some((EntryKind::File, true))
+        );
+        // No type fact: suppaftp guesses "file", but the kind is unknown.
+        assert_eq!(
+            kind(&format!("{m}; f"), true),
+            Some((EntryKind::File, false))
+        );
+        assert_eq!(
+            kind("drwxr-xr-x 2 u g 4096 Jan 1 2024 d", false),
+            Some((EntryKind::Dir, true))
+        );
+        assert_eq!(
+            kind("01-01-24  10:00AM       <DIR>          d", false),
+            Some((EntryKind::Dir, false))
+        );
+        let (e, _) = parse_line(&format!("type=file;unix.mode=100640;{m}; f"), true).unwrap();
+        assert_eq!(e.perms, Some(0o640));
     }
 }

@@ -46,6 +46,7 @@ const ACTIONS: &[Action] = &[
 
 /// Shortcut actions that only a focused terminal handles.
 const TERMINAL_ACTIONS: &[Action] = &[
+    Action::ToggleFiles,
     Action::Find,
     Action::Copy,
     Action::Paste,

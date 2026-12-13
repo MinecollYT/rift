@@ -62,6 +62,7 @@ fn entry(name: String, attrs: &FileAttributes) -> Entry {
         kind,
         size: attrs.len(),
         modified: attrs.modified().ok(),
+        perms: attrs.permissions.map(|p| p & 0o7777),
     }
 }
 
@@ -80,6 +81,25 @@ impl SftpTransfer {
     /// Absolute path of the login folder (the start folder for the panel).
     pub async fn home(&mut self) -> Result<String, TransferError> {
         self.session.canonicalize(".").await.map_err(remote)
+    }
+
+    /// Sets the permission bits of `path` (`chmod`).
+    pub async fn chmod(&mut self, path: &str, mode: u32) -> Result<(), TransferError> {
+        let attrs = FileAttributes {
+            permissions: Some(mode & 0o7777),
+            ..FileAttributes::empty()
+        };
+        self.session
+            .set_metadata(checked(path)?, attrs)
+            .await
+            .map_err(remote)
+    }
+
+    /// Kind of `path` itself (a symlink stays a symlink).
+    pub async fn lstat(&mut self, path: &str) -> Result<Entry, TransferError> {
+        let path = checked(path)?;
+        let attrs = self.session.symlink_metadata(path).await.map_err(remote)?;
+        Ok(entry(path::remote_file_name(path).to_string(), &attrs))
     }
 
     pub async fn close(self) {

@@ -1919,6 +1919,43 @@ fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                 )
                 .desc("settings.plain_ftp_warning_desc")
                 .field(field!(plain_ftp_warning)),
+            )
+            .row(
+                Row::new(
+                    "follow-terminal-dir",
+                    RiftIcon::Folders,
+                    "settings.follow_terminal_dir",
+                    Control::Switch(|s| s.follow_terminal_dir, |s, v| s.follow_terminal_dir = v),
+                )
+                .desc("settings.follow_terminal_dir_desc")
+                .field(field!(follow_terminal_dir)),
+            )
+            .row(
+                Row::new(
+                    "editor-path",
+                    RiftIcon::SquarePen,
+                    "settings.editor_path",
+                    Control::Text(
+                        |s| s.editor_path.clone(),
+                        |s, v| s.editor_path = v.trim().into(),
+                    ),
+                )
+                .desc("settings.editor_path_desc")
+                .field(field!(editor_path)),
+            )
+            .row(
+                Row::new(
+                    "edit-max-mb",
+                    RiftIcon::Gauge,
+                    "settings.edit_max_mb",
+                    Control::Number {
+                        range: (0., 10240., 5.),
+                        get: |s| s.edit_max_mb as f64,
+                        set: |s, v| s.edit_max_mb = v as u32,
+                    },
+                )
+                .desc("settings.edit_max_mb_desc")
+                .field(field!(edit_max_mb)),
             ),
         Section::new().title("settings.group.closing").row(
             Row::new(

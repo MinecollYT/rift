@@ -78,6 +78,59 @@ pub fn remote_join(dir: &str, name: &str) -> Option<String> {
     remote_path_ok(&joined).then_some(joined)
 }
 
+/// Parent folder of a remote path (`/a/b` -> `/a`, `/a` -> `/`), `None`
+/// for `/` itself or a path without folders.
+pub fn remote_parent(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.rfind('/') {
+        Some(0) => Some("/".into()),
+        Some(i) => Some(trimmed[..i].to_string()),
+        None => None,
+    }
+}
+
+/// What the user typed into the path bar, resolved against `cwd`: absolute
+/// stays, relative is appended, `.` and `..` are folded (never above `/`),
+/// repeated slashes collapse. `~` alone or `~/x` start at `home`.
+/// `None` if the result has CR, LF or NUL.
+pub fn resolve_remote(cwd: &str, home: &str, input: &str) -> Option<String> {
+    let input = input.trim_matches(|c: char| c == ' ' || c == '\t');
+    let base = if input == "~" || input.starts_with("~/") {
+        format!("{home}/{}", input.trim_start_matches('~'))
+    } else if input.starts_with('/') {
+        input.to_string()
+    } else {
+        format!("{cwd}/{input}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let out = format!("/{}", parts.join("/"));
+    (!out.contains(['\r', '\n', '\0'])).then_some(out)
+}
+
+/// Breadcrumbs of an absolute remote path: `(label, path)` from `/` down.
+pub fn crumbs(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("/".to_string(), "/".to_string())];
+    let mut acc = String::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(seg);
+        out.push((seg.to_string(), acc.clone()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +225,31 @@ mod tests {
         assert!(!remote_path_ok("a\nb"));
         assert!(!remote_path_ok(""));
         assert!(remote_path_ok("/a b/ä"));
+    }
+
+    #[test]
+    fn parents_resolution_and_crumbs() {
+        assert_eq!(remote_parent("/a/b"), Some("/a".into()));
+        assert_eq!(remote_parent("/a/b/"), Some("/a".into()));
+        assert_eq!(remote_parent("/a"), Some("/".into()));
+        assert_eq!(remote_parent("/"), None);
+        assert_eq!(remote_parent("rel"), None);
+        let r = |input| resolve_remote("/srv/www", "/home/me", input);
+        assert_eq!(r("logs"), Some("/srv/www/logs".into()));
+        assert_eq!(r("../etc//x/./"), Some("/srv/etc/x".into()));
+        assert_eq!(r("/../../.."), Some("/".into()));
+        assert_eq!(r("~"), Some("/home/me".into()));
+        assert_eq!(r("~/a"), Some("/home/me/a".into()));
+        assert_eq!(r("~x"), Some("/srv/www/~x".into()));
+        assert_eq!(r("a\nb"), None);
+        assert_eq!(
+            crumbs("/var/log"),
+            vec![
+                ("/".to_string(), "/".to_string()),
+                ("var".to_string(), "/var".to_string()),
+                ("log".to_string(), "/var/log".to_string()),
+            ]
+        );
+        assert_eq!(crumbs("/").len(), 1);
     }
 }

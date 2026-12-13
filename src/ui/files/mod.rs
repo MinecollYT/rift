@@ -1,0 +1,2523 @@
+//! File panel: browse, transfer and edit remote files over SFTP (on the
+//! session of an SSH terminal, shown next to it) or FTP/FTPS (its own tab).
+//!
+//! All network work runs on the SSH runtime; the view only keeps state.
+//! Browsing and transfers use separate connections (a second SFTP channel,
+//! or a second FTP login with the password already given), so the listing
+//! stays usable while a large file moves. Names from the server are
+//! untrusted: see `transfer::path` and `transfer::edit`.
+
+mod jobs;
+
+use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EntityId, ExternalPaths,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
+};
+use rust_i18n::t;
+use tokio::sync::{Mutex, oneshot};
+use zeroize::Zeroizing;
+
+use self::jobs::{Job, JobKind, JobState, Outcome};
+use super::app::Workspace;
+use super::dialogs;
+use super::icons::RiftIcon;
+use super::menu::{ContextMenuExt as _, Menu, MenuItem};
+use crate::credentials::Resolved;
+use crate::model::{Auth, Connection};
+use crate::secrets::{self, SecretKind};
+use crate::ssh::runtime;
+use crate::term::osc7::{Cwd, CwdSignal};
+use crate::term::view::{SessionChanged, TerminalView};
+use crate::transfer::edit::{self, LocalStamp, RemoteStamp, SaveWatch};
+use crate::transfer::ftp::FtpTarget;
+use crate::transfer::listing::{self, SortKey};
+use crate::transfer::remote::{Opener, Remote};
+use crate::transfer::{Entry, EntryKind, FileTransfer as _, TransferError, path};
+
+const ROW_H: f32 = 26.;
+/// How often the queue's progress is redrawn while a job runs.
+const TICK: Duration = Duration::from_millis(250);
+/// Password prompts before an FTP login gives up.
+const LOGIN_ATTEMPTS: usize = 3;
+
+/// Runs `fut` on the SSH runtime; the receiver can be awaited anywhere.
+fn on_runtime<T: Send + 'static>(
+    fut: impl Future<Output = T> + Send + 'static,
+) -> oneshot::Receiver<T> {
+    let (tx, rx) = oneshot::channel();
+    runtime::get().spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx
+}
+
+/// Where the panel's files come from.
+pub enum Source {
+    /// SFTP on this terminal's session.
+    Ssh(WeakEntity<TerminalView>),
+    /// FTP / FTPS with this connection and its resolved login.
+    Ftp {
+        conn: Box<Connection>,
+        login: Resolved,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Connecting,
+    Ready,
+    Failed(String),
+    /// FTPS certificate changed since it was trusted: no retry.
+    Blocked(String),
+}
+
+/// A file open in an editor.
+struct EditFile {
+    id: u64,
+    remote: String,
+    local: PathBuf,
+    /// The server's version the local copy is based on.
+    stamp: RemoteStamp,
+    watch: SaveWatch,
+    /// A save of it is queued or running.
+    busy: bool,
+}
+
+/// A question waiting for the user (one dialog at a time).
+enum Question {
+    /// Upload target exists.
+    Overwrite(JobKind),
+    /// The edited file changed on the server.
+    Conflict(JobKind),
+}
+
+pub struct FilePanelView {
+    workspace: Entity<Workspace>,
+    source: Source,
+    /// Title for the FTP tab and the dialogs.
+    name: String,
+    opener: Option<Opener>,
+    browse: Option<Arc<Mutex<Remote>>>,
+    xfer: jobs::Shared,
+    phase: Phase,
+    home: String,
+    cwd: String,
+    /// Listing of `cwd` as the server sent it.
+    entries: Vec<Entry>,
+    /// Filtered and sorted entries shown in the list.
+    rows: Vec<Entry>,
+    sort: (SortKey, bool),
+    show_hidden: bool,
+    /// Selected rows (indices into `rows`) and the keyboard cursor.
+    selected: BTreeSet<usize>,
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+    loading: bool,
+    /// Last error, shown above the list until the next action.
+    error: Option<String>,
+    editing_path: bool,
+    path_input: Entity<InputState>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    jobs: Vec<Job>,
+    running: Option<u64>,
+    next_id: u64,
+    questions: VecDeque<Question>,
+    asking: bool,
+    edit_dir: Option<PathBuf>,
+    edits: Vec<EditFile>,
+    /// Folder downloads go to (Downloads until another is chosen).
+    download_dir: Option<PathBuf>,
+    /// Bumped per listing request; older answers are dropped.
+    load_gen: u64,
+    /// OSC 7 of the terminal: signal, the first host seen, the last folder.
+    cwd_signal: Option<CwdSignal>,
+    follow_host: Option<String>,
+    followed: Option<Cwd>,
+    ticker: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl FilePanelView {
+    /// Panel for an SSH terminal (SFTP on its session).
+    pub fn for_terminal(
+        terminal: &Entity<TerminalView>,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = terminal
+            .read(cx)
+            .target()
+            .map(|t| super::sidebar::display_name(&t.conn).to_string())
+            .unwrap_or_default();
+        let signal = terminal.read(cx).cwd_signal();
+        let subs = vec![
+            cx.subscribe_in(
+                terminal,
+                window,
+                |this, _, _: &SessionChanged, window, cx| {
+                    this.reset_connection();
+                    this.connect(window, cx);
+                },
+            ),
+            // Every redraw of the terminal: cheap check of the OSC 7 slot.
+            cx.observe(terminal, |this, _, cx| this.check_follow(cx)),
+        ];
+        let mut this = Self::build(
+            Source::Ssh(terminal.downgrade()),
+            name,
+            workspace,
+            subs,
+            window,
+            cx,
+        );
+        this.cwd_signal = Some(signal);
+        this.connect(window, cx);
+        this
+    }
+
+    /// Panel for an FTP / FTPS connection (its own tab).
+    pub fn for_ftp(
+        conn: Connection,
+        login: Resolved,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = super::sidebar::display_name(&conn).to_string();
+        let mut this = Self::build(
+            Source::Ftp {
+                conn: Box::new(conn),
+                login,
+            },
+            name,
+            workspace,
+            Vec::new(),
+            window,
+            cx,
+        );
+        this.connect(window, cx);
+        this
+    }
+
+    fn build(
+        source: Source,
+        name: String,
+        workspace: Entity<Workspace>,
+        mut subs: Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let path_input = cx.new(|cx| InputState::new(window, cx));
+        subs.push(cx.subscribe_in(
+            &path_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let typed = input.read(cx).value().to_string();
+                    this.editing_path = false;
+                    match path::resolve_remote(&this.cwd, &this.home, &typed) {
+                        Some(p) => this.load(p, None, cx),
+                        None => this.fail(t!("files.bad_path").to_string(), cx),
+                    }
+                    this.focus.focus(window, cx);
+                }
+                InputEvent::Blur => {
+                    this.editing_path = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        Self {
+            workspace,
+            source,
+            name,
+            opener: None,
+            browse: None,
+            xfer: Arc::new(Mutex::new(None)),
+            phase: Phase::Connecting,
+            home: "/".into(),
+            cwd: "/".into(),
+            entries: Vec::new(),
+            rows: Vec::new(),
+            sort: (SortKey::Name, true),
+            show_hidden: false,
+            selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            loading: false,
+            error: None,
+            editing_path: false,
+            path_input,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            jobs: Vec::new(),
+            running: None,
+            next_id: 1,
+            questions: VecDeque::new(),
+            asking: false,
+            edit_dir: None,
+            edits: Vec::new(),
+            download_dir: None,
+            load_gen: 0,
+            cwd_signal: None,
+            follow_host: None,
+            followed: None,
+            ticker: None,
+            _subs: subs,
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    /// Entity id of the terminal this panel belongs to (SSH panels).
+    pub fn terminal_id(&self) -> Option<EntityId> {
+        match &self.source {
+            Source::Ssh(t) => Some(t.entity_id()),
+            Source::Ftp { .. } => None,
+        }
+    }
+
+    fn is_ftp(&self) -> bool {
+        matches!(self.source, Source::Ftp { .. })
+    }
+
+    // ---- connecting -------------------------------------------------
+
+    /// Drops both connections (running jobs keep theirs until they end).
+    fn reset_connection(&mut self) {
+        self.browse = None;
+        self.opener = None;
+        self.xfer = Arc::new(Mutex::new(None));
+    }
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.phase = Phase::Connecting;
+        self.error = None;
+        cx.notify();
+        match &self.source {
+            Source::Ssh(term) => {
+                let session = term
+                    .upgrade()
+                    .and_then(|t| t.read(cx).live_session().cloned());
+                match session {
+                    Some(s) => self.open_with(Opener::Sftp(s), window, cx),
+                    None => {
+                        self.phase = Phase::Failed(t!("files.not_connected").to_string());
+                    }
+                }
+            }
+            Source::Ftp { conn, login } => {
+                let (conn, login) = (conn.clone(), login.clone());
+                self.ftp_login(*conn, login, window, cx);
+            }
+        }
+    }
+
+    /// FTP: user name (asked if empty), then the saved password or a
+    /// prompt, then connect.
+    fn ftp_login(
+        &mut self,
+        conn: Connection,
+        login: Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if login.login.username.trim().is_empty() {
+            let this = cx.entity().downgrade();
+            dialogs::text_prompt(
+                window,
+                cx,
+                dialogs::TextPrompt {
+                    title: t!("files.login_title", name = self.name).to_string(),
+                    label: t!("files.username").to_string(),
+                    initial: String::new(),
+                    masked: false,
+                    ok_label: t!("files.connect").to_string(),
+                },
+                move |answer, window, cx| {
+                    let conn = conn.clone();
+                    let mut login = login.clone();
+                    this.update(cx, |this, cx| match answer {
+                        Some(user) => {
+                            login.login.username = user.trim().to_string();
+                            this.ftp_login(conn, login, window, cx);
+                        }
+                        None => this.cancelled_login(cx),
+                    })
+                    .ok();
+                },
+            );
+            return;
+        }
+        let saved = matches!(login.login.auth, Auth::Password { save: true });
+        if saved {
+            let owner = login.owner;
+            let rx = on_runtime(async move { secrets::get(owner, SecretKind::Password) });
+            cx.spawn_in(window, async move |this, cx| {
+                let pw = rx.await.ok().and_then(Result::ok).flatten();
+                this.update_in(cx, |this, window, cx| match pw {
+                    Some(pw) => this.ftp_connect(conn, login, pw, true, 0, window, cx),
+                    None => this.ask_password(conn, login, 0, window, cx),
+                })
+                .ok();
+            })
+            .detach();
+        } else {
+            self.ask_password(conn, login, 0, window, cx);
+        }
+    }
+
+    fn ask_password(
+        &mut self,
+        conn: Connection,
+        login: Resolved,
+        attempt: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if attempt >= LOGIN_ATTEMPTS {
+            self.phase = Phase::Failed(TransferError::Login.message());
+            cx.notify();
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let label = if attempt > 0 {
+            t!("files.password_again", user = login.login.username).to_string()
+        } else {
+            t!("files.password_for", user = login.login.username).to_string()
+        };
+        dialogs::text_prompt(
+            window,
+            cx,
+            dialogs::TextPrompt {
+                title: t!("files.login_title", name = self.name).to_string(),
+                label,
+                initial: String::new(),
+                masked: true,
+                ok_label: t!("files.connect").to_string(),
+            },
+            move |answer, window, cx| {
+                let (conn, login) = (conn.clone(), login.clone());
+                this.update(cx, |this, cx| match answer {
+                    Some(pw) => this.ftp_connect(conn, login, pw, false, attempt, window, cx),
+                    None => this.cancelled_login(cx),
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn cancelled_login(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Failed(t!("files.login_cancelled").to_string());
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ftp_connect(
+        &mut self,
+        conn: Connection,
+        login: Resolved,
+        password: Zeroizing<String>,
+        saved: bool,
+        attempt: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = &self.workspace.read(cx).config.settings;
+        let timeout = Duration::from_secs(u64::from(settings.connect_timeout_secs.max(1)));
+        let Some(target) = FtpTarget::from_connection(
+            &conn,
+            login.login.username.clone(),
+            timeout,
+            settings.ftps_pin_mode,
+        ) else {
+            return;
+        };
+        self.phase = Phase::Connecting;
+        cx.notify();
+        let opener = Opener::Ftp { target, password };
+        let rx = {
+            let opener = opener.clone();
+            on_runtime(async move {
+                let mut r = opener.open().await?;
+                let home = r.home().await.unwrap_or_else(|_| "/".into());
+                Ok::<_, TransferError>((r, home))
+            })
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((remote, home)) => this.connected(opener, remote, home, cx),
+                Err(TransferError::Login) => {
+                    // A saved password that fails is not counted as a try.
+                    let next = if saved { attempt } else { attempt + 1 };
+                    this.ask_password(conn, login, next, window, cx);
+                }
+                Err(TransferError::CertUntrusted {
+                    fingerprint,
+                    reason,
+                }) => this.ask_trust(conn, login, fingerprint, reason, window, cx),
+                Err(e @ TransferError::CertMismatch { .. }) => {
+                    let TransferError::CertMismatch { pinned, presented } = &e else {
+                        return;
+                    };
+                    this.phase = Phase::Blocked(
+                        t!(
+                            "files.cert_blocked",
+                            error = e.message(),
+                            pinned = pinned,
+                            presented = presented
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.phase = Phase::Failed(e.message());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// FTPS certificate not trusted: show the fingerprint; "Trust" pins it
+    /// on the connection (saved in the profile) and connects again.
+    fn ask_trust(
+        &mut self,
+        conn: Connection,
+        login: Resolved,
+        fingerprint: String,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.phase = Phase::Failed(
+            TransferError::CertUntrusted {
+                fingerprint: fingerprint.clone(),
+                reason: reason.clone(),
+            }
+            .message(),
+        );
+        cx.notify();
+        let this = cx.entity().downgrade();
+        let body = t!(
+            "files.trust_body",
+            host = conn.host,
+            reason = reason,
+            fingerprint = fingerprint
+        )
+        .to_string();
+        dialogs::confirm(
+            window,
+            cx,
+            t!("files.trust_title").to_string(),
+            body,
+            t!("files.trust_ok").to_string(),
+            move |window, cx| {
+                let (mut conn, login, fp) = (conn.clone(), login.clone(), fingerprint.clone());
+                this.update(cx, |this, cx| {
+                    let id = conn.id;
+                    let saved = this.workspace.update(cx, |ws, cx| {
+                        let r = ws.edit_profile(|p| {
+                            if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                                c.tls_pin = Some(fp.clone());
+                            }
+                        });
+                        cx.notify();
+                        r
+                    });
+                    if let Err(e) = saved {
+                        window.push_notification(e.to_string(), cx);
+                    }
+                    conn.tls_pin = Some(fp);
+                    if let Source::Ftp { conn: c, .. } = &mut this.source {
+                        c.tls_pin = conn.tls_pin.clone();
+                    }
+                    this.ftp_login(conn, login, window, cx);
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn open_with(&mut self, opener: Opener, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = {
+            let opener = opener.clone();
+            on_runtime(async move {
+                let mut r = opener.open().await?;
+                let home = r.home().await.unwrap_or_else(|_| "/".into());
+                Ok::<_, TransferError>((r, home))
+            })
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
+            this.update(cx, |this, cx| match result {
+                Ok((remote, home)) => this.connected(opener, remote, home, cx),
+                Err(e) => {
+                    this.phase = Phase::Failed(e.message());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn connected(&mut self, opener: Opener, remote: Remote, home: String, cx: &mut Context<Self>) {
+        self.opener = Some(opener);
+        self.browse = Some(Arc::new(Mutex::new(remote)));
+        self.xfer = Arc::new(Mutex::new(None));
+        self.phase = Phase::Ready;
+        let home = path::resolve_remote("/", "/", &home).unwrap_or_else(|| "/".into());
+        self.home = home.clone();
+        // Reconnect keeps the folder; the first connect starts at home (or
+        // the folder the shell reported already, when following).
+        let start = if self.entries.is_empty() && self.cwd == "/" {
+            self.follow_target(cx).unwrap_or(home)
+        } else {
+            self.cwd.clone()
+        };
+        self.load(start, None, cx);
+    }
+
+    // ---- listing ----------------------------------------------------
+
+    /// Runs `f` with the browse connection on the runtime.
+    fn browse<T, Fut>(
+        &self,
+        f: impl FnOnce(Arc<Mutex<Remote>>) -> Fut,
+    ) -> Option<oneshot::Receiver<T>>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let b = self.browse.clone()?;
+        Some(on_runtime(f(b)))
+    }
+
+    /// Lists `dir`; on success it becomes the current folder and `select`
+    /// (a name) is selected, else the first row.
+    fn load(&mut self, dir: String, select: Option<String>, cx: &mut Context<Self>) {
+        self.load_gen += 1;
+        let generation = self.load_gen;
+        let d = dir.clone();
+        let Some(rx) = self.browse(|b| async move { b.lock().await.list(&d).await }) else {
+            return;
+        };
+        self.loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
+            this.update(cx, |this, cx| {
+                if this.load_gen != generation {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok(entries) => {
+                        let same = this.cwd == dir;
+                        let keep = select.or_else(|| {
+                            same.then(|| this.cursor_entry().map(|e| e.name.clone()))
+                                .flatten()
+                        });
+                        this.cwd = dir;
+                        this.entries = entries;
+                        this.error = None;
+                        this.rebuild(keep.as_deref());
+                    }
+                    Err(e) => this.error = Some(e.message()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.cwd.clone();
+        self.load(cwd, None, cx);
+    }
+
+    /// Filter, sort, and put the cursor on `select` (or keep it in range).
+    fn rebuild(&mut self, select: Option<&str>) {
+        let mut rows: Vec<Entry> = self
+            .entries
+            .iter()
+            .filter(|e| self.show_hidden || !listing::is_hidden(e))
+            .cloned()
+            .collect();
+        listing::sort(&mut rows, self.sort.0, self.sort.1);
+        self.rows = rows;
+        self.selected.clear();
+        self.anchor = None;
+        let at = select
+            .and_then(|n| self.rows.iter().position(|e| e.name == n))
+            .or_else(|| (!self.rows.is_empty()).then_some(0));
+        self.cursor = at;
+        if let Some(ix) = at {
+            self.selected.insert(ix);
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn cursor_entry(&self) -> Option<&Entry> {
+        self.rows.get(self.cursor?)
+    }
+
+    /// Selected entries, in list order.
+    fn selection(&self) -> Vec<Entry> {
+        self.selected
+            .iter()
+            .filter_map(|&i| self.rows.get(i).cloned())
+            .collect()
+    }
+
+    fn full_path(&self, name: &str) -> Option<String> {
+        path::remote_join(&self.cwd, name)
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.sort = if self.sort.0 == key {
+            (key, !self.sort.1)
+        } else {
+            (key, true)
+        };
+        let keep = self.cursor_entry().map(|e| e.name.clone());
+        self.rebuild(keep.as_deref());
+        cx.notify();
+    }
+
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden = !self.show_hidden;
+        let keep = self.cursor_entry().map(|e| e.name.clone());
+        self.rebuild(keep.as_deref());
+        cx.notify();
+    }
+
+    // ---- selection and keyboard ---------------------------------------
+
+    fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() as isize - 1;
+        let from = self.cursor.map_or(-1, |c| c as isize);
+        let to = (from + delta).clamp(0, last) as usize;
+        self.select_to(to, extend, false, cx);
+    }
+
+    /// Moves the cursor to `ix`: alone, extending from the anchor (Shift),
+    /// or toggling `ix` (Ctrl).
+    fn select_to(&mut self, ix: usize, extend: bool, toggle: bool, cx: &mut Context<Self>) {
+        if extend {
+            let anchor = *self.anchor.get_or_insert(self.cursor.unwrap_or(ix));
+            self.selected = (anchor.min(ix)..=anchor.max(ix)).collect();
+        } else if toggle {
+            if !self.selected.remove(&ix) {
+                self.selected.insert(ix);
+            }
+            self.anchor = Some(ix);
+        } else {
+            self.selected = BTreeSet::from([ix]);
+            self.anchor = Some(ix);
+        }
+        self.cursor = Some(ix);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        if m.platform {
+            return;
+        }
+        if m.control && !m.alt {
+            match key {
+                "a" => {
+                    self.selected = (0..self.rows.len()).collect();
+                    cx.notify();
+                }
+                "h" => self.toggle_hidden(cx),
+                "u" => self.pick_upload(window, cx),
+                "d" => self.download_selected(m.shift, window, cx),
+                "e" => self.edit_selected(window, cx),
+                "l" => self.edit_path(window, cx),
+                "r" => self.refresh(cx),
+                "home" => self.move_cursor(isize::MIN / 2, m.shift, cx),
+                "end" => self.move_cursor(isize::MAX / 2, m.shift, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if m.alt {
+            match key {
+                "up" => self.go_up(cx),
+                "enter" => self.chmod_selected(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        match key {
+            "down" => self.move_cursor(1, m.shift, cx),
+            "up" => self.move_cursor(-1, m.shift, cx),
+            "home" => self.move_cursor(isize::MIN / 2, m.shift, cx),
+            "end" => self.move_cursor(isize::MAX / 2, m.shift, cx),
+            "pagedown" => self.move_cursor(10, m.shift, cx),
+            "pageup" => self.move_cursor(-10, m.shift, cx),
+            "space" => {
+                if let Some(c) = self.cursor {
+                    self.select_to(c, false, true, cx);
+                }
+            }
+            "enter" => self.open_cursor(window, cx),
+            "backspace" => self.go_up(cx),
+            "f2" => self.rename_cursor(window, cx),
+            "f5" => self.refresh(cx),
+            "f7" => self.new_folder(window, cx),
+            "delete" => self.delete_selected(window, cx),
+            "escape" if self.selected.len() > 1 => {
+                if let Some(c) = self.cursor {
+                    self.select_to(c, false, false, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    // ---- actions ----------------------------------------------------
+
+    fn go_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(parent) = path::remote_parent(&self.cwd) {
+            let from = path::remote_file_name(&self.cwd).to_string();
+            self.load(parent, Some(from), cx);
+        }
+    }
+
+    fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(full) = self.full_path(&e.name) else {
+            return;
+        };
+        match e.kind {
+            EntryKind::Dir => self.load(full, None, cx),
+            // A link may point at a folder: try to list it, else edit it.
+            EntryKind::Symlink => {
+                let p = full.clone();
+                let Some(rx) = self.browse(|b| async move { b.lock().await.stat(&p).await }) else {
+                    return;
+                };
+                let entry = e.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let target = rx.await.ok().and_then(Result::ok);
+                    this.update_in(cx, |this, window, cx| match target {
+                        Some(t) if t.kind == EntryKind::Dir => this.load(full, None, cx),
+                        _ => this.open_in_editor(&entry, window, cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            _ => self.open_in_editor(e, window, cx),
+        }
+    }
+
+    fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.cursor_entry().cloned() {
+            self.open_entry(&e, window, cx);
+        }
+    }
+
+    fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_path = true;
+        let cwd = self.cwd.clone();
+        self.path_input.update(cx, |s, cx| {
+            s.set_value(cwd, window, cx);
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Runs a change on the browse connection, then reloads (selecting
+    /// `select`). Errors go to the error line.
+    fn change<Fut>(
+        &mut self,
+        select: Option<String>,
+        f: impl FnOnce(Arc<Mutex<Remote>>) -> Fut,
+        cx: &mut Context<Self>,
+    ) where
+        Fut: Future<Output = Result<(), TransferError>> + Send + 'static,
+    {
+        let Some(rx) = self.browse(f) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
+            this.update(cx, |this, cx| {
+                let cwd = this.cwd.clone();
+                this.load(cwd, select, cx);
+                if let Err(e) = result {
+                    this.fail(e.message(), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        dialogs::text_prompt(
+            window,
+            cx,
+            dialogs::TextPrompt {
+                title: t!("files.new_folder").to_string(),
+                label: t!("files.folder_name").to_string(),
+                initial: String::new(),
+                masked: false,
+                ok_label: t!("files.create").to_string(),
+            },
+            move |answer, _, cx| {
+                let Some(name) = answer else { return };
+                let name = name.trim().to_string();
+                this.update(cx, |this, cx| {
+                    let Some(full) = this.full_path(&name) else {
+                        this.fail(t!("files.bad_name", name = name).to_string(), cx);
+                        return;
+                    };
+                    this.change(
+                        Some(name),
+                        |b| async move { b.lock().await.mkdir(&full).await },
+                        cx,
+                    );
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn rename_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.cursor_entry().cloned() else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        dialogs::text_prompt(
+            window,
+            cx,
+            dialogs::TextPrompt {
+                title: t!("files.rename").to_string(),
+                label: t!("files.rename_label", name = e.name).to_string(),
+                initial: e.name.clone(),
+                masked: false,
+                ok_label: t!("files.rename").to_string(),
+            },
+            move |answer, _, cx| {
+                let Some(new) = answer else { return };
+                let new = new.trim().to_string();
+                if new == e.name {
+                    return;
+                }
+                let old = e.name.clone();
+                this.update(cx, |this, cx| {
+                    let (Some(from), Some(to)) = (this.full_path(&old), this.full_path(&new))
+                    else {
+                        this.fail(t!("files.bad_name", name = new).to_string(), cx);
+                        return;
+                    };
+                    this.change(
+                        Some(new),
+                        |b| async move { b.lock().await.rename(&from, &to).await },
+                        cx,
+                    );
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        let body = match sel.as_slice() {
+            [one] if one.kind == EntryKind::Dir => {
+                t!("files.delete_folder_body", name = one.name).to_string()
+            }
+            [one] => t!("files.delete_body", name = one.name).to_string(),
+            many => t!("files.delete_many_body", count = many.len()).to_string(),
+        };
+        let paths: Vec<String> = sel.iter().filter_map(|e| self.full_path(&e.name)).collect();
+        let this = cx.entity().downgrade();
+        dialogs::confirm(
+            window,
+            cx,
+            t!("files.delete_title").to_string(),
+            body,
+            t!("files.delete").to_string(),
+            move |_, cx| {
+                let paths = paths.clone();
+                this.update(cx, |this, cx| {
+                    this.change(
+                        None,
+                        |b| async move {
+                            let mut r = b.lock().await;
+                            for p in paths {
+                                r.remove_tree(&p).await?;
+                            }
+                            Ok(())
+                        },
+                        cx,
+                    );
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn can_chmod(&self) -> bool {
+        self.opener.as_ref().is_some_and(Opener::can_chmod)
+    }
+
+    fn chmod_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selection();
+        if sel.is_empty() || !self.can_chmod() {
+            return;
+        }
+        let initial = sel
+            .first()
+            .and_then(|e| e.perms)
+            .map(|p| format!("{:o}", p & 0o7777))
+            .unwrap_or_default();
+        let label = match sel.as_slice() {
+            [one] => t!("files.chmod_label", name = one.name).to_string(),
+            many => t!("files.chmod_label_many", count = many.len()).to_string(),
+        };
+        let paths: Vec<String> = sel.iter().filter_map(|e| self.full_path(&e.name)).collect();
+        let keep = self.cursor_entry().map(|e| e.name.clone());
+        let this = cx.entity().downgrade();
+        dialogs::text_prompt(
+            window,
+            cx,
+            dialogs::TextPrompt {
+                title: t!("files.chmod").to_string(),
+                label,
+                initial,
+                masked: false,
+                ok_label: t!("files.apply").to_string(),
+            },
+            move |answer, _, cx| {
+                let Some(text) = answer else { return };
+                let paths = paths.clone();
+                let keep = keep.clone();
+                this.update(cx, |this, cx| {
+                    let Some(mode) = listing::parse_mode(&text) else {
+                        this.fail(t!("files.bad_mode", mode = text.as_str()).to_string(), cx);
+                        return;
+                    };
+                    this.change(
+                        keep,
+                        move |b| async move {
+                            let mut r = b.lock().await;
+                            for p in paths {
+                                r.chmod(&p, mode).await?;
+                            }
+                            Ok(())
+                        },
+                        cx,
+                    );
+                })
+                .ok();
+            },
+        );
+    }
+
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.cursor_entry().and_then(|e| self.full_path(&e.name)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(p));
+        }
+    }
+
+    // ---- uploads and downloads -------------------------------------------
+
+    fn pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t!("files.upload").to_string().into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.upload_paths(paths, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Queues uploads of local files into the current folder. Names that
+    /// exist there are asked about first; folders are refused.
+    fn upload_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        for local in paths {
+            if local.is_dir() {
+                self.fail(
+                    t!("files.no_folder_upload", name = local.display()).to_string(),
+                    cx,
+                );
+                continue;
+            }
+            let Some(name) = local
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(remote) = self.full_path(&name) else {
+                self.fail(t!("files.bad_name", name = name).to_string(), cx);
+                continue;
+            };
+            let exists = self.entries.iter().any(|e| e.name == name);
+            let kind = JobKind::Upload {
+                local,
+                remote,
+                overwrite: false,
+            };
+            if exists {
+                self.questions.push_back(Question::Overwrite(kind));
+            } else {
+                self.enqueue(kind, window, cx);
+            }
+        }
+        self.ask_next(window, cx);
+    }
+
+    fn download_selected(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<String> = self
+            .selection()
+            .iter()
+            .filter(|e| e.kind != EntryKind::Dir)
+            .filter_map(|e| self.full_path(&e.name))
+            .collect();
+        if files.is_empty() {
+            if self.selection().iter().any(|e| e.kind == EntryKind::Dir) {
+                self.fail(t!("files.no_folder_download").to_string(), cx);
+            }
+            return;
+        }
+        let current = self.download_dir.clone().or_else(downloads_dir);
+        match current {
+            Some(dir) if !choose => {
+                for remote in files {
+                    let dir = dir.clone();
+                    self.enqueue(JobKind::Download { remote, dir }, window, cx);
+                }
+            }
+            _ => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(t!("files.download_to").to_string().into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.await else {
+                        return;
+                    };
+                    let Some(dir) = paths.into_iter().next() else {
+                        return;
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        this.download_dir = Some(dir.clone());
+                        for remote in files {
+                            let dir = dir.clone();
+                            this.enqueue(JobKind::Download { remote, dir }, window, cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    // ---- editing ----------------------------------------------------
+
+    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.cursor_entry().cloned()
+            && e.kind != EntryKind::Dir
+        {
+            self.open_in_editor(&e, window, cx);
+        }
+    }
+
+    fn open_in_editor(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote) = self.full_path(&e.name) else {
+            return;
+        };
+        // Already open: show the local copy again.
+        if let Some(f) = self.edits.iter().find(|f| f.remote == remote) {
+            let local = f.local.clone();
+            self.launch(&local, cx);
+            return;
+        }
+        let max = self.workspace.read(cx).config.settings.edit_max_mb;
+        if !edit::within_limit(e.size, max) {
+            self.fail(
+                t!(
+                    "files.too_large",
+                    name = e.name,
+                    size = listing::format_size(e.size),
+                    max = max
+                )
+                .to_string(),
+                cx,
+            );
+            return;
+        }
+        let name = e.name.clone();
+        let dir = self.edit_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = match dir {
+                        Some(d) => d,
+                        None => edit::new_session_dir()?,
+                    };
+                    let local = edit::local_copy_path(&dir, &name)?;
+                    Ok::<_, std::io::Error>((dir, local))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match made {
+                Ok((dir, local)) => {
+                    this.edit_dir = Some(dir);
+                    this.enqueue(JobKind::EditOpen { remote, local }, window, cx);
+                }
+                Err(e) => this.fail(TransferError::Local(e).message(), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn launch(&mut self, local: &Path, cx: &mut Context<Self>) {
+        let editor = self.workspace.read(cx).config.settings.editor_path.clone();
+        match edit::launch(local, &editor) {
+            Ok(edit::Launch::DefaultApp) => cx.open_with_system(local),
+            Ok(edit::Launch::Started) => {}
+            Err(e) => self.fail(
+                t!("files.editor_failed", editor = editor, error = e).to_string(),
+                cx,
+            ),
+        }
+    }
+
+    /// Looks at every edited file; queues an upload for saves that settled.
+    fn poll_edits(
+        &mut self,
+        stamps: Vec<(u64, LocalStamp)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (id, stamp) in stamps {
+            if let Some(f) = self.edits.iter_mut().find(|f| f.id == id)
+                && !f.busy
+                && f.watch.poll(stamp, now)
+            {
+                f.busy = true;
+                due.push(JobKind::EditSave {
+                    edit: f.id,
+                    remote: f.remote.clone(),
+                    local: f.local.clone(),
+                    known: f.stamp,
+                    local_stamp: stamp,
+                    force: false,
+                });
+            }
+        }
+        for kind in due {
+            self.enqueue(kind, window, cx);
+        }
+    }
+
+    // ---- queue ------------------------------------------------------
+
+    fn enqueue(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.jobs.push(Job::new(id, kind));
+        self.pump(window, cx);
+        cx.notify();
+    }
+
+    /// Starts the next queued job if none runs.
+    fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(opener) = self.opener.clone() else {
+            return;
+        };
+        let Some(job) = self.jobs.iter_mut().find(|j| j.state == JobState::Queued) else {
+            return;
+        };
+        job.state = JobState::Running;
+        let (id, kind) = (job.id, job.kind.clone());
+        self.running = Some(id);
+        let rx = on_runtime(jobs::run(
+            self.xfer.clone(),
+            opener,
+            kind.clone(),
+            job.cancel.clone(),
+            job.meter.clone(),
+        ));
+        self.ensure_ticker(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or(Outcome::Failed(TransferError::Cancelled));
+            this.update_in(cx, |this, window, cx| {
+                this.finished(id, kind, outcome, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finished(
+        &mut self,
+        id: u64,
+        kind: JobKind,
+        outcome: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = None;
+        // A question replaces its job, which should not linger as cancelled.
+        let asked = matches!(outcome, Outcome::Exists | Outcome::Conflict);
+        let state = match outcome {
+            Outcome::Done(stamp) => {
+                self.job_done(&kind, stamp, cx);
+                JobState::Done
+            }
+            Outcome::Exists => {
+                self.questions.push_back(Question::Overwrite(kind.clone()));
+                JobState::Cancelled
+            }
+            Outcome::Conflict => {
+                self.questions.push_back(Question::Conflict(kind.clone()));
+                JobState::Cancelled
+            }
+            Outcome::Failed(TransferError::Cancelled) => {
+                self.save_settled(&kind);
+                JobState::Cancelled
+            }
+            Outcome::Failed(e) => {
+                self.save_settled(&kind);
+                JobState::Failed(e.message())
+            }
+        };
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.state = state;
+        }
+        if asked {
+            self.jobs.retain(|j| j.id != id);
+        }
+        self.pump(window, cx);
+        self.ask_next(window, cx);
+        cx.notify();
+    }
+
+    /// An edit save ended without upload (error, cancel, skip): this save
+    /// is not offered again; the next save is.
+    fn save_settled(&mut self, kind: &JobKind) {
+        if let JobKind::EditSave {
+            edit, local_stamp, ..
+        } = kind
+            && let Some(f) = self.edits.iter_mut().find(|f| f.id == *edit)
+        {
+            f.busy = false;
+            f.watch.uploaded(*local_stamp);
+        }
+    }
+
+    fn job_done(&mut self, kind: &JobKind, stamp: Option<RemoteStamp>, cx: &mut Context<Self>) {
+        match kind {
+            JobKind::Upload { remote, .. } => {
+                if path::remote_parent(remote).as_deref() == Some(self.cwd.as_str()) {
+                    let name = path::remote_file_name(remote).to_string();
+                    let cwd = self.cwd.clone();
+                    self.load(cwd, Some(name), cx);
+                }
+            }
+            JobKind::EditOpen { remote, local } => {
+                edit::mark_of_the_web(local);
+                let Ok(local_stamp) = LocalStamp::read(local) else {
+                    return;
+                };
+                let Some(stamp) = stamp else { return };
+                let id = self.next_id;
+                self.next_id += 1;
+                self.edits.push(EditFile {
+                    id,
+                    remote: remote.clone(),
+                    local: local.clone(),
+                    stamp,
+                    watch: SaveWatch::new(local_stamp, Instant::now()),
+                    busy: false,
+                });
+                let local = local.clone();
+                self.launch(&local, cx);
+            }
+            JobKind::EditSave {
+                edit, local_stamp, ..
+            } => {
+                if let Some(f) = self.edits.iter_mut().find(|f| f.id == *edit) {
+                    f.busy = false;
+                    f.watch.uploaded(*local_stamp);
+                    if let Some(s) = stamp {
+                        f.stamp = s;
+                    }
+                }
+                let cwd = self.cwd.clone();
+                let keep = self.cursor_entry().map(|e| e.name.clone());
+                self.load(cwd, keep, cx);
+            }
+            JobKind::Download { .. } => {}
+        }
+    }
+
+    fn cancel_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            match job.state {
+                JobState::Queued => {
+                    job.state = JobState::Cancelled;
+                    let kind = job.kind.clone();
+                    self.save_settled(&kind);
+                }
+                JobState::Running => job.cancel.cancel(),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| !j.state.finished());
+        cx.notify();
+    }
+
+    /// Redraws progress while a job runs and watches edited files.
+    fn ensure_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ticker.is_some() {
+            return;
+        }
+        self.ticker = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut last_poll = Instant::now();
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let poll = last_poll.elapsed() >= edit::POLL;
+                let files = this.update(cx, |this, cx| {
+                    if this.running.is_some() {
+                        cx.notify();
+                    }
+                    poll.then(|| {
+                        this.edits
+                            .iter()
+                            .map(|f| (f.id, f.local.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let Ok(files) = files else { break };
+                let Some(files) = files else { continue };
+                last_poll = Instant::now();
+                let stamps = cx
+                    .background_executor()
+                    .spawn(async move {
+                        files
+                            .into_iter()
+                            .filter_map(|(id, p)| LocalStamp::read(&p).ok().map(|s| (id, s)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| this.poll_edits(stamps, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // ---- questions --------------------------------------------------
+
+    fn ask_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking {
+            return;
+        }
+        let Some(q) = self.questions.pop_front() else {
+            return;
+        };
+        self.asking = true;
+        let this = cx.entity().downgrade();
+        let (title, body, yes, kind) = match q {
+            Question::Overwrite(kind) => (
+                t!("files.overwrite_title").to_string(),
+                t!("files.overwrite_body", name = kind.name()).to_string(),
+                t!("files.overwrite").to_string(),
+                kind,
+            ),
+            Question::Conflict(kind) => (
+                t!("files.conflict_title").to_string(),
+                t!("files.conflict_body", name = kind.name()).to_string(),
+                t!("files.overwrite").to_string(),
+                kind,
+            ),
+        };
+        let more = !self.questions.is_empty();
+        let answer = Rc::new(move |choice: Choice, window: &mut Window, cx: &mut App| {
+            let kind = kind.clone();
+            this.update(cx, |this, cx| {
+                this.asking = false;
+                match choice {
+                    Choice::Yes => this.enqueue(forced(kind), window, cx),
+                    Choice::YesAll => {
+                        this.enqueue(forced(kind), window, cx);
+                        for q in std::mem::take(&mut this.questions) {
+                            match q {
+                                Question::Overwrite(k) | Question::Conflict(k) => {
+                                    this.enqueue(forced(k), window, cx)
+                                }
+                            }
+                        }
+                    }
+                    Choice::No => this.save_settled(&kind),
+                }
+                this.ask_next(window, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        three_way(window, cx, title, body, yes, more, answer);
+    }
+
+    // ---- follow terminal folder ---------------------------------------------
+
+    /// The folder the shell reported last, when following is on and it is
+    /// from the session's own host.
+    fn follow_target(&mut self, cx: &App) -> Option<String> {
+        if !self.workspace.read(cx).config.settings.follow_terminal_dir {
+            return None;
+        }
+        let cwd = self.cwd_signal.as_ref()?.lock().ok()?.clone()?;
+        let host = self.follow_host.get_or_insert_with(|| cwd.host.clone());
+        // Another host: a nested ssh inside the terminal.
+        if *host != cwd.host {
+            return None;
+        }
+        self.followed = Some(cwd.clone());
+        path::resolve_remote("/", &self.home, &cwd.path)
+    }
+
+    fn check_follow(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let latest = self
+            .cwd_signal
+            .as_ref()
+            .and_then(|s| s.lock().ok().and_then(|g| g.clone()));
+        if latest.is_none() || latest == self.followed {
+            return;
+        }
+        if let Some(dir) = self.follow_target(cx)
+            && dir != self.cwd
+        {
+            self.load(dir, None, cx);
+        }
+    }
+
+    fn show_shell_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        shell_help(window, cx);
+    }
+
+    // ---- rendering --------------------------------------------------
+
+    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = self.phase == Phase::Ready;
+        let has_sel = !self.selected.is_empty();
+        let tool = |id: &'static str, icon: Icon, label: String| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(label.clone())
+                .accessibility_label(label)
+        };
+        let follow = self.is_ssh() && self.workspace.read(cx).config.settings.follow_terminal_dir;
+        div()
+            .h_flex()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .child(
+                tool(
+                    "files-up",
+                    Icon::new(IconName::ArrowUp),
+                    t!("files.up").to_string(),
+                )
+                .disabled(!ready || path::remote_parent(&self.cwd).is_none())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_up(cx))),
+            )
+            .child(
+                tool(
+                    "files-refresh",
+                    Icon::new(IconName::RefreshCw),
+                    t!("files.refresh").to_string(),
+                )
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if this.phase == Phase::Ready {
+                        this.refresh(cx);
+                    } else if !matches!(this.phase, Phase::Blocked(_)) {
+                        this.connect(window, cx);
+                    }
+                })),
+            )
+            .child(self.render_path_bar(window, cx))
+            .child(
+                tool(
+                    "files-hidden",
+                    Icon::new(if self.show_hidden {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    }),
+                    t!("files.show_hidden").to_string(),
+                )
+                .selected(self.show_hidden)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_hidden(cx))),
+            )
+            .child(
+                tool(
+                    "files-new-folder",
+                    Icon::new(RiftIcon::FolderPlus),
+                    t!("files.new_folder").to_string(),
+                )
+                .disabled(!ready)
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.new_folder(window, cx)),
+                ),
+            )
+            .child(
+                tool(
+                    "files-upload",
+                    Icon::new(RiftIcon::CloudUpload),
+                    t!("files.upload").to_string(),
+                )
+                .disabled(!ready)
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.pick_upload(window, cx)),
+                ),
+            )
+            .child(
+                tool(
+                    "files-download",
+                    Icon::new(RiftIcon::Download),
+                    t!("files.download").to_string(),
+                )
+                .disabled(!ready || !has_sel)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.download_selected(false, window, cx)
+                })),
+            )
+            .when(follow, |d| {
+                d.child(
+                    tool(
+                        "files-shell-help",
+                        Icon::new(RiftIcon::Command),
+                        t!("files.shell_help").to_string(),
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.show_shell_help(window, cx),
+                    )),
+                )
+            })
+    }
+
+    fn is_ssh(&self) -> bool {
+        !self.is_ftp()
+    }
+
+    fn render_path_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        if self.editing_path {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    Input::new(&self.path_input)
+                        .small()
+                        .aria_label(t!("files.path").to_string()),
+                )
+                .into_any_element();
+        }
+        let crumbs = path::crumbs(&self.cwd);
+        let last = crumbs.len().saturating_sub(1);
+        div()
+            .id("files-crumbs")
+            .flex_1()
+            .min_w_0()
+            .h_flex()
+            .overflow_x_hidden()
+            .gap_0p5()
+            .text_sm()
+            .children(crumbs.into_iter().enumerate().map(|(i, (label, p))| {
+                div()
+                    .h_flex()
+                    .flex_none()
+                    .when(i > 1, |d| {
+                        d.child(Icon::new(IconName::ChevronRight).xsmall().text_color(muted))
+                    })
+                    .child(
+                        Button::new(("crumb", i))
+                            .ghost()
+                            .xsmall()
+                            .label(label.clone())
+                            .selected(i == last)
+                            .accessibility_label(t!("files.go_to", path = p.as_str()).to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.load(p.clone(), None, cx)
+                            })),
+                    )
+            }))
+            .child(
+                Button::new("files-edit-path")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(RiftIcon::Pencil))
+                    .tooltip(t!("files.edit_path").to_string())
+                    .accessibility_label(t!("files.edit_path").to_string())
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.edit_path(window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let col = |id: &'static str, key: SortKey, label: String| {
+            let active = self.sort.0 == key;
+            let arrow = if self.sort.1 {
+                IconName::SortAscending
+            } else {
+                IconName::SortDescending
+            };
+            div()
+                .id(id)
+                .role(Role::ColumnHeader)
+                .aria_label(label.clone())
+                .h_flex()
+                .gap_1()
+                .cursor_pointer()
+                .child(label)
+                .when(active, |d| d.child(Icon::new(arrow).xsmall()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_sort(key, cx)))
+        };
+        div()
+            .h_flex()
+            .h(px(ROW_H))
+            .px_2()
+            .gap_2()
+            .text_xs()
+            .text_color(muted)
+            .child(
+                col("col-name", SortKey::Name, t!("files.col_name").to_string())
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                col("col-size", SortKey::Size, t!("files.col_size").to_string())
+                    .w(px(70.))
+                    .justify_end(),
+            )
+            .child(
+                col(
+                    "col-modified",
+                    SortKey::Modified,
+                    t!("files.col_modified").to_string(),
+                )
+                .w(px(120.)),
+            )
+            .child(
+                col(
+                    "col-perms",
+                    SortKey::Perms,
+                    t!("files.col_perms").to_string(),
+                )
+                .w(px(84.)),
+            )
+    }
+
+    fn render_row(&self, ix: usize, focused: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let e = &self.rows[ix];
+        let surf = super::style::surfaces(cx);
+        let theme = cx.theme();
+        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        let selected = self.selected.contains(&ix);
+        let is_cursor = self.cursor == Some(ix);
+        let icon = match e.kind {
+            EntryKind::Dir => IconName::Folder,
+            EntryKind::Symlink => IconName::ExternalLink,
+            _ => IconName::File,
+        };
+        let size = match e.kind {
+            EntryKind::Dir => String::new(),
+            _ => listing::format_size(e.size),
+        };
+        let modified = e.modified.map(listing::format_time).unwrap_or_default();
+        let perms = e
+            .perms
+            .map(|p| listing::format_perms(e.kind, p))
+            .unwrap_or_default();
+        let kind_label = match e.kind {
+            EntryKind::Dir => t!("files.kind_folder"),
+            EntryKind::Symlink => t!("files.kind_link"),
+            _ => t!("files.kind_file"),
+        };
+        let aria = format!("{}, {kind_label}, {size}, {modified}", e.name);
+        div()
+            .id(("file-row", ix))
+            .role(Role::ListBoxOption)
+            .aria_label(aria)
+            .aria_selected(selected)
+            .when(is_cursor && focused, |d| d.aria_active_descendant())
+            .h(px(ROW_H))
+            .w_full()
+            .h_flex()
+            .gap_2()
+            .px_2()
+            .rounded_sm()
+            .text_sm()
+            .text_color(fg)
+            .map(|d| {
+                if selected {
+                    d.bg(if focused {
+                        surf.selected
+                    } else {
+                        surf.selected.opacity(0.6)
+                    })
+                } else {
+                    d.hover(|s| s.bg(surf.hover))
+                }
+            })
+            .when(is_cursor && focused, |d| {
+                d.border_1().border_color(theme.ring)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    let m = ev.modifiers;
+                    this.select_to(ix, m.shift, m.control, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    if !this.selected.contains(&ix) {
+                        this.select_to(ix, false, false, cx);
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.click_count() == 2
+                    && let Some(e) = this.rows.get(ix).cloned()
+                {
+                    this.open_entry(&e, window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_flex()
+                    .gap_1p5()
+                    .child(Icon::new(icon).small().text_color(muted))
+                    .child(div().min_w_0().truncate().child(e.name.clone())),
+            )
+            .child(
+                div()
+                    .w(px(70.))
+                    .flex_none()
+                    .text_right()
+                    .text_color(muted)
+                    .child(size),
+            )
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_none()
+                    .truncate()
+                    .text_color(muted)
+                    .child(modified),
+            )
+            .child(
+                div()
+                    .w(px(84.))
+                    .flex_none()
+                    .font_family("Cascadia Mono")
+                    .text_xs()
+                    .text_color(muted)
+                    .child(perms),
+            )
+            .into_any_element()
+    }
+
+    fn row_menu(&self, menu: Menu, this: WeakEntity<Self>) -> Menu {
+        let sel = self.selection();
+        let one = sel.len() == 1;
+        let has_file = sel.iter().any(|e| e.kind != EntryKind::Dir);
+        type Act = fn(&mut FilePanelView, &mut Window, &mut Context<FilePanelView>);
+        let item = |label: String, icon: Icon, enabled: bool, f: Act| {
+            let this = this.clone();
+            MenuItem::new(label)
+                .icon(icon)
+                .disabled(!enabled)
+                .on_click(move |window, cx| {
+                    this.update(cx, |this, cx| f(this, window, cx)).ok();
+                })
+        };
+        menu.item(item(
+            t!("files.open").to_string(),
+            Icon::new(IconName::FolderOpen),
+            one,
+            |this, window, cx| this.open_cursor(window, cx),
+        ))
+        .item(item(
+            t!("files.open_in_editor").to_string(),
+            Icon::new(RiftIcon::SquarePen),
+            one && has_file,
+            |this, window, cx| this.edit_selected(window, cx),
+        ))
+        .separator()
+        .item(item(
+            t!("files.download").to_string(),
+            Icon::new(RiftIcon::Download),
+            has_file,
+            |this, window, cx| this.download_selected(false, window, cx),
+        ))
+        .item(item(
+            t!("files.download_to").to_string(),
+            Icon::new(RiftIcon::Download),
+            has_file,
+            |this, window, cx| this.download_selected(true, window, cx),
+        ))
+        .separator()
+        .item(item(
+            t!("files.rename").to_string(),
+            Icon::new(RiftIcon::Pencil),
+            one,
+            |this, window, cx| this.rename_cursor(window, cx),
+        ))
+        .item(item(
+            t!("files.chmod").to_string(),
+            Icon::new(RiftIcon::Lock),
+            !sel.is_empty() && self.can_chmod(),
+            |this, window, cx| this.chmod_selected(window, cx),
+        ))
+        .item(item(
+            t!("files.copy_path").to_string(),
+            Icon::new(IconName::Copy),
+            one,
+            |this, _, cx| this.copy_path(cx),
+        ))
+        .separator()
+        .item(item(
+            t!("files.delete").to_string(),
+            Icon::new(RiftIcon::Trash),
+            !sel.is_empty(),
+            |this, window, cx| this.delete_selected(window, cx),
+        ))
+    }
+
+    fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let focused = self.focus.contains_focused(window, cx);
+        let count = self.rows.len();
+        let body = if count == 0 {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(muted)
+                .child(if self.loading {
+                    t!("files.loading").to_string()
+                } else {
+                    t!("files.empty").to_string()
+                })
+                .into_any_element()
+        } else {
+            uniform_list(
+                "file-rows",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range.map(|ix| this.render_row(ix, focused, cx)).collect()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .into_any_element()
+        };
+        let accent = cx.theme().ring;
+        let this = cx.entity().downgrade();
+        div()
+            .id("file-list")
+            .role(Role::ListBox)
+            .aria_label(t!("files.list_label", path = self.cwd.as_str()).to_string())
+            .key_context("FileList")
+            .track_focus(&self.focus)
+            .flex_1()
+            .min_h_0()
+            .v_flex()
+            .px_1()
+            .on_key_down(cx.listener(Self::key_down))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.upload_paths(paths.paths().to_vec(), window, cx)
+            }))
+            .child(body)
+            .context_menu(move |menu, _, cx| match this.upgrade() {
+                Some(view) => view.read(cx).row_menu(menu, this.clone()),
+                None => menu,
+            })
+            .into_any_element()
+    }
+
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let surf = super::style::surfaces(cx);
+        let (muted, danger, accent) = (theme.muted_foreground, theme.danger, theme.primary);
+        let finished = self.jobs.iter().any(|j| j.state.finished());
+        let rows = self.jobs.iter().map(|job| {
+            let id = job.id;
+            let name = job.kind.name();
+            let (done, total) = job.meter.get();
+            let fraction = job.meter.fraction();
+            let status = match &job.state {
+                JobState::Queued => t!("files.job_queued").to_string(),
+                JobState::Running => match total {
+                    Some(t) => format!(
+                        "{} / {}",
+                        listing::format_size(done),
+                        listing::format_size(t)
+                    ),
+                    None => listing::format_size(done),
+                },
+                JobState::Done => t!("files.job_done").to_string(),
+                JobState::Cancelled => t!("files.job_cancelled").to_string(),
+                JobState::Failed(e) => e.clone(),
+            };
+            let failed = matches!(job.state, JobState::Failed(_));
+            let direction = if job.kind.is_upload() {
+                t!("files.job_upload")
+            } else {
+                t!("files.job_download")
+            };
+            let pct = fraction.unwrap_or(0.0);
+            div()
+                .id(("job", id))
+                .role(Role::ListItem)
+                .aria_label(format!("{direction}: {name}, {status}"))
+                .v_flex()
+                .gap_0p5()
+                .px_2()
+                .py_1()
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            Icon::new(if job.kind.is_upload() {
+                                RiftIcon::CloudUpload
+                            } else {
+                                RiftIcon::Download
+                            })
+                            .xsmall()
+                            .text_color(muted),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_color(if failed { danger } else { muted })
+                                .child(status.clone()),
+                        )
+                        .when(!job.state.finished(), |d| {
+                            let label = t!("files.cancel_job", name = name.as_str()).to_string();
+                            d.child(
+                                Button::new(("cancel-job", id))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip(label.clone())
+                                    .accessibility_label(label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.cancel_job(id, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .when(job.state == JobState::Running, |d| {
+                    d.child(
+                        div()
+                            .id(("job-progress", id))
+                            .role(Role::ProgressIndicator)
+                            .aria_label(name.clone())
+                            .aria_numeric_value(f64::from(pct) * 100.0)
+                            .h(px(3.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(surf.divider)
+                            .child(div().h_full().rounded_full().bg(accent).w(relative(pct))),
+                    )
+                })
+        });
+        Some(
+            div()
+                .flex_none()
+                .v_flex()
+                .border_t_1()
+                .border_color(surf.layer_border)
+                .child(
+                    div()
+                        .h_flex()
+                        .px_2()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(div().flex_1().child(t!("files.queue").to_string()))
+                        .when(finished, |d| {
+                            d.child(
+                                Button::new("clear-jobs")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t!("files.clear_finished").to_string())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.clear_finished(cx)
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("job-list")
+                        .role(Role::List)
+                        .aria_label(t!("files.queue").to_string())
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        match &self.phase {
+            Phase::Ready => div()
+                .flex_1()
+                .min_h_0()
+                .v_flex()
+                .child(self.render_header(cx))
+                .child(self.render_list(window, cx))
+                .into_any_element(),
+            Phase::Connecting => div()
+                .p_3()
+                .text_sm()
+                .text_color(muted)
+                .child(t!("files.connecting", name = self.name.as_str()).to_string())
+                .into_any_element(),
+            Phase::Failed(msg) => div()
+                .p_3()
+                .v_flex()
+                .gap_2()
+                .text_sm()
+                .child(div().text_color(danger).child(msg.clone()))
+                .child(
+                    div().child(
+                        Button::new("files-retry")
+                            .small()
+                            .label(t!("files.retry").to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.connect(window, cx)
+                            })),
+                    ),
+                )
+                .into_any_element(),
+            Phase::Blocked(msg) => div()
+                .p_3()
+                .text_sm()
+                .text_color(danger)
+                .child(msg.clone())
+                .into_any_element(),
+        }
+    }
+}
+
+impl Render for FilePanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (danger, muted) = (theme.danger, theme.muted_foreground);
+        let surf = super::style::surfaces(cx);
+        let follow_hint = self.is_ssh()
+            && self.phase == Phase::Ready
+            && self.workspace.read(cx).config.settings.follow_terminal_dir
+            && self.followed.is_none();
+        div()
+            .id("file-panel")
+            .role(Role::Region)
+            .aria_label(t!("files.panel_label", name = self.name.as_str()).to_string())
+            .size_full()
+            .v_flex()
+            .when(self.is_ftp(), |d| d.bg(surf.layer))
+            .child(self.render_toolbar(window, cx))
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .id("files-error")
+                        .role(Role::Alert)
+                        .h_flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(div().flex_1().child(err))
+                        .child(
+                            Button::new("files-error-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label(t!("files.dismiss").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(follow_hint, |d| {
+                d.child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(div().flex_1().child(t!("files.follow_waiting").to_string()))
+                        .child(
+                            Button::new("files-follow-help")
+                                .ghost()
+                                .xsmall()
+                                .label(t!("files.shell_help").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.show_shell_help(window, cx)
+                                })),
+                        ),
+                )
+            })
+            .child(self.render_body(window, cx))
+            .children(self.render_queue(cx))
+    }
+}
+
+impl Drop for FilePanelView {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            job.cancel.cancel();
+        }
+        // Editors may still hold a file open; whatever is left goes when
+        // Rift quits (or with the next run's sweep).
+        if let Some(dir) = self.edit_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Log out politely (FTP QUIT, SFTP channel close) off the UI thread.
+        let browse = self.browse.take();
+        let xfer = self.xfer.clone();
+        runtime::get().spawn(async move {
+            if let Some(b) = browse.and_then(|b| Arc::try_unwrap(b).ok()) {
+                b.into_inner().close().await;
+            }
+            if let Some(x) = xfer.lock().await.take() {
+                x.close().await;
+            }
+        });
+    }
+}
+
+/// Answer of a [`three_way`] question.
+#[derive(Clone, Copy)]
+enum Choice {
+    Yes,
+    /// Yes for this and every other pending question.
+    YesAll,
+    No,
+}
+
+type Answer = Rc<dyn Fn(Choice, &mut Window, &mut App)>;
+
+/// The job again, now allowed to replace the remote file.
+fn forced(kind: JobKind) -> JobKind {
+    match kind {
+        JobKind::Upload { local, remote, .. } => JobKind::Upload {
+            local,
+            remote,
+            overwrite: true,
+        },
+        JobKind::EditSave {
+            edit,
+            remote,
+            local,
+            known,
+            local_stamp,
+            ..
+        } => JobKind::EditSave {
+            edit,
+            remote,
+            local,
+            known,
+            local_stamp,
+            force: true,
+        },
+        other => other,
+    }
+}
+
+/// Dialog with "Skip" and a danger `yes` button (plus "for all" when more
+/// questions wait). `answer` runs once; closing counts as "Skip".
+fn three_way(
+    window: &mut Window,
+    cx: &mut App,
+    title: String,
+    body: String,
+    yes: String,
+    more: bool,
+    answer: Answer,
+) {
+    let done = Rc::new(std::cell::Cell::new(false));
+    let once = {
+        let done = done.clone();
+        Rc::new(move |c: Choice, window: &mut Window, cx: &mut App| {
+            if !done.replace(true) {
+                answer(c, window, cx);
+            }
+        })
+    };
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (a, b, c, closed) = (once.clone(), once.clone(), once.clone(), once.clone());
+        dialog
+            .title(title.clone())
+            .w(px(460.))
+            .bg(cx.theme().popover)
+            .child(div().text_sm().child(body.clone()))
+            .footer(
+                div()
+                    .h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("q-no")
+                            .label(t!("files.skip").to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                window.close_dialog(cx);
+                                a(Choice::No, window, cx);
+                            }),
+                    )
+                    .when(more, |d| {
+                        d.child(
+                            Button::new("q-all")
+                                .danger()
+                                .label(t!("files.overwrite_all").to_string())
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    window.close_dialog(cx);
+                                    b(Choice::YesAll, window, cx);
+                                }),
+                        )
+                    })
+                    .child(Button::new("q-yes").danger().label(yes.clone()).on_click(
+                        move |_: &ClickEvent, window, cx| {
+                            window.close_dialog(cx);
+                            c(Choice::Yes, window, cx);
+                        },
+                    )),
+            )
+            .on_close(move |_: &ClickEvent, window, cx| closed(Choice::No, window, cx))
+    });
+}
+
+/// Snippets that make a shell report its folder (OSC 7), for the user to
+/// add to their rc file themselves. Rift never changes remote files.
+const SHELL_SNIPPETS: &[(&str, &str, &str)] = &[
+    (
+        "bash",
+        "~/.bashrc",
+        r#"PROMPT_COMMAND='printf "\033]7;file://%s%s\033\\" "$HOSTNAME" "$PWD"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}""#,
+    ),
+    (
+        "zsh",
+        "~/.zshrc",
+        r#"autoload -Uz add-zsh-hook; _rift_osc7() { printf '\e]7;file://%s%s\e\\' "$HOST" "$PWD" }; add-zsh-hook precmd _rift_osc7"#,
+    ),
+    (
+        "fish",
+        "~/.config/fish/config.fish",
+        r#"function __rift_osc7 --on-event fish_prompt; printf '\e]7;file://%s%s\e\\' (hostname) "$PWD"; end"#,
+    ),
+];
+
+fn shell_help(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let muted = cx.theme().muted_foreground;
+        let surf = super::style::surfaces(cx);
+        dialog
+            .title(t!("files.shell_help").to_string())
+            .w(px(640.))
+            .bg(cx.theme().popover)
+            .child(
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .text_sm()
+                    .child(t!("files.shell_help_body").to_string())
+                    .children(
+                        SHELL_SNIPPETS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (shell, rc, code))| {
+                                let label = t!("files.copy_snippet", shell = *shell).to_string();
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .gap_2()
+                                            .child(div().font_semibold().child(*shell))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(*rc),
+                                            )
+                                            .child(
+                                                Button::new(("copy-snippet", i))
+                                                    .xsmall()
+                                                    .icon(IconName::Copy)
+                                                    .label(t!("files.copy").to_string())
+                                                    .accessibility_label(label)
+                                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                (*code).to_string(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(surf.card)
+                                            .font_family("Cascadia Mono")
+                                            .text_xs()
+                                            .child(SharedString::from(*code)),
+                                    )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("files.shell_help_note").to_string()),
+                    ),
+            )
+    });
+}
+
+/// The user's Downloads folder (Explorer's setting), else
+/// `%USERPROFILE%\Downloads`.
+fn downloads_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+        if let Ok(k) = windows_registry::CURRENT_USER.open(key)
+            && let Ok(p) = k.get_string("{374DE290-123F-4565-9164-39C4925E467B}")
+        {
+            let p = PathBuf::from(p);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
+    p.is_dir().then_some(p)
+}

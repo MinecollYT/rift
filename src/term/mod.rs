@@ -5,6 +5,7 @@ pub mod core;
 pub mod highlight;
 pub mod input;
 pub mod log;
+pub mod osc7;
 pub mod search;
 pub mod snapshot;
 pub mod view;

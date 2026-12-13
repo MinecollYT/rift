@@ -1,6 +1,6 @@
 //! File transfer backends: SFTP on an open SSH session and FTP / FTPS.
 //!
-//! Only the backend exists so far; the file panel is planned (see the spec).
+//! The file panel (`ui::files`) drives it.
 //! Everything here is async and runs on the shared tokio runtime
 //! (`ssh::runtime`), never on the UI thread and never at startup.
 //!
@@ -9,11 +9,11 @@
 //! `.rift-part` temp file and the path checks of [`download`] and
 //! [`upload`]. Names the server sends are untrusted (see [`path`]).
 
-// The file panel that drives this is not built yet.
-#![allow(dead_code)]
-
+pub mod edit;
 pub mod ftp;
+pub mod listing;
 pub mod path;
+pub mod remote;
 pub mod sftp;
 mod tls;
 
@@ -53,6 +53,8 @@ pub struct Entry {
     pub kind: EntryKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// POSIX permission bits (`0o755`), when the server reports them.
+    pub perms: Option<u32>,
 }
 
 /// Why a transfer action failed. Never carries a password.
@@ -90,6 +92,9 @@ pub enum TransferError {
     },
     /// TLS failed for another reason (no common version, server refused AUTH TLS).
     Tls(String),
+    /// The FTP server's listing of this folder does not say which entries
+    /// are links, so a recursive delete is refused.
+    NoTypeInfo(String),
 }
 
 impl TransferError {
@@ -111,6 +116,7 @@ impl TransferError {
             }
             Self::CertMismatch { .. } => t!("transfer.err.cert_mismatch").into(),
             Self::Tls(e) => t!("transfer.err.tls", error = e).into(),
+            Self::NoTypeInfo(p) => t!("transfer.err.no_type_info", path = p).into(),
         }
     }
 }
@@ -269,6 +275,24 @@ pub async fn download<T: FileTransfer>(
     let name = path::remote_file_name(remote);
     let target =
         path::local_target(dir, name).ok_or_else(|| TransferError::UnsafeName(name.into()))?;
+    download_to(t, remote, &target, cancel, on_progress).await
+}
+
+/// [`download`] into the exact local path `target`, which the caller made
+/// safe (a checked name in a folder it owns). Same rules: never overwrites,
+/// `<target>.rift-part` until complete, part file removed on error.
+pub async fn download_to<T: FileTransfer>(
+    t: &mut T,
+    remote: &str,
+    target: &Path,
+    cancel: &Cancel,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<PathBuf, TransferError> {
+    let target = target.to_path_buf();
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(TransferError::UnsafeName(target.display().to_string()));
+    };
+    let name = name.to_string_lossy();
     if target.exists() {
         return Err(TransferError::LocalExists(target));
     }
@@ -324,6 +348,7 @@ pub async fn download<T: FileTransfer>(
 /// replaces the target only when complete, so a failed or cancelled upload
 /// never touches an existing remote file; it removes only its own part file
 /// (best effort).
+#[cfg_attr(not(test), allow(dead_code, reason = "the panel uploads by full path"))]
 pub async fn upload<T: FileTransfer>(
     t: &mut T,
     local: &Path,
@@ -337,6 +362,24 @@ pub async fn upload<T: FileTransfer>(
         .ok_or_else(|| TransferError::UnsafeName(local.display().to_string()))?;
     let remote =
         path::remote_join(dir, name).ok_or_else(|| TransferError::BadRemotePath(name.into()))?;
+    upload_to(t, local, &remote, cancel, on_progress).await
+}
+
+/// [`upload`] to the exact remote path `remote` (the edited file goes back
+/// under its original name, whatever its local temp name is).
+pub async fn upload_to<T: FileTransfer>(
+    t: &mut T,
+    local: &Path,
+    remote: &str,
+    cancel: &Cancel,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<String, TransferError> {
+    if !path::remote_path_ok(remote) || path::remote_file_name(remote).is_empty() {
+        return Err(TransferError::BadRemotePath(
+            remote.escape_debug().to_string(),
+        ));
+    }
+    let remote = remote.to_string();
     let part = format!("{remote}{PART_SUFFIX}");
     let file = tokio::fs::File::open(local).await?;
     let meta = file.metadata().await?;

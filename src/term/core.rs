@@ -54,6 +54,9 @@ pub struct TermCore {
     replies: Replies,
     /// Bumped whenever the grid content may have moved (output, resize).
     generation: u64,
+    /// Watches the output for OSC 7 (current folder, see `osc7`).
+    osc7: super::osc7::Scanner,
+    cwd: super::osc7::CwdSignal,
 }
 
 /// alacritty asserts on degenerate sizes, so clamp to its minimum.
@@ -77,6 +80,8 @@ impl TermCore {
             parser: Processor::new(),
             replies,
             generation: 0,
+            osc7: super::osc7::Scanner::default(),
+            cwd: super::osc7::CwdSignal::default(),
         }
     }
 
@@ -84,6 +89,17 @@ impl TermCore {
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
         self.generation = self.generation.wrapping_add(1);
+        if let Some(cwd) = self.osc7.feed(bytes)
+            && let Ok(mut slot) = self.cwd.lock()
+        {
+            *slot = Some(cwd);
+        }
+    }
+
+    /// Folder last reported by the shell through OSC 7. Shared so the file
+    /// panel can read it without locking the terminal.
+    pub fn cwd_signal(&self) -> super::osc7::CwdSignal {
+        self.cwd.clone()
     }
 
     /// Changes whenever output or a resize may have moved the grid content,
