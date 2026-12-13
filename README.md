@@ -160,10 +160,20 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 ## Performance
 
 **Start.** Measured with the release build on the development PC (Windows 11): cold start to the
-first painted frame with **500 connections in 20 folders** takes **about 290 ms** (median of 5 runs:
-255, 270, 288, 292, 320 ms). Nothing slow runs on the startup path (no network, no key decryption, no disk scan); the update
-check starts 5 s later in the background. Start `rift.exe` from a console to see the
+first painted frame with **500 connections in 20 folders** takes **about 260 ms** (median of 11
+runs). About 11 ms of that is Rift's own code, the rest is Direct3D and GPU driver setup inside
+GPUI. Nothing slow runs on the startup path (no network, no key decryption, no disk scan); the
+update check starts 5 s later in the background. Start `rift.exe` from a console to see the
 `first frame after N ms` line.
+
+**Idle.** About 0.3 to 0.6 % of one CPU core and 22 to 25 MB private working set, with 0 to 5
+open sessions. The cursor only blinks in the active window.
+
+**Typing and output.** Typed keys go to the network without waiting for the terminal parser;
+echo round trip over loopback is about 70 µs. Output is parsed at about 100 MiB/s off the UI
+thread and drawn with the next frame.
+
+All numbers, before/after and how to reproduce: [docs/perf.md](docs/perf.md).
 
 **Connect.** The tab opens in the click that starts the connection. With 50 ms network latency a
 password login takes about 370 ms and an Ed25519 key login about 435 ms until the shell is ready
