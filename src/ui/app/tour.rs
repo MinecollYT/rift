@@ -446,9 +446,9 @@ impl Tour {
                 SettingsPage::Identities => {
                     self.scroll(cx, 0.7, 0.6, 5000.);
                     self.wait(cx, 300).await;
-                    self.click(cx, 1209., 405., MouseButton::Left).await;
+                    self.click(cx, 1209., 503., MouseButton::Left).await;
                     self.shot(cx, "12_keys_details_open").await;
-                    self.click(cx, 1209., 405., MouseButton::Left).await;
+                    self.click(cx, 1209., 503., MouseButton::Left).await;
                     self.click(cx, 1130., 229., MouseButton::Left).await;
                     self.shot(cx, "12_identity_editor").await;
                     self.reset(cx).await;

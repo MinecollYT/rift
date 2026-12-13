@@ -324,7 +324,7 @@ impl Render for PermsEditor {
             .items_center()
             .child(div().text_sm().child(t!("files.perms.octal").to_string()))
             .child(
-                div().w(px(90.)).child(
+                div().w(px(120.)).child(
                     Input::new(&self.octal)
                         .aria_label(t!("files.perms.octal").to_string())
                         .font_family("Cascadia Mono"),

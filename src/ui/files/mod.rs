@@ -1861,7 +1861,7 @@ impl FilePanelView {
             label: t!("files.show_hidden").to_string(),
             enabled: true,
             pressed: Some(self.show_hidden),
-            key: None,
+            key: Some(t!("files.key_show_hidden").to_string()),
             run: |this, _, cx| this.toggle_hidden(cx),
         }];
         if self.can_follow() {
@@ -1891,7 +1891,7 @@ impl FilePanelView {
                 label: t!("files.upload").to_string(),
                 enabled: ready,
                 pressed: None,
-                key: None,
+                key: Some(t!("files.key_upload").to_string()),
                 run: |this, window, cx| this.pick_upload(window, cx),
             },
             Tool {
@@ -1900,7 +1900,7 @@ impl FilePanelView {
                 label: t!("files.download").to_string(),
                 enabled: ready && self.selection().iter().any(|e| e.kind != EntryKind::Dir),
                 pressed: None,
-                key: None,
+                key: Some(t!("files.key_download").to_string()),
                 run: |this, window, cx| this.download_selected(false, window, cx),
             },
             Tool {
@@ -1909,7 +1909,7 @@ impl FilePanelView {
                 label: t!("files.open_in_editor").to_string(),
                 enabled: ready && one_file,
                 pressed: None,
-                key: None,
+                key: Some(t!("files.key_open_in_editor").to_string()),
                 run: |this, window, cx| this.edit_selected(window, cx),
             },
             Tool {
@@ -2325,19 +2325,25 @@ impl FilePanelView {
             one,
             |this, window, cx| this.open_cursor(window, cx),
         ))
-        .item(item(
-            t!("files.open_in_editor").to_string(),
-            Icon::new(RiftIcon::SquarePen),
-            one && has_file,
-            |this, window, cx| this.edit_selected(window, cx),
-        ))
+        .item(
+            item(
+                t!("files.open_in_editor").to_string(),
+                Icon::new(RiftIcon::SquarePen),
+                one && has_file,
+                |this, window, cx| this.edit_selected(window, cx),
+            )
+            .shortcut(t!("files.key_open_in_editor").to_string()),
+        )
         .separator()
-        .item(item(
-            t!("files.download").to_string(),
-            Icon::new(RiftIcon::Download),
-            has_file,
-            |this, window, cx| this.download_selected(false, window, cx),
-        ))
+        .item(
+            item(
+                t!("files.download").to_string(),
+                Icon::new(RiftIcon::Download),
+                has_file,
+                |this, window, cx| this.download_selected(false, window, cx),
+            )
+            .shortcut(t!("files.key_download").to_string()),
+        )
         .item(item(
             t!("files.download_to").to_string(),
             Icon::new(RiftIcon::Download),

@@ -2424,7 +2424,12 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                 .into_any_element()
         })),
     );
-    row.description = Some(dir);
+    // A disabled button shows no tooltip everywhere: say why in the row too.
+    row.description = Some(if crate::platform::portable_mode() {
+        format!("{dir}\n{}", t!("settings.storage.portable"))
+    } else {
+        dir
+    });
     Page::new(vec![Section::new().desc("settings.storage.hint").row(row)])
 }
 
