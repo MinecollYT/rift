@@ -22,6 +22,7 @@ pub mod quick_connect;
 pub mod rdp_view;
 pub mod reach;
 pub mod settings;
+pub mod shortcut_recorder;
 pub mod sidebar;
 pub mod style;
 pub mod tab_window;

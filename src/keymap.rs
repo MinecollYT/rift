@@ -303,19 +303,302 @@ fn normalized_strokes(keys: &str) -> Vec<String> {
     keys.split_whitespace().map(str::to_lowercase).collect()
 }
 
-/// True if `binding` is a non-empty sequence of keystrokes GPUI can parse.
+/// Key names GPUI reports on Windows for keys that type no character (see
+/// `parse_immutable` in gpui-windows), plus Rift's physical `plus` / `minus`.
+/// Any other key must be a single character.
+const NAMED_KEYS: &[&str] = &[
+    "space",
+    "backspace",
+    "enter",
+    "tab",
+    "up",
+    "down",
+    "right",
+    "left",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "back",
+    "forward",
+    "escape",
+    "insert",
+    "delete",
+    "menu",
+    "plus",
+    "minus",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    "f13",
+    "f14",
+    "f15",
+    "f16",
+    "f17",
+    "f18",
+    "f19",
+    "f20",
+    "f21",
+    "f22",
+    "f23",
+    "f24",
+];
+
+/// True if `binding` is a non-empty sequence of keystrokes GPUI can parse
+/// and that a key press can produce: the key must be one character or a
+/// known key name (a typo like `strg-alt-d` or `ctrl+alt+d` read as one
+/// long key name would never fire).
 pub fn is_valid_binding(binding: &str) -> bool {
-    let (strokes, _) = to_gpui(binding);
-    if strokes.trim().is_empty() {
+    if binding.trim().is_empty() {
         return false;
     }
-    for stroke in strokes.split_whitespace() {
-        match gpui::Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Windows) {
-            Ok(k) if !k.key.is_empty() => {}
-            _ => return false,
+    binding.split_whitespace().all(|stroke| {
+        let (_, key) = split_stroke(stroke);
+        let lower = key.to_ascii_lowercase();
+        let key_ok = key.chars().count() == 1 || NAMED_KEYS.contains(&lower.as_str());
+        let (gpui_stroke, _) = to_gpui(stroke);
+        key_ok
+            && matches!(
+                gpui::Keystroke::parse_with_os(&gpui_stroke, gpui::OperatingSystem::Windows),
+                Ok(k) if !k.key.is_empty()
+            )
+    })
+}
+
+/// Splits one keystroke into its modifier part (with the trailing `-`) and
+/// its key. A trailing `-` is the minus key itself (`ctrl--`).
+fn split_stroke(stroke: &str) -> (&str, &str) {
+    match stroke.rfind('-') {
+        Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
+        Some(i) if i > 0 && stroke[..i].ends_with('-') => stroke.split_at(i),
+        Some(0) if stroke.len() == 1 => ("", stroke),
+        Some(i) => (&stroke[..=i], ""),
+        None => ("", stroke),
+    }
+}
+
+/// Modifier spellings accepted when typing a shortcut, English and German
+/// (the key caps say "Strg" and "Umschalt"), mapped to Rift's names.
+/// `altgr` is Ctrl+Alt on Windows.
+fn modifier_alias(word: &str) -> Option<&'static [&'static str]> {
+    Some(match word.to_lowercase().as_str() {
+        "ctrl" | "control" | "ctl" | "strg" => &["ctrl"],
+        "alt" | "option" | "opt" => &["alt"],
+        "altgr" => &["ctrl", "alt"],
+        "shift" | "umschalt" | "umsch" => &["shift"],
+        "win" | "super" | "cmd" | "meta" | "windows" => &["win"],
+        "fn" => &["fn"],
+        _ => return None,
+    })
+}
+
+/// Key spellings accepted when typing a shortcut, mapped to GPUI's names.
+fn key_alias(word: &str) -> Option<&'static str> {
+    Some(match word.to_lowercase().as_str() {
+        "esc" => "escape",
+        "del" | "entf" => "delete",
+        "ins" | "einfg" => "insert",
+        "return" | "eingabe" => "enter",
+        "pos1" => "home",
+        "ende" => "end",
+        "pgup" | "bildauf" => "pageup",
+        "pgdn" | "pgdown" | "bildab" => "pagedown",
+        "leer" | "leertaste" => "space",
+        "bksp" | "rücktaste" => "backspace",
+        _ => return None,
+    })
+}
+
+/// Rewrites a typed shortcut into Rift's syntax: `Strg+Alt+D` and
+/// `alt-strg-d` both become `ctrl-alt-d` (modifiers lower case in a fixed
+/// order, `+` accepted as separator, German and common aliases mapped).
+/// Strokes it does not understand are kept as typed, so the validator
+/// rejects them with the user's own text. Whitespace is collapsed.
+pub fn normalize_input(text: &str) -> String {
+    text.split_whitespace()
+        .map(normalize_stroke)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_stroke(stroke: &str) -> String {
+    // `+` separates when the stroke has no `-` separator ("ctrl+alt+d",
+    // "ctrl++" for the plus character); "ctrl-+" keeps `+` as the key.
+    let dash_sep = stroke.len() > 1 && stroke[..stroke.len() - 1].contains('-');
+    let swap = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '+' => '-',
+                '-' => '+',
+                c => c,
+            })
+            .collect()
+    };
+    let (mods, key) = if stroke.len() > 1 && stroke.contains('+') && !dash_sep {
+        let swapped = swap(stroke);
+        let (m, k) = split_stroke(&swapped);
+        (m.to_string(), swap(k))
+    } else {
+        let (m, k) = split_stroke(stroke);
+        (m.to_string(), k.to_string())
+    };
+    if key.is_empty() {
+        return stroke.to_string();
+    }
+    let mut flags = [false; 5];
+    const ORDER: [&str; 5] = ["ctrl", "alt", "shift", "win", "fn"];
+    for word in mods.split('-').filter(|w| !w.is_empty()) {
+        let Some(names) = modifier_alias(word) else {
+            return stroke.to_string();
+        };
+        for name in names {
+            if let Some(i) = ORDER.iter().position(|o| o == name) {
+                flags[i] = true;
+            }
         }
     }
-    true
+    let key = key_alias(&key)
+        .map(str::to_string)
+        .or_else(|| {
+            let lower = key.to_ascii_lowercase();
+            NAMED_KEYS.contains(&lower.as_str()).then_some(lower)
+        })
+        .unwrap_or(key);
+    // Key caps print letters upper case; GPUI would read "D" as shift-d.
+    let key = if key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    };
+    let mut out = String::new();
+    for (i, name) in ORDER.iter().enumerate() {
+        if flags[i] {
+            out.push_str(name);
+            out.push('-');
+        }
+    }
+    out.push_str(&key);
+    out
+}
+
+/// A pressed key in Rift's binding syntax (`ctrl-alt-d`), or `None` for a
+/// lone modifier. GPUI already folds Shift into shifted characters for
+/// number and punctuation keys (`shift-1` arrives as `!`), so this matches
+/// what the same key press is compared against when the binding fires.
+pub fn binding_from_keystroke(k: &gpui::Keystroke) -> Option<String> {
+    if k.key.is_empty() || k.is_modifier_key() {
+        return None;
+    }
+    let m = &k.modifiers;
+    let mut out = String::new();
+    for (on, name) in [
+        (m.control, "ctrl-"),
+        (m.alt, "alt-"),
+        (m.shift, "shift-"),
+        (m.platform, "win-"),
+        (m.function, "fn-"),
+    ] {
+        if on {
+            out.push_str(name);
+        }
+    }
+    out.push_str(&k.key);
+    Some(out)
+}
+
+/// Strokes of `binding` that hold Ctrl+Alt and therefore are AltGr on
+/// Windows, with the character AltGr types on that key in the current
+/// layout (`lookup(key, shift)`). GPUI gives typed text priority over key
+/// bindings in the terminal and in text fields, so there such a shortcut
+/// types the character instead (`ctrl-alt-q` is `@` on a German keyboard).
+pub fn altgr_chars(
+    binding: &str,
+    lookup: impl Fn(&str, bool) -> Option<char>,
+) -> Vec<(String, char)> {
+    binding
+        .split_whitespace()
+        .filter_map(|stroke| {
+            let (mods, key) = split_stroke(stroke);
+            let mods: Vec<String> = mods
+                .split('-')
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let has = |m: &str| mods.iter().any(|w| w == m);
+            if !(has("ctrl") && has("alt")) || has("win") || key.is_empty() {
+                return None;
+            }
+            lookup(key, has("shift")).map(|c| (stroke.to_string(), c))
+        })
+        .collect()
+}
+
+/// The character Ctrl+Alt (AltGr) plus `key` types on the keyboard layout
+/// of the calling (UI) thread, if any.
+#[cfg(windows)]
+pub fn layout_altgr_char(key: &str, shift: bool) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW, ToUnicodeEx, VK_CONTROL, VK_LCONTROL,
+        VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RMENU, VK_SHIFT, VkKeyScanExW,
+    };
+    let lower = key.to_ascii_lowercase();
+    // SAFETY: plain Win32 calls on stack buffers of the documented sizes.
+    unsafe {
+        let hkl = GetKeyboardLayout(0);
+        let vk = match lower.as_str() {
+            "plus" => u32::from(VK_OEM_PLUS),
+            "minus" => u32::from(VK_OEM_MINUS),
+            _ => {
+                let mut chars = key.chars();
+                let c = chars.next()?;
+                if chars.next().is_some() {
+                    return None; // named keys type no AltGr characters
+                }
+                let mut units = [0u16; 2];
+                if c.encode_utf16(&mut units).len() != 1 {
+                    return None;
+                }
+                let scan = VkKeyScanExW(units[0], hkl);
+                if scan == -1 {
+                    return None;
+                }
+                (scan as u16 & 0xff) as u32
+            }
+        };
+        let mut state = [0u8; 256];
+        for k in [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU] {
+            state[usize::from(k)] = 0x80;
+        }
+        if shift {
+            state[usize::from(VK_SHIFT)] = 0x80;
+        }
+        let scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
+        let mut buf = [0u16; 8];
+        // Flag 4: do not change the keyboard state (no dead key left behind).
+        let n = ToUnicodeEx(vk, scan, state.as_ptr(), buf.as_mut_ptr(), 8, 4, hkl);
+        let n = n.unsigned_abs() as usize;
+        if n == 0 {
+            return None;
+        }
+        char::decode_utf16(buf[..n].iter().copied())
+            .next()?
+            .ok()
+            .filter(|c| !c.is_control())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn layout_altgr_char(_key: &str, _shift: bool) -> Option<char> {
+    None
 }
 
 /// Translates a Rift binding to GPUI syntax. Returns the keystrokes and
@@ -618,5 +901,91 @@ mod tests {
         assert!(!is_valid_binding(""));
         assert!(!is_valid_binding("ctrl-"));
         assert!(!is_valid_binding("ctrl-shift-"));
+        assert!(is_valid_binding("ctrl-alt-d"));
+        assert!(is_valid_binding("ctrl--"));
+        assert!(is_valid_binding("ctrl-alt-ö"));
+        assert!(is_valid_binding("ctrl-shift-pageup"));
+        // German spelling or `+` taken literally used to pass as one long
+        // key name that no key press ever produces.
+        assert!(!is_valid_binding("strg-alt-d"));
+        assert!(!is_valid_binding("strg+alt+d"));
+        assert!(!is_valid_binding("ctrl-foo"));
+        assert!(!is_valid_binding("ctrl"));
+    }
+
+    #[test]
+    fn typed_spellings_are_normalized() {
+        for (typed, want) in [
+            ("ctrl-alt-d", "ctrl-alt-d"),
+            ("strg-alt-d", "ctrl-alt-d"),
+            ("Strg+Alt+D", "ctrl-alt-d"),
+            ("alt+strg+d", "ctrl-alt-d"),
+            ("AltGr+Q", "ctrl-alt-q"),
+            ("Strg+Umschalt+T", "ctrl-shift-t"),
+            ("ctrl+shift+pageup", "ctrl-shift-pageup"),
+            ("Ctrl+Entf", "ctrl-delete"),
+            ("ctrl++", "ctrl-+"),
+            ("ctrl+-", "ctrl--"),
+            ("ctrl-+", "ctrl-+"),
+            ("ctrl--", "ctrl--"),
+            ("alt-shift-plus", "alt-shift-plus"),
+            ("  Strg+B   c ", "ctrl-b c"),
+            ("ctrl-b %", "ctrl-b %"),
+            ("F11", "f11"),
+        ] {
+            assert_eq!(normalize_input(typed), want, "{typed:?}");
+            assert!(is_valid_binding(want), "{want:?}");
+        }
+        // Not understood: kept as typed, so the error shows the user's text.
+        assert_eq!(normalize_input("hyper-d"), "hyper-d");
+        assert_eq!(normalize_input("ctrl-"), "ctrl-");
+        assert!(!is_valid_binding(&normalize_input("hyper-d")));
+    }
+
+    #[test]
+    fn keystroke_to_binding() {
+        let ks = |s| Keystroke::parse_with_os(s, OperatingSystem::Windows).unwrap();
+        assert_eq!(
+            binding_from_keystroke(&ks("alt-ctrl-d")).as_deref(),
+            Some("ctrl-alt-d")
+        );
+        assert_eq!(
+            binding_from_keystroke(&ks("shift-win-left")).as_deref(),
+            Some("shift-win-left")
+        );
+        assert_eq!(
+            binding_from_keystroke(&ks("ctrl--")).as_deref(),
+            Some("ctrl--")
+        );
+        assert_eq!(binding_from_keystroke(&ks("f5")).as_deref(), Some("f5"));
+        assert_eq!(binding_from_keystroke(&ks("shift")), None);
+        assert_eq!(binding_from_keystroke(&ks("control")), None);
+    }
+
+    #[test]
+    fn altgr_strokes_found_with_the_layout_lookup() {
+        // A German layout: AltGr+Q is @, AltGr+2 is ², nothing on D.
+        let german = |key: &str, _shift: bool| match key {
+            "q" => Some('@'),
+            "2" => Some('²'),
+            _ => None,
+        };
+        assert!(altgr_chars("ctrl-alt-d", german).is_empty());
+        assert_eq!(
+            altgr_chars("ctrl-alt-q", german),
+            vec![("ctrl-alt-q".to_string(), '@')]
+        );
+        assert_eq!(
+            altgr_chars("ctrl-b ctrl-alt-2", german),
+            vec![("ctrl-alt-2".to_string(), '²')]
+        );
+        // Ctrl or Alt alone, or with Win, is no AltGr.
+        assert!(altgr_chars("alt-q", german).is_empty());
+        assert!(altgr_chars("ctrl-q", german).is_empty());
+        assert!(altgr_chars("ctrl-alt-win-q", german).is_empty());
+        // Shift is passed on.
+        let shifted = |_: &str, shift: bool| shift.then_some('x');
+        assert!(altgr_chars("ctrl-alt-q", shifted).is_empty());
+        assert_eq!(altgr_chars("ctrl-alt-shift-q", shifted).len(), 1);
     }
 }

@@ -214,6 +214,10 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   [docs/presets.md](docs/presets.md).
 - Every shortcut can be changed or unbound; your changes stay on top of the preset. Clashes are
   shown, changed bindings can be reset one by one.
+- Shortcuts (actions and macros) are typed (`ctrl-alt-d`, also `Strg+Alt+D`) or recorded with the
+  keyboard button next to the field: press the keys, a second key within a second makes a
+  sequence. Ctrl+Alt shortcuts that type a character on your layout (AltGr, e.g. `ctrl-alt-q` is
+  `@` on German keyboards) get a warning, since the character wins in the terminal.
 
 ### Profiles and settings
 

@@ -28,6 +28,7 @@ use gpui_component::{
 use rust_i18n::t;
 
 use super::icons::RiftIcon;
+use super::shortcut_recorder::{Recorded, ShortcutField, ShortcutRecorder};
 use super::{conn_icons, icon_picker, settings};
 use crate::macros;
 use crate::model::{Action, Macro};
@@ -316,6 +317,7 @@ pub struct MacroEditor {
     name: Entity<InputState>,
     text: Entity<TextareaState>,
     shortcut: Entity<InputState>,
+    recorder: Entity<ShortcutRecorder>,
     enter: bool,
     icon: Option<String>,
     keymap: Keymap,
@@ -404,8 +406,13 @@ impl MacroEditor {
                 .placeholder("ctrl-alt-1")
                 .default_value(mac.shortcut.clone().unwrap_or_default())
         });
+        let recorder = cx.new(|cx| ShortcutRecorder::new(shortcut.clone(), window, cx));
         // Warnings follow the typing.
         let subs = vec![
+            cx.subscribe(&recorder, |this, _, _: &Recorded, cx| {
+                this.error = None;
+                cx.notify();
+            }),
             cx.subscribe(&text, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -422,6 +429,7 @@ impl MacroEditor {
             name,
             text,
             shortcut,
+            recorder,
             enter: mac.enter,
             icon: mac.icon,
             keymap,
@@ -476,12 +484,13 @@ impl MacroEditor {
                 .iter()
                 .map(|n| t!("macros.clash_macro", name = n).to_string()),
         );
-        (!all.is_empty()).then(|| {
-            (
+        if !all.is_empty() {
+            return Some((
                 t!("settings.shortcut_clash", actions = all.join(", ")).to_string(),
                 false,
-            )
-        })
+            ));
+        }
+        settings::altgr_note(&keys).map(|text| (text, false))
     }
 
     fn icon_button(&self, cx: &mut Context<Self>) -> Button {
@@ -573,12 +582,9 @@ impl Render for MacroEditor {
                     .label(l("macros.shortcut"))
                     .description(l("macros.shortcut_hint"))
                     .child(
-                        div().w(px(240.)).child(
-                            Input::new(&self.shortcut)
-                                .id("macro-shortcut")
-                                .cleanable(true)
-                                .aria_label(l("macros.shortcut")),
-                        ),
+                        div()
+                            .w(px(272.))
+                            .child(ShortcutField::new(&self.recorder, l("macros.shortcut"))),
                     )
                     .children(shortcut_note.map(|(text, bad)| {
                         div()
