@@ -51,7 +51,7 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 <table>
   <tr>
-    <td width="50%" valign="top"><img src="docs/animations/connect-hostkey.gif" alt="Opening web-01: the unknown host key dialog shows the SHA256 fingerprint with Cancel and Trust and connect, then the shell prompt with the server widgets in the sidebar, then fastfetch"><br><b>Connect</b><br>The tab opens in the same click; an unknown host key shows its fingerprint first.</td>
+    <td width="50%" valign="top"><a href="docs/animations/connect-hostkey.gif"><img src="docs/screenshots/connect.png" alt="Opening web-01: the unknown host key dialog shows the SHA256 fingerprint of 127.0.0.2:22 with Cancel and Trust and connect"></a><br><b>Connect</b><br>The tab opens in the same click; an unknown host key shows its fingerprint first. <a href="docs/animations/connect-hostkey.gif">Watch the animation</a>.</td>
     <td width="50%" valign="top"><img src="docs/screenshots/connection-editor.png" alt="Connection editor for web-02: protocol SSH with a short hint, host, port, saved identity, folder, color tag and icon, jump host bastion and a local port forward 8080 to 127.0.0.1:80"><br><b>Connection editor</b><br>SSH, SFTP, FTP, FTPS and RDP, with jump hosts and port forwards.</td>
   </tr>
   <tr>
