@@ -19,7 +19,7 @@ use gpui::{
     Action, AnyElement, App, Bounds, BoxShadow, ClickEvent, Div, FocusHandle, Font, Global,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
     Pixels, Point, SharedString, Size, StatefulInteractiveElement, Styled, TextRun, Window,
-    anchored, canvas, deferred, div, hsla, point, prelude::FluentBuilder as _, px, size,
+    WindowId, anchored, canvas, deferred, div, hsla, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::Button;
 use gpui_component::menu::ShowContextMenu;
@@ -223,11 +223,14 @@ struct Open {
     selected: Option<usize>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
+    /// The window the menu opened in; only that window draws it.
+    window: WindowId,
 }
 
 #[derive(Default)]
 struct MenuLayer {
-    areas: Vec<Bounds<Pixels>>,
+    /// Menu areas of each window's last frame.
+    areas: Vec<(WindowId, Bounds<Pixels>)>,
     next_id: u64,
     open: Option<Open>,
 }
@@ -240,19 +243,21 @@ fn state(cx: &mut App) -> &mut MenuLayer {
 
 /// Draws the open menu and starts each frame's area list. Put it as the
 /// first child of the window's root view (it takes no space).
-pub fn layer(cx: &App) -> AnyElement {
+pub fn layer(window: &Window, cx: &App) -> AnyElement {
+    let here = window.window_handle().window_id();
     let menu = cx
         .try_global::<MenuLayer>()
         .and_then(|s| s.open.as_ref())
+        .filter(|o| o.window == here)
         .map(|o| render_open(o, cx));
     div()
         .absolute()
         .size_0()
         .child(
             canvas(
-                |_, _, cx| {
+                move |_, _, cx| {
                     if cx.has_global::<MenuLayer>() {
-                        state(cx).areas.clear();
+                        state(cx).areas.retain(|(w, _)| *w != here);
                     }
                 },
                 |_, _, _, _| {},
@@ -267,7 +272,10 @@ pub fn layer(cx: &App) -> AnyElement {
 /// the parent should not scroll).
 pub fn area() -> impl IntoElement {
     canvas(
-        |bounds, _, cx| state(cx).areas.push(bounds),
+        |bounds, window, cx| {
+            let w = window.window_handle().window_id();
+            state(cx).areas.push((w, bounds))
+        },
         |_, _, _, _| {},
     )
     .absolute()
@@ -299,7 +307,14 @@ pub fn open(menu: Menu, anchor: Anchor, window: &mut Window, cx: &mut App) {
     };
     let natural = measure(&resolved, has_icons, min_w, window, cx);
     let viewport = window.viewport_size();
-    let area = pick_area(&state(cx).areas, anchor.point(), natural);
+    let here = window.window_handle().window_id();
+    let areas: Vec<Bounds<Pixels>> = state(cx)
+        .areas
+        .iter()
+        .filter(|(w, _)| *w == here)
+        .map(|(_, b)| *b)
+        .collect();
+    let area = pick_area(&areas, anchor.point(), natural);
     let (origin, size) = place(anchor, natural, area, viewport);
     // Replacing an open menu keeps the focus to return to.
     let restore = match state(cx).open.take() {
@@ -324,6 +339,7 @@ pub fn open(menu: Menu, anchor: Anchor, window: &mut Window, cx: &mut App) {
         selected: window.last_input_was_keyboard().then_some(first).flatten(),
         focus,
         restore,
+        window: here,
     });
     window.refresh();
 }
@@ -818,9 +834,10 @@ pub trait ContextMenuExt: InteractiveElement + ParentElement + Sized {
             });
         this.child(
             canvas(
-                move |b, _, cx| {
+                move |b, window, cx| {
                     bounds.set(Some(b));
-                    state(cx).areas.push(b);
+                    let w = window.window_handle().window_id();
+                    state(cx).areas.push((w, b));
                 },
                 |_, _, _, _| {},
             )

@@ -20,9 +20,8 @@ mod ui;
 mod update;
 mod widgets;
 
-use gpui::{App, AppContext, TaskExt, WindowBackgroundAppearance, WindowOptions, px, size};
-use gpui_component::{Root, Theme, ThemeRegistry, TitleBar};
-use rust_i18n::t;
+use gpui::{App, AppContext, TaskExt};
+use gpui_component::{Root, Theme, ThemeRegistry};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -116,20 +115,7 @@ fn main() {
             // that `keymap::rebind` restores; later ones are dropped on a rebind.
             keymap::bind(&loaded.value().settings, cx);
             let backdrop = loaded.value().settings.backdrop;
-            let options = WindowOptions {
-                // The material from the first frame avoids an opaque flash
-                // at startup (Acrylic is switched on right after creation).
-                window_background: match backdrop {
-                    model::Backdrop::Solid => WindowBackgroundAppearance::Opaque,
-                    _ => WindowBackgroundAppearance::MicaBackdrop,
-                },
-                window_min_size: Some(size(px(640.), px(400.))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(t!("app.window_title").to_string().into()),
-                    ..TitleBar::title_bar_options()
-                }),
-                ..TitleBar::window_options()
-            };
+            let options = ui::tab_window::window_options(backdrop, None);
             cx.open_window(options, move |window, cx| {
                 // Theme setting (System follows Windows, which also tints
                 // Mica), accent color and backdrop material.
