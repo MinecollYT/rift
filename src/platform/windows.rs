@@ -210,6 +210,42 @@ pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::Pu
     Ok(out)
 }
 
+/// MobaXterm's settings key (only `LastIniPath` is read).
+pub(super) const MOBAXTERM_KEY: &str = r"Software\Mobatek\MobaXterm";
+
+/// WinSCP's stored sessions under HKCU.
+pub(super) const WINSCP_SESSIONS_KEY: &str = r"Software\Martin Prikryl\WinSCP 2\Sessions";
+
+/// Reads the import-relevant values of every WinSCP session under
+/// `HKCU\<key>`: only [`WinscpSession::NAMES`](crate::import::WinscpSession::NAMES),
+/// never `Password` or the tunnel/proxy passwords. A missing key means no
+/// sessions.
+pub(super) fn read_winscp_sessions(key: &str) -> io::Result<Vec<crate::import::WinscpSession>> {
+    use crate::import::{WinscpSession, WinscpValue as Value};
+    let Ok(root) = windows_registry::CURRENT_USER.open(key) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for name in root.keys()? {
+        let Ok(k) = root.open(&name) else {
+            continue;
+        };
+        let mut s = WinscpSession {
+            key: name,
+            ..Default::default()
+        };
+        for v in WinscpSession::NAMES {
+            if let Ok(n) = k.get_u32(v) {
+                s.set(v, Value::Num(n));
+            } else if let Ok(t) = k.get_string(v) {
+                s.set(v, Value::Str(t));
+            }
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
 /// Win32 handle of `window` as an integer (0 if it has none), for system
 /// dialogs that need an owner window.
 pub fn window_handle(window: &Window) -> isize {

@@ -282,7 +282,10 @@ impl Workspace {
         self.profile_issue = Issue::of(&loaded, &path);
         self.profile = loaded.into_value();
         self.profile_name = name.to_string();
-        // Unlocked keys belong to the identities of the old profile.
+        // Unlocked keys belong to the identities of the old profile. Not in
+        // tests: the cache is process-wide and workspace tests would race
+        // the ssh key cache tests running in parallel.
+        #[cfg(not(test))]
         crate::ssh::key_cache::clear();
         self.finish_migration();
     }
@@ -1733,6 +1736,7 @@ impl RiftApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let import = f.import;
         let (errors, existing, settings) = self.workspace.update(cx, |ws, cx| {
             let (errors, existing) =
                 ws.apply_welcome(moved, foreign_config, f.settings, f.identities);
@@ -1747,6 +1751,14 @@ impl RiftApp {
         self.apply_settings(&settings, window, cx);
         for e in errors {
             welcome_error(e, window, cx);
+        }
+        // "Import connections from ..." on the welcome page: the usual
+        // preview, nothing is added until the user confirms it.
+        if let Some(source) = import
+            && self.workspace.read(cx).profile_writable()
+        {
+            self.sidebar
+                .update(cx, |s, cx| s.start_import(source, window, cx));
         }
     }
 

@@ -376,10 +376,13 @@ impl RiftApp {
         let detail = t!("palette.detail.profile").to_string();
         let sidebar = self.sidebar.downgrade();
         if ws.profile_writable() {
-            for (source, key) in [
-                (Source::SshConfig, "import.menu_ssh_config"),
-                (Source::Putty, "import.menu_putty"),
-            ] {
+            // App imports only when their data was found (sidebar detection).
+            let found = self.sidebar.read(cx).found_sources().to_vec();
+            let sources = [Source::SshConfig, Source::Putty]
+                .into_iter()
+                .chain(Source::APPS.into_iter().filter(|s| found.contains(s)));
+            for source in sources {
+                let key = source.menu_key();
                 let sidebar = sidebar.clone();
                 cmds.add(
                     PaletteCommand::new(

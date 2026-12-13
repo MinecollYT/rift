@@ -38,6 +38,19 @@ impl Origin {
         Origin::RiftDefault,
     ];
 
+    /// Where this app keeps connections Rift can import directly. Royal TS
+    /// needs an export file, tmux has none.
+    pub fn import_source(self) -> Option<crate::import::Source> {
+        use crate::import::Source;
+        match self {
+            Origin::WindowsTerminal => Some(Source::SshConfig),
+            Origin::MobaXterm => Some(Source::MobaXterm),
+            Origin::Putty => Some(Source::Putty),
+            Origin::XPipe => Some(Source::XPipe),
+            Origin::RoyalTs | Origin::Tmux | Origin::RiftDefault => None,
+        }
+    }
+
     /// Locale key of the label.
     pub fn label_key(self) -> &'static str {
         match self {
