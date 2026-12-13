@@ -24,7 +24,7 @@ use rust_i18n::t;
 
 use super::app::{RiftApp, Workspace, open_sessions};
 use super::rdp_view::RdpView;
-use super::tabs::{DetachedTab, DropAt, TabsView};
+use super::tabs::{Detach, DetachedTab, DropAt, TabsView};
 use crate::model::{Backdrop, Settings};
 use crate::term::view::TerminalView;
 
@@ -127,18 +127,18 @@ pub fn settings_window(
     })
 }
 
-/// Moves tab `ix` of `from` (in `window`) out: into the Rift window under the
-/// drop, or into a new window (at the drop, or next to `window` without
-/// one). Runs after the current event, outside any window update.
+/// Moves `what` (a tab or a pane) of `from` (in `window`) out: into the
+/// Rift window under the drop, or into a new window (at the drop, or next
+/// to `window` without one). Runs after the current event, outside any window update.
 pub fn tear_off(
     workspace: Entity<Workspace>,
     from: &Entity<TabsView>,
-    ix: usize,
+    what: Detach,
     at: Option<DropAt>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !from.read(cx).movable(ix) {
+    if !from.read(cx).can_detach(what) {
         return;
     }
     let source = window.window_handle();
@@ -146,7 +146,7 @@ pub fn tear_off(
     let from = from.clone();
     cx.defer(move |cx| {
         let target = at.and_then(|at| window_at(at.screen, source, cx));
-        let Some(tab) = from.update(cx, |t, cx| t.take_tab(ix, cx)) else {
+        let Some(tab) = from.update(cx, |t, cx| t.take(what, cx)) else {
             return;
         };
         match target {

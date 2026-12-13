@@ -56,7 +56,7 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   color tag. Sidebar and tabs show them.
 - Double-click or Enter opens a connection in a new tab, Shift+Enter opens it in a split next to the
   current pane. "Open all" on a folder opens every connection in it as tabs.
-- Right-click menu: open, open in split, edit (F2), duplicate, delete (Del), new connection, new
+- Right-click menu: open, open in split right or below, edit (F2), duplicate, delete (Del), new connection, new
   folder, edit folder (name and icon), change icon. Deleting a folder moves its content up one level, no connection is lost.
 - Connection fields: name, host, port, credentials, folder, color tag, note, startup command (runs
   after login) and keepalive interval.
@@ -102,6 +102,13 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 - Tabs and split panes in any layout (split right, split down), move focus and resize panes with the
   keyboard, duplicate a tab, go to tab 1 to 9.
+- Mix anything in one tab: SSH and local terminals, RDP desktops, SFTP/FTP file panels and the
+  tools, each in its own pane with its own title. Open any of them in a split (sidebar menu,
+  palette, the + dropdown).
+- Docking: drag a tab, or a pane by its header, onto a pane and drop it on a side (split there) or
+  the middle (next to it). Drop a pane on the tab bar for its own tab, on another tab to join it.
+  Drag dividers to resize (double-click: 50/50), maximize a pane inside its tab (Ctrl+Shift+Z),
+  swap panes from the palette. Sessions keep running while they move.
 - 256 colors and truecolor, wide and non-ASCII text (umlauts, CJK, emoji), full-screen programs like
   vim and htop, scrollback, zoom per pane, full screen (F11).
 - Search output and scrollback (Ctrl+Shift+F): match case, regular expressions, a match count, all
@@ -130,8 +137,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   connection". The last 10 targets are kept (no secrets).
 - `ssh://` links: optional, off by default (Settings > Connections). A link never connects on its
   own, it asks first and offers a matching saved connection. A running Rift receives the link.
-- Drag a tab out of the tab bar into its own window, or onto another Rift window. The session keeps
-  running. Also in the tab's right-click menu and the palette.
+- Drag a tab or pane out of the window into its own window, or onto another Rift window. The
+  session keeps running. Also in the right-click menus and the palette. Terminals and RDP move
+  between windows; file panels, tools and settings stay in their window.
 - Local shell tabs: PowerShell 7, Windows PowerShell, cmd, every WSL distro and your own profiles
   (program, arguments, start folder, environment). Ctrl+Shift+L opens the default one; splits,
   search, highlighting and copy/paste work as in SSH tabs.
@@ -294,6 +302,7 @@ bindings can be changed in Settings > Keyboard.
 | Quick connect | Ctrl+Shift+N |
 | New local shell tab | Ctrl+Shift+L |
 | File panel | Ctrl+Shift+E |
+| Maximize / restore pane | Ctrl+Shift+Z |
 
 In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes.
 

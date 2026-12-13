@@ -34,7 +34,7 @@ use super::panes::{Axis, Direction};
 use super::quick_connect::{self, QuickConnectEvent, QuickConnectView, SavedMatch};
 use super::settings::{self, SettingsEvent, SettingsPage, SettingsView};
 use super::sidebar::{SidebarEvent, SidebarView, display_name, duplicate_of};
-use super::tabs::{TabKind, TabsEvent, TabsView};
+use super::tabs::{PaneContent, PaneKind, PaneMeta, Place, TabsEvent, TabsView};
 use super::tools::{OpenTools, ToolsView};
 use super::welcome::{Finished, WelcomeOutcome, WelcomeView};
 use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
@@ -760,6 +760,11 @@ pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
         .count()
 }
 
+/// Pane title, color and icon of a connection.
+fn conn_meta(conn: &Connection, kind: PaneKind) -> PaneMeta {
+    PaneMeta::new(display_name(conn).to_string(), kind).look(conn.color, conn.icon.clone())
+}
+
 /// Backdrop and dark tint last set on each window.
 #[derive(Default)]
 struct AppliedBackdrop(HashMap<gpui::WindowId, (Backdrop, bool)>);
@@ -1086,9 +1091,9 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            TabsEvent::TearOff { ix, at } => {
+            TabsEvent::TearOff { what, at } => {
                 let ws = self.workspace.clone();
-                super::tab_window::tear_off(ws, tabs, *ix, *at, window, cx);
+                super::tab_window::tear_off(ws, tabs, *what, *at, window, cx);
             }
         }
     }
@@ -1163,7 +1168,7 @@ impl RiftApp {
             ws.push_quick_history(spec.canonical())
         });
         write_config_later(write, cx);
-        self.open(target, false, window, cx);
+        self.open(target, Place::Tab, window, cx);
     }
 
     /// An `ssh://` link (start argument or handed over): never connects
@@ -1203,7 +1208,7 @@ impl RiftApp {
                 this2
                     .update(cx, |app, cx| {
                         if let Some(target) = app.workspace.read(cx).target(id) {
-                            app.open(target, false, window, cx);
+                            app.open(target, Place::Tab, window, cx);
                         }
                     })
                     .ok();
@@ -1238,13 +1243,13 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            SidebarEvent::Open { ids, split } => {
+            SidebarEvent::Open { ids, place } => {
                 let targets: Vec<Target> = {
                     let ws = self.workspace.read(cx);
                     ids.iter().filter_map(|id| ws.target(*id)).collect()
                 };
                 for target in targets {
-                    self.open(target, *split, window, cx);
+                    self.open(target, *place, window, cx);
                 }
             }
             SidebarEvent::Edit(id) => {
@@ -1377,20 +1382,28 @@ impl RiftApp {
         });
         self._settings_sub = Some(cx.subscribe_in(&view, window, Self::on_settings));
         self.settings = Some(view.downgrade());
-        self.tabs.update(cx, |tabs, cx| {
-            tabs.open_tab(
-                t!("app.settings").to_string(),
-                TabKind::Settings,
-                None,
-                None,
-                Some(view.into()),
-                cx,
-            );
-        });
+        self.put(
+            PaneMeta::new(t!("app.settings").to_string(), PaneKind::Settings),
+            view.into(),
+            None,
+            Place::Tab,
+            cx,
+        );
     }
 
     /// Opens the tools tab (or switches to it if it is open).
     fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ToolsView> {
+        self.open_tools_at(Place::Tab, window, cx)
+    }
+
+    /// Opens the tools at `place` (or focuses them where they are: there is
+    /// one tools view per window).
+    pub(super) fn open_tools_at(
+        &mut self,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ToolsView> {
         if let Some(view) = self.tools.as_ref().and_then(WeakEntity::upgrade) {
             let any: AnyView = view.clone().into();
             if self
@@ -1403,17 +1416,28 @@ impl RiftApp {
         let workspace = self.workspace.clone();
         let view = cx.new(|cx| ToolsView::new(workspace, window, cx));
         self.tools = Some(view.downgrade());
-        self.tabs.update(cx, |tabs, cx| {
-            tabs.open_tab(
-                t!("tools.title").to_string(),
-                TabKind::Tools,
-                None,
-                None,
-                Some(view.clone().into()),
-                cx,
-            );
-        });
+        self.put(
+            PaneMeta::new(t!("tools.title").to_string(), PaneKind::Tools),
+            view.clone().into(),
+            None,
+            place,
+            cx,
+        );
         view
+    }
+
+    /// Puts a view into a pane at `place`.
+    fn put(
+        &mut self,
+        meta: PaneMeta,
+        view: AnyView,
+        focus: Option<FocusHandle>,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) {
+        let content = PaneContent { meta, view, focus };
+        self.tabs
+            .update(cx, |tabs, cx| tabs.open(content, place, cx));
     }
 
     fn on_settings(
@@ -1828,56 +1852,51 @@ impl RiftApp {
         )
     }
 
-    /// Opens a session to `target` in a new tab, or next to the focused
-    /// pane with `split` (a new tab if none is open).
-    fn open(&mut self, target: Target, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens `target` (SSH terminal, RDP desktop or FTP file panel) at
+    /// `place`.
+    fn open(&mut self, target: Target, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if target.conn.protocol.is_ftp() {
-            self.open_files(&target.conn, window, cx);
+            self.open_files(&target.conn, place, window, cx);
             return;
         }
         if target.conn.protocol.is_rdp() {
-            self.open_rdp(target, window, cx);
+            self.open_rdp(target, place, window, cx);
             return;
         }
-        let title = display_name(&target.conn).to_string();
-        let color = target.conn.color;
-        let icon = target.conn.icon.clone();
+        let meta = conn_meta(&target.conn, PaneKind::Terminal);
         let settings = self.terminal_settings(&self.workspace.read(cx).config.settings);
         let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
         let focus = view.read(cx).focus_handle().clone();
-        let view: AnyView = view.into();
-        self.tabs.update(cx, |tabs, cx| {
-            let pane = if split && !tabs.is_empty() {
-                tabs.split_focused(Axis::Horizontal, Some(view), cx)
-            } else {
-                Some(tabs.open_tab(title, TabKind::Terminal, color, icon, Some(view), cx))
-            };
-            if let Some(pane) = pane {
-                tabs.set_pane_focus(pane, focus);
-            }
-        });
+        self.put(meta, view.into(), Some(focus), place, cx);
     }
 
-    /// A remote desktop in a new tab (never a split: it wants the room).
-    fn open_rdp(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let title = display_name(&target.conn).to_string();
-        let (color, icon) = (target.conn.color, target.conn.icon.clone());
+    /// A remote desktop at `place`.
+    fn open_rdp(
+        &mut self,
+        target: Target,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let meta = conn_meta(&target.conn, PaneKind::Rdp);
         let workspace = self.workspace.clone();
         let view = cx.new(|cx| {
             super::rdp_view::RdpView::new(target.conn, target.login, workspace, window, cx)
         });
         let focus = view.read(cx).focus_handle().clone();
-        let view: AnyView = view.into();
-        self.tabs.update(cx, |tabs, cx| {
-            let pane = tabs.open_tab(title, TabKind::Rdp, color, icon, Some(view), cx);
-            tabs.set_pane_focus(pane, focus);
-        });
+        self.put(meta, view.into(), Some(focus), place, cx);
     }
 
     /// A file (FTP/FTPS) connection. Plain FTP asks first as the setting
     /// says; ticking "don't ask again" stores that on the connection. Then
-    /// its file panel opens as a tab.
-    fn open_files(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
+    /// its file panel opens at `place`.
+    fn open_files(
+        &mut self,
+        conn: &Connection,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = display_name(conn).to_string();
         let mode = self.workspace.read(cx).config.settings.plain_ftp_warning;
         if needs_plain_warning(conn, mode, &self.plain_ftp_confirmed) {
@@ -1911,33 +1930,32 @@ impl RiftApp {
                     if let Ok(Err(e)) = saved {
                         window.push_notification(e.to_string(), cx);
                     }
-                    this.update(cx, |app, cx| app.open_ftp_tab(id, window, cx))
+                    this.update(cx, |app, cx| app.open_ftp_pane(id, place, window, cx))
                         .ok();
                 },
             );
             return;
         }
-        self.open_ftp_tab(conn.id, window, cx);
+        self.open_ftp_pane(conn.id, place, window, cx);
     }
 
-    /// The file panel of an FTP connection as its own tab.
-    fn open_ftp_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// The file panel of an FTP connection at `place`.
+    fn open_ftp_pane(
+        &mut self,
+        id: Uuid,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.workspace.read(cx).target(id) else {
             return;
         };
-        let (title, color, icon) = (
-            display_name(&target.conn).to_string(),
-            target.conn.color,
-            target.conn.icon.clone(),
-        );
+        let meta = conn_meta(&target.conn, PaneKind::Files);
         let workspace = self.workspace.clone();
         let view =
             cx.new(|cx| FilePanelView::for_ftp(target.conn, target.login, workspace, window, cx));
         let focus = view.read(cx).focus_handle().clone();
-        self.tabs.update(cx, |tabs, cx| {
-            let pane = tabs.open_tab(title, TabKind::Files, color, icon, Some(view.into()), cx);
-            tabs.set_pane_focus(pane, focus);
-        });
+        self.put(meta, view.into(), Some(focus), place, cx);
     }
 
     /// Opens the file panel next to the focused SSH terminal, or closes it
@@ -1973,16 +1991,24 @@ impl RiftApp {
             });
             return;
         }
+        // The panel shows the connection's name and color with a folder.
+        let meta = match term.read(cx).target() {
+            Some(t) => conn_meta(&t.conn, PaneKind::Files).look(t.conn.color, None),
+            None => PaneMeta::new(t!("files.toggle").to_string(), PaneKind::Files),
+        };
         let workspace = self.workspace.clone();
         let panel = cx.new(|cx| FilePanelView::for_terminal(&term, workspace, window, cx));
         let focus = panel.read(cx).focus_handle().clone();
+        let content = PaneContent {
+            meta,
+            view: panel.into(),
+            focus: Some(focus),
+        };
         self.tabs.update(cx, |tabs, cx| {
-            if let Some(pane) = tabs.split_focused(Axis::Horizontal, Some(panel.into()), cx) {
-                tabs.set_pane_focus(pane, focus);
-                // Terminal 65 %, panel 35 %.
-                for _ in 0..3 {
-                    tabs.resize(Direction::Right, cx);
-                }
+            tabs.open(content, Place::Split(Axis::Horizontal), cx);
+            // Terminal 65 %, panel 35 %.
+            for _ in 0..3 {
+                tabs.resize(Direction::Right, cx);
             }
         });
     }
@@ -1999,7 +2025,7 @@ impl RiftApp {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.sidebar.read(cx).selected_connection();
         match selected.and_then(|id| self.workspace.read(cx).target(id)) {
-            Some(target) => self.open(target, false, window, cx),
+            Some(target) => self.open(target, Place::Tab, window, cx),
             None => self.focus_search(window, cx),
         }
     }
@@ -2010,7 +2036,7 @@ impl RiftApp {
             return;
         }
         if let Some(target) = self.focused_target(cx) {
-            self.open(target, false, window, cx);
+            self.open(target, Place::Tab, window, cx);
         }
     }
 
@@ -2022,19 +2048,10 @@ impl RiftApp {
             return;
         }
         let Some(target) = self.focused_target(cx) else {
-            self.tabs.update(cx, |tabs, cx| {
-                tabs.split_focused(axis, None, cx);
-            });
+            self.tabs.update(cx, |tabs, cx| tabs.split_empty(axis, cx));
             return;
         };
-        let settings = self.terminal_settings(&self.workspace.read(cx).config.settings);
-        let view = cx.new(|cx| TerminalView::connect(target, &settings, window, cx));
-        let focus = view.read(cx).focus_handle().clone();
-        self.tabs.update(cx, |tabs, cx| {
-            if let Some(pane) = tabs.split_focused(axis, Some(view.into()), cx) {
-                tabs.set_pane_focus(pane, focus);
-            }
-        });
+        self.open(target, Place::Split(axis), window, cx);
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2156,10 +2173,10 @@ impl RiftApp {
             self.tabs
                 .read(cx)
                 .active_tab()
-                .map(|(title, kind)| (title.to_string(), kind))
+                .map(|m| (m.title.clone(), m.kind))
         };
         let search = match &active {
-            Some((_, TabKind::Settings)) => self
+            Some((_, PaneKind::Settings)) => self
                 .settings
                 .as_ref()
                 .and_then(WeakEntity::upgrade)
@@ -2427,6 +2444,9 @@ impl Render for RiftApp {
             }))
             .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
                 t.resize(Direction::Down, cx)
+            }))
+            .on_action(pane_action(&tabs, |t, cx, _: &cmd::TogglePaneZoom| {
+                t.toggle_zoom(cx)
             }))
             .child(self.render_title_bar(cx))
             .children(self.render_update_banner(cx))

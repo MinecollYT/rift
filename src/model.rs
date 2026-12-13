@@ -298,6 +298,8 @@ pub enum Action {
     NewLocalTab,
     /// Opens or closes the file panel of the focused SSH terminal.
     ToggleFiles,
+    /// Maximizes the focused pane inside its tab, or restores the layout.
+    TogglePaneZoom,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
