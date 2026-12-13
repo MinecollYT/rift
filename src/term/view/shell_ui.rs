@@ -37,6 +37,8 @@ pub(super) struct ShellUi {
     /// Effective mode of this tab (connection choice over the global one).
     pub(super) mode: ShellIntegration,
     pub(super) notify_secs: u32,
+    /// Command text also in Windows notifications.
+    pub(super) command_in_system: bool,
     /// This tab in the command history.
     pub(super) session: u64,
     /// The user typed into the current session (no automatic setup then).
@@ -58,6 +60,7 @@ impl ShellUi {
         Self {
             mode: settings.shell_integration,
             notify_secs: settings.command_notify_secs,
+            command_in_system: settings.command_in_system_notifications,
             session: history::new_session(),
             typed: false,
             awaiting_ready: false,
@@ -114,6 +117,12 @@ fn short(command: &str, max: usize) -> String {
     }
 }
 
+/// The command for a notification title: shortened, and left out of a
+/// Windows notification unless `show_in_system`.
+fn title_command(command: &str, system: bool, show_in_system: bool) -> Option<String> {
+    (!system || show_in_system).then(|| short(command, 60))
+}
+
 /// A gutter bar: view rows `from..=to` in `color`.
 pub(super) type Bar = (usize, usize, Hsla);
 
@@ -125,13 +134,14 @@ impl TerminalView {
             None => ShellIntegration::Off,
         };
         self.shell.notify_secs = settings.command_notify_secs;
+        self.shell.command_in_system = settings.command_in_system_notifications;
     }
 
     /// Key of this tab's connection in the command history.
     fn history_key(&self) -> String {
         match (&self.target, &self.local) {
-            (Some(t), _) => format!("conn:{}", t.conn.id),
-            (None, Some(l)) => format!("local:{}", l.title),
+            (Some(t), _) => history::connection_key(t.conn.id),
+            (None, Some(l)) => history::local_key(&l.title),
             (None, None) => format!("tab:{}", self.title),
         }
     }
@@ -303,6 +313,10 @@ impl TerminalView {
             &self.history_key(),
             self.shell.session,
             move |command, run, window, cx| {
+                // Entries are checked when added; never type anything odd.
+                if !history::is_safe(&command) {
+                    return;
+                }
                 view.update(cx, |v, cx| {
                     window.focus(&v.focus, cx);
                     let bracketed = v.term.ui().bracketed_paste();
@@ -328,7 +342,9 @@ impl TerminalView {
         if !finished.is_empty() {
             let key = self.history_key();
             for f in &finished {
-                history::add(&key, self.shell.session, &f.command);
+                if f.record {
+                    history::add(&key, self.shell.session, &f.command);
+                }
                 self.notify_finished(f, window, cx);
             }
         }
@@ -336,8 +352,10 @@ impl TerminalView {
             // Answered once per probe Rift typed itself; a server printing
             // the property on its own gets nothing.
             if key == READY && std::mem::take(&mut self.shell.awaiting_ready) {
+                let nonce = shell_integration::new_nonce();
+                self.term.ui().set_shell_nonce(nonce.clone());
                 self.session
-                    .write(shell_integration::answer(&value).into_bytes());
+                    .write(shell_integration::answer(&value, &nonce).into_bytes());
             }
         }
     }
@@ -368,9 +386,15 @@ impl TerminalView {
         )
         .to_string();
         let view = cx.entity().downgrade();
+        // Out of the window it also goes to Windows (Action Center, other
+        // apps): no command text there unless asked for, it may hold secrets.
+        let title = match title_command(&f.command, !active, self.shell.command_in_system) {
+            Some(cmd) => t!("shell.notify.title", command = cmd).to_string(),
+            None => t!("shell.notify.title_plain").to_string(),
+        };
         let mut n = Notification::new()
             .id1::<Self>(format!("cmd-{}-{}", self.shell.session, f.id))
-            .title(t!("shell.notify.title", command = short(&f.command, 60)).to_string())
+            .title(title)
             .message(message)
             .with_type(if ok {
                 NotificationType::Success
@@ -583,5 +607,15 @@ mod tests {
         );
         assert_eq!(short("a\nb", 10), "a \u{23ce} b");
         assert_eq!(short("abcdef", 4), "abc\u{2026}");
+    }
+
+    #[test]
+    fn system_notifications_leave_out_the_command() {
+        assert_eq!(title_command("mysql -pS3cret", true, false), None);
+        assert_eq!(
+            title_command("mysql -pS3cret", false, false).as_deref(),
+            Some("mysql -pS3cret")
+        );
+        assert!(title_command("x", true, true).is_some());
     }
 }

@@ -27,8 +27,9 @@ pub enum Mark {
     OutputStart,
     /// `D[;code]`: the command finished (code missing: unknown).
     CommandEnd(Option<i32>),
-    /// `633;E;<text>`: the command line, decoded.
-    CommandLine(String),
+    /// `633;E;<text>[;<nonce>]`: the command line, decoded, and the nonce
+    /// it came with (only trusted when it matches the session's).
+    CommandLine(String, Option<String>),
     /// `633;P;<key>=<value>`.
     Property(String, String),
 }
@@ -148,8 +149,10 @@ pub fn parse(payload: &[u8]) -> Option<Mark> {
         "E" if vscode => {
             // A nonce may follow the text after another `;` (escaped
             // semicolons in the text are `\x3b`).
-            let cmd = args.split(';').next().unwrap_or("");
-            Mark::CommandLine(decode_command(cmd))
+            let mut it = args.split(';');
+            let cmd = it.next().unwrap_or("");
+            let nonce = it.next().map(clean).filter(|n| !n.is_empty());
+            Mark::CommandLine(decode_command(cmd), nonce)
         }
         "P" if vscode => {
             let (k, v) = args.split_once('=')?;
@@ -256,8 +259,12 @@ mod tests {
             got,
             vec![
                 Mark::CommandEnd(Some(1)),
-                Mark::CommandLine("git commit -m a;b".into())
+                Mark::CommandLine("git commit -m a;b".into(), None)
             ]
+        );
+        assert_eq!(
+            parse(b"633;E;ls\\x3b id;abc123"),
+            Some(Mark::CommandLine("ls; id".into(), Some("abc123".into())))
         );
         // Offsets are relative to the chunk that ends the sequence.
         let mut s = Scanner::default();

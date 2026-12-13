@@ -466,6 +466,9 @@ pub struct Settings {
     /// Notify when a command that ran at least this many seconds finishes
     /// while its pane is not in focus (0 = never).
     pub command_notify_secs: u32,
+    /// Command text also in Windows notifications (Action Center); off:
+    /// commands can hold secrets. In-app notifications always show it.
+    pub command_in_system_notifications: bool,
 }
 
 impl Default for Settings {
@@ -517,6 +520,7 @@ impl Default for Settings {
             local_shells: Default::default(),
             shell_integration: ShellIntegration::default(),
             command_notify_secs: 10,
+            command_in_system_notifications: false,
         }
     }
 }
@@ -1537,6 +1541,7 @@ identity = "99999999-9999-9999-9999-999999999999"
         let s: Settings = toml::from_str("").unwrap();
         assert_eq!(s.shell_integration, ShellIntegration::Off);
         assert_eq!(s.command_notify_secs, 10);
+        assert!(!s.command_in_system_notifications);
     }
 
     #[test]

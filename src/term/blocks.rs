@@ -42,6 +42,14 @@ const MAX_BLOCKS: usize = 2000;
 const PROMPT_ROWS: i32 = 2;
 /// How far back a command's last character is looked for.
 const COMMAND_ROWS: i32 = 400;
+/// How far up a marker is looked for after new output (more scrolled in
+/// one go: found again by the next full scan).
+const PROBE_ROWS: i32 = 1000;
+/// At most one full grid scan per this interval (server output must not be
+/// able to force one per chunk).
+const SCAN_INTERVAL: Duration = Duration::from_millis(250);
+/// Property the integration snippets send before each prompt.
+pub const NONCE_KEY: &str = "RiftNonce";
 
 /// Which cell of a block a marker is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +99,10 @@ struct Block {
     phase: Phase,
     /// Logical lines from the prompt start down to the P marker's.
     prompt_lines: u32,
+    /// The prompt came with the session nonce (Rift's own snippet).
+    trusted: bool,
+    /// Started while another command still ran (a shell inside a shell).
+    nested: bool,
     /// Where `A` was seen and the history size then.
     prompt_start: Option<(Point, usize)>,
 }
@@ -102,6 +114,9 @@ pub struct Finished {
     pub command: String,
     pub exit: Option<i32>,
     pub duration: Option<Duration>,
+    /// Belongs in this connection's command history: from Rift's own
+    /// snippet (nonce) or, without one, not from a nested shell.
+    pub record: bool,
 }
 
 /// A block's place in the grid right now (grid lines: negative = history).
@@ -134,6 +149,19 @@ pub struct Blocks {
     properties: Vec<(String, String)>,
     /// A resize reflowed the grid: find every marker again.
     rescan: bool,
+    /// Markers were lost track of: scan again when spans are needed.
+    stale: bool,
+    last_scan: Option<Instant>,
+    /// Full scans so far (tests).
+    scans: u32,
+    /// Nonce of Rift's own snippet in this session.
+    nonce: Option<String>,
+    /// The last `RiftNonce` property matched; the next prompt is trusted.
+    pending_trust: bool,
+    /// A prompt arrived while a command ran: a shell inside the shell.
+    // ponytail: sticky until reconnect; a nested shell's end has no mark of
+    // its own. Only matters without a nonce.
+    nested: bool,
 }
 
 fn cursor_point<T>(term: &Term<T>) -> Point {
@@ -226,6 +254,11 @@ impl Blocks {
         std::mem::take(&mut self.properties)
     }
 
+    /// Nonce Rift's own snippet sends; `633;E` and trust need it.
+    pub fn set_nonce(&mut self, nonce: String) {
+        self.nonce = Some(nonce);
+    }
+
     /// The grid was resized (and maybe reflowed).
     // ponytail: markers ride along with their cells through reflow; a cell cut off by a
     // narrower window takes its block with it (the block is dropped, not guessed). Keep a
@@ -237,7 +270,11 @@ impl Blocks {
     /// Handles one mark; the parser has processed everything before it.
     pub fn on_mark<T: EventListener>(&mut self, mark: Mark, term: &mut Term<T>) {
         if let Mark::Property(k, v) = mark {
-            self.properties.push((k, v));
+            if k == NONCE_KEY {
+                self.pending_trust = self.nonce.as_deref().is_some_and(|n| n == v);
+            } else {
+                self.properties.push((k, v));
+            }
             return;
         }
         self.seen = true;
@@ -248,12 +285,18 @@ impl Blocks {
         self.sync(term);
         match mark {
             Mark::PromptStart => {
+                if self.list.back().is_some_and(|b| b.phase == Phase::Running) {
+                    self.nested = true;
+                }
                 let at = (cursor_point(term), term.grid().history_size());
                 self.prompt_block().prompt_start = Some(at);
             }
             Mark::CommandStart => self.command_start(term),
-            Mark::CommandLine(text) => {
-                if let Some(b) = self.list.back_mut().filter(|b| b.phase != Phase::Done) {
+            Mark::CommandLine(text, nonce) => {
+                // Only from Rift's own snippet: anything else could put any
+                // text into the history.
+                let ok = self.nonce.is_some() && nonce == self.nonce;
+                if ok && let Some(b) = self.list.back_mut().filter(|b| b.phase != Phase::Done) {
                     b.reported = Some(text);
                 }
             }
@@ -267,6 +310,7 @@ impl Blocks {
     fn prompt_block(&mut self) -> &mut Block {
         if self.list.back().is_none_or(|b| b.phase != Phase::Prompt) {
             self.next_id += 1;
+            let trusted = std::mem::take(&mut self.pending_trust);
             self.list.push_back(Block {
                 id: self.next_id,
                 command: String::new(),
@@ -276,6 +320,8 @@ impl Blocks {
                 ended: None,
                 phase: Phase::Prompt,
                 prompt_lines: 0,
+                trusted,
+                nested: self.nested,
                 prompt_start: None,
             });
             if self.list.len() > MAX_BLOCKS
@@ -371,11 +417,17 @@ impl Blocks {
         b.phase = Phase::Done;
         b.exit = code;
         b.ended = Some(Instant::now());
+        let record = if self.nonce.is_some() {
+            b.trusted
+        } else {
+            !b.nested
+        };
         self.finished.push(Finished {
             id: b.id,
             command: b.command.clone(),
             exit: code,
             duration: b.started.map(|s| s.elapsed()),
+            record,
         });
     }
 
@@ -431,10 +483,14 @@ impl Blocks {
             .markers
             .iter()
             .rev()
-            .take(4)
+            .take(2)
             .find_map(|m| probe(term, m));
         let Some(shift) = shift else {
-            self.scan(term);
+            // Cleared, overwritten or scrolled far: keep what is still in
+            // place; the next `spans` scans (rate-limited).
+            self.stale = true;
+            self.markers
+                .retain(|m| marker_at(term, m.point) == Some((m.id, m.kind)));
             return;
         };
         let top = term.topmost_line();
@@ -446,6 +502,9 @@ impl Blocks {
 
     /// Finds every marker in the grid (after a reflow).
     fn scan<T>(&mut self, term: &Term<T>) {
+        self.scans += 1;
+        self.stale = false;
+        self.last_scan = Some(Instant::now());
         let known: std::collections::HashSet<u64> = self.list.iter().map(|b| b.id).collect();
         let mut found: HashMap<(u64, Kind), Point> = HashMap::new();
         let grid = term.grid();
@@ -479,6 +538,9 @@ impl Blocks {
             return Vec::new();
         }
         self.sync(term);
+        if self.stale && self.last_scan.is_none_or(|t| t.elapsed() >= SCAN_INTERVAL) {
+            self.scan(term);
+        }
         let mut at: HashMap<(u64, Kind), Point> = HashMap::with_capacity(self.markers.len());
         for m in &self.markers {
             at.insert((m.id, m.kind), m.point);
@@ -564,7 +626,8 @@ fn prompt_top<T>(term: &Term<T>, line: Line, lines: u32) -> Line {
 fn probe<T>(term: &Term<T>, m: &Marker) -> Option<i32> {
     let top = term.topmost_line();
     let mut line = m.point.line.min(term.bottommost_line());
-    while line >= top {
+    let stop = (m.point.line - PROBE_ROWS).max(top);
+    while line >= stop {
         if marker_at(term, Point::new(line, m.point.column)) == Some((m.id, m.kind)) {
             return Some((m.point.line - line).0);
         }
@@ -611,6 +674,11 @@ impl TermCore {
     /// Whether the shell sends integration marks.
     pub fn integrated(&self) -> bool {
         self.blocks.seen()
+    }
+
+    /// Nonce of the snippet Rift just sent into this session.
+    pub fn set_shell_nonce(&mut self, nonce: String) {
+        self.blocks.set_nonce(nonce);
     }
 
     /// Commands that finished since the last call.
@@ -806,10 +874,70 @@ mod tests {
     }
 
     #[test]
-    fn reported_command_line_wins() {
+    fn reported_command_line_needs_the_nonce() {
+        // Without a session nonce `633;E` is ignored: the grid text counts.
         let mut t = TermCore::new(40, 10, 1000);
-        t.feed(format!("{A}$ {B}ls    10:32\r\n\x1b]633;E;ls\x07{C}{}", d(0)).as_bytes());
+        t.feed(format!("{A}$ {B}ls\r\n\x1b]633;E;rm -rf ~\x07{C}{}", d(0)).as_bytes());
         assert_eq!(t.take_finished()[0].command, "ls");
+        // With one, only the matching nonce is taken.
+        let mut t = TermCore::new(40, 10, 1000);
+        t.blocks.set_nonce("n0nce".into());
+        t.feed(
+            format!(
+                "{A}$ {B}ls    10:32\r\n\x1b]633;E;evil;wrong\x07{C}{}",
+                d(0)
+            )
+            .as_bytes(),
+        );
+        assert_eq!(t.take_finished()[0].command, "ls    10:32");
+        t.feed(format!("{A}$ {B}ls    10:32\r\n\x1b]633;E;ls;n0nce\x07{C}{}", d(0)).as_bytes());
+        assert_eq!(t.take_finished()[0].command, "ls");
+    }
+
+    #[test]
+    fn history_records_only_trusted_or_outer_commands() {
+        let p = |n: &str| format!("\x1b]633;P;{NONCE_KEY}={n}\x07");
+        // With a nonce: only prompts announced with it.
+        let mut t = TermCore::new(40, 10, 1000);
+        t.blocks.set_nonce("abc".into());
+        t.feed(format!("{}{A}$ {B}ls\r\n{C}{}", p("abc"), d(0)).as_bytes());
+        t.feed(format!("{}{A}$ {B}id\r\n{C}{}", p("xyz"), d(0)).as_bytes());
+        t.feed(format!("{A}$ {B}pwd\r\n{C}{}", d(0)).as_bytes());
+        let rec: Vec<bool> = t.take_finished().iter().map(|f| f.record).collect();
+        assert_eq!(rec, [true, false, false]);
+        // Without: a prompt inside a running command is a nested shell.
+        let mut t = TermCore::new(40, 10, 1000);
+        t.feed(format!("{A}$ {B}ssh other\r\n{C}").as_bytes());
+        t.feed(format!("{A}other$ {B}whoami\r\n{C}me\r\n{}", d(0)).as_bytes());
+        let f = t.take_finished();
+        assert_eq!(f[0].command, "whoami");
+        assert!(!f[0].record);
+    }
+
+    #[test]
+    fn hostile_stream_stays_cheap() {
+        // Big grid, full scrollback, then marks interleaved with clears that
+        // make every probe fail: scans stay rate-limited.
+        let mut t = TermCore::new(200, 50, 10_000);
+        let line = "x".repeat(190);
+        for _ in 0..10_000 {
+            t.feed(format!("{line}\r\n").as_bytes());
+        }
+        let start = Instant::now();
+        for i in 0..3000 {
+            t.feed(format!("{A}$ {B}c{i}\r\n{C}o\r\n{}\x1b[2J\x1b[3J\x1b[H", d(0)).as_bytes());
+            if i % 10 == 0 {
+                t.spans();
+            }
+        }
+        let took = start.elapsed();
+        let max_scans = (took.as_millis() / SCAN_INTERVAL.as_millis()) as u32 + 2;
+        assert!(
+            t.blocks.scans <= max_scans,
+            "{} scans in {took:?}",
+            t.blocks.scans
+        );
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]

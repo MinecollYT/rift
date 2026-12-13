@@ -344,7 +344,11 @@ In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes
   FTP or RDP), only after the login shell reported itself as bash, zsh or fish, only before you typed
   anything, never when a startup command is set and never when the shell already sends OSC 133 marks.
   Nothing is written on the server. Off is the default. Command lines seen through it are kept in
-  memory for the history picker and never logged.
+  memory for the history picker and never logged. The snippet carries a random per-session nonce;
+  reported command lines and history entries need it, so server output or a nested shell cannot
+  plant commands in the history. History entries are single-line, without control or invisible
+  bidi characters, and are inserted with bracketed paste. Windows notifications leave the command
+  out unless you turn that on.
 - The release signing key stays on the maintainer's PC, never in the repo or CI.
 
 ## Privacy

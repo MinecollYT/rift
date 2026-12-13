@@ -103,6 +103,19 @@ pub(super) fn shell_integration_section(m: &Entity<SettingsModel>) -> Section {
         )
         .row(
             Row::new(
+                "command-in-system",
+                IconName::Bell,
+                "settings.command_in_system_notifications",
+                Control::Switch(
+                    |s| s.command_in_system_notifications,
+                    |s, v| s.command_in_system_notifications = v,
+                ),
+            )
+            .desc("settings.command_in_system_notifications_desc")
+            .field(field!(command_in_system_notifications)),
+        )
+        .row(
+            Row::new(
                 "shell-help",
                 IconName::Info,
                 "settings.shell_integration_lines",

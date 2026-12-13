@@ -116,15 +116,34 @@ const PROBE_POSIX: &str = " stty -echo; printf '\\033]633;P;RiftReady=%s,%s,%s\\
 /// Probe for fish (every 3.x; `$(...)` needs 3.4).
 const PROBE_FISH: &str = " stty -echo; printf '\\e]633;P;RiftReady=,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\n";
 
-/// What Rift answers a probe with: the matching snippet, or an empty line
-/// so the waiting `head` returns.
-pub fn answer(payload: &str) -> String {
-    Shell::from_ready(payload).map_or_else(|| "\n".to_string(), Shell::inject_line)
+/// What Rift answers a probe with: the session nonce (an unexported shell
+/// variable; the snippet sends it with each prompt and command line, so
+/// marks from anything else, e.g. server output or a nested shell, are not
+/// trusted) and the matching snippet, or an empty line so the waiting
+/// `head` returns. The nonce is the only value put into the line and must
+/// be alphanumeric.
+pub fn answer(payload: &str, nonce: &str) -> String {
+    let Some(shell) = Shell::from_ready(payload) else {
+        return "\n".to_string();
+    };
+    if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return shell.inject_line();
+    }
+    let set = match shell {
+        Shell::Fish => format!("set -g __rift_nonce {nonce}; "),
+        Shell::Bash | Shell::Zsh => format!("__rift_nonce={nonce}; "),
+    };
+    set + &shell.inject_line()
+}
+
+/// A fresh nonce for [`answer`].
+pub fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 const BASH: &str = r#"if [ -z "${__rift_si-}" ]; then
 __rift_si=1;
-__rift_prompt() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\' "$s" "${HOSTNAME-}" "$PWD"; return $s; };
+__rift_prompt() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$PWD" "${__rift_nonce-}"; return $s; };
 __rift_ps1() { local s=$?; case "$PS1" in *'133;B'*) ;; *) PS1='\[\033]133;A\007\]'"$PS1"'\[\033]133;B\007\]';; esac; return $s; };
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND=(__rift_prompt "${PROMPT_COMMAND[@]}" __rift_ps1); else PROMPT_COMMAND=$'__rift_prompt\n'"${PROMPT_COMMAND-}"$'\n__rift_ps1'; fi;
 PS0="${PS0-}"'\033]133;C\007';
@@ -133,9 +152,9 @@ fi"#;
 const ZSH: &str = r#"if [[ -z "${__rift_si-}" ]]; then
 __rift_si=1;
 __rift_esc() { local s="${1//\\/\\\\}"; s="${s//;/\\x3b}"; s="${s//$'\n'/\\x0a}"; s="${s//$'\e'/\\x1b}"; s="${s//$'\a'/\\x07}"; print -rn -- "$s"; };
-__rift_precmd() { local s=$?; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\' "$HOST" "$PWD"; return $s; };
+__rift_precmd() { local s=$?; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$HOST" "$PWD" "${__rift_nonce-}"; return $s; };
 __rift_ps1() { [[ "$PS1" == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"$'%{\e]133;B\a%}'; };
-__rift_preexec() { __rift_run=1; printf '\033]633;E;%s\007\033]133;C\007' "$(__rift_esc "$1")"; };
+__rift_preexec() { __rift_run=1; printf '\033]633;E;%s;%s\007\033]133;C\007' "$(__rift_esc "$1")" "${__rift_nonce-}"; };
 precmd_functions=(__rift_precmd ${precmd_functions[@]} __rift_ps1);
 preexec_functions+=(__rift_preexec);
 fi"#;
@@ -144,9 +163,9 @@ const FISH: &str = r#"if not set -q __rift_si
 set -g __rift_si 1
 function __rift_st; return $argv[1]; end
 function __rift_postexec --on-event fish_postexec; printf '\e]133;D;%s\a' $status; end
-function __rift_preexec --on-event fish_preexec; set -l c (string replace -a -- '\\' '\\\\' $argv[1] | string replace -a -- ';' '\\x3b' | string replace -a -- \e '\\x1b' | string replace -a -- \a '\\x07'); printf '\e]633;E;%s\a\e]133;C\a' (string join '\\x0a' $c); end
+function __rift_preexec --on-event fish_preexec; set -l c (string replace -a -- '\\' '\\\\' $argv[1] | string replace -a -- ';' '\\x3b' | string replace -a -- \e '\\x1b' | string replace -a -- \a '\\x07'); printf '\e]633;E;%s;%s\a\e]133;C\a' (string join '\\x0a' $c) "$__rift_nonce"; end
 functions -q fish_prompt; and functions -c fish_prompt __rift_orig_prompt
-function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]133;A\a' $hostname $PWD; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
+function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]633;P;RiftNonce=%s\a\e]133;A\a' $hostname $PWD "$__rift_nonce"; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
 end"#;
 
 /// PowerShell (5.1 and 7): wraps `prompt` (D, A, B) and PSReadLine's
@@ -226,8 +245,28 @@ mod tests {
         assert_eq!(Shell::from_ready(",,"), None);
         assert_eq!(Shell::from_ready(""), None);
         // Unknown shell: an empty line releases the waiting `head`.
-        assert_eq!(answer(",,"), "\n");
-        assert_eq!(answer(",5.9,"), Shell::Zsh.inject_line());
+        assert_eq!(answer(",,", "abc"), "\n");
+        assert_eq!(answer(",5.9,", ""), Shell::Zsh.inject_line());
+    }
+
+    #[test]
+    fn answer_carries_only_an_alphanumeric_nonce() {
+        let n = new_nonce();
+        assert!(n.len() >= 32 && n.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(
+            answer("5.2,,", "ab12"),
+            format!("__rift_nonce=ab12; {}", Shell::Bash.inject_line())
+        );
+        assert!(answer(",,3.7", "ab12").starts_with("set -g __rift_nonce ab12; "));
+        // Anything else is never typed.
+        assert_eq!(answer("5.2,,", "a; rm -rf ~"), Shell::Bash.inject_line());
+        // Every snippet sends the nonce with prompts; zsh/fish also with `633;E`.
+        for s in [BASH, ZSH, FISH] {
+            assert!(s.contains("633;P;RiftNonce=%s"), "{s}");
+        }
+        assert!(ZSH.contains("633;E;%s;%s"));
+        assert!(FISH.contains("633;E;%s;%s"));
+        assert!(!BASH.contains("export"));
     }
 
     #[test]

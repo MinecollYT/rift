@@ -26,16 +26,46 @@ fn store() -> &'static Store {
     STORE.get_or_init(Store::default)
 }
 
+/// History key of a saved connection's tabs.
+pub fn connection_key(id: uuid::Uuid) -> String {
+    format!("conn:{id}")
+}
+
+/// History key of local shell tabs with this title (never shared with a
+/// remote connection).
+pub fn local_key(title: &str) -> String {
+    format!("local:{title}")
+}
+
 /// A new id for a terminal tab.
 pub fn new_session() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Remembers `command` for connection `key` (newest last).
+/// A command that may be typed back from the picker: one line, at most 4 KiB,
+/// no control characters (C0, DEL, C1: no line breaks, no escapes) and no
+/// invisible format or bidi characters (that could hide what it does).
+pub fn is_safe(command: &str) -> bool {
+    command.len() <= 4096
+        && !command.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    '\u{00AD}' | '\u{061C}' | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{E0000}'..='\u{E007F}')
+        })
+}
+
+/// Remembers `command` for connection `key` (newest last). Multi-line or
+/// otherwise odd commands are not kept (see [`is_safe`]).
 pub fn add(key: &str, session: u64, command: &str) {
     let command = command.trim();
-    if command.is_empty() {
+    if command.is_empty() || !is_safe(command) {
         return;
     }
     let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -142,5 +172,34 @@ mod tests {
             add(&key, 7, &format!("c{i}"));
         }
         assert_eq!(entries(&key).len(), MAX_PER_KEY);
+    }
+
+    #[test]
+    fn odd_commands_are_never_kept() {
+        let key = format!("test-{}", new_session());
+        for bad in [
+            "ls\nrm -rf ~",
+            "ls\rrm -rf ~",
+            "echo \x1b[2J",
+            "echo \u{9b}31m",
+            "ls \u{202E}txt.exe",
+            "rm\u{200B} -rf",
+            "a\u{2028}b",
+            "x\u{E0041}",
+        ] {
+            assert!(!is_safe(bad), "{bad:?}");
+            add(&key, 1, bad);
+        }
+        assert!(entries(&key).is_empty());
+        assert!(is_safe("grep -r 'äöü 日本' /srv | wc -l"));
+        assert!(!is_safe(&"x".repeat(5000)));
+    }
+
+    #[test]
+    fn local_and_remote_keys_never_meet() {
+        let id = uuid::Uuid::new_v4();
+        assert_ne!(connection_key(id), local_key(&id.to_string()));
+        assert_ne!(local_key("conn:x"), connection_key(id));
+        assert!(local_key("pwsh").starts_with("local:"));
     }
 }

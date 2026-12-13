@@ -1453,3 +1453,6 @@ welcome.shell.explain: "Mit Shell-Integration weiß Rift, wo jeder Befehl anfän
 welcome.shell.label: "Shell-Integration einschalten?"
 welcome.shell.desc: "Aus: Rift tippt nie etwas. Manuell: du trägst ein paar Zeilen selbst in deine Shell-Konfiguration ein."
 welcome.change.shell: "Shell-Integration"
+shell.notify.title_plain: "Befehl fertig"
+settings.command_in_system_notifications: "Befehl in Windows-Benachrichtigungen zeigen"
+settings.command_in_system_notifications_desc: "Windows hebt Benachrichtigungen im Info-Center auf, wo andere Apps sie lesen können. Aus: nur Status, Exit-Code, Dauer und Tab-Name; der Befehl steht in Rifts eigener Benachrichtigung."
