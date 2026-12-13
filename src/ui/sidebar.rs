@@ -31,7 +31,9 @@ use super::tabs::tag_color;
 use crate::credentials::username;
 use crate::import::{self, Preview, Source};
 use crate::keymap::cmd;
-use crate::model::{Connection, Folder, Identity, Macro, Profile, TagColor};
+use crate::model::{
+    Connection, Folder, Identity, JumpError, MAX_JUMPS, Macro, Profile, TagColor, jump_problems,
+};
 use crate::platform;
 
 /// Ids of the connections whose name, host, user or note contains `query`
@@ -76,6 +78,9 @@ pub enum Row {
         icon: Option<String>,
         /// Plain FTP: shown with a permanent warning marker.
         plain: bool,
+        /// Why the jump host setting cannot be used; shown as a warning
+        /// marker with this text. The reference itself is kept.
+        jump_problem: Option<String>,
     },
 }
 
@@ -93,6 +98,16 @@ pub fn display_name(c: &Connection) -> &str {
         &c.host
     } else {
         &c.name
+    }
+}
+
+/// What is wrong with a jump host setting, in one short line.
+pub fn jump_problem_text(e: &JumpError) -> String {
+    match e {
+        JumpError::Missing => t!("jump.problem.missing").to_string(),
+        JumpError::Cycle(names) => t!("jump.problem.cycle", chain = names.join(" -> ")).to_string(),
+        JumpError::TooLong => t!("jump.problem.too_long", max = MAX_JUMPS).to_string(),
+        JumpError::NotSsh(name) => t!("jump.problem.not_ssh", name = name).to_string(),
     }
 }
 
@@ -187,8 +202,11 @@ pub fn build_rows(
         }
     }
 
+    let jump_problems = jump_problems(&p.connections);
+
     struct Walk<'a> {
         identities: &'a [Identity],
+        jump_problems: &'a HashMap<Uuid, JumpError>,
         sub: &'a HashMap<Option<Uuid>, Vec<&'a Folder>>,
         conns: &'a HashMap<Option<Uuid>, Vec<&'a Connection>>,
         collapsed: &'a HashSet<Uuid>,
@@ -223,12 +241,14 @@ pub fn build_rows(
                     color: c.color,
                     icon: c.icon.clone(),
                     plain: c.protocol.is_plain(),
+                    jump_problem: self.jump_problems.get(&c.id).map(jump_problem_text),
                 });
             }
         }
     }
     let mut walk = Walk {
         identities: &p.identities,
+        jump_problems: &jump_problems,
         sub: &sub,
         conns: &conns,
         collapsed,
@@ -1002,9 +1022,16 @@ impl SidebarView {
                 color,
                 icon,
                 plain,
+                jump_problem,
                 ..
             } => {
                 let row = row.clone();
+                // One marker per row: plain FTP has no jump host to break.
+                let warning = if *plain {
+                    Some(t!("transfer.plain_marker").to_string())
+                } else {
+                    jump_problem.clone()
+                };
                 base.pl(px(4. + *depth as f32 * INDENT + 16.))
                     .gap_2()
                     .child(
@@ -1035,11 +1062,10 @@ impl SidebarView {
                                     .child(detail.clone()),
                             ),
                     )
-                    .when(*plain, |row| {
-                        let label = t!("transfer.plain_marker").to_string();
+                    .when_some(warning, |row, label| {
                         row.child(
                             div()
-                                .id(("plain-ftp", id.as_u64_pair().0))
+                                .id(("conn-warning", id.as_u64_pair().0))
                                 .flex_none()
                                 .aria_label(label.clone())
                                 .tooltip(move |window, cx| {
@@ -1791,6 +1817,56 @@ mod tests {
             "{info:?}"
         );
         assert!(info.contains(&("s".into(), false)), "{info:?}");
+    }
+
+    #[test]
+    fn broken_jump_hosts_mark_rows_and_keep_the_reference() {
+        let a = conn("a", "a", "", "");
+        let mut gone = conn("gone", "g", "", "");
+        let deleted = Uuid::new_v4();
+        gone.jump_host = Some(deleted);
+        let mut x = conn("x", "x", "", "");
+        let mut y = conn("y", "y", "", "");
+        x.jump_host = Some(y.id);
+        y.jump_host = Some(x.id);
+        let mut ok = conn("ok", "o", "", "");
+        ok.jump_host = Some(a.id);
+        let p = profile(vec![a, gone, x, y, ok]);
+        let rows = build_rows(&p, &HashSet::new(), None);
+        let problem = |n: &str| {
+            rows.iter()
+                .find_map(|r| match r {
+                    Row::Conn {
+                        name, jump_problem, ..
+                    } if name == n => Some(jump_problem.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(problem("a"), None);
+        assert_eq!(problem("ok"), None);
+        assert_eq!(
+            problem("gone").as_deref(),
+            Some(t!("jump.problem.missing").as_ref())
+        );
+        assert!(problem("x").unwrap().contains("x -> y -> x"));
+        assert!(problem("y").unwrap().contains("y -> x -> y"));
+        // Nothing is cleaned up behind the user's back.
+        assert_eq!(p.connections[1].jump_host, Some(deleted));
+    }
+
+    #[test]
+    fn jump_problem_texts_exist_in_locales() {
+        for key in [
+            "jump.problem.missing",
+            "jump.problem.cycle",
+            "jump.problem.too_long",
+            "jump.problem.not_ssh",
+        ] {
+            for locale in ["en", "de"] {
+                assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
+            }
+        }
     }
 
     #[test]

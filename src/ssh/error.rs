@@ -349,6 +349,7 @@ pub fn jump_error(e: &crate::model::JumpError) -> ConnectError {
             .detail(t!("jump.detail.cycle"), names.join(" -> ")),
         JumpError::Missing => err.hint(t!("jump.hint.missing")),
         JumpError::TooLong => err.hint(t!("jump.hint.too_long", max = crate::model::MAX_JUMPS)),
+        JumpError::NotSsh(name) => err.hint(t!("jump.hint.not_ssh", name = name)),
     }
 }
 

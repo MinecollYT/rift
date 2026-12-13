@@ -74,6 +74,7 @@ pub fn validate_jump(conn: &Connection, conns: &[Connection]) -> Option<FieldErr
         Err(JumpError::Cycle(_)) => "jump.error.cycle",
         Err(JumpError::Missing) => "jump.error.missing",
         Err(JumpError::TooLong) => "jump.error.too_long",
+        Err(JumpError::NotSsh(_)) => "jump.error.not_ssh",
     };
     Some(FieldError::new(Field::JumpHost, key))
 }
@@ -423,6 +424,14 @@ impl ConnectionEditor {
             label: t!("jump.none").to_string().into(),
             value: None,
         }];
+        let jump_label = |c: &Connection| {
+            format!(
+                "{} ({}:{})",
+                super::sidebar::display_name(c),
+                c.host.trim(),
+                c.port
+            )
+        };
         jumps.extend(
             profile
                 .connections
@@ -430,16 +439,24 @@ impl ConnectionEditor {
                 // Only SSH connections can carry a hop.
                 .filter(|c| c.id != conn.id && c.protocol.is_ssh())
                 .map(|c| Choice {
-                    label: format!(
-                        "{} ({}:{})",
-                        super::sidebar::display_name(c),
-                        c.host.trim(),
-                        c.port
-                    )
-                    .into(),
+                    label: jump_label(c).into(),
                     value: Some(c.id),
                 }),
         );
+        // A broken reference (deleted or FTP jump host) stays selected, so
+        // its problem shows and saving never drops it silently.
+        if let Some(id) = conn.jump_host
+            && !jumps.iter().any(|c| c.value == Some(id))
+        {
+            let label = match profile.connections.iter().find(|c| c.id == id) {
+                Some(c) => jump_label(c),
+                None => t!("jump.deleted_choice").to_string(),
+            };
+            jumps.push(Choice {
+                label: label.into(),
+                value: Some(id),
+            });
+        }
         let jump_host = choice_select(jumps, &conn.jump_host, window, cx);
         let forwards = cx.new(|cx| ForwardList::new(&conn.forwards, window, cx));
 
@@ -669,6 +686,24 @@ impl ConnectionEditor {
             })
     }
 
+    /// What is wrong with the jump host currently picked, live.
+    fn jump_problem(&self, cx: &App) -> Option<String> {
+        let jump_host = self
+            .jump_host
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .flatten()?;
+        let probe = Connection {
+            name: self.name.read(cx).value().to_string(),
+            jump_host: Some(jump_host),
+            ..self.original.clone()
+        };
+        jump_chain(&probe, &self.connections)
+            .err()
+            .map(|e| super::sidebar::jump_problem_text(&e))
+    }
+
     fn error(&self, field: Field) -> Option<String> {
         self.errors
             .iter()
@@ -843,7 +878,9 @@ impl Render for ConnectionEditor {
                                 .id("jump-host")
                                 .accessibility_label(l("jump.label")),
                         )
-                        .children(err(self.error(Field::JumpHost))),
+                        .children(err(self
+                            .jump_problem(cx)
+                            .or_else(|| self.error(Field::JumpHost)))),
                 )
                 .child(
                     field()
@@ -993,6 +1030,7 @@ mod tests {
             "jump.error.cycle",
             "jump.error.missing",
             "jump.error.too_long",
+            "jump.error.not_ssh",
             "forward.error.invalid",
             "forward.error.bind_port",
             "forward.error.bind_address",
