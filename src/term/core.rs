@@ -52,6 +52,8 @@ pub struct TermCore {
     pub(super) term: Term<Replies>,
     parser: Processor,
     replies: Replies,
+    /// Bumped whenever the grid content may have moved (output, resize).
+    generation: u64,
 }
 
 /// alacritty asserts on degenerate sizes, so clamp to its minimum.
@@ -74,12 +76,20 @@ impl TermCore {
             term,
             parser: Processor::new(),
             replies,
+            generation: 0,
         }
     }
 
     /// Feeds raw bytes from the remote side through the VT parser.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Changes whenever output or a resize may have moved the grid content,
+    /// so search matches found before may be off.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// When an open synchronized update (DEC mode 2026) must be drawn even
@@ -93,10 +103,12 @@ impl TermCore {
     /// Applies the output of an open synchronized update now.
     pub fn end_sync(&mut self) {
         self.parser.stop_sync(&mut self.term);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(size(cols, rows));
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Takes the bytes the terminal wants to write back to the remote side.
