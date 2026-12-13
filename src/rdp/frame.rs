@@ -52,10 +52,28 @@ impl Frame {
             bottom: bottom.saturating_add(1).min(self.height()),
         };
         if r.x < r.right && r.y < r.bottom {
-            self.dirty.push(r);
+            // A hidden tab is not painted: past this many, redo it all.
+            if self.dirty.len() >= MAX_DIRTY {
+                self.dirty.clear();
+                self.dirty.push(self.full());
+            } else {
+                self.dirty.push(r);
+            }
+        }
+    }
+
+    /// The whole desktop.
+    pub fn full(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            right: self.width(),
+            bottom: self.height(),
         }
     }
 }
+
+const MAX_DIRTY: usize = 256;
 
 pub type SharedFrame = Arc<Mutex<Frame>>;
 
@@ -104,7 +122,7 @@ pub fn copy_tile(
         };
         out.extend_from_slice(line);
     }
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 0xFF;
     }
     (w as u32, h as u32, out)
@@ -163,5 +181,11 @@ mod tests {
         f.dirty.clear();
         f.mark(150, 0, 160, 10);
         assert!(f.dirty.is_empty());
+        // Too many small updates collapse into one full one.
+        for _ in 0..MAX_DIRTY + 1 {
+            f.mark(0, 0, 0, 0);
+        }
+        assert!(f.dirty.len() <= MAX_DIRTY);
+        assert!(f.dirty.contains(&f.full()));
     }
 }

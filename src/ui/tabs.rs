@@ -132,6 +132,8 @@ pub enum TabKind {
     Terminal,
     Settings,
     Tools,
+    /// A remote desktop (`RdpView`).
+    Rdp,
 }
 
 impl TabKind {
@@ -140,7 +142,14 @@ impl TabKind {
             TabKind::Terminal => Icon::new(IconName::SquareTerminal),
             TabKind::Settings => Icon::new(IconName::Settings),
             TabKind::Tools => super::conn_icons::connection_icon(Some("wrench")),
+            TabKind::Rdp => Icon::new(super::icons::RiftIcon::Monitor),
         }
+    }
+
+    /// Session tabs: can move to another window, drawn on the terminal
+    /// surface.
+    pub fn is_session(self) -> bool {
+        matches!(self, TabKind::Terminal | TabKind::Rdp)
     }
 }
 
@@ -388,9 +397,7 @@ impl TabsView {
     }
 
     pub fn movable(&self, ix: usize) -> bool {
-        self.tabs
-            .get(ix)
-            .is_some_and(|t| t.kind == TabKind::Terminal)
+        self.tabs.get(ix).is_some_and(|t| t.kind.is_session())
     }
 
     /// Closes the active tab.
@@ -818,7 +825,7 @@ impl TabsView {
         let terminal = self
             .tabs
             .get(self.active)
-            .is_some_and(|t| t.kind == TabKind::Terminal);
+            .is_some_and(|t| t.kind.is_session());
         div()
             .id(("pane", pane.0))
             .size_full()
@@ -861,7 +868,7 @@ impl Render for TabsView {
         let terminal = self
             .tabs
             .get(self.active)
-            .is_some_and(|t| t.kind == TabKind::Terminal);
+            .is_some_and(|t| t.kind.is_session());
         let split = self
             .tabs
             .get(self.active)

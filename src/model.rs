@@ -583,6 +583,8 @@ pub enum Protocol {
     FtpsImplicit,
     /// Plain FTP: password and files travel unencrypted. Always marked.
     Ftp,
+    /// Remote desktop (RDP) in a tab.
+    Rdp,
 }
 
 impl Protocol {
@@ -592,7 +594,22 @@ impl Protocol {
 
     /// FTP in any form (a file connection, no terminal).
     pub fn is_ftp(self) -> bool {
+        matches!(self, Self::Ftps | Self::FtpsImplicit | Self::Ftp)
+    }
+
+    pub fn is_rdp(self) -> bool {
+        self == Self::Rdp
+    }
+
+    /// Logs in with user name and password only (FTP, RDP): no keys, no
+    /// agent, no terminal settings.
+    pub fn password_only(self) -> bool {
         !self.is_ssh()
+    }
+
+    /// Checks the server's TLS certificate and keeps a pin (`tls_pin`).
+    pub fn uses_tls_pin(self) -> bool {
+        matches!(self, Self::Ftps | Self::FtpsImplicit | Self::Rdp)
     }
 
     /// The unencrypted one.
@@ -605,6 +622,7 @@ impl Protocol {
             Self::Ssh => 22,
             Self::Ftps | Self::Ftp => 21,
             Self::FtpsImplicit => 990,
+            Self::Rdp => 3389,
         }
     }
 
@@ -614,6 +632,7 @@ impl Protocol {
             Self::Ssh => "ssh",
             Self::Ftps | Self::FtpsImplicit => "ftps",
             Self::Ftp => "ftp",
+            Self::Rdp => "rdp",
         }
     }
 }
@@ -628,8 +647,8 @@ pub struct Connection {
     /// Not written for SSH, so SSH-only profiles stay byte for byte as before.
     #[serde(skip_serializing_if = "Protocol::is_ssh")]
     pub protocol: Protocol,
-    /// FTPS: SHA-256 fingerprint of a certificate the user trusted although
-    /// it failed the normal check (self-signed). Not a secret.
+    /// FTPS, RDP: SHA-256 fingerprint of a certificate the user trusted
+    /// although it failed the normal check (self-signed). Not a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_pin: Option<String>,
     /// Plain FTP: the user ticked "don't ask again for this connection" in
@@ -664,6 +683,59 @@ pub struct Connection {
     /// Session log of this connection's tabs.
     #[serde(skip_serializing_if = "LogMode::is_default")]
     pub session_log: LogMode,
+    /// RDP only: domain, desktop size, colors, clipboard.
+    #[serde(skip_serializing_if = "RdpOptions::is_default")]
+    pub rdp: RdpOptions,
+}
+
+/// Remote desktop settings of an RDP connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdpOptions {
+    /// Windows domain; empty: none (or given in the user name).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    /// Fixed desktop size; 0 x 0 follows the tab's size.
+    pub width: u16,
+    pub height: u16,
+    /// Bits per pixel: 32, 24, 16 or 15.
+    pub color_depth: u8,
+    /// Text clipboard shared with the server.
+    pub clipboard: bool,
+}
+
+impl Default for RdpOptions {
+    fn default() -> Self {
+        Self {
+            domain: String::new(),
+            width: 0,
+            height: 0,
+            color_depth: 32,
+            clipboard: true,
+        }
+    }
+}
+
+impl RdpOptions {
+    pub const COLOR_DEPTHS: [u8; 4] = [32, 24, 16, 15];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The fixed desktop size, None to follow the tab.
+    pub fn fixed_size(&self) -> Option<(u16, u16)> {
+        (self.width > 0 && self.height > 0).then_some((self.width, self.height))
+    }
+
+    /// A supported color depth (a hand-edited value falls back to 32).
+    pub fn color_depth(&self) -> u32 {
+        if Self::COLOR_DEPTHS.contains(&self.color_depth) {
+            u32::from(self.color_depth)
+        } else {
+            32
+        }
+    }
 }
 
 impl Default for Connection {
@@ -688,6 +760,7 @@ impl Default for Connection {
             forwards: Vec::new(),
             forward_agent: false,
             session_log: LogMode::Default,
+            rdp: RdpOptions::default(),
         }
     }
 }
@@ -1703,6 +1776,7 @@ save = true
         assert!(!text.contains("protocol"), "{text}");
         assert!(!text.contains("tls_pin"), "{text}");
         assert!(!text.contains("skip_plain_warning"), "{text}");
+        assert!(!text.contains("rdp"), "{text}");
         // And a version 1 file converts as before, all SSH.
         let v1: Profile = toml::from_str(V1).unwrap();
         assert!(v1.connections.iter().all(|c| c.protocol == Protocol::Ssh));
@@ -1745,6 +1819,88 @@ save = true
         assert_eq!(again, p);
         assert_eq!(again.connections[1].port, 990);
         assert!(again.connections[2].protocol.is_plain());
+    }
+
+    #[test]
+    fn rdp_connections_round_trip() {
+        let mut c = Connection {
+            host: "desk.example".into(),
+            port: Protocol::Rdp.default_port(),
+            protocol: Protocol::Rdp,
+            tls_pin: Some("AB:CD".into()),
+            credentials: Credentials::Own(Login {
+                username: "bob".into(),
+                auth: Auth::Password { save: true },
+                public_key: None,
+            }),
+            ..Connection::default()
+        };
+        // Defaults are not written.
+        let p = Profile {
+            connections: vec![c.clone()],
+            ..Profile::default()
+        };
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert!(text.contains("protocol = \"rdp\""), "{text}");
+        assert!(text.contains("port = 3389"), "{text}");
+        assert!(!text.contains("[connections.rdp]"), "{text}");
+        assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        c.rdp = RdpOptions {
+            domain: "CORP".into(),
+            width: 1920,
+            height: 1080,
+            color_depth: 16,
+            clipboard: false,
+        };
+        let p = Profile {
+            connections: vec![c],
+            ..Profile::default()
+        };
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert!(text.contains("domain = \"CORP\""), "{text}");
+        let again: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(again, p);
+        assert_eq!(again.connections[0].rdp.fixed_size(), Some((1920, 1080)));
+        assert_eq!(again.connections[0].rdp.color_depth(), 16);
+    }
+
+    #[test]
+    fn rdp_options_fill_in_missing_fields() {
+        let old = r#"
+[[connections]]
+id = "aaaaaaaa-0000-0000-0000-000000000002"
+host = "desk"
+port = 3389
+protocol = "rdp"
+
+[connections.rdp]
+domain = "CORP"
+color_depth = 7
+
+[connections.credentials]
+type = "own"
+username = "bob"
+
+[connections.credentials.auth]
+type = "password"
+save = false
+"#;
+        let p: Profile = toml::from_str(old).unwrap();
+        let r = &p.connections[0].rdp;
+        assert_eq!(r.domain, "CORP");
+        assert!(r.clipboard);
+        assert_eq!(r.fixed_size(), None);
+        // Unknown depth: 32.
+        assert_eq!(r.color_depth(), 32);
+    }
+
+    #[test]
+    fn protocol_kinds() {
+        assert!(Protocol::Rdp.password_only() && !Protocol::Rdp.is_ftp());
+        assert!(Protocol::Rdp.uses_tls_pin() && Protocol::Ftps.uses_tls_pin());
+        assert!(!Protocol::Ftp.uses_tls_pin() && !Protocol::Ssh.uses_tls_pin());
+        assert!(Protocol::Ftp.is_ftp() && !Protocol::Ssh.is_ftp());
+        assert_eq!(Protocol::Rdp.scheme(), "rdp");
     }
 
     #[test]

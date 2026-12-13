@@ -23,6 +23,7 @@ use gpui_component::{Root, TitleBar};
 use rust_i18n::t;
 
 use super::app::{RiftApp, Workspace, open_sessions};
+use super::rdp_view::RdpView;
 use super::tabs::{DetachedTab, DropAt, TabsView};
 use crate::model::{Backdrop, Settings};
 use crate::term::view::TerminalView;
@@ -207,6 +208,13 @@ fn adopt(tabs: &Entity<TabsView>, tab: DetachedTab, window: &mut Window, cx: &mu
         .collect();
     for t in terminals {
         t.update(cx, |t, cx| t.move_to_window(window, cx));
+    }
+    let desktops: Vec<Entity<RdpView>> = tab
+        .views()
+        .filter_map(|v: &AnyView| v.clone().downcast::<RdpView>().ok())
+        .collect();
+    for d in desktops {
+        d.update(cx, |d, cx| d.move_to_window(window, cx));
     }
     tabs.update(cx, |tabs, cx| tabs.insert_tab(tab, cx));
 }

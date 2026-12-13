@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod frame;
+pub mod keys;
 pub mod pin;
 mod session;
 
@@ -17,6 +18,7 @@ use zeroize::Zeroizing;
 
 pub use frame::SharedFrame;
 pub use pin::CertProblem;
+pub use session::clamp_size;
 
 /// Everything a session needs; the password only in memory.
 pub struct Params {
@@ -64,9 +66,15 @@ pub enum Event {
     /// The handshake refused the certificate; the session is over.
     Certificate(CertProblem),
     /// Logged in; the desktop has this size (device pixels).
-    Connected { width: u16, height: u16 },
+    Connected {
+        width: u16,
+        height: u16,
+    },
     /// The desktop changed size (resize, server side).
-    Resized { width: u16, height: u16 },
+    Resized {
+        width: u16,
+        height: u16,
+    },
     /// New pixels in the shared frame (coalesced, see `Handle::redraw_pending`).
     Redraw,
     /// The server's clipboard has this text.

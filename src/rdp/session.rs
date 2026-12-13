@@ -126,8 +126,8 @@ fn client_name() -> String {
 fn config(p: &Params) -> ironrdp_connector::Config {
     let (username, domain) = super::split_user(&p.username, &p.domain);
     let (width, height) = clamp_size(p.size.0.into(), p.size.1.into());
-    let codecs = ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities(&[])
-        .unwrap_or_default();
+    let codecs =
+        ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities(&[]).unwrap_or_default();
     ironrdp_connector::Config {
         credentials: Credentials::UsernamePassword {
             username,
@@ -189,13 +189,23 @@ type Tls = TlsStream<TcpStream>;
 /// TLS with the FTPS verifier: CA-valid certificates pass, others only
 /// when pinned. Returns the stream and the server's public key (CredSSP
 /// binds the login to it).
-async fn tls_upgrade(tcp: TcpStream, host: &str, pin: Option<&str>) -> Result<(Tls, Vec<u8>), Stop> {
-    let (config, verifier) =
-        tls::client_config(tls::default_roots(), pin.map(str::to_string), PinMode::Lenient)
-            .map_err(|e| failed("rdp.error.tls", e))?;
+async fn tls_upgrade(
+    tcp: TcpStream,
+    host: &str,
+    pin: Option<&str>,
+) -> Result<(Tls, Vec<u8>), Stop> {
+    let (config, verifier) = tls::client_config(
+        tls::default_roots(),
+        pin.map(str::to_string),
+        PinMode::Lenient,
+    )
+    .map_err(|e| failed("rdp.error.tls", e))?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| failed("rdp.error.tls", e))?;
-    let stream = match tokio_rustls::TlsConnector::from(config).connect(name, tcp).await {
+    let stream = match tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+    {
         Ok(s) => s,
         Err(e) => {
             return Err(match verifier.rejected() {
@@ -226,7 +236,16 @@ fn server_public_key(der: &[u8]) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "public key is not byte aligned".to_string())
 }
 
-async fn connect(p: &Params) -> Result<(ConnectionResult, TokioFramed<Tls>, mpsc::UnboundedReceiver<Clip>), Stop> {
+async fn connect(
+    p: &Params,
+) -> Result<
+    (
+        ConnectionResult,
+        TokioFramed<Tls>,
+        mpsc::UnboundedReceiver<Clip>,
+    ),
+    Stop,
+> {
     let addr = format!("{}:{}", p.host, p.port);
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
@@ -242,7 +261,8 @@ async fn connect(p: &Params) -> Result<(ConnectionResult, TokioFramed<Tls>, mpsc
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     let mut connector = ClientConnector::new(config(p), client_addr).with_static_channel(drdynvc);
     if p.clipboard {
-        connector = connector.with_static_channel(CliprdrClient::new(Box::new(Backend::new(clip_tx))));
+        connector =
+            connector.with_static_channel(CliprdrClient::new(Box::new(Backend::new(clip_tx))));
     }
 
     let mut framed = TokioFramed::new(tcp);
@@ -264,9 +284,7 @@ async fn connect(p: &Params) -> Result<(ConnectionResult, TokioFramed<Tls>, mpsc
     )
     .await
     .map_err(connector_stop)?;
-    let result = outcome
-        .into_connected()
-        .map_err(connector_stop)?;
+    let result = outcome.into_connected().map_err(connector_stop)?;
     Ok((result, framed, clip_rx))
 }
 
@@ -300,7 +318,16 @@ pub async fn run(
         }
     };
     drop(params);
-    let end = active(result, framed, clip_rx, &mut commands, &events, &frame, &redraw).await;
+    let end = active(
+        result,
+        framed,
+        clip_rx,
+        &mut commands,
+        &events,
+        &frame,
+        &redraw,
+    )
+    .await;
     let _ = events.send(Event::Closed(end));
 }
 
@@ -451,18 +478,23 @@ async fn active(
                     let mut seq = activation.create();
                     let mut buf = WriteBuf::new();
                     loop {
-                        let written =
-                            match ironrdp_tokio::single_sequence_step_read(&mut reader, &mut seq, &mut buf).await {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    return Closed::Failed {
-                                        key: "rdp.error.protocol",
-                                        details: report(&e),
-                                    };
-                                }
-                            };
+                        let written = match ironrdp_tokio::single_sequence_step_read(
+                            &mut reader,
+                            &mut seq,
+                            &mut buf,
+                        )
+                        .await
+                        {
+                            Ok(w) => w,
+                            Err(e) => {
+                                return Closed::Failed {
+                                    key: "rdp.error.protocol",
+                                    details: report(&e),
+                                };
+                            }
+                        };
                         if written.size().is_some() {
-                            send!(buf.filled().to_vec());
+                            send!(buf.filled());
                         }
                         if let ConnectionActivationState::Finalized {
                             desktop_size,
@@ -563,19 +595,30 @@ mod tests {
                     }
                     Ok(Some(Event::Redraw)) if connected => {
                         let f = frame::lock(handle.frame());
-                        let lit = f.image.data().chunks_exact(4).filter(|p| p[..3] != [0, 0, 0]).count();
+                        let lit = f
+                            .image
+                            .data()
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .filter(|p| p[..3] != [0, 0, 0])
+                            .count();
                         eprintln!("redraw: {lit} lit");
                         if lit > 1000 {
                             if let Ok(path) = std::env::var("RIFT_RDP_PNG") {
                                 let mut rgba = f.image.data().to_vec();
-                                for p in rgba.chunks_exact_mut(4) {
+                                for p in rgba.as_chunks_mut::<4>().0 {
                                     p.swap(0, 2);
                                     p[3] = 0xFF;
                                 }
-                                image::RgbaImage::from_raw(f.width().into(), f.height().into(), rgba)
-                                    .expect("frame size")
-                                    .save(path)
-                                    .expect("png");
+                                image::RgbaImage::from_raw(
+                                    f.width().into(),
+                                    f.height().into(),
+                                    rgba,
+                                )
+                                .expect("frame size")
+                                .save(path)
+                                .expect("png");
                             }
                             return format!("pixels: {lit} lit of {}x{}", f.width(), f.height());
                         }

@@ -29,8 +29,8 @@ use super::macros::{Keymap, MacroList};
 use super::{conn_icons, icon_picker};
 use crate::credentials;
 use crate::model::{
-    Connection, Credentials, Identity, JumpError, Login, Profile, Protocol, Settings, TagColor,
-    jump_chain,
+    Connection, Credentials, Identity, JumpError, Login, Profile, Protocol, RdpOptions, Settings,
+    TagColor, jump_chain,
 };
 
 /// The form field an error belongs to.
@@ -142,8 +142,10 @@ pub fn credential_choices(identities: &[Identity], protocol: Protocol) -> Vec<Cr
         disabled: false,
     }];
     choices.extend(identities.iter().map(|i| {
-        let disabled = protocol.is_ftp() && !credentials::ftp_usable(&i.login);
-        let label = if disabled {
+        let disabled = protocol.password_only() && !credentials::ftp_usable(&i.login);
+        let label = if disabled && protocol.is_rdp() {
+            t!("rdp.identity_no_password", name = i.name)
+        } else if disabled {
             t!("transfer.identity_no_password", name = i.name)
         } else {
             t!("editor.identity_choice", name = i.name)
@@ -190,8 +192,9 @@ pub const LOG_MODES: [(crate::model::LogMode, &str); 3] = [
     (crate::model::LogMode::Off, "log.mode.off"),
 ];
 
-pub const PROTOCOLS: [Protocol; 4] = [
+pub const PROTOCOLS: [Protocol; 5] = [
     Protocol::Ssh,
+    Protocol::Rdp,
     Protocol::Ftps,
     Protocol::FtpsImplicit,
     Protocol::Ftp,
@@ -203,7 +206,38 @@ pub fn protocol_key(p: Protocol) -> &'static str {
         Protocol::Ftps => "transfer.protocol.ftps",
         Protocol::FtpsImplicit => "transfer.protocol.ftps_implicit",
         Protocol::Ftp => "transfer.protocol.ftp",
+        Protocol::Rdp => "rdp.protocol",
     }
+}
+
+/// Fixed RDP desktop sizes offered; (0, 0) follows the tab.
+pub const RDP_SIZES: [(u16, u16); 7] = [
+    (0, 0),
+    (1280, 720),
+    (1366, 768),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+/// Size choices, with `current` added when it is not a preset (hand-edited).
+pub fn rdp_size_choices(current: (u16, u16)) -> Vec<Choice<(u16, u16)>> {
+    let mut sizes = RDP_SIZES.to_vec();
+    if !sizes.contains(&current) && current.0 > 0 && current.1 > 0 {
+        sizes.push(current);
+    }
+    sizes
+        .into_iter()
+        .map(|(w, h)| Choice {
+            label: if w == 0 {
+                t!("rdp.size_fit").to_string().into()
+            } else {
+                format!("{w} x {h}").into()
+            },
+            value: (w, h),
+        })
+        .collect()
 }
 
 /// Port after switching from `old` to `new`: a port left at the old
@@ -267,6 +301,11 @@ pub struct ConnectionEditor {
     session_log: ChoiceSelect<crate::model::LogMode>,
     /// The profile's connections, to check the jump host chain.
     connections: Vec<Connection>,
+    /// RDP: domain, desktop size ((0, 0) = follow the tab), colors, clipboard.
+    rdp_domain: Entity<InputState>,
+    rdp_size: ChoiceSelect<(u16, u16)>,
+    rdp_depth: ChoiceSelect<u8>,
+    rdp_clipboard: bool,
     errors: Vec<FieldError>,
     /// Error from the login form, saving the profile or the Credential
     /// Manager, shown at the bottom of the form.
@@ -424,7 +463,7 @@ impl ConnectionEditor {
             Credentials::Identity { .. } => (Login::default(), None),
         };
         let owner = conn.id;
-        let ftp = conn.protocol.is_ftp();
+        let ftp = conn.protocol.password_only();
         let auth = cx.new(|cx| {
             let mut a = AuthEditor::new(owner, &own, stored, window, cx);
             a.set_password_only(ftp, cx);
@@ -454,7 +493,7 @@ impl ConnectionEditor {
                         .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
                 }
                 this.auth
-                    .update(cx, |a, cx| a.set_password_only(now.is_ftp(), cx));
+                    .update(cx, |a, cx| a.set_password_only(now.password_only(), cx));
                 // FTP disables identities without a password; one of those
                 // that was picked falls back to own credentials.
                 let current = this.identity(cx);
@@ -546,6 +585,26 @@ impl ConnectionEditor {
             cx,
         );
 
+        let rdp_domain = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(conn.rdp.domain.clone())
+                .placeholder(t!("rdp.domain_placeholder").to_string())
+        });
+        let size = (conn.rdp.width, conn.rdp.height);
+        let rdp_size = choice_select(rdp_size_choices(size), &size, window, cx);
+        let rdp_depth = choice_select(
+            RdpOptions::COLOR_DEPTHS
+                .iter()
+                .map(|d| Choice {
+                    label: t!("rdp.depth_bits", bits = d).to_string().into(),
+                    value: *d,
+                })
+                .collect(),
+            &(conn.rdp.color_depth() as u8),
+            window,
+            cx,
+        );
+        let rdp_clipboard = conn.rdp.clipboard;
         Self {
             original: conn,
             is_new,
@@ -571,6 +630,10 @@ impl ConnectionEditor {
             forward_agent,
             session_log,
             connections: profile.connections.clone(),
+            rdp_domain,
+            rdp_size,
+            rdp_depth,
+            rdp_clipboard,
             errors: Vec::new(),
             secret_error: None,
             identity_users,
@@ -589,7 +652,8 @@ impl ConnectionEditor {
             self.original.port.max(1)
         });
         let protocol = self.protocol(cx);
-        let ftp = protocol.is_ftp();
+        // Password-only connections (FTP, RDP) have no terminal settings.
+        let ftp = protocol.password_only();
         let keepalive = value(&self.keepalive);
         let keepalive_secs = keepalive.trim().parse::<u32>().unwrap_or_else(|_| {
             // Hidden for FTP: no error the user cannot see.
@@ -608,9 +672,10 @@ impl ConnectionEditor {
             host,
             port,
             protocol,
-            tls_pin: match protocol {
-                Protocol::Ftps | Protocol::FtpsImplicit => self.tls_pin.clone(),
-                Protocol::Ssh | Protocol::Ftp => None,
+            tls_pin: if protocol.uses_tls_pin() {
+                self.tls_pin.clone()
+            } else {
+                None
             },
             skip_plain_warning: protocol.is_plain() && self.skip_plain_warning,
             credentials: match self.identity(cx) {
@@ -658,6 +723,28 @@ impl ConnectionEditor {
                 .selected_value()
                 .copied()
                 .unwrap_or_default(),
+            rdp: if protocol.is_rdp() {
+                let (width, height) = self
+                    .rdp_size
+                    .read(cx)
+                    .selected_value()
+                    .copied()
+                    .unwrap_or_default();
+                RdpOptions {
+                    domain: value(&self.rdp_domain).trim().to_string(),
+                    width,
+                    height,
+                    color_depth: self
+                        .rdp_depth
+                        .read(cx)
+                        .selected_value()
+                        .copied()
+                        .unwrap_or(32),
+                    clipboard: self.rdp_clipboard,
+                }
+            } else {
+                RdpOptions::default()
+            },
             ..self.original.clone()
         };
         errors.extend(validate(&conn));
@@ -828,13 +915,14 @@ impl Render for ConnectionEditor {
         };
         let l = |key: &str| t!(key).to_string();
         let protocol = self.protocol(cx);
-        let ftp = protocol.is_ftp();
+        let ftp = protocol.password_only();
         let own = match self.identity(cx) {
             None => true,
             Some(id) => ftp && !self.ftp_identity(id),
         };
         let warning = cx.theme().warning;
-        let pin = matches!(protocol, Protocol::Ftps | Protocol::FtpsImplicit)
+        let pin = protocol
+            .uses_tls_pin()
             .then(|| self.tls_pin.clone())
             .flatten();
 
@@ -936,7 +1024,9 @@ impl Render for ConnectionEditor {
             .child(
                 field()
                     .label(l("editor.credentials"))
-                    .description(if ftp {
+                    .description(if protocol.is_rdp() {
+                        l("rdp.identity_hint")
+                    } else if ftp {
                         l("transfer.identity_hint")
                     } else {
                         l("editor.credentials_hint")
@@ -952,7 +1042,11 @@ impl Render for ConnectionEditor {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(l("transfer.credentials_hint")),
+                        .child(if protocol.is_rdp() {
+                            l("rdp.credentials_hint")
+                        } else {
+                            l("transfer.credentials_hint")
+                        }),
                 )
             })
             .when(own, |form| {
@@ -962,6 +1056,48 @@ impl Render for ConnectionEditor {
                         .border_l_2()
                         .border_color(cx.theme().border)
                         .child(self.auth.clone()),
+                )
+            })
+            .when(protocol.is_rdp(), |form| {
+                form.child(
+                    field()
+                        .label(l("rdp.domain"))
+                        .description(l("rdp.domain_hint"))
+                        .child(input("rdp-domain", &self.rdp_domain, l("rdp.domain"))),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_3()
+                        .child(
+                            div().flex_1().child(
+                                field().label(l("rdp.size")).child(
+                                    Select::new(&self.rdp_size)
+                                        .id("rdp-size")
+                                        .accessibility_label(l("rdp.size")),
+                                ),
+                            ),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                field().label(l("rdp.depth")).child(
+                                    Select::new(&self.rdp_depth)
+                                        .id("rdp-depth")
+                                        .accessibility_label(l("rdp.depth")),
+                                ),
+                            ),
+                        ),
+                )
+                .child(
+                    field().label(l("rdp.clipboard")).child(
+                        Checkbox::new("rdp-clipboard")
+                            .label(l("rdp.clipboard_switch"))
+                            .checked(self.rdp_clipboard)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.rdp_clipboard = *on;
+                                cx.notify();
+                            })),
+                    ),
                 )
             })
             .child(
@@ -1212,6 +1348,37 @@ mod tests {
             assert!(!ftp[2].label.contains("transfer."), "{}", ftp[2].label);
             assert_ne!(ftp[2].label, ssh[2].label);
         }
+    }
+
+    #[test]
+    fn rdp_sizes_keep_a_hand_edited_value() {
+        let presets = rdp_size_choices((0, 0));
+        assert_eq!(presets.len(), RDP_SIZES.len());
+        assert_eq!(presets[0].value, (0, 0));
+        assert!(!presets[0].label.contains("rdp."), "{}", presets[0].label);
+        let odd = rdp_size_choices((1000, 700));
+        assert_eq!(odd.last().unwrap().value, (1000, 700));
+        assert_eq!(rdp_size_choices((1920, 1080)).len(), RDP_SIZES.len());
+    }
+
+    #[test]
+    fn rdp_disables_identities_without_password_with_its_own_reason() {
+        use crate::model::Auth;
+        let ids = [Identity {
+            name: "agent".into(),
+            login: Login {
+                username: "u".into(),
+                auth: Auth::Agent,
+                public_key: None,
+            },
+            ..Identity::default()
+        }];
+        let rdp = credential_choices(&ids, Protocol::Rdp);
+        assert!(rdp[1].disabled);
+        assert_ne!(
+            rdp[1].label,
+            credential_choices(&ids, Protocol::Ftp)[1].label
+        );
     }
 
     #[test]
