@@ -251,6 +251,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.2",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -847,6 +848,19 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead",
+ "chacha20",
+ "cipher 0.5.2",
+ "poly1305",
  "zeroize",
 ]
 
@@ -5844,7 +5858,9 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "argon2",
  "base64 0.23.1",
+ "chacha20poly1305",
  "embed-resource",
  "gpui-component",
  "gpui-kit-assets",
