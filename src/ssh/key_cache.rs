@@ -29,13 +29,19 @@ fn cache() -> MutexGuard<'static, Option<HashMap<Uuid, Entry>>> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The cached key of identity `id`, if it was unlocked from `source`.
-pub(super) fn get(id: Uuid, source: &str) -> Option<Arc<PrivateKey>> {
-    cache()
-        .as_ref()?
-        .get(&id)
+/// The cached key of identity `id`, if it was unlocked from `source`. A hit
+/// is only returned after the Windows Hello gate, which may show a prompt
+/// and block: call it off the async workers (`spawn_blocking`).
+pub(super) fn get(id: Uuid, source: &str) -> Result<Option<Arc<PrivateKey>>, crate::hello::Denied> {
+    let hit = cache()
+        .as_ref()
+        .and_then(|m| m.get(&id))
         .filter(|e| e.source == source)
-        .map(|e| e.key.clone())
+        .map(|e| e.key.clone());
+    if hit.is_some() {
+        crate::hello::check()?;
+    }
+    Ok(hit)
 }
 
 /// Remembers the unlocked `key` of secret owner `id` (identity or connection).

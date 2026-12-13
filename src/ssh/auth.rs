@@ -23,6 +23,7 @@ use super::{agent, key_cache};
 use uuid::Uuid;
 
 use crate::credentials::Resolved;
+use crate::hello;
 use crate::model::{Auth, KeySource};
 use crate::secrets::{self, SecretKind};
 
@@ -351,11 +352,14 @@ async fn key_auth<H: Handler>(
         }
         KeySource::Imported => {
             let shown = t!("ssh.fallback.method_imported").to_string();
-            let stored = secrets::get(owner, SecretKind::PrivateKey).map_err(|e| {
-                ConnectError::new(ErrorKind::KeyFile, t!("ssh.err.key_store"))
-                    .detail(label.clone(), &shown)
-                    .detail(t!("ssh.detail.error"), e)
-            })?;
+            let stored = saved_secret(owner, SecretKind::PrivateKey)
+                .await
+                .map_err(|e| match e.downcast_ref::<hello::Denied>() {
+                    Some(denied) => hello_denied(denied),
+                    None => ConnectError::new(ErrorKind::KeyFile, t!("ssh.err.key_store"))
+                        .detail(label.clone(), &shown)
+                        .detail(t!("ssh.detail.error"), e),
+                })?;
             let text = stored.ok_or_else(|| {
                 ConnectError::new(ErrorKind::KeyFile, t!("ssh.err.key_missing"))
                     .hint(t!("ssh.hint.key_missing"))
@@ -423,9 +427,15 @@ async fn load_key(
         Err(KeyError::KeyIsEncrypted) => {}
         Err(e) => return Err(key_format_error(&text, source, &e)),
     }
+    // Windows Hello cancelled for the cached key: no second prompt for the
+    // saved passphrase, ask for it instead.
+    let mut hello_refused = false;
     if remember {
-        if let Some(k) = key_cache::get(owner, &text) {
-            return Ok(k);
+        let t = text.clone();
+        match blocking(move || key_cache::get(owner, &t)).await {
+            Some(Ok(Some(k))) => return Ok(k),
+            Some(Ok(None)) | None => {}
+            Some(Err(_)) => hello_refused = true,
         }
     } else {
         key_cache::forget(owner);
@@ -438,7 +448,7 @@ async fn load_key(
         k
     };
     let mut stored_tried = false;
-    if let Ok(Some(stored)) = secrets::get(owner, SecretKind::Passphrase) {
+    if !hello_refused && let Ok(Some(stored)) = saved_secret(owner, SecretKind::Passphrase).await {
         stored_tried = true;
         if let Ok(k) = decode(text.clone(), Some(stored)).await {
             return Ok(unlocked(k));
@@ -610,7 +620,7 @@ async fn password_auth<H: Handler>(
 ) -> Result<(), ConnectError> {
     let mut st = PwState::default();
     let mut saved_tried = false;
-    if saved && let Ok(Some(stored)) = secrets::get(owner, SecretKind::Password) {
+    if saved && let Ok(Some(stored)) = saved_secret(owner, SecretKind::Password).await {
         saved_tried = true;
         if try_password(h, user, &stored, &mut st).await? {
             return Ok(());
@@ -744,6 +754,29 @@ async fn keyboard_interactive<H: Handler>(
         };
     }
     Ok(false)
+}
+
+/// Runs `f` on the blocking pool: the Windows Hello gate inside the secret
+/// reads may show a prompt and wait for the user. `None`: the task died.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+/// A saved secret (`secrets::get`, Windows Hello gated), read off the
+/// async workers.
+async fn saved_secret(owner: Uuid, kind: SecretKind) -> anyhow::Result<Option<Zeroizing<String>>> {
+    blocking(move || secrets::get(owner, kind))
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("secret read failed")))
+}
+
+/// Windows Hello kept a saved secret back that the login cannot do without.
+fn hello_denied(denied: &hello::Denied) -> ConnectError {
+    let kind = match denied {
+        hello::Denied::Cancelled => ErrorKind::AuthCancelled,
+        hello::Denied::Failed(_) => ErrorKind::AuthFailed,
+    };
+    ConnectError::new(kind, denied.to_string()).hint(t!("hello.hint"))
 }
 
 /// Sends a prompt and waits for the answer. `None` or a dropped reply cancels.

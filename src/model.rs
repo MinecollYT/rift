@@ -271,6 +271,12 @@ pub struct Settings {
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
     /// Server widgets (sidebar area, status bar).
     pub widgets: WidgetSettings,
+    /// Windows Hello before saved secrets are used (see `hello`).
+    pub hello_required: bool,
+    /// Also ask for Windows Hello right after start.
+    pub hello_on_start: bool,
+    /// Locked again after this many idle minutes (1 to 240).
+    pub hello_idle_minutes: u32,
 }
 
 impl Default for Settings {
@@ -305,6 +311,9 @@ impl Default for Settings {
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
+            hello_required: false,
+            hello_on_start: false,
+            hello_idle_minutes: 15,
         }
     }
 }

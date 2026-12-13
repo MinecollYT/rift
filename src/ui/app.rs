@@ -930,6 +930,7 @@ impl RiftApp {
         };
         app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
         let settings = app.workspace.read(cx).config.settings.clone();
+        crate::hello::start(&settings, window, cx);
         app.sync_background(&settings, true, window, cx);
         if first_run {
             app.open_welcome(true, window, cx);
@@ -1103,6 +1104,7 @@ impl RiftApp {
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         apply_window_theme(s, window, cx);
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
+        crate::hello::apply(s);
         self.sync_background(s, false, window, cx);
         let keys = macros::shortcuts(&self.workspace.read(cx).profile);
         crate::keymap::rebind(s, &keys, cx);

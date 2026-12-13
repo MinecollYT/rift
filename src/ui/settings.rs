@@ -646,7 +646,7 @@ impl SettingsView {
         match page {
             SettingsPage::Appearance => appearance_page(m, cx),
             SettingsPage::Terminal => terminal_page(m),
-            SettingsPage::Connections => connections_page(m),
+            SettingsPage::Connections => connections_page(m, cx),
             SettingsPage::Widgets => widgets_page::widgets_page(m),
             SettingsPage::Identities => identities_page(&self.identities),
             SettingsPage::Keyboard => keyboard_page(m, &self.bindings, cx),
@@ -1770,7 +1770,7 @@ fn terminal_page(_: &Entity<SettingsModel>) -> Page {
     ])
 }
 
-fn connections_page(_: &Entity<SettingsModel>) -> Page {
+fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(vec![
         Section::new()
             .title("settings.group.defaults")
@@ -1855,6 +1855,7 @@ fn connections_page(_: &Entity<SettingsModel>) -> Page {
                 .desc("settings.allow_network_key_paths_desc")
                 .field(field!(allow_network_key_paths)),
             ),
+        hello_section(m, cx),
         Section::new()
             .title("settings.group.file_transfer")
             .row(
@@ -2400,6 +2401,110 @@ fn about_page(m: &Entity<SettingsModel>) -> Page {
                 })),
             )),
     ])
+}
+
+// ---- Windows Hello ----
+
+/// "Require Windows Hello" and its options. The switch needs a finished
+/// availability probe (never at startup, only once this page is shown) and a
+/// successful Hello check to turn on or off. Not reset by "Reset this page".
+fn hello_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
+    let avail = crate::hello::availability();
+    let mut required = Row::new(
+        "hello-required",
+        RiftIcon::Lock,
+        "settings.hello_required",
+        Control::Element(Rc::new({
+            let m = m.clone();
+            move |_, cx| hello_switch(&m, cx)
+        })),
+    )
+    .desc("settings.hello_required_desc");
+    match &avail {
+        None => {
+            required.note = Some((
+                t!("settings.hello_checking").to_string(),
+                cx.theme().muted_foreground,
+            ))
+        }
+        Some(Err(e)) => {
+            required.note = Some((
+                t!("settings.hello_unavailable", error = e).to_string(),
+                cx.theme().danger,
+            ))
+        }
+        Some(Ok(())) => {}
+    }
+    Section::new()
+        .title("settings.group.hello")
+        .row(required)
+        .row(
+            Row::new(
+                "hello-on-start",
+                RiftIcon::Lock,
+                "settings.hello_on_start",
+                Control::Switch(|s| s.hello_on_start, |s, v| s.hello_on_start = v),
+            )
+            .desc("settings.hello_on_start_desc")
+            .field(field!(hello_on_start)),
+        )
+        .row(
+            Row::new(
+                "hello-idle-minutes",
+                RiftIcon::Hourglass,
+                "settings.hello_idle_minutes",
+                Control::Number {
+                    range: (1., 240., 1.),
+                    get: |s| s.hello_idle_minutes as f64,
+                    set: |s, v| s.hello_idle_minutes = v as u32,
+                },
+            )
+            .desc("settings.hello_idle_minutes_desc")
+            .field(field!(hello_idle_minutes)),
+        )
+}
+
+fn hello_switch(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
+    let on = m.read(cx).settings(cx).hello_required;
+    let avail = crate::hello::availability();
+    if avail.is_none() {
+        let weak = m.downgrade();
+        crate::hello::probe(cx, move |cx| {
+            weak.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+    // Hello gone (PIN removed): turning it off still works, so nobody is
+    // locked out of their own secrets.
+    let usable = matches!(avail, Some(Ok(()))) || (on && avail.is_some());
+    let m = m.clone();
+    Switch::new("hello-required")
+        .checked(on)
+        .disabled(!usable)
+        .accessibility_label(t!("settings.hello_required").to_string())
+        .on_click(move |v: &bool, _, cx| hello_toggle(&m, *v, cx))
+        .into_any_element()
+}
+
+/// Switches the setting after a successful Hello check (off the UI thread).
+fn hello_toggle(m: &Entity<SettingsModel>, on: bool, cx: &mut App) {
+    use crate::hello::Verdict;
+    if !on && matches!(crate::hello::availability(), Some(Err(_))) {
+        m.update(cx, |m, cx| m.edit(|s| s.hello_required = false, cx));
+        return;
+    }
+    let message = t!("hello.prompt_setting").to_string();
+    let task = cx.background_spawn(async move { crate::hello::confirm(&message) });
+    let weak = m.downgrade();
+    cx.spawn(async move |cx| {
+        let verdict = task.await;
+        weak.update(cx, |m, cx| match verdict {
+            Verdict::Verified => m.edit(|s| s.hello_required = on, cx),
+            Verdict::Cancelled => cx.notify(),
+            Verdict::Failed(e) => m.fail(t!("settings.hello_error", error = e).to_string(), cx),
+        })
+        .ok();
+    })
+    .detach();
 }
 
 #[cfg(test)]
