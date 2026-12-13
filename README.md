@@ -102,6 +102,9 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   SIGINT, right-click menu) or PuTTY style (select copies, right-click pastes).
 - Font family, size and line height, cursor style (bar, block, underline) and blinking, scrollback
   length, bell (off, flash, sound).
+- Server widgets for the active tab: CPU with history, RAM and swap, load, disks, network, uptime
+  and OS, plus your own command widgets, in the sidebar or a status bar. Read over the open SSH
+  connection, nothing to install on the server.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-dark.png"><img src="docs/screenshots/hero.png" alt="Two tabs, the active one split into a web server and a database pane"></picture>
 
@@ -130,8 +133,8 @@ Native, GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 - Profiles: separate sets of folders, identities and connections, for example work and home. Switch
   from the sidebar; create, rename, duplicate and delete in Settings > Profiles.
-- Settings pages: Appearance, Terminal, Connections, Identities, Keyboard, Profiles, Storage, Updates,
-  About. A search box finds any setting, and each page can be reset with one click.
+- Settings pages: Appearance, Terminal, Connections, Widgets, Identities, Keyboard, Profiles,
+  Storage, Updates, About. A search box finds any setting, and each page can be reset with one click.
 - Defaults for new connections (port, user, keepalive), connect timeout, close confirmation with open
   sessions.
 - Config folder: `%APPDATA%\Rift`, any folder you pick (Rift moves the files), or portable mode.

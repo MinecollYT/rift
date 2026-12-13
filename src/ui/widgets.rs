@@ -319,7 +319,8 @@ const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
 fn unit_for(bytes: f64) -> (usize, f64) {
     let mut ix = 0;
     let mut div = 1.0;
-    while bytes / div >= 1024.0 && ix < UNITS.len() - 1 {
+    // From 1000 on the next unit ("1.0 GiB", not "1023 MiB").
+    while bytes / div >= 1000.0 && ix < UNITS.len() - 1 {
         div *= 1024.0;
         ix += 1;
     }
@@ -850,6 +851,7 @@ mod tests {
     #[test]
     fn number_formats() {
         assert_eq!(fmt_bytes(512.0, "."), "512 B");
+        assert_eq!(fmt_pair(2_252, 1_048_572, ","), "0,0 / 1,0 GiB");
         assert_eq!(fmt_bytes(1536.0, "."), "1.5 KiB");
         assert_eq!(fmt_bytes(50.0 * 1024.0 * 1024.0, ","), "50 MiB");
         assert_eq!(fmt_pair(1_258_291, 4_026_120, "."), "1.2 / 3.8 GiB");

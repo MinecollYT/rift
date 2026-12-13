@@ -352,6 +352,8 @@ pub const HISTORY: usize = 30;
 pub struct Tracker {
     last: Option<(Instant, Sample)>,
     history: VecDeque<f32>,
+    /// Last CPU share, kept when a poll gives none (counters went back).
+    cpu: Option<f32>,
 }
 
 impl Tracker {
@@ -374,7 +376,9 @@ impl Tracker {
                 self.history.pop_front();
             }
             self.history.push_back(c);
+            self.cpu = Some(c);
         }
+        let cpu = self.cpu;
         let net = sample
             .net
             .iter()
@@ -549,6 +553,8 @@ mod tests {
         let eth = a.net.iter_mut().find(|n| n.name == "eth0").unwrap();
         eth.rx = 0;
         let third = t.push(a, t0 + Duration::from_secs(4));
+        // The CPU share stays.
+        assert_eq!(third.cpu, Some(25.0));
         let eth = third.net.iter().find(|n| n.name == "eth0").unwrap();
         assert_eq!(eth.rate, None);
         // No CPU change: no new history point.

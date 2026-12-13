@@ -100,8 +100,16 @@ async fn run(session: &SessionHandle, command: &str) -> Result<String, ExecError
 async fn builtin_loop(session: SessionHandle, every: Duration, tx: mpsc::UnboundedSender<Update>) {
     let mut tracker = Tracker::default();
     let mut tick = ticker(every);
+    let mut polls = 0u32;
     loop {
-        tick.tick().await;
+        // The second poll comes after a second, so the CPU share (a
+        // difference of two polls) shows without waiting a whole interval.
+        if polls == 1 {
+            tokio::time::sleep(every.min(Duration::from_secs(1))).await;
+        } else {
+            tick.tick().await;
+        }
+        polls = polls.saturating_add(1);
         let update = match run(&session, SNIPPET).await {
             Ok(out) => match parse(&out) {
                 Some(Parsed::Sample(s)) => Update::Stats(Ok(tracker.push(s, Instant::now()))),

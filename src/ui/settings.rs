@@ -1,5 +1,5 @@
 //! Settings page: every `Settings` field in grouped cards (Appearance,
-//! Terminal, Connections, Identities, Keyboard, Profiles, Storage, Updates,
+//! Terminal, Connections, Widgets, Identities, Keyboard, Profiles, Storage, Updates,
 //! About): a flat page list on the left, the page as a centered column of
 //! cards with one row per setting. The search field sits in the window
 //! title bar ([`SettingsView::search_input`]).

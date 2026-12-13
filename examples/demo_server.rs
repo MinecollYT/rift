@@ -10,6 +10,7 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, Pty};
 
 const HOST_KEY: &str = include_str!("../testdata/keys/ed25519_plain");
+const WIDGETS: &str = include_str!("../testdata/widgets/debian.txt");
 
 struct Demo {
     host: &'static str,
@@ -368,6 +369,42 @@ impl server::Handler for Demo {
         if self.alt {
             session.data(channel, htop(self.size).into_bytes())?;
         }
+        Ok(())
+    }
+
+    /// Server widgets: Rift's /proc snippet gets the sample in
+    /// `testdata/widgets` with moving CPU and network counters; any other
+    /// command (command widgets) echoes itself.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let cmd = String::from_utf8_lossy(data);
+        let out = if cmd.contains("@@rift:stat") {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+                / 10;
+            // Busy share wanders between 5 and 45 %; both counters only grow.
+            let phase = t % 2000;
+            let wave = if phase < 1000 { phase } else { 2000 - phase };
+            let busy = t / 4 + wave / 5;
+            WIDGETS
+                .replace("10132153 290696", &format!("{} 290696", busy))
+                .replace("46828483", &(t - busy).to_string())
+                .replace("987654321", &(t * 3000).to_string())
+                .replace("123456789", &(t * 400).to_string())
+        } else {
+            format!("{}\nok\n", cmd.trim())
+        };
+        session.data(channel, out.into_bytes())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 
