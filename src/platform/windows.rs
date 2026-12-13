@@ -75,6 +75,36 @@ pub fn set_dark_backdrop(window: &Window, dark: bool) {
     }
 }
 
+/// Whether a font family named `family` is installed (any localized name,
+/// case-insensitive). A miss rescans the system fonts (a font installed after
+/// start) in an isolated DirectWrite factory, so GPUI's shared one is not
+/// held up; that can take a while: call it off the UI thread.
+pub fn font_family_installed(family: &str) -> bool {
+    use ::windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FACTORY_TYPE_SHARED,
+        DWriteCreateFactory, IDWriteFactory,
+    };
+    use ::windows::core::{BOOL, HSTRING};
+    let name = HSTRING::from(family);
+    let find =
+        |kind: DWRITE_FACTORY_TYPE, check_for_updates: bool| -> ::windows::core::Result<bool> {
+            // SAFETY: plain COM calls; every out pointer lives for its call.
+            unsafe {
+                let factory: IDWriteFactory = DWriteCreateFactory(kind)?;
+                let mut collection = None;
+                factory.GetSystemFontCollection(&mut collection, check_for_updates)?;
+                let Some(collection) = collection else {
+                    return Ok(false);
+                };
+                let (mut index, mut exists) = (0u32, BOOL(0));
+                collection.FindFamilyName(&name, &mut index, &mut exists)?;
+                Ok(exists.as_bool())
+            }
+        };
+    find(DWRITE_FACTORY_TYPE_SHARED, false).unwrap_or(false)
+        || find(DWRITE_FACTORY_TYPE_ISOLATED, true).unwrap_or(false)
+}
+
 /// Plays the default system sound (terminal bell).
 pub fn beep() {
     use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;

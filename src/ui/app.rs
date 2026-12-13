@@ -751,10 +751,10 @@ pub struct RiftApp {
 /// so typing a name does not look up every partial name.
 const FONT_SETTLE: Duration = Duration::from_millis(150);
 
-/// Loads `family` in the variants the terminal grid draws (regular, bold,
-/// italic, bold italic) into GPUI's font cache. A family that is not
-/// installed makes DirectWrite rescan the system fonts once per variant,
-/// hundreds of milliseconds each, so this runs on a background thread.
+/// Loads the installed `family` in the variants the terminal grid draws
+/// (regular, bold, italic, bold italic) into GPUI's font cache, so the next
+/// paint finds them. Never call it with a family that is not installed: GPUI
+/// then rescans all system fonts per variant while holding its text lock.
 fn resolve_term_font(text_system: &gpui::TextSystem, family: &str) {
     for weight in [gpui::FontWeight::NORMAL, gpui::FontWeight::BOLD] {
         for style in [gpui::FontStyle::Normal, gpui::FontStyle::Italic] {
@@ -1063,10 +1063,12 @@ impl RiftApp {
         }
     }
 
-    /// A new terminal font family reaches the terminals only after it was
-    /// resolved on a background thread: a family that is not installed
-    /// (every partial name while typing one) costs DirectWrite a full font
-    /// rescan, which on the UI thread froze the window.
+    /// A new terminal font family reaches the terminals only once it is known
+    /// to be installed, checked and loaded on a background thread. GPUI looks
+    /// up a family that is not installed (every partial name while typing
+    /// one) with a full DirectWrite font rescan under its text system lock,
+    /// which froze the window; until a valid name is typed the terminals keep
+    /// their font.
     fn sync_term_font(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         if s.font_family == self.term_font {
             // Typed back to the current family: drop a pending lookup.
@@ -1079,9 +1081,19 @@ impl RiftApp {
         self._term_font_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(FONT_SETTLE).await;
             let name = family.clone();
-            cx.background_executor()
-                .spawn(async move { resolve_term_font(&text_system, &name) })
+            let installed = cx
+                .background_executor()
+                .spawn(async move {
+                    let installed = platform::font_family_installed(&name);
+                    if installed {
+                        resolve_term_font(&text_system, &name);
+                    }
+                    installed
+                })
                 .await;
+            if !installed {
+                return;
+            }
             this.update_in(cx, |app, window, cx| {
                 app.term_font = family;
                 let s = app.workspace.read(cx).config.settings.clone();

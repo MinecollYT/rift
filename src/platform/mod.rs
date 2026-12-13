@@ -14,6 +14,8 @@ pub use windows::apply_backdrop;
 #[cfg(windows)]
 pub use windows::beep;
 #[cfg(windows)]
+pub use windows::font_family_installed;
+#[cfg(windows)]
 pub use windows::process_age;
 #[cfg(windows)]
 pub use windows::set_dark_backdrop;
@@ -230,6 +232,17 @@ mod tests {
     fn write(path: &Path, data: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn font_family_check() {
+        // Ships with every Windows; family names match case-insensitively.
+        assert!(font_family_installed("Courier New"));
+        assert!(font_family_installed("courier new"));
+        // A partial name, as while typing one.
+        assert!(!font_family_installed("Courier Ne"));
+        assert!(!font_family_installed(""));
     }
 
     #[test]
