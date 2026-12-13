@@ -3,5 +3,6 @@
 
 pub mod core;
 pub mod input;
+pub mod search;
 pub mod snapshot;
 pub mod view;
