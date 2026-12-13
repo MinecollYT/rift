@@ -2194,6 +2194,8 @@ fn macros_page(list: &Entity<MacroList>) -> Page {
     section.wide = Some(element(move |_, _| {
         div().w_full().child(list.clone()).into_any_element()
     }));
+    // The list draws its own card.
+    section.bare = true;
     Page::new(vec![section])
 }
 
