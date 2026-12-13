@@ -698,8 +698,10 @@ pub fn prepare(bundle: Bundle, file_stem: &str, existing: &[String]) -> Prepared
     }
     // A pinned FTPS certificate is trust the sender decided on; an imported
     // pin would let their certificate pass here. The first connect asks again.
+    // The same goes for a plain FTP warning they turned off.
     for c in &mut profile.connections {
         c.tls_pin = None;
+        c.skip_plain_warning = false;
     }
     secrets.retain_mut(|s| match renewed.get(&s.owner) {
         Some(new) => {
@@ -1487,6 +1489,7 @@ save_password = true
         });
         p.connections[1].jump_host = Some(p.connections[0].id);
         p.connections[1].tls_pin = Some("AA:BB".into());
+        p.connections[1].skip_plain_warning = true;
         let mut prep = prepare(
             Bundle {
                 profile: p,
@@ -1497,6 +1500,7 @@ save_password = true
         );
         assert!(!prep.profile.connections[0].forwards[0].allow_public);
         assert_eq!(prep.profile.connections[1].tls_pin, None);
+        assert!(!prep.profile.connections[1].skip_plain_warning);
         // Both show up in the preview and need the opt-in.
         let run = &prep.preview.auto_run;
         assert!(run.iter().any(

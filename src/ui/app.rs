@@ -38,7 +38,8 @@ use super::widgets::{CustomizeWidgets, WidgetArea, WidgetHub};
 use crate::keymap::cmd;
 use crate::macros::{self, Scope};
 use crate::model::{
-    Auth, Backdrop, Config, Connection, Identity, KeySource, Macro, Profile, Settings,
+    Auth, Backdrop, Config, Connection, Identity, KeySource, Macro, PlainFtpWarning, Profile,
+    Settings,
 };
 use crate::ssh::ConnectOptions;
 use crate::store::{self, LoadResult};
@@ -794,14 +795,26 @@ pub struct RiftApp {
     term_font: String,
     _term_font_task: Option<Task<()>>,
     /// Plain FTP connections whose cleartext warning was accepted since
-    /// Rift started (asked again after a restart, never stored).
+    /// Rift started (with [`PlainFtpWarning::OncePerRun`]; never stored).
     plain_ftp_confirmed: HashSet<Uuid>,
     _subs: Vec<Subscription>,
 }
 
-/// Whether opening `conn` must first show the plain FTP warning.
-fn needs_plain_warning(conn: &Connection, confirmed: &HashSet<Uuid>) -> bool {
-    conn.protocol.is_plain() && !confirmed.contains(&conn.id)
+/// Whether opening `conn` must first show the plain FTP warning: the
+/// setting `mode`, unless the connection turned it off for itself.
+fn needs_plain_warning(
+    conn: &Connection,
+    mode: PlainFtpWarning,
+    confirmed: &HashSet<Uuid>,
+) -> bool {
+    if !conn.protocol.is_plain() || conn.skip_plain_warning {
+        return false;
+    }
+    match mode {
+        PlainFtpWarning::Always => true,
+        PlainFtpWarning::OncePerRun => !confirmed.contains(&conn.id),
+        PlainFtpWarning::Never => false,
+    }
 }
 
 /// Waits this long after the last font family change before resolving it,
@@ -1492,23 +1505,43 @@ impl RiftApp {
         });
     }
 
-    /// A file (FTP/FTPS) connection. Plain FTP asks first, once per run and
-    /// connection. The file panel is not built yet, so this ends in a note.
+    /// A file (FTP/FTPS) connection. Plain FTP asks first as the setting
+    /// says; ticking "don't ask again" stores that on the connection. The
+    /// file panel is not built yet, so this ends in a note.
     fn open_files(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
         let name = display_name(conn).to_string();
-        if needs_plain_warning(conn, &self.plain_ftp_confirmed) {
+        let mode = self.workspace.read(cx).config.settings.plain_ftp_warning;
+        if needs_plain_warning(conn, mode, &self.plain_ftp_confirmed) {
             let (id, this) = (conn.id, cx.entity().downgrade());
             let body = t!("transfer.plain_dialog_body", name = name).to_string();
-            dialogs::confirm(
+            dialogs::confirm_with_option(
                 window,
                 cx,
-                t!("transfer.plain_dialog_title").to_string(),
-                body,
-                t!("transfer.plain_dialog_ok").to_string(),
-                move |window, cx| {
-                    let name = name.clone();
-                    this.update(cx, |app, _| app.plain_ftp_confirmed.insert(id))
-                        .ok();
+                dialogs::OptionConfirm {
+                    title: t!("transfer.plain_dialog_title").to_string(),
+                    body,
+                    option: t!("transfer.plain_dialog_skip").to_string(),
+                    ok_label: t!("transfer.plain_dialog_ok").to_string(),
+                },
+                move |skip, window, cx| {
+                    let saved = this.update(cx, |app, cx| {
+                        app.plain_ftp_confirmed.insert(id);
+                        if !skip {
+                            return Ok(());
+                        }
+                        app.workspace.update(cx, |ws, cx| {
+                            let r = ws.edit_profile(|p| {
+                                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                                    c.skip_plain_warning = true;
+                                }
+                            });
+                            cx.notify();
+                            r
+                        })
+                    });
+                    if let Ok(Err(e)) = saved {
+                        window.push_notification(e.to_string(), cx);
+                    }
                     files_pending(&name, window, cx);
                 },
             );
@@ -2572,20 +2605,75 @@ identity = "{shared}"
     #[test]
     fn plain_ftp_warns_until_confirmed() {
         use crate::model::Protocol;
+        let once = PlainFtpWarning::OncePerRun;
         let mut c = conn("x");
         let mut confirmed = HashSet::new();
-        assert!(!needs_plain_warning(&c, &confirmed), "SSH never warns");
+        assert!(
+            !needs_plain_warning(&c, once, &confirmed),
+            "SSH never warns"
+        );
         c.protocol = Protocol::Ftps;
-        assert!(!needs_plain_warning(&c, &confirmed), "FTPS is encrypted");
+        assert!(
+            !needs_plain_warning(&c, once, &confirmed),
+            "FTPS is encrypted"
+        );
         c.protocol = Protocol::Ftp;
-        assert!(needs_plain_warning(&c, &confirmed));
+        assert!(needs_plain_warning(&c, once, &confirmed));
         confirmed.insert(c.id);
-        assert!(!needs_plain_warning(&c, &confirmed));
+        assert!(!needs_plain_warning(&c, once, &confirmed));
         let other = Connection {
             protocol: Protocol::Ftp,
             ..conn("y")
         };
-        assert!(needs_plain_warning(&other, &confirmed), "per connection");
+        assert!(
+            needs_plain_warning(&other, once, &confirmed),
+            "per connection"
+        );
+    }
+
+    #[test]
+    fn plain_ftp_warning_follows_setting_and_connection() {
+        use crate::model::Protocol;
+        let mut c = Connection {
+            protocol: Protocol::Ftp,
+            ..conn("x")
+        };
+        let mut confirmed = HashSet::new();
+        assert!(needs_plain_warning(&c, PlainFtpWarning::Always, &confirmed));
+        assert!(!needs_plain_warning(&c, PlainFtpWarning::Never, &confirmed));
+        confirmed.insert(c.id);
+        assert!(
+            needs_plain_warning(&c, PlainFtpWarning::Always, &confirmed),
+            "every connect, even after a yes"
+        );
+        // "Don't ask again" on the connection wins over every mode.
+        c.skip_plain_warning = true;
+        confirmed.clear();
+        for mode in [
+            PlainFtpWarning::Always,
+            PlainFtpWarning::OncePerRun,
+            PlainFtpWarning::Never,
+        ] {
+            assert!(!needs_plain_warning(&c, mode, &confirmed), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn skip_plain_warning_is_saved_on_the_connection() {
+        use crate::model::Protocol;
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        let c = Connection {
+            protocol: Protocol::Ftp,
+            ..conn("x")
+        };
+        let id = c.id;
+        ws.edit_profile(|p| p.connections.push(c)).unwrap();
+        ws.edit_profile(|p| p.connections[0].skip_plain_warning = true)
+            .unwrap();
+        let again = workspace(d.path());
+        let saved = again.profile.connections.iter().find(|c| c.id == id);
+        assert!(saved.unwrap().skip_plain_warning);
     }
 
     #[test]

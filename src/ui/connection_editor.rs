@@ -183,6 +183,8 @@ pub struct ConnectionEditor {
     last_protocol: Protocol,
     /// Pinned FTPS certificate; cleared by "Forget".
     tls_pin: Option<String>,
+    /// Plain FTP "don't ask again"; cleared by "Ask again".
+    skip_plain_warning: bool,
     /// `None`: own credentials.
     credentials: ChoiceSelect<Option<Uuid>>,
     auth: Entity<AuthEditor>,
@@ -418,6 +420,7 @@ impl ConnectionEditor {
         let color = choice_select(colors, &conn.color, window, cx);
         let icon = conn.icon.clone();
         let (last_protocol, tls_pin) = (conn.protocol, conn.tls_pin.clone());
+        let skip_plain_warning = conn.skip_plain_warning;
         let no_save: Option<fn(&[crate::model::Macro], &mut Window, &mut App)> = None;
         let macros = cx.new(|_| MacroList::new(conn.macros.clone(), keymap, no_save));
         let mut jumps = vec![Choice {
@@ -468,6 +471,7 @@ impl ConnectionEditor {
             port,
             last_protocol,
             tls_pin,
+            skip_plain_warning,
             protocol,
             credentials,
             auth,
@@ -522,6 +526,7 @@ impl ConnectionEditor {
                 Protocol::Ftps | Protocol::FtpsImplicit => self.tls_pin.clone(),
                 Protocol::Ssh | Protocol::Ftp => None,
             },
+            skip_plain_warning: protocol.is_plain() && self.skip_plain_warning,
             credentials: match self.identity(cx) {
                 // FTP logs in with its own user name and password.
                 Some(id) if !protocol.is_ftp() => Credentials::Identity { id },
@@ -782,6 +787,21 @@ impl Render for ConnectionEditor {
                         .children(err(self.error(Field::Port))),
                 ),
             )
+            .when(protocol.is_plain() && self.skip_plain_warning, |form| {
+                form.child(
+                    field()
+                        .label(l("transfer.plain_skip_label"))
+                        .description(l("transfer.plain_skip_hint"))
+                        .child(
+                            Button::new("ask-plain-again")
+                                .label(l("transfer.plain_skip_reset"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.skip_plain_warning = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(pin, |form, pin| {
                 form.child(
                     field()

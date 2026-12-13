@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext as _, ClickEvent, Entity, ParentElement, Styled, Window, div, px};
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
@@ -168,6 +169,70 @@ pub fn confirm(
                 ok(window, cx);
                 true
             })
+    });
+}
+
+/// Texts of a [`confirm_with_option`].
+pub struct OptionConfirm {
+    pub title: String,
+    pub body: String,
+    /// Checkbox label, unticked at first.
+    pub option: String,
+    pub ok_label: String,
+}
+
+/// [`confirm`] with a checkbox under the text. `on_confirm` runs only on
+/// OK and gets whether the box was ticked.
+pub fn confirm_with_option(
+    window: &mut Window,
+    cx: &mut App,
+    texts: OptionConfirm,
+    on_confirm: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
+    let ticked = Rc::new(Cell::new(false));
+    let on_confirm = Rc::new(on_confirm);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (ok, ticked_ok, ticked_box) = (on_confirm.clone(), ticked.clone(), ticked.clone());
+        dialog
+            .title(texts.title.clone())
+            .w(px(460.))
+            // The theme background is cleared for Mica.
+            .bg(cx.theme().popover)
+            .child(
+                div()
+                    .v_flex()
+                    .gap_3()
+                    .child(div().text_sm().child(texts.body.clone()))
+                    .child(
+                        Checkbox::new("confirm-option")
+                            .label(texts.option.clone())
+                            .checked(ticked.get())
+                            .on_click(move |checked: &bool, window, _| {
+                                ticked_box.set(*checked);
+                                window.refresh();
+                            }),
+                    ),
+            )
+            .footer(
+                div()
+                    .h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("confirm-cancel")
+                            .label(t!("common.cancel").to_string())
+                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-ok")
+                            .danger()
+                            .label(texts.ok_label.clone())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                window.close_dialog(cx);
+                                ok(ticked_ok.get(), window, cx);
+                            }),
+                    ),
+            )
     });
 }
 

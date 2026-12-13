@@ -105,6 +105,19 @@ pub enum PinMode {
     Strict,
 }
 
+/// When a plain FTP connection asks before it connects. The sidebar marks
+/// plain FTP whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlainFtpWarning {
+    /// On every connect.
+    Always,
+    /// Once per connection until Rift restarts.
+    #[default]
+    OncePerRun,
+    Never,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TagColor {
@@ -250,6 +263,8 @@ pub struct Settings {
     pub confirm_close: bool,
     /// FTPS certificate pinning.
     pub ftps_pin_mode: PinMode,
+    /// Cleartext warning before a plain FTP connect.
+    pub plain_ftp_warning: PlainFtpWarning,
     pub keymap_preset: KeymapPreset,
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
@@ -286,6 +301,7 @@ impl Default for Settings {
             allow_network_key_paths: false,
             confirm_close: true,
             ftps_pin_mode: PinMode::default(),
+            plain_ftp_warning: PlainFtpWarning::default(),
             keymap_preset: KeymapPreset::default(),
             keymap_overrides: BTreeMap::new(),
             widgets: WidgetSettings::default(),
@@ -473,6 +489,10 @@ pub struct Connection {
     /// it failed the normal check (self-signed). Not a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_pin: Option<String>,
+    /// Plain FTP: the user ticked "don't ask again for this connection" in
+    /// the cleartext warning. Reset in the connection editor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_plain_warning: bool,
     pub credentials: Credentials,
     pub folder: Option<Uuid>,
     pub color: Option<TagColor>,
@@ -504,6 +524,7 @@ impl Default for Connection {
             port: 22,
             protocol: Protocol::Ssh,
             tls_pin: None,
+            skip_plain_warning: false,
             credentials: Credentials::default(),
             folder: None,
             color: None,
@@ -1524,9 +1545,11 @@ save = true
         assert!(p.migrated_secrets.is_empty());
         assert_eq!(p.connections[0].protocol, Protocol::Ssh);
         assert_eq!(p.connections[0].tls_pin, None);
+        assert!(!p.connections[0].skip_plain_warning);
         let text = toml::to_string_pretty(&p).unwrap();
         assert!(!text.contains("protocol"), "{text}");
         assert!(!text.contains("tls_pin"), "{text}");
+        assert!(!text.contains("skip_plain_warning"), "{text}");
         // And a version 1 file converts as before, all SSH.
         let v1: Profile = toml::from_str(V1).unwrap();
         assert!(v1.connections.iter().all(|c| c.protocol == Protocol::Ssh));
@@ -1546,15 +1569,22 @@ save = true
             }),
             ..Connection::default()
         };
+        let mut plain = mk(Protocol::Ftp, None);
+        plain.skip_plain_warning = true;
         let p = Profile {
             connections: vec![
                 mk(Protocol::Ftps, Some("AB:CD")),
                 mk(Protocol::FtpsImplicit, None),
-                mk(Protocol::Ftp, None),
+                plain,
             ],
             ..Profile::default()
         };
         let text = toml::to_string_pretty(&p).unwrap();
+        assert_eq!(
+            text.matches("skip_plain_warning = true").count(),
+            1,
+            "{text}"
+        );
         assert!(text.contains("protocol = \"ftps_implicit\""), "{text}");
         assert!(text.contains("tls_pin = \"AB:CD\""), "{text}");
         assert!(!text.contains("password ="), "{text}");
@@ -1620,11 +1650,14 @@ save = true
             "version = 1\nactive_profile = \"default\"\n\n[settings]\nconfirm_close = false\n";
         let c: Config = toml::from_str(old).unwrap();
         assert_eq!(c.settings.ftps_pin_mode, PinMode::Lenient);
+        assert_eq!(c.settings.plain_ftp_warning, PlainFtpWarning::OncePerRun);
         assert!(!c.settings.confirm_close);
         let mut c = Config::default();
         c.settings.ftps_pin_mode = PinMode::Strict;
+        c.settings.plain_ftp_warning = PlainFtpWarning::Never;
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("ftps_pin_mode = \"strict\""), "{text}");
+        assert!(text.contains("plain_ftp_warning = \"never\""), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
     }
 }
