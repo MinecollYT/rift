@@ -53,6 +53,17 @@ pub enum CopyMode {
     Putty,
 }
 
+/// Which terminal search match comes first and where Enter / F3 go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchDirection {
+    /// Start at the newest match, Enter goes up to older ones.
+    #[default]
+    NewestFirst,
+    /// Start at the oldest match, Enter goes down to newer ones.
+    OldestFirst,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeymapPreset {
@@ -204,6 +215,7 @@ pub struct Settings {
     pub font_size: f32,
     pub scrollback: usize,
     pub copy_mode: CopyMode,
+    pub search_direction: SearchDirection,
     pub check_updates: bool,
     /// `None` = Rift purple.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,6 +253,7 @@ impl Default for Settings {
             font_size: 13.0,
             scrollback: 10_000,
             copy_mode: CopyMode::default(),
+            search_direction: SearchDirection::default(),
             check_updates: true,
             accent: None,
             line_height: 1.2,

@@ -28,7 +28,8 @@ use rust_i18n::t;
 
 use super::TerminalView;
 use crate::term::search::{
-    MAX_MATCHES, Match, Query, RegexSearch, Scan, first_index, nearest_index, step_index,
+    MAX_MATCHES, Match, Query, RegexSearch, Scan, enter_older, first_index, nearest_index,
+    step_index,
 };
 
 /// Wait after the last keystroke before searching.
@@ -81,7 +82,7 @@ impl SearchBar {
         });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::Change => this.run_search(false, DEBOUNCE, cx),
-            InputEvent::PressEnter { shift, .. } => this.search_step(!*shift, cx),
+            InputEvent::PressEnter { shift, .. } => this.search_key(*shift, cx),
             _ => {}
         });
         Self {
@@ -298,7 +299,8 @@ impl TerminalView {
         capped: bool,
         cx: &mut Context<Self>,
     ) {
-        let view_bottom = self.view_bottom();
+        let view = self.view_lines();
+        let dir = self.look.search_direction;
         let Some(s) = self.search.as_mut() else {
             return;
         };
@@ -309,7 +311,7 @@ impl TerminalView {
             Status::Scanning
         };
         if s.current.is_none() {
-            s.current = first_index(&s.matches, view_bottom, finished);
+            s.current = first_index(&s.matches, view, finished, dir);
             if s.current.is_some() {
                 self.reveal_current();
             }
@@ -319,7 +321,8 @@ impl TerminalView {
     }
 
     fn search_done(&mut self, done: Done, cx: &mut Context<Self>) {
-        let view_bottom = self.view_bottom();
+        let view = self.view_lines();
+        let dir = self.look.search_direction;
         let Some(s) = self.search.as_mut() else {
             return;
         };
@@ -334,7 +337,7 @@ impl TerminalView {
             s.matches = all;
             s.current = match at {
                 Some(p) => nearest_index(&s.matches, p),
-                None => first_index(&s.matches, view_bottom, true),
+                None => first_index(&s.matches, view, true, dir),
             };
         }
         self.sync_highlight();
@@ -366,8 +369,13 @@ impl TerminalView {
         self.run_search(true, delay, cx);
     }
 
-    /// Enter / F3 (`older`, up into the scrollback) and Shift+Enter /
-    /// Shift+F3 (newer).
+    /// Enter / F3 and Shift+Enter / Shift+F3: the direction comes from the
+    /// search direction setting, Shift reverses it.
+    pub(super) fn search_key(&mut self, shift: bool, cx: &mut Context<Self>) {
+        self.search_step(enter_older(self.look.search_direction, shift), cx);
+    }
+
+    /// One step: `older` goes up into the scrollback, otherwise down.
     pub(super) fn search_step(&mut self, older: bool, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_mut() else {
             return;
@@ -393,10 +401,11 @@ impl TerminalView {
         self.run_search(false, Duration::ZERO, cx);
     }
 
-    /// Last line of the grid in view.
-    fn view_bottom(&self) -> Line {
+    /// First and last line of the grid in view.
+    fn view_lines(&self) -> (Line, Line) {
         let t = self.term.ui();
-        Line(i32::from(t.size().1) - 1 - t.display_offset() as i32)
+        let top = -(t.display_offset() as i32);
+        (Line(top), Line(top + i32::from(t.size().1) - 1))
     }
 
     fn reveal_current(&mut self) {
@@ -425,12 +434,10 @@ impl TerminalView {
         tip: String,
         cx: &mut Context<Self>,
     ) -> Button {
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .label(text)
-            .selected(on)
-            .toggled(on)
+        // On: filled like the selected button elsewhere (auth method tabs).
+        let b = Button::new(id).xsmall().label(text).selected(on);
+        let b = if on { b.primary() } else { b.ghost() };
+        b.toggled(on)
             .tooltip(tip.clone())
             .accessibility_label(tip)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -515,7 +522,7 @@ impl TerminalView {
                     let key = &ev.keystroke;
                     match key.key.as_str() {
                         "escape" => this.close_search(window, cx),
-                        "f3" => this.search_step(!key.modifiers.shift, cx),
+                        "f3" => this.search_key(key.modifiers.shift, cx),
                         _ => return,
                     }
                     cx.stop_propagation();

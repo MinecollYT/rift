@@ -38,8 +38,8 @@ use super::macros::MacroList;
 use super::style;
 use crate::keymap;
 use crate::model::{
-    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Rgba, Settings,
-    Theme as ThemeSetting,
+    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Rgba, SearchDirection,
+    Settings, Theme as ThemeSetting,
 };
 use crate::{i18n, platform, store, update};
 
@@ -1333,6 +1333,16 @@ const COPY_MODES: &[(CopyMode, &str)] = &[
     ),
     (CopyMode::Putty, "settings.copy_mode.putty"),
 ];
+const SEARCH_DIRECTIONS: &[(SearchDirection, &str)] = &[
+    (
+        SearchDirection::NewestFirst,
+        "settings.search_direction.newest_first",
+    ),
+    (
+        SearchDirection::OldestFirst,
+        "settings.search_direction.oldest_first",
+    ),
+];
 const BELLS: &[(Bell, &str)] = &[
     (Bell::None, "settings.bell.none"),
     (Bell::Visual, "settings.bell.visual"),
@@ -1692,6 +1702,20 @@ fn terminal_page(_: &Entity<SettingsModel>) -> Page {
                 )
                 .desc("settings.copy_mode_hint")
                 .field(field!(copy_mode)),
+            )
+            .row(
+                Row::new(
+                    "search-direction",
+                    RiftIcon::MoveVertical,
+                    "settings.search_direction.label",
+                    choice(
+                        SEARCH_DIRECTIONS,
+                        |s| s.search_direction,
+                        |s, v| s.search_direction = v,
+                    ),
+                )
+                .desc("settings.search_direction_hint")
+                .field(field!(search_direction)),
             )
             .row(
                 Row::new(

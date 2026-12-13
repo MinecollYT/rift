@@ -13,6 +13,7 @@ use alacritty_terminal::term::search::{BuildError, RegexIter};
 pub use alacritty_terminal::term::search::{Match, RegexSearch};
 
 use super::core::TermCore;
+use crate::model::SearchDirection;
 
 /// Most matches one search collects; the count then shows "n+".
 pub const MAX_MATCHES: usize = 10_000;
@@ -195,16 +196,49 @@ pub fn spans(m: &Match, offset: usize, rows: usize, cols: usize) -> Vec<Span> {
     out
 }
 
-/// Position in `matches` (newest first) to start at: the newest match at or
-/// above `view_bottom`, the last line in view. `complete` tells whether
-/// `matches` holds every match; until then only such a match is certain.
-/// Without one, the oldest match (nearest below the view) once complete.
-pub fn first_index(matches: &[Match], view_bottom: Line, complete: bool) -> Option<usize> {
-    match matches.iter().position(|m| m.start().line <= view_bottom) {
-        Some(i) => Some(i),
-        None if complete && !matches.is_empty() => Some(matches.len() - 1),
-        None => None,
+/// Position in `matches` (newest first) to start at, for the lines
+/// `view.0` (top) to `view.1` (bottom) in view. `complete` tells whether
+/// `matches` holds every match; until then only a certain pick is returned.
+///
+/// Newest first: the newest match at or above the bottom line; without one,
+/// the oldest match (nearest below the view) once complete. Oldest first:
+/// the oldest match at or below the top line; without one, the oldest match
+/// overall once complete.
+pub fn first_index(
+    matches: &[Match],
+    view: (Line, Line),
+    complete: bool,
+    dir: SearchDirection,
+) -> Option<usize> {
+    match dir {
+        SearchDirection::NewestFirst => {
+            match matches.iter().position(|m| m.start().line <= view.1) {
+                Some(i) => Some(i),
+                None if complete && !matches.is_empty() => Some(matches.len() - 1),
+                None => None,
+            }
+        }
+        SearchDirection::OldestFirst => {
+            // Matches at or below the top line are a prefix of the list.
+            let below = matches
+                .iter()
+                .take_while(|m| m.start().line >= view.0)
+                .count();
+            // Older matches may still be missing while below == len.
+            if below > 0 && (complete || below < matches.len()) {
+                Some(below - 1)
+            } else if below == 0 && complete && !matches.is_empty() {
+                Some(matches.len() - 1)
+            } else {
+                None
+            }
+        }
     }
+}
+
+/// Whether Enter / F3 (`shift` reversed) move to an older match.
+pub fn enter_older(dir: SearchDirection, shift: bool) -> bool {
+    (dir == SearchDirection::NewestFirst) != shift
 }
 
 /// Position of the match nearest to `p` (by line, then column).
@@ -541,15 +575,46 @@ mod tests {
     }
 
     #[test]
-    fn first_index_prefers_the_newest_match_in_or_above_the_view() {
-        // Newest first.
+    fn first_index_newest_first_starts_in_or_above_the_view() {
+        use SearchDirection::NewestFirst as D;
         let m = |line| p(line, 0)..=p(line, 1);
         let found = vec![m(3), m(-5), m(-40)];
-        assert_eq!(first_index(&found, Line(4), false), Some(0));
-        assert_eq!(first_index(&found, Line(-10), false), Some(2));
-        assert_eq!(first_index(&found, Line(-50), false), None);
-        assert_eq!(first_index(&found, Line(-50), true), Some(2));
-        assert_eq!(first_index(&[], Line(0), true), None);
+        let v = |top, bottom| (Line(top), Line(bottom));
+        assert_eq!(first_index(&found, v(-20, 4), false, D), Some(0));
+        assert_eq!(first_index(&found, v(-30, -10), false, D), Some(2));
+        assert_eq!(first_index(&found, v(-80, -50), false, D), None);
+        assert_eq!(first_index(&found, v(-80, -50), true, D), Some(2));
+        assert_eq!(first_index(&[], v(0, 0), true, D), None);
+    }
+
+    #[test]
+    fn first_index_oldest_first_starts_in_or_below_the_view() {
+        use SearchDirection::OldestFirst as D;
+        let m = |line| p(line, 0)..=p(line, 1);
+        let found = vec![m(3), m(-5), m(-40)];
+        let v = |top, bottom| (Line(top), Line(bottom));
+        // Matches 3 and -5 are at or below the top line -20: the oldest is -5.
+        assert_eq!(first_index(&found, v(-20, 4), false, D), Some(1));
+        // Everything is in view and scanning may find older ones: unsure.
+        assert_eq!(first_index(&found, v(-50, -30), false, D), None);
+        assert_eq!(first_index(&found, v(-50, -30), true, D), Some(2));
+        // Nothing at or below the view: wrap to the oldest once complete.
+        assert_eq!(first_index(&found, v(10, 20), false, D), None);
+        assert_eq!(first_index(&found, v(10, 20), true, D), Some(2));
+        assert_eq!(first_index(&[], v(0, 0), true, D), None);
+    }
+
+    #[test]
+    fn enter_direction_follows_the_setting_and_shift_reverses() {
+        use SearchDirection::{NewestFirst, OldestFirst};
+        assert!(enter_older(NewestFirst, false));
+        assert!(!enter_older(NewestFirst, true));
+        assert!(!enter_older(OldestFirst, false));
+        assert!(enter_older(OldestFirst, true));
+        // Oldest first: Enter walks 2 -> 1 -> 0 -> wraps to 2 (newer).
+        let older = enter_older(OldestFirst, false);
+        assert_eq!(step_index(Some(2), 3, older), Some(1));
+        assert_eq!(step_index(Some(0), 3, older), Some(2));
     }
 
     #[test]

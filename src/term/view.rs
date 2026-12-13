@@ -36,7 +36,7 @@ use super::search::{self, spans};
 use super::snapshot::{Palette, Rgb, Snapshot};
 use crate::credentials::Resolved;
 use crate::keymap::cmd;
-use crate::model::{Bell, Connection, CopyMode, CursorStyle, Settings};
+use crate::model::{Bell, Connection, CopyMode, CursorStyle, SearchDirection, Settings};
 use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{ConnectError, ConnectOptions, SessionEvent, SessionHandle, runtime};
 use crate::ui::notice::{self, Tone};
@@ -126,6 +126,7 @@ struct Look {
     cursor_blink: bool,
     bell: Bell,
     copy_mode: CopyMode,
+    search_direction: SearchDirection,
 }
 
 impl Look {
@@ -138,6 +139,7 @@ impl Look {
             cursor_blink: settings.cursor_blink,
             bell: settings.bell,
             copy_mode: settings.copy_mode,
+            search_direction: settings.search_direction,
         }
     }
 }
