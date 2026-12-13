@@ -47,32 +47,77 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - **It fits the tools you already know.** Import from `~/.ssh/config`, PuTTY, MobaXterm, WinSCP and
   XPipe, and start from a Windows Terminal, MobaXterm, Royal TS, PuTTY or tmux shortcut preset.
 
-## Contents
-
-- [Connections and protocols](#connections-and-protocols)
-- [Terminal](#terminal)
-- [Shell integration](#shell-integration)
-- [Files: SFTP, FTP and FTPS](#files-sftp-ftp-and-ftps)
-- [Remote desktop (RDP)](#remote-desktop-rdp)
-- [Docking and windows](#docking-and-windows)
-- [Tools](#tools)
-- [Keys and identities](#keys-and-identities)
-- [Macros](#macros)
-- [Server widgets](#server-widgets)
-- [Import and sharing](#import-and-sharing)
-- [Quick connect, links, command palette, shortcuts](#quick-connect-links-command-palette-shortcuts)
-- [Look, profiles and settings](#look-profiles-and-settings)
-- [Welcome page](#welcome-page)
-- [Default shortcuts](#default-shortcuts) · [Security model](#security-model) · [Performance](#performance) · [Install](#install) · [Status and known limitations](#status-and-known-limitations) · [Building from source](#building-from-source) · [License](#license)
-
 ## Features
 
-### Connections and protocols
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/animations/connect.gif" alt="Double-click on web-01, the unknown host key dialog shows the fingerprint, Trust and connect, password prompt, then the shell prompt and fastfetch"><br><b>Connect</b><br>The tab opens in the same click; an unknown host key shows its fingerprint first.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/connection-editor.png" alt="Connection editor for web-02: protocol SSH with a short hint, host, port, saved identity, folder, color tag and icon, jump host bastion and a local port forward 8080 to 127.0.0.1:80"><br><b>Connection editor</b><br>SSH, SFTP, FTP, FTPS and RDP, with jump hosts and port forwards.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/shell-gutter.png" alt="Terminal with a colored bar left of each command: green for ls, git pull, uptime and df, red for cat /etc/shadow which failed with Permission denied"><br><b>Command blocks</b><br>Green bar for success, red for a failed command; exit code and duration on hover.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/shell-sticky.png" alt="Scrolled into the long output of journalctl, the command line stays pinned at the top with Exit 0 on the right"><br><b>Sticky command header</b><br>The command stays on top while you scroll through its output.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/shell-history.png" alt="Command history picker over the terminal, listing journalctl -u nginx -n 80, df -h, uptime, cat /etc/shadow, git pull and ls -la, with the hint Enter: insert at the prompt, Shift+Enter: run"><br><b>Command history</b><br>Ctrl+Shift+R lists past commands; Enter inserts, Shift+Enter runs.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/file-permissions-light.png" alt="Light theme: SFTP tab of the shop files connection in /var/www/shop with size, modified, permissions, owner and group columns, and the permissions dialog for deploy.sh with octal 750, read/write/execute checkboxes and owner and group dropdowns"><br><b>File panel</b><br>SFTP, FTP and FTPS next to the terminal or in their own tab.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/rdp.png" alt="RDP tab for office-pc asking for user name and password, with Cancel and Connect"><br><b>Remote desktop</b><br>Rift's own RDP client; the server certificate is checked like a host key.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/docking.png" alt="The web-01 terminal pane being dragged over the file panel; the right half of the target pane is highlighted as the drop zone"><br><b>Docking</b><br>Drop tabs and panes on any side of a pane, or into their own window.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/key-manager.png" alt="Settings > Identities: the deploy key identity, and the SSH keys list with one key expanded: type, comment, SHA256 and MD5 fingerprints, file, randomart and buttons to copy, save as RFC 4716 or PuTTY, change passphrase or comment, add to agent and copy to server"><br><b>Key manager</b><br>Every key with fingerprints and randomart; generate, convert, copy to a server.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/macro-confirm.png" alt="Confirm dialog Run Restart nginx? typed into web-01 and web-02, showing both lines with an Enter symbol at the end of each, Cancel and Run"><br><b>Macros</b><br>Saved commands for one or several sessions, shown exactly before they run.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/settings-widgets.png" alt="Settings > Widgets: CPU 2 s, RAM 10 s, Disks 1 min, Load 10 s, Network 2 s, Uptime 1 min and System 5 min, each with a place (sidebar or status bar), an on/off switch and arrows to reorder"><br><b>Server widgets</b><br>CPU, RAM, disks, network and more, read over the open SSH connection.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/import-preview.png" alt="Import from MobaXterm preview: four sessions (SSH, RDP, FTP and one in Work / Lab) will be imported, one VNC session is skipped because Rift has no VNC; saved passwords are not imported"><br><b>Import</b><br>From ssh config, PuTTY, MobaXterm, WinSCP and XPipe, with a preview.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/command-palette.png" alt="Command palette over the main window listing Connect entries for every saved connection with their hosts and Connect in split right entries"><br><b>Command palette</b><br>Fuzzy search over connections, macros, tab actions and settings.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/welcome.png" alt="Welcome page, Customize view: where are you coming from (Windows Terminal), import connections from ~/.ssh/config, language, theme, accent color, terminal font and font size with a live preview"><br><b>Welcome page</b><br>Pick the tool you come from and Rift matches its shortcuts and copy and paste.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/tools-port-check.png" alt="Tools tab, port check of 127.0.0.2 for 22, 80, 443, 3306, 5432 and 8080: 22 open (ssh), the others closed"><br><b>Port check</b><br>Lists and ranges, open, closed and filtered with service names.</td>
+    <td width="50%" valign="top"><img src="docs/screenshots/tools-passphrase.png" alt="Password generator in passphrase mode: six capitalized words with a digit, about 68 bits of entropy"><br><b>Password and passphrase generator</b><br>The clipboard is cleared again after 30 s (configurable).</td>
+  </tr>
+</table>
 
-<img src="docs/animations/connect.gif" width="100%" alt="Double-click on web-01, the unknown host key dialog shows the fingerprint, Trust and connect, password prompt, then the shell prompt and fastfetch">
+- **Connections**: SSH, SFTP, FTP, FTPS and RDP in folders with color tags and icons, chained jump
+  hosts, local, remote and SOCKS5 port forwards.
+- **Terminal**: tabs and splits, truecolor, scrollback search, highlighting rules, session logs, and
+  local shells (PowerShell, cmd, WSL).
+- **Shell integration**: command blocks via OSC 133, jump between prompts, a notification when a long
+  command finishes. Off by default.
+- **Files**: SFTP, FTP and FTPS panels with a transfer queue, safe uploads, permissions, edit in your
+  own editor, follow the shell's folder.
+- **Remote desktop**: RDP with TLS and NLA, fit to the tab, full keyboard, text clipboard both ways.
+- **Docking and windows**: any content in any pane, drag to split or join, tear-off windows.
+- **Tools**: port check, TCP and ICMP ping, DNS lookup, password and passphrase generator.
+- **Keys and identities**: reusable logins, a PuTTYgen-style key manager, `.ppk` conversion,
+  `ssh-copy-id`, Windows OpenSSH agent or Pageant, opt-in agent forwarding.
+- **Macros**: per connection, folder or global, with placeholders and an optional confirm step.
+- **Server widgets**: Linux server stats in the sidebar or status bar, nothing to install on the
+  server.
+- **Import and sharing**: from ssh config, PuTTY, MobaXterm, WinSCP and XPipe; profile export,
+  optionally encrypted.
+- **Quick connect and shortcuts**: `user@host` from a field or the palette, opt-in `ssh://` links, five
+  shortcut presets, every key rebindable.
+- **Look and settings**: light, dark, accent color, Mica, Acrylic or an image background, profiles,
+  portable mode, English and German.
+
+[All features in detail](#all-features) · [Default shortcuts](#default-shortcuts) · [Security model](#security-model)
+
+## All features
+
+Click an area to expand it.
+
+<details>
+<summary><b>Connections and protocols</b></summary>
 
 - Connection types: **SSH** (terminal), **SFTP** (file panel only), **FTP**, **FTPS** (explicit and
-  implicit) and **RDP**. Local shells open from the + menu (see [Terminal](#terminal)).
+  implicit) and **RDP**. Local shells open from the + menu (see Terminal).
 - Sidebar with folders and subfolders, color tags (9 colors) and a search box that filters as you
   type and keeps the folder path of each match.
 - Icons for connections and folders: about 240 to pick from (Lucide symbols plus OS and service logos
@@ -93,9 +138,10 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   or dropped session shows the reason with Reconnect, Close and Edit connection.
 - Optional reachability dots in the sidebar (Settings > Connections > Tools).
 
-<img src="docs/screenshots/connection-editor.png" alt="Connection editor for web-02: protocol SSH with a short hint, host, port, saved identity, folder, color tag and icon, jump host bastion and a local port forward 8080 to 127.0.0.1:80">
+</details>
 
-### Terminal
+<details>
+<summary><b>Terminal</b></summary>
 
 - Tabs and split panes in any layout (split right, split down), move focus and resize panes with the
   keyboard, duplicate a tab, go to tab 1 to 8.
@@ -117,16 +163,10 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   (program, arguments, start folder, environment). Ctrl+Shift+L opens the default one; splits,
   search, highlighting and copy/paste work as in SSH tabs.
 
-### Shell integration
+</details>
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><img src="docs/screenshots/shell-gutter.png" alt="Terminal with a colored bar left of each command: green for ls, git pull, uptime and df, red for cat /etc/shadow which failed with Permission denied"><br><b>Command blocks</b><br>Green bar for success, red for a failed command; exit code and duration on hover.</td>
-    <td width="50%" valign="top"><img src="docs/screenshots/shell-sticky.png" alt="Scrolled into the long output of journalctl, the command line stays pinned at the top with Exit 0 on the right"><br><b>Sticky command header</b><br>The command stays on top while you scroll through its output.</td>
-  </tr>
-</table>
-
-<img src="docs/screenshots/shell-history.png" alt="Command history picker over the terminal, listing journalctl -u nginx -n 80, df -h, uptime, cat /etc/shadow, git pull and ls -la, with the hint Enter: insert at the prompt, Shift+Enter: run">
+<details>
+<summary><b>Shell integration</b></summary>
 
 Shell integration uses OSC 133, the same marks VS Code, Windows Terminal and iTerm2 use, and turns
 the output into command blocks:
@@ -145,9 +185,10 @@ the output into command blocks:
   already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs can turn it on
   too; cmd is not supported.
 
-### Files: SFTP, FTP and FTPS
+</details>
 
-<img src="docs/screenshots/file-permissions-light.png" alt="Light theme: SFTP tab of the shop files connection in /var/www/shop with size, modified, permissions, owner and group columns, and the permissions dialog for deploy.sh with octal 750, read/write/execute checkboxes and owner and group dropdowns">
+<details>
+<summary><b>Files: SFTP, FTP and FTPS</b></summary>
 
 - File panel for SSH tabs (Ctrl+Shift+E): SFTP over the same login, next to the terminal.
 - SFTP connections as file-only tabs: the full SSH login (keys, agent, jump hosts, host key check),
@@ -167,9 +208,10 @@ the output into command blocks:
 - Follow folder: the panel follows the shell's current folder (OSC 7, toggle in the toolbar; Rift
   shows the line to add to your shell or sets it up with shell integration on Automatic).
 
-### Remote desktop (RDP)
+</details>
 
-<img src="docs/screenshots/rdp.png" alt="RDP tab for office-pc asking for user name and password, with Cancel and Connect">
+<details>
+<summary><b>Remote desktop (RDP)</b></summary>
 
 - RDP connections open as tabs, with Rift's own client (IronRDP): TLS and NLA/CredSSP, user, password
   and domain from identities or own credentials, fit to the tab (the remote desktop follows the tab
@@ -179,9 +221,10 @@ the output into command blocks:
 - Keyboard (including Win key and AltGr) and mouse go to the remote desktop while it has focus;
   Ctrl+Alt+Home gives the keyboard back to Rift, Ctrl+Alt+Del is a button. Text clipboard both ways.
 
-### Docking and windows
+</details>
 
-<img src="docs/screenshots/docking.png" alt="The web-01 terminal pane being dragged over the file panel; the right half of the target pane is highlighted as the drop zone">
+<details>
+<summary><b>Docking and windows</b></summary>
 
 - Any content in any pane: SSH and local terminals, RDP desktops, SFTP/FTP file panels, the tools
   and settings, each in its own pane with its own title. Open any of them in a split (sidebar menu,
@@ -194,22 +237,19 @@ the output into command blocks:
   window (also in the right-click menus and the palette). Terminals and RDP move between windows;
   file panels, tools and settings stay in their window.
 
-### Tools
+</details>
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><img src="docs/screenshots/tools-port-check.png" alt="Tools tab, port check of 127.0.0.2 for 22, 80, 443, 3306, 5432 and 8080: 22 open (ssh), the others closed"><br><b>Port check</b><br>Lists and ranges, open, closed and filtered with service names.</td>
-    <td width="50%" valign="top"><img src="docs/screenshots/tools-passphrase.png" alt="Password generator in passphrase mode: six capitalized words with a digit, about 68 bits of entropy"><br><b>Password and passphrase generator</b><br>The clipboard is cleared again after 30 s (configurable).</td>
-  </tr>
-</table>
+<details>
+<summary><b>Tools</b></summary>
 
 - Tools tab: port check (lists and ranges, with a notice to only scan your own hosts), TCP and ICMP
   ping, DNS lookup, password generator and passphrase generator (EFF word list).
 - Copied passwords are removed from the clipboard after a set time (default 30 s, 0 = never).
 
-### Keys and identities
+</details>
 
-<img src="docs/screenshots/key-manager.png" alt="Settings > Identities: the deploy key identity, and the SSH keys list with one key expanded: type, comment, SHA256 and MD5 fingerprints, file, randomart and buttons to copy, save as RFC 4716 or PuTTY, change passphrase or comment, add to agent and copy to server">
+<details>
+<summary><b>Keys and identities</b></summary>
 
 - An identity is a reusable login: a user name plus password, private key or SSH agent. Connections
   pick one, or use their own user name and login method. An empty user name is asked on connect.
@@ -229,9 +269,10 @@ the output into command blocks:
 - Optional "Remember unlocked keys": a key unlocked once stays decrypted in memory until Rift closes,
   so later connects skip the passphrase prompt. Off by default, never written to disk.
 
-### Macros
+</details>
 
-<img src="docs/screenshots/macro-confirm.png" alt="Confirm dialog Run Restart nginx? typed into web-01 and web-02, showing both lines with an Enter symbol at the end of each, Cancel and Run">
+<details>
+<summary><b>Macros</b></summary>
 
 - Saved commands per connection, per folder or global, typed into the session from the tab bar, the
   right-click menu, the palette, Ctrl+Shift+M or their own shortcut.
@@ -240,9 +281,10 @@ the output into command blocks:
   spaces and hidden characters made visible, and the target sessions, and waits for Run. Macros with
   control characters always ask.
 
-### Server widgets
+</details>
 
-<img src="docs/screenshots/settings-widgets.png" alt="Settings > Widgets: CPU 2 s, RAM 10 s, Disks 1 min, Load 10 s, Network 2 s, Uptime 1 min and System 5 min, each with a place (sidebar or status bar), an on/off switch and arrows to reorder">
+<details>
+<summary><b>Server widgets</b></summary>
 
 - CPU with history, RAM and swap, load, disks, network, uptime and OS for the active tab's server,
   plus your own command widgets, in the sidebar or a status bar.
@@ -250,9 +292,10 @@ the output into command blocks:
 - Each built-in widget has its own refresh interval (1 s to 5 min); due values share one command per
   tick. Only the active tab's server is polled, and only while Rift is not minimized.
 
-### Import and sharing
+</details>
 
-<img src="docs/screenshots/import-preview.png" alt="Import from MobaXterm preview: four sessions (SSH, RDP, FTP and one in Work / Lab) will be imported, one VNC session is skipped because Rift has no VNC; saved passwords are not imported">
+<details>
+<summary><b>Import and sharing</b></summary>
 
 - Import from `~/.ssh/config` (with Include, Host patterns, ProxyJump, and LocalForward /
   RemoteForward / DynamicForward as port forwards when ticked in the preview) and from PuTTY
@@ -266,9 +309,10 @@ the output into command blocks:
   (startup commands, port forwards, jump hosts, agent forwarding) and turns it off unless you allow
   it.
 
-### Quick connect, links, command palette, shortcuts
+</details>
 
-<img src="docs/screenshots/command-palette.png" alt="Command palette over the main window listing Connect entries for every saved connection with their hosts and Connect in split right entries">
+<details>
+<summary><b>Quick connect, links, command palette, shortcuts</b></summary>
 
 - Command palette (Ctrl+Shift+P in every preset): fuzzy search over connections, macros, tab and pane
   actions, settings pages, import/export, theme and language. Typing `user@host` offers to connect.
@@ -289,9 +333,10 @@ the output into command blocks:
 
 <img src="docs/animations/keymap.gif" width="100%" alt="Settings > Keyboard: the shortcut preset switched from Windows Terminal to MobaXterm and then to tmux, the bindings below change">
 
-### Look, profiles and settings
+</details>
 
-<img src="docs/animations/background.gif" width="100%" alt="Settings: window background switched from Solid to Image, blur and dim sliders moved, then the terminal on the new background">
+<details>
+<summary><b>Look, profiles and settings</b></summary>
 
 - Light, dark or follow Windows. Accent color: Rift purple or your own.
 - Window background: Mica, Acrylic, Solid, or an image of your choice (PNG, JPEG, WebP) with blur and
@@ -308,9 +353,12 @@ the output into command blocks:
 - Config folder: `%APPDATA%\Rift`, any folder you pick (Rift moves the files), or portable mode.
 - **English and German**, following the Windows display language or set by hand.
 
-### Welcome page
+<img src="docs/animations/background.gif" width="100%" alt="Settings: window background switched from Solid to Image, blur and dim sliders moved, then the terminal on the new background">
 
-<img src="docs/screenshots/welcome.png" alt="Welcome page, Customize view: where are you coming from (Windows Terminal), import connections from ~/.ssh/config, language, theme, accent color, terminal font and font size with a live preview">
+</details>
+
+<details>
+<summary><b>Welcome page</b></summary>
 
 - On first start: pick the tool you come from (Windows Terminal / OpenSSH, MobaXterm, Royal TS, PuTTY,
   XPipe, tmux) and Rift sets shortcuts, copy and paste, cursor and bell to match, and offers to
@@ -321,6 +369,8 @@ the output into command blocks:
 - Asks once whether to turn on shell integration (Off preselected, with what it does and that it
   sends a small script into the session).
 - Everything is preselected: Enter applies, Esc skips. It can be reopened in Settings > About.
+
+</details>
 
 ## Default shortcuts
 
