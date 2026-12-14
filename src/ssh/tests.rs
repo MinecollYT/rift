@@ -902,6 +902,45 @@ async fn encrypted_key_asks_passphrase() {
     assert_eq!(seen.password_prompts, 0);
 }
 
+/// Encrypted RSA keys in the formats `ssh-keygen -m PKCS8` / `-m PEM`
+/// writes (PBES2 and legacy `Proc-Type: 4,ENCRYPTED`): the passphrase is
+/// asked like for OpenSSH keys. Found against a real OpenSSH in Docker:
+/// the PKCS#8 one used to fail as "format Rift cannot read" without
+/// asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_pkcs8_and_pem_keys_ask_passphrase() {
+    for name in ["rsa_pkcs8_encrypted", "rsa_pem_encrypted"] {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/keys");
+        let public = std::fs::read_to_string(dir.join(format!("{name}.pub"))).unwrap();
+        let public = PublicKey::from_openssh(public.trim()).unwrap();
+        let srv = start(Some(public), false).await;
+        let env = env(srv.port, Some(&srv.host_key));
+        let id = Identity {
+            login: key_login(KeySource::File {
+                path: dir.join(name),
+            }),
+            ..Default::default()
+        };
+        // Wrong first, then right: asked again, then in.
+        let (_h, mut rx) = connect(conn(srv.port), with(&id), (80, 24), opts(&env)).await;
+        let mut seen = Seen::default();
+        let wrong = Script {
+            passphrase: Some("wrong"),
+            ..Default::default()
+        };
+        pump(&mut rx, &wrong, &mut seen, |s| s.passphrase_prompts == 1).await;
+        assert_eq!(seen.passphrase_prompts, 1, "{name}: {seen:?}");
+        let right = Script {
+            passphrase: Some("rift-test"),
+            ..Default::default()
+        };
+        pump(&mut rx, &right, &mut seen, |s| s.connected).await;
+        assert!(seen.connected, "{name}: {seen:?}");
+        assert_eq!(seen.passphrase_prompts, 2, "{name}");
+        assert_eq!(seen.password_prompts, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_passphrase_closes() {
     let key = client_key();
