@@ -407,6 +407,9 @@ pub struct Settings {
     pub copy_mode: CopyMode,
     pub search_direction: SearchDirection,
     pub check_updates: bool,
+    /// Download a found release in the background and install it on quit.
+    /// Only acts while `check_updates` is on.
+    pub auto_install_updates: bool,
     /// `None` = Rift purple.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<Rgba>,
@@ -490,6 +493,7 @@ impl Default for Settings {
             copy_mode: CopyMode::default(),
             search_direction: SearchDirection::default(),
             check_updates: true,
+            auto_install_updates: true,
             accent: None,
             line_height: 1.2,
             cursor: CursorStyle::default(),

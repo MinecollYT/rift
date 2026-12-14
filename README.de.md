@@ -483,6 +483,13 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
   Schlüssel ist ins Programm eingebaut. Rift prüft Signatur und Hash, verlangt eine echt neuere
   Version (kein Downgrade) und führt sonst nichts aus. Einen Download kannst du selbst mit
   `ssh-keygen -Y verify` prüfen; der öffentliche Schlüssel ist `RELEASE_PUBKEY` in `src/update.rs`.
+  Mit „Updates automatisch installieren“ (standardmäßig an, wirkt nur bei aktiver Update-Prüfung)
+  lädt Rift eine neue Version im Hintergrund nach `%LOCALAPPDATA%\Rift\updates` und prüft sie, ein
+  Hinweis bietet „Jetzt neu starten“ an, sonst wird sie beim Schließen von Rift still installiert.
+  Direkt vor dem Start sperrt Rift die Datei und prüft Signatur und Hash erneut, eine auf der Platte
+  ausgetauschte Datei läuft also nie. Ist der Schalter aus, bietet ein Hinweis die Ein-Klick-
+  Installation an. Nach „Jetzt neu starten“ oder „Installieren und neu starten“ startet Rift von
+  selbst neu, nie mit Adminrechten.
 - **Die Shell-Integration tippt nur ein festes Skript.** Im Modus Automatisch schickt Rift eine feste
   Zeile aus dem Programm (ohne eingesetzte Benutzerdaten oder Serverausgaben) nur in
   SSH-Terminalsitzungen (nie SFTP, FTP oder RDP), nur nachdem sich die Login-Shell als bash, zsh oder
