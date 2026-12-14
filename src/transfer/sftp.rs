@@ -39,6 +39,30 @@ pub async fn open(ssh: &SessionHandle) -> Result<SftpTransfer, TransferError> {
     .unwrap_or(Err(TransferError::SftpUnavailable))
 }
 
+/// Uploads: write requests in flight per file, and their size. Throughput
+/// is at most `bytes in flight / round trip`; russh-sftp's defaults (16 x
+/// 32 KiB = 512 KiB) cap an upload at ~10 MiB/s on a 30 ms link. 2 MiB is
+/// what OpenSSH's channel window lets through anyway (its own `sftp`
+/// client keeps 64 x 32 KiB in flight), and 64 KiB stays below every
+/// server's limit (OpenSSH: 256 KiB; `limits@openssh.com` lowers it).
+/// Downloads keep russh-sftp's 16 reads of up to 256 KiB (server limit).
+const WRITES_IN_FLIGHT: usize = 32;
+const WRITE_PACKET: u32 = 64 * 1024;
+
+/// Per-request reply timeout. The clock starts when a request is sent, so
+/// the last of the requests in flight waits for all bytes before it: 4 MiB
+/// of reads take 16 s at 2 Mbit/s, beyond russh-sftp's 10 s default.
+const REQUEST_TIMEOUT_SECS: u64 = 30;
+
+fn config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_writes: WRITES_IN_FLIGHT,
+        max_write_packet_len: WRITE_PACKET,
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        ..Default::default()
+    }
+}
+
 fn remote(e: SftpError) -> TransferError {
     TransferError::Remote(clean_server_text(&e.to_string()))
 }
@@ -83,7 +107,7 @@ impl SftpTransfer {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let session = SftpSession::new(stream)
+        let session = SftpSession::new_with_config(stream, config())
             .await
             .map_err(|_| TransferError::SftpUnavailable)?;
         Ok(Self { session })
