@@ -137,6 +137,9 @@ pub const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Output of one `exec` beyond this is dropped.
 const MAX_EXEC_OUTPUT: usize = 256 * 1024;
 
+/// SSH channel receive window (see `log_in`).
+const SSH_WINDOW: u32 = 8 * 1024 * 1024;
+
 /// Control side of a running session. Cheap to clone; when the last clone is
 /// dropped the session disconnects.
 #[derive(Debug, Clone)]
@@ -816,6 +819,10 @@ async fn log_in(
             .then(|| Duration::from_secs(u64::from(conn.keepalive_secs))),
         keepalive_max: 3,
         nodelay: true,
+        // Receive window per channel: how much the server may send before
+        // we acknowledge it, so downloads run at most window / round trip.
+        // russh's 2 MiB caps an SFTP download at ~65 MiB/s on a 30 ms link.
+        window_size: SSH_WINDOW,
         ..Default::default()
     });
     let shared = Arc::new(Shared::default());

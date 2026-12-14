@@ -19,6 +19,8 @@ pub mod sftp;
 pub mod tls;
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::fmt;
@@ -33,7 +35,8 @@ use rust_i18n::t;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Chunk size of [`copy`]. Progress and cancel are checked once per chunk.
-const CHUNK: usize = 64 * 1024;
+/// Bigger than one SFTP packet so each chunk fills several requests.
+const CHUNK: usize = 256 * 1024;
 
 /// Suffix of a download that is not complete yet.
 pub const PART_SUFFIX: &str = ".rift-part";
