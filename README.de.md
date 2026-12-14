@@ -582,7 +582,8 @@ einem Unternehmen braucht es eine eigene schriftliche Vereinbarung mit dem Autor
 Rift ist jung. Automatisch getestet sind: Umgang mit der Konfiguration, Host-Key-Logik, der
 SSH-Client gegen einen Server im selben Prozess, SFTP und FTP/FTPS gegen lokale Testserver,
 Terminal-Emulation und Befehlsblöcke, Importe, Teilen von Profilen und die Prüfung signierter
-Updates. Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
+Updates. Optionale Integrationstests prüfen SSH, SFTP, FTP/FTPS, RDP, Schlüssel und Importe
+gegen echte Server in Docker (OpenSSH, vsftpd, xrdp, puttygen). Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
 dunkel).
 
 Grenzen:
@@ -594,7 +595,9 @@ Grenzen:
   and Drop in der Seitenleiste und Rückgängig beim Löschen (14.12.2026) haben automatische Tests
   für ihre Logik, wurden aber noch nicht von Hand gegen echte Server durchgeklickt.
 - RDP: noch nicht von Hand gegen einen Windows-Host mit NLA getestet. Kein Ton, keine
-  Laufwerksumleitung, kein RD Gateway und kein Kerberos; nur Text in der Zwischenablage.
+  Laufwerksumleitung, kein RD Gateway und kein Kerberos; nur Text in der Zwischenablage. Gegen
+  xrdp (ohne NLA) landet ein falsches Passwort im Anmeldebildschirm von xrdp, Rift kann es daher
+  nicht als Anmeldefehler zeigen (mit Windows und NLA schon).
 - Shell-Integration: die Snippets für zsh und fish sind nicht gegen echte Shells getestet (bash und
   PowerShell liefen). Die Markierung eines Befehls geht verloren, wenn ein schmaler werdendes Fenster
   die markierte Zelle abschneidet.
@@ -631,6 +634,8 @@ Testserver zum Ausprobieren:
   einer isolierten portablen Konfiguration neu (nur für Entwickler, Feature `audit-tour`, nie in
   Release-Builds). Mit `-Lang de` entstehen die deutschen Bilder für `docs/screenshots/de/`. Ohne
   `-Readme` nimmt es jede Ansicht für eine Sichtprüfung auf.
+- `scripts/docker-tests.ps1` führt die Integrationstests gegen echte Server in Docker aus (OpenSSH,
+  vsftpd, xrdp, puttygen; optional, braucht Docker, etwa 1 Minute; räumt die Container danach weg).
 
 ## Danksagung
 

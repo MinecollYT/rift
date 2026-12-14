@@ -535,7 +535,8 @@ separate written agreement with the author.
 
 Rift is young. Covered by automated tests: config handling, host key logic, the SSH client against an
 in-process server, SFTP and FTP/FTPS against local test servers, terminal emulation and command
-blocks, imports, profile sharing, signed update verification. Every view was checked in three
+blocks, imports, profile sharing, signed update verification. Opt-in integration tests run SSH,
+SFTP, FTP/FTPS, RDP, key and import paths against real OpenSSH, vsftpd, xrdp and puttygen in Docker. Every view was checked in three
 screenshot audit rounds (English and German, light and dark).
 
 Limits:
@@ -546,7 +547,8 @@ Limits:
   shell integration), the sidebar drag and drop order and Undo for delete (2026-12-14) have
   automated tests for their logic but are not yet clicked through by hand against real servers.
 - RDP: not yet tested by hand against a Windows host with NLA. No audio, drive redirection, RD
-  Gateway or Kerberos; text clipboard only.
+  Gateway or Kerberos; text clipboard only. Against xrdp (no NLA) a wrong password ends on xrdp's
+  own login screen, so Rift cannot show it as an auth error (with Windows and NLA it does).
 - Shell integration: zsh and fish snippets are untested against real shells (bash and PowerShell were
   run). A command's mark is dropped when narrowing the window cuts off the marked cell.
 - File panel: no folder upload or download yet.
@@ -579,6 +581,8 @@ Test servers for trying things out:
   in an isolated portable config (dev-only `audit-tour` feature, never in release builds). With
   `-Lang de` it takes the German images for `docs/screenshots/de/`. Without
   `-Readme` it captures every view for a visual check.
+- `scripts/docker-tests.ps1` runs the integration tests against real OpenSSH, vsftpd, xrdp and
+  puttygen in Docker (opt-in, needs Docker, about 1 min; removes its containers afterwards).
 
 ## Credits
 
