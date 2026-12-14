@@ -84,8 +84,8 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   </tr>
 </table>
 
-- **Connections**: SSH, SFTP, FTP, FTPS and RDP in folders with color tags and icons, chained jump
-  hosts, local, remote and SOCKS5 port forwards.
+- **Connections**: SSH, SFTP, FTP, FTPS and RDP in folders with color tags and icons, sorted by name
+  or by drag and drop, chained jump hosts, local, remote and SOCKS5 port forwards.
 - **Terminal**: tabs and splits, truecolor, scrollback search, highlighting rules, session logs, and
   local shells (PowerShell, cmd, WSL).
 - **Shell integration**: command blocks via OSC 133, jump between prompts, a notification when a long
@@ -120,6 +120,9 @@ Click an area to expand it.
   implicit) and **RDP**. Local shells open from the + menu (see Terminal).
 - Sidebar with folders and subfolders, color tags (9 colors) and a search box that filters as you
   type and keeps the folder path of each match.
+- Sort by name or in your own order: drag connections and folders above, below or into a folder
+  (Alt+Up/Down, "Move to folder..." in the right-click menu), with Undo in the toast. The order
+  travels with profile export.
 - Icons for connections and folders: about 240 to pick from (Lucide symbols plus OS and service logos
   like Debian, Proxmox, Docker or PostgreSQL), searchable in English and German, tinted with the
   color tag. Sidebar and tabs show them.
@@ -401,7 +404,7 @@ bindings can be changed in Settings > Keyboard.
 | Fullscreen | F11 |
 | Settings | Ctrl+, |
 
-In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes. In an RDP tab,
+In the sidebar: Enter opens, Shift+Enter opens in a split, F2 edits, Del deletes, Alt+Up/Down moves. In an RDP tab,
 Ctrl+Alt+Home gives the keyboard back to Rift.
 
 ## Security model
