@@ -57,9 +57,18 @@ Source: "{#NoticesPath}"; DestDir: "{app}"; DestName: "THIRD_PARTY_LICENSES.txt"
 Name: "{autoprograms}\Rift"; Filename: "{app}\rift.exe"
 
 [Run]
-Filename: "{app}\rift.exe"; Description: "{cm:LaunchProgram,Rift}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rift.exe"; Description: "{cm:LaunchProgram,Rift}"; Flags: nowait postinstall skipifsilent; Check: not RelaunchRequested
+; In-app update (rift.exe passes /RELAUNCH=1): start Rift again even when silent,
+; as the user who started Setup, never elevated.
+Filename: "{app}\rift.exe"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [Code]
+function RelaunchRequested(): Boolean;
+begin
+  // Only the exact value 1 counts; the value itself is never passed on.
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
 function ConfigDir(): String;
 begin
   // Same lookup as the app: HKCU\Software\Rift\ConfigDir, else %APPDATA%\Rift.

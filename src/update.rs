@@ -188,7 +188,8 @@ fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
 }
 
 /// Downloads installer and signature to a temp dir, verifies, then starts the
-/// installer with `/SILENT` and exits the process. Returns only on failure.
+/// installer with `/SILENT /RELAUNCH=1` (Setup restarts Rift when done) and
+/// exits the process. Returns only on failure.
 pub async fn download_and_install(rel: Release) -> Result<()> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
@@ -207,8 +208,11 @@ pub async fn download_and_install(rel: Release) -> Result<()> {
     let path = write_installer(&rel.version, &installer)?;
     // No /ALLUSERS or /CURRENTUSER: either flag bypasses UsePreviousPrivileges,
     // and Setup already reuses the mode of the existing install on its own.
+    // /RELAUNCH=1 makes rift.iss start Rift again after the silent install
+    // (non-elevated); /CLOSEAPPLICATIONS closes any Rift instance still holding
+    // rift.exe open. This process exits right below, before Setup copies files.
     std::process::Command::new(&path)
-        .arg("/SILENT")
+        .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"])
         .spawn()
         .context("could not start installer")?;
     std::process::exit(0);
