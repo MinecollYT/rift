@@ -391,6 +391,10 @@ async fn load_key(
     match decode(text.clone(), None).await {
         Ok(k) => return Ok(Arc::new(k)),
         Err(KeyError::KeyIsEncrypted) => {}
+        // Encrypted PKCS#8 (`ssh-keygen -m PKCS8`): without a passphrase
+        // russh reads it as plain PKCS#8 and fails on the structure, so the
+        // header decides.
+        Err(_) if crate::keymgr::is_encrypted(&text) => {}
         Err(e) => return Err(key_format_error(&text, source, &e)),
     }
     // Windows Hello cancelled for the cached key: no second prompt for the

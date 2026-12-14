@@ -598,3 +598,32 @@ async fn copy_id_size_cap_counts_real_bytes_not_reported_size() {
     std::fs::write(&file, &big[..copy_id::MAX_AUTHORIZED_KEYS]).unwrap();
     assert_eq!(run(root.path().into(), key).await, Ok(Installed::Added));
 }
+
+/// Encrypted RSA keys as `ssh-keygen -m PKCS8` / `-m PEM` write them
+/// (passphrase `rift-test`): detected as encrypted, a wrong passphrase is
+/// told apart, the right one gives the key of the `.pub` next to it.
+#[test]
+fn encrypted_pkcs8_and_legacy_pem_from_ssh_keygen() {
+    for name in ["rsa_pkcs8_encrypted", "rsa_pem_encrypted"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/keys");
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        let public = std::fs::read_to_string(dir.join(format!("{name}.pub"))).unwrap();
+        assert_eq!(detect(&text), Some(PrivateFormat::Pem), "{name}");
+        assert!(is_encrypted(&text), "{name}");
+        assert_eq!(
+            load_private(&text, None).unwrap_err(),
+            LoadError::NeedPassphrase
+        );
+        assert_eq!(
+            load_private(&text, Some("wrong")).unwrap_err(),
+            LoadError::WrongPassphrase,
+            "{name}"
+        );
+        let key = load_private(&text, Some("rift-test")).unwrap();
+        assert_eq!(
+            key.public_key().key_data(),
+            PublicKey::from_openssh(public.trim()).unwrap().key_data(),
+            "{name}"
+        );
+    }
+}

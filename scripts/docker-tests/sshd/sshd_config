@@ -1,0 +1,19 @@
+# Test server only. Close to OpenSSH defaults; what differs is noted.
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+PermitRootLogin no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+AllowAgentForwarding yes
+AllowTcpForwarding yes
+GatewayPorts no
+X11Forwarding no
+# Tests log in with wrong passwords on purpose: no lockout (OpenSSH 9.8+).
+PerSourcePenalties no
+MaxAuthTries 10
+MaxStartups 100:30:200
+Subsystem sftp internal-sftp
+LogLevel VERBOSE

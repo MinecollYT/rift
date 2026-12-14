@@ -518,4 +518,76 @@ mod tests {
             }]
         );
     }
+
+    /// A PuTTY export as `regedit /e` writes it (UTF-16 with BOM, escaped
+    /// backslashes, dwords, URL-encoded names, values the import must not
+    /// read), loaded with `reg import` under a test key, read and mapped.
+    #[test]
+    fn putty_reg_export_imports() {
+        let key = format!(r"Software\Rift-test-putty-reg-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        // A converted copy next to the .ppk, as the key manager writes it.
+        std::fs::write(keys.join("work"), "converted").unwrap();
+        let ppk = keys
+            .join("work.ppk")
+            .display()
+            .to_string()
+            .replace('\\', r"\\");
+        let root = format!(r"HKEY_CURRENT_USER\{key}");
+        let text = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n\
+             [{root}]\r\n\r\n\
+             [{root}\\Default%20Settings]\r\n\"HostName\"=\"\"\r\n\"PortNumber\"=dword:00000016\r\n\r\n\
+             [{root}\\Prod%20DB%20%C3%BC]\r\n\
+             \"Present\"=dword:00000001\r\n\
+             \"HostName\"=\"admin@db.example.com\"\r\n\
+             \"PortNumber\"=dword:00000d3d\r\n\
+             \"UserName\"=\"\"\r\n\
+             \"Protocol\"=\"ssh\"\r\n\
+             \"PublicKeyFile\"=\"{ppk}\"\r\n\
+             \"AgentFwd\"=dword:00000001\r\n\
+             \"ProxyPassword\"=\"never-read\"\r\n\
+             \"PortForwardings\"=\"L8080=localhost:80\"\r\n\r\n\
+             [{root}\\router]\r\n\"HostName\"=\"192.168.1.1\"\r\n\"PortNumber\"=dword:00000017\r\n\"Protocol\"=\"telnet\"\r\n\r\n"
+        );
+        let file = dir.path().join("putty.reg");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&file, bytes).unwrap();
+        let status = std::process::Command::new("reg")
+            .arg("import")
+            .arg(&file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let read = read_putty_sessions(&key);
+        let _ = windows_registry::CURRENT_USER.remove_tree(&key);
+        assert!(status.success(), "reg import failed");
+        let mut read = read.unwrap();
+        read.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(read.len(), 3, "{read:?}");
+        let prod = &read[1];
+        assert_eq!(prod.key, "Prod%20DB%20%C3%BC");
+        assert_eq!(prod.port, Some(3389));
+
+        let p = crate::import::putty(read);
+        assert_eq!(p.items.len(), 1, "{p:?}");
+        let c = &p.items[0];
+        assert_eq!(c.name, "Prod DB ü");
+        assert_eq!(
+            (c.host.as_str(), c.port, c.user.as_str()),
+            ("db.example.com", 3389, "admin")
+        );
+        assert_eq!(c.key_file, Some(keys.join("work")));
+        let skipped: Vec<_> = p.skipped.iter().map(|s| format!("{:?}", s)).collect();
+        assert!(skipped.iter().any(|s| s.contains("telnet")), "{skipped:?}");
+        assert!(
+            skipped.iter().any(|s| s.contains("AgentForwardOff")),
+            "{skipped:?}"
+        );
+        assert!(!format!("{p:?}").contains("never-read"));
+    }
 }
