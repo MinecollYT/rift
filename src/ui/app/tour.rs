@@ -463,22 +463,26 @@ impl Tour {
         self.hover(cx, 240., 209.).await;
         self.shot(cx, "04_tooltip_jump_warning").await;
         self.hover(cx, 600., 400.).await;
-        // Update banner and a notification toast.
+        // Update toast and a plain notification toast.
         self.app(cx, |app, window, cx| {
-            app.update = Some(update::Release {
-                version: "9.9.9".into(),
-                installer_url: String::new(),
-                manifest_url: String::new(),
-                sig_url: String::new(),
-            });
             window.push_notification(t!("import.done", count = 3).to_string(), cx);
-            cx.notify();
+            app.update_toast(
+                super::UpdateToast::Offer(update::Release {
+                    version: "9.9.9".into(),
+                    installer_url: String::new(),
+                    manifest_url: String::new(),
+                    sig_url: String::new(),
+                }),
+                window,
+                cx,
+            );
         });
-        self.shot(cx, "05_update_banner_and_toast").await;
-        self.app(cx, |app, _, cx| {
-            app.update = None;
-            cx.notify();
+        self.shot(cx, "05_update_toast").await;
+        self.app(cx, |app, window, cx| {
+            app.update_toast(super::UpdateToast::Ready("9.9.10".into()), window, cx);
         });
+        self.shot(cx, "05_update_ready_toast").await;
+        self.app(cx, |_, window, cx| window.clear_notifications(cx));
         self.reset(cx).await;
 
         // ---- sidebar drag and drop (released outside: nothing moves) ----

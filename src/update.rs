@@ -12,8 +12,8 @@
 //! to run on a background executor, never on the UI thread.
 
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -187,12 +187,60 @@ fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Downloads installer and signature to a temp dir, verifies, then starts the
-/// installer with `/SILENT` and exits the process. Returns only on failure.
-pub async fn download_and_install(rel: Release) -> Result<()> {
+/// A verified installer waiting in the update folder ([`cache_dir`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ready {
+    pub version: String,
+    pub installer: PathBuf,
+}
+
+impl Ready {
+    /// Paths for `version` in `dir`. File names come from the validated
+    /// version only, never from a URL.
+    fn at(dir: &Path, version: &str) -> Result<Self> {
+        if semver::Version::parse(version).is_err() {
+            bail!("invalid version");
+        }
+        Ok(Self {
+            version: version.to_string(),
+            installer: dir.join(format!("Rift-Setup-{version}.exe")),
+        })
+    }
+
+    fn manifest(&self) -> PathBuf {
+        self.installer.with_extension("exe.manifest")
+    }
+
+    fn sig(&self) -> PathBuf {
+        self.installer.with_extension("exe.manifest.sig")
+    }
+
+    /// Deletes the installer and its manifest and signature.
+    pub fn discard(&self) {
+        for p in [self.installer.clone(), self.manifest(), self.sig()] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Per-user update folder, `%LOCALAPPDATA%\Rift\updates` (only the user and
+/// admins can write there, unlike a shared temp folder).
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Rift")
+        .join("updates")
+}
+
+/// Downloads installer, manifest and signature, verifies them, and stores
+/// them in `dir` (anything else in there is deleted first). Nothing is
+/// written when the verification fails.
+pub fn download_to(dir: &Path, rel: &Release) -> Result<Ready> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
     }
+    let ready = Ready::at(dir, &rel.version)?;
     let text = |url: &str| -> Result<String> {
         String::from_utf8(download(url, 64 * 1024, TIMEOUT)?).context("not text")
     };
@@ -204,49 +252,216 @@ pub async fn download_and_install(rel: Release) -> Result<()> {
         INSTALLER_BODY_TIMEOUT,
     )?;
     verify_release(&installer, &manifest, &sig, RELEASE_PUBKEY, &rel.version)?;
-    let path = write_installer(&rel.version, &installer)?;
-    // No /ALLUSERS or /CURRENTUSER: either flag bypasses UsePreviousPrivileges,
-    // and Setup already reuses the mode of the existing install on its own.
-    std::process::Command::new(&path)
-        .arg("/SILENT")
-        .spawn()
-        .context("could not start installer")?;
-    std::process::exit(0);
+    store(&ready, &installer, &manifest, &sig)?;
+    Ok(ready)
 }
 
-fn write_installer(version: &str, bytes: &[u8]) -> Result<PathBuf> {
-    // Fixed name built from the validated version, never from the URL.
-    if semver::Version::parse(version).is_err() {
-        bail!("invalid version");
-    }
-    // Random dir name, exclusive create, and read-back check against the
-    // verified bytes before the caller executes the file.
-    let dir = std::env::temp_dir().join(format!("rift-update-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&dir)?;
-    let path = dir.join(format!("Rift-Setup-{version}.exe"));
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
+fn store(ready: &Ready, installer: &[u8], manifest: &str, sig: &str) -> Result<()> {
+    use std::io::Write;
+    let dir = ready.installer.parent().context("no update folder")?;
+    prune(dir);
+    std::fs::create_dir_all(dir)?;
+    let files = [
+        (ready.installer.clone(), installer),
+        (ready.manifest(), manifest.as_bytes()),
+        (ready.sig(), sig.as_bytes()),
+    ];
+    for (path, bytes) in files {
+        let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)?;
-        f.write_all(bytes)?;
+            .open(&path)
+            .and_then(|mut f| f.write_all(bytes));
+        if let Err(e) = written {
+            ready.discard();
+            return Err(e).context("could not store the update");
+        }
     }
-    if sha256_hex(&std::fs::read(&path)?) != sha256_hex(bytes) {
-        bail!("installer changed on disk after verification");
-    }
-    Ok(path)
+    Ok(())
 }
 
-/// Reads `settings.check_updates` from `config.toml` without touching the file
-/// (no quarantine on a broken file; that is the config loader's job). Missing
-/// or unreadable means the default, which is on.
-pub fn updates_enabled(config_path: &std::path::Path) -> bool {
-    std::fs::read_to_string(config_path)
+/// Deletes every file in the update folder (old or installed versions).
+pub fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The verified installer of `version` from an earlier download, if it is
+/// still in `dir` and still passes the signature check. Files that fail it
+/// are deleted.
+pub fn cached(dir: &Path, version: &str) -> Option<Ready> {
+    cached_with(dir, version, RELEASE_PUBKEY)
+}
+
+fn cached_with(dir: &Path, version: &str, pubkey: &str) -> Option<Ready> {
+    let ready = Ready::at(dir, version).ok()?;
+    if !ready.installer.is_file() {
+        return None;
+    }
+    match open_verified(&ready, pubkey) {
+        Ok(_) => Some(ready),
+        Err(e) => {
+            eprintln!("cached update rejected: {e:#}");
+            ready.discard();
+            None
+        }
+    }
+}
+
+/// Opens the installer so nobody else can write, rename or delete it while
+/// the handle lives, then verifies the bytes read through that very handle.
+/// What gets executed is what was checked.
+fn open_verified(ready: &Ready, pubkey: &str) -> Result<std::fs::File> {
+    let mut f = open_locked(&ready.installer).context("could not open the update")?;
+    let mut bytes = Vec::new();
+    (&mut f)
+        .take(MAX_INSTALLER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INSTALLER_BYTES {
+        bail!("update exceeds size limit");
+    }
+    let manifest = std::fs::read_to_string(ready.manifest())?;
+    let sig = std::fs::read_to_string(ready.sig())?;
+    verify_release(&bytes, &manifest, &sig, pubkey, &ready.version)?;
+    Ok(f)
+}
+
+#[cfg(windows)]
+fn open_locked(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_locked(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// Verifies the cached installer again and starts it silently. With
+/// `relaunch`, Setup starts Rift again when it is done (`/RELAUNCH=1`,
+/// non-elevated, see `installer/rift.iss`). The caller quits Rift right
+/// after. A file that fails the check is deleted and never run.
+pub fn launch(ready: &Ready, relaunch: bool) -> Result<()> {
+    launch_with(ready, relaunch, RELEASE_PUBKEY)
+}
+
+fn launch_with(ready: &Ready, relaunch: bool, pubkey: &str) -> Result<()> {
+    let lock = match open_verified(ready, pubkey) {
+        Ok(f) => f,
+        Err(e) => {
+            ready.discard();
+            return Err(e);
+        }
+    };
+    // No /ALLUSERS or /CURRENTUSER: either flag bypasses UsePreviousPrivileges,
+    // and Setup already reuses the mode of the existing install on its own.
+    // /CLOSEAPPLICATIONS closes any Rift instance still holding rift.exe open.
+    let mut cmd = std::process::Command::new(&ready.installer);
+    cmd.args(["/SILENT", "/CLOSEAPPLICATIONS"]);
+    if relaunch {
+        cmd.arg("/RELAUNCH=1");
+    }
+    cmd.spawn().context("could not start installer")?;
+    // The running image can not be changed anymore; the lock may go.
+    drop(lock);
+    Ok(())
+}
+
+/// Installer to run when Rift quits, and whether to start Rift again after.
+static PENDING: Mutex<Option<(Ready, bool)>> = Mutex::new(None);
+
+fn pending() -> std::sync::MutexGuard<'static, Option<(Ready, bool)>> {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remembers `ready` for [`run_pending`] at quit.
+pub fn set_pending(ready: Ready, relaunch: bool) {
+    *pending() = Some((ready, relaunch));
+}
+
+/// "Restart now": the pending installer starts Rift again when done.
+pub fn request_relaunch() {
+    if let Some((_, relaunch)) = pending().as_mut() {
+        *relaunch = true;
+    }
+}
+
+/// The installer waiting for quit, if any.
+pub fn pending_version() -> Option<String> {
+    pending().as_ref().map(|(r, _)| r.version.clone())
+}
+
+/// Called on quit: starts the pending installer. Without an explicit
+/// "restart now" (`relaunch`) it only runs while `auto_install` is still on,
+/// so turning the setting off before quitting keeps the old version.
+pub fn run_pending(auto_install: bool) {
+    let Some((ready, relaunch)) = pending().take() else {
+        return;
+    };
+    if !relaunch && !auto_install {
+        return;
+    }
+    if let Err(e) = launch(&ready, relaunch) {
+        eprintln!("update install skipped: {e:#}");
+    }
+}
+
+/// What the startup check should do with its result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Plan {
+    Nothing,
+    /// Tell the user; they install with one click.
+    Offer(Release),
+    /// Download and verify in the background, install on quit.
+    Prepare(Release),
+}
+
+/// Update settings as stored in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prefs {
+    pub check: bool,
+    pub auto_install: bool,
+}
+
+/// Decides what to do with the result of the startup check. Automatic
+/// install only acts while checking is on.
+pub fn plan(prefs: Prefs, found: Option<Release>) -> Plan {
+    match found {
+        Some(rel) if prefs.check && prefs.auto_install => Plan::Prepare(rel),
+        Some(rel) if prefs.check => Plan::Offer(rel),
+        _ => Plan::Nothing,
+    }
+}
+
+/// Reads the update settings from `config.toml` without touching the file
+/// (no quarantine on a broken file; that is the config loader's job).
+/// Missing or unreadable values mean the defaults, which are on.
+pub fn prefs(config_path: &Path) -> Prefs {
+    let table = std::fs::read_to_string(config_path)
         .ok()
-        .and_then(|t| t.trim_start_matches('\u{feff}').parse::<toml::Table>().ok())
-        .and_then(|t| t.get("settings")?.get("check_updates")?.as_bool())
-        .unwrap_or(true)
+        .and_then(|t| t.trim_start_matches('\u{feff}').parse::<toml::Table>().ok());
+    let get = |key: &str| {
+        table
+            .as_ref()
+            .and_then(|t| t.get("settings")?.get(key)?.as_bool())
+            .unwrap_or(true)
+    };
+    Prefs {
+        check: get("check_updates"),
+        auto_install: get("auto_install_updates"),
+    }
 }
 
 /// Minimal typed view of the GitHub release JSON.
@@ -337,16 +552,143 @@ mod tests {
     }
 
     #[test]
-    fn updates_enabled_follows_setting() {
+    fn prefs_follow_settings() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
-        assert!(updates_enabled(&p), "missing file means default on");
+        let on = Prefs {
+            check: true,
+            auto_install: true,
+        };
+        assert_eq!(prefs(&p), on, "missing file means defaults (on)");
         std::fs::write(&p, "[settings]\ncheck_updates = false\n").unwrap();
-        assert!(!updates_enabled(&p));
-        std::fs::write(&p, "[settings]\ncheck_updates = true\n").unwrap();
-        assert!(updates_enabled(&p));
+        assert_eq!(
+            prefs(&p),
+            Prefs {
+                check: false,
+                auto_install: true
+            }
+        );
+        std::fs::write(&p, "[settings]\nauto_install_updates = false\n").unwrap();
+        assert_eq!(
+            prefs(&p),
+            Prefs {
+                check: true,
+                auto_install: false
+            }
+        );
         std::fs::write(&p, "not [toml").unwrap();
-        assert!(updates_enabled(&p));
+        assert_eq!(prefs(&p), on);
+    }
+
+    fn rel(v: &str) -> Release {
+        Release {
+            version: v.into(),
+            installer_url: String::new(),
+            manifest_url: String::new(),
+            sig_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_follows_settings() {
+        let p = |check, auto_install| Prefs {
+            check,
+            auto_install,
+        };
+        let r = rel("1.2.0");
+        assert_eq!(
+            plan(p(true, true), Some(r.clone())),
+            Plan::Prepare(r.clone())
+        );
+        assert_eq!(
+            plan(p(true, false), Some(r.clone())),
+            Plan::Offer(r.clone())
+        );
+        // Checking off: nothing happens, auto-install or not.
+        assert_eq!(plan(p(false, true), Some(r.clone())), Plan::Nothing);
+        assert_eq!(plan(p(false, false), Some(r)), Plan::Nothing);
+        // Same version or no release: nothing.
+        assert_eq!(plan(p(true, true), None), Plan::Nothing);
+    }
+
+    /// Stores a signed installer for `version` in `dir`, like `download_to`.
+    fn stored(dir: &Path, k: &PrivateKey, version: &str, bytes: &[u8]) -> Ready {
+        let (m, s) = signed(k, version, bytes);
+        let ready = Ready::at(dir, version).unwrap();
+        store(&ready, bytes, &m, &s).unwrap();
+        ready
+    }
+
+    #[test]
+    fn cached_installer_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, p) = keypair();
+        let ready = stored(dir.path(), &k, "1.2.0", b"inst");
+        assert_eq!(cached_with(dir.path(), "1.2.0", &p), Some(ready));
+        assert_eq!(cached_with(dir.path(), "1.3.0", &p), None, "other version");
+    }
+
+    #[test]
+    fn tampered_cached_installer_is_rejected_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, p) = keypair();
+        let ready = stored(dir.path(), &k, "1.2.0", b"inst");
+        std::fs::write(&ready.installer, b"evil").unwrap();
+        assert_eq!(cached_with(dir.path(), "1.2.0", &p), None);
+        assert!(!ready.installer.exists() && !ready.manifest().exists());
+    }
+
+    #[test]
+    fn tampered_installer_is_never_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, p) = keypair();
+        let ready = stored(dir.path(), &k, "1.2.0", b"inst");
+        std::fs::write(&ready.installer, b"evil").unwrap();
+        let err = launch_with(&ready, false, &p).unwrap_err();
+        assert!(format!("{err:#}").contains("manifest"), "{err:#}");
+        assert!(!ready.installer.exists());
+    }
+
+    #[test]
+    fn locked_installer_can_not_be_swapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, p) = keypair();
+        let ready = stored(dir.path(), &k, "1.2.0", b"inst");
+        let lock = open_verified(&ready, &p).unwrap();
+        if cfg!(windows) {
+            assert!(std::fs::write(&ready.installer, b"evil").is_err());
+            assert!(std::fs::rename(&ready.installer, dir.path().join("x")).is_err());
+        }
+        drop(lock);
+    }
+
+    #[test]
+    fn store_replaces_old_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, p) = keypair();
+        let old = stored(dir.path(), &k, "1.1.0", b"old");
+        let new = stored(dir.path(), &k, "1.2.0", b"new");
+        assert!(!old.installer.exists());
+        assert_eq!(cached_with(dir.path(), "1.2.0", &p), Some(new));
+        prune(dir.path());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn invalid_version_never_becomes_a_path() {
+        assert!(Ready::at(Path::new("x"), "../../evil").is_err());
+        assert!(Ready::at(Path::new("x"), "1.2.0\\..\\x").is_err());
+    }
+
+    #[test]
+    fn restart_now_sets_relaunch() {
+        let r = Ready::at(Path::new("x"), "1.2.0").unwrap();
+        set_pending(r.clone(), false);
+        assert_eq!(pending_version().as_deref(), Some("1.2.0"));
+        request_relaunch();
+        assert_eq!(pending().take(), Some((r, true)));
+        // Nothing pending: quitting does nothing.
+        run_pending(true);
     }
 
     #[test]
@@ -431,12 +773,5 @@ mod tests {
         let _ = agent(TIMEOUT);
         let tls = tls_config();
         assert!(tls.unversioned_rustls_crypto_provider().is_some());
-    }
-
-    #[test]
-    fn write_installer_roundtrip() {
-        let p = write_installer("1.2.0", b"abc").unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }

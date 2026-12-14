@@ -457,6 +457,14 @@ impl SettingsModel {
         let workspace = m.workspace.clone();
         app::request_install(&workspace, rel, open, window, cx);
     }
+
+    /// "Restart now" for an update that is already downloaded.
+    fn request_restart(model: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let m = model.read(cx);
+        let open = (m.open_sessions)(cx);
+        let settings = m.workspace.read(cx).config.settings.clone();
+        app::request_restart(open, &settings, window, cx);
+    }
 }
 
 /// Pages in nav order, for [`SettingsView::with_page`].
@@ -2497,6 +2505,19 @@ fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                 .desc("settings.check_updates_hint")
                 .field(field!(check_updates)),
             )
+            .row(
+                Row::new(
+                    "auto-install-updates",
+                    RiftIcon::Download,
+                    "settings.auto_install_updates",
+                    Control::Switch(
+                        |s| s.auto_install_updates,
+                        |s, v| s.auto_install_updates = v,
+                    ),
+                )
+                .desc("settings.auto_install_updates_hint")
+                .field(field!(auto_install_updates)),
+            )
             .row(Row {
                 description: Some(status_text),
                 ..Row::new(
@@ -2510,11 +2531,25 @@ fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                         let (m1, m2) = (status.clone(), status.clone());
                         let running = matches!(install, Some(app::Install::Running));
                         let busy = running || matches!(state, UpdateState::Checking);
+                        let ready = update::pending_version().is_some();
+                        let m3 = status.clone();
                         div()
                             .h_flex()
                             .gap_2()
+                            .when(ready, |d| {
+                                d.child(
+                                    Button::new("restart-update")
+                                        .primary()
+                                        .label(t!("settings.updates.restart_now").to_string())
+                                        .on_click(move |_: &ClickEvent, window, cx| {
+                                            SettingsModel::request_restart(&m3, window, cx)
+                                        }),
+                                )
+                            })
                             .when(
-                                install.is_none() && matches!(state, UpdateState::Available(_)),
+                                !ready
+                                    && install.is_none()
+                                    && matches!(state, UpdateState::Available(_)),
                                 |d| {
                                     d.child(
                                         Button::new("install-update")
@@ -2543,6 +2578,15 @@ fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
 
 /// Text of the update status row.
 fn update_status(m: &SettingsModel, cx: &App) -> String {
+    if let Some(version) = update::pending_version() {
+        let s = &m.workspace.read(cx).config.settings;
+        let key = if s.check_updates && s.auto_install_updates {
+            "settings.updates.ready"
+        } else {
+            "settings.updates.ready_manual"
+        };
+        return t!(key, version = version).to_string();
+    }
     match (&m.workspace.read(cx).install, &m.update) {
         (Some(app::Install::Running), _) => t!("settings.updates.installing").to_string(),
         (Some(app::Install::Failed(e)), _) | (None, UpdateState::Failed(e)) => {

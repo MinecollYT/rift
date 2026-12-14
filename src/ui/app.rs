@@ -18,6 +18,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
+use gpui_component::notification::Notification;
 use gpui_component::{
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar, WindowExt,
 };
@@ -851,21 +852,65 @@ fn start_install(workspace: &Entity<Workspace>, rel: update::Release, cx: &mut A
     }
     let workspace = workspace.downgrade();
     cx.spawn(async move |cx| {
-        // Exits the process once the verified installer runs.
         let result = cx
             .background_executor()
-            .spawn(async move { update::download_and_install(rel).await })
+            .spawn(async move { update::download_to(&update::cache_dir(), &rel) })
             .await;
-        if let Err(e) = result {
-            workspace
-                .update(cx, |ws, cx| {
-                    ws.install = Some(Install::Failed(format!("{e:#}")));
-                    cx.notify();
-                })
-                .ok();
+        match result {
+            // Quitting runs the verified installer (see `run_pending`).
+            Ok(ready) => {
+                update::set_pending(ready, true);
+                cx.update(|cx| cx.quit());
+            }
+            Err(e) => {
+                workspace
+                    .update(cx, |ws, cx| {
+                        ws.install = Some(Install::Failed(format!("{e:#}")));
+                        cx.notify();
+                    })
+                    .ok();
+            }
         }
     })
     .detach();
+}
+
+/// "Restart now" for an update that is already downloaded: asks like
+/// closing Rift when sessions are open, then quits; the installer starts
+/// Rift again when it is done.
+pub fn request_restart(
+    open_sessions: usize,
+    settings: &Settings,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if update::pending_version().is_none() {
+        return;
+    }
+    let restart = |cx: &mut App| {
+        update::request_relaunch();
+        cx.quit();
+    };
+    if dialogs::should_confirm_close(settings, open_sessions) {
+        dialogs::confirm_close(window, cx, open_sessions, move |_, cx| restart(cx));
+    } else {
+        restart(cx);
+    }
+}
+
+/// Result of the startup update check, for the UI thread.
+enum UpdateFound {
+    Nothing,
+    Offer(update::Release),
+    Ready(update::Ready),
+    Failed(String),
+}
+
+/// The update toast: a release to install, or one already downloaded.
+#[derive(Clone)]
+pub(super) enum UpdateToast {
+    Offer(update::Release),
+    Ready(String),
 }
 
 /// Root view of the main window.
@@ -884,8 +929,8 @@ pub struct RiftApp {
     tools: Option<WeakEntity<ToolsView>>,
     /// Shown instead of the sidebar and tabs (first run, Settings > About).
     welcome: Option<Entity<WelcomeView>>,
-    /// Release found by the startup check; the banner shows while it is set.
-    update: Option<update::Release>,
+    /// Version the update toast was shown for (once per version and run).
+    update_toasted: Option<String>,
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
     background: Background,
@@ -1029,12 +1074,17 @@ impl RiftApp {
         super::tab_window::register(window, cx.weak_entity(), &tabs, cx);
         // A settings change right before quitting may still be queued.
         cx.on_app_quit(|app, cx| {
-            let write = app.workspace.read(cx).pending_config_write();
+            let ws = app.workspace.read(cx);
+            let write = ws.pending_config_write();
+            let s = &ws.config.settings;
+            let auto_install = s.check_updates && s.auto_install_updates;
             async move {
                 crate::transfer::edit::remove_process_root();
                 if let Err(e) = write.run() {
                     eprintln!("could not save config.toml: {e}");
                 }
+                // A downloaded update installs now (after the config write).
+                update::run_pending(auto_install);
             }
         })
         .detach();
@@ -1044,7 +1094,19 @@ impl RiftApp {
                 .unwrap_or(true)
         });
         if first_window {
-            Self::check_for_update(cx);
+            // Fallback when no window entity is left at quit: settings from
+            // disk. Runs after the handler above, which takes the update first.
+            let config = workspace.read(cx).dir.join("config.toml");
+            let app: &App = cx;
+            app.on_app_quit(move |_| {
+                let config = config.clone();
+                async move {
+                    let p = update::prefs(&config);
+                    update::run_pending(p.check && p.auto_install);
+                }
+            })
+            .detach();
+            Self::check_for_update(window, cx);
         }
         // ponytail: only the first window owns the single-instance pipe.
         let link_task = if first_window {
@@ -1063,7 +1125,7 @@ impl RiftApp {
             _settings_sub: None,
             tools: None,
             welcome: None,
-            update: None,
+            update_toasted: None,
             painted: Rc::new(Cell::new(false)),
             background: Background::default(),
             term_font: String::new(),
@@ -1789,9 +1851,11 @@ impl RiftApp {
     }
 
     /// Looks for a newer release 5 s after start, off the startup path.
-    /// Respects `settings.check_updates`.
-    fn check_for_update(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    /// Respects `settings.check_updates`. With `auto_install_updates` the
+    /// release is downloaded and verified in the background and installs on
+    /// quit; otherwise a toast offers the one-click install.
+    fn check_for_update(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(5))
                 .await;
@@ -1800,30 +1864,126 @@ impl RiftApp {
             else {
                 return;
             };
-            let found = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    if !update::updates_enabled(&config) {
-                        return None;
-                    }
-                    match update::check(env!("CARGO_PKG_VERSION")).await {
-                        Ok(found) => found,
-                        Err(e) => {
-                            eprintln!("update check skipped: {e:#}");
-                            None
-                        }
-                    }
-                })
+                .spawn(async move { Self::find_update(&config).await })
                 .await;
-            if let Some(rel) = found {
-                this.update(cx, |app, cx| {
-                    app.update = Some(rel);
-                    cx.notify();
-                })
-                .ok();
-            }
+            this.update_in(cx, |app, window, cx| {
+                app.on_update_found(outcome, window, cx)
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// Background half of [`Self::check_for_update`] (network and disk).
+    async fn find_update(config: &std::path::Path) -> UpdateFound {
+        let prefs = update::prefs(config);
+        if !prefs.check {
+            return UpdateFound::Nothing;
+        }
+        let found = match update::check(env!("CARGO_PKG_VERSION")).await {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("update check skipped: {e:#}");
+                return UpdateFound::Nothing;
+            }
+        };
+        let dir = update::cache_dir();
+        match update::plan(prefs, found) {
+            update::Plan::Nothing => {
+                // Up to date: leftovers of an installed update go.
+                update::prune(&dir);
+                UpdateFound::Nothing
+            }
+            update::Plan::Offer(rel) => UpdateFound::Offer(rel),
+            update::Plan::Prepare(rel) => {
+                let ready = match update::cached(&dir, &rel.version) {
+                    Some(ready) => Ok(ready),
+                    None => update::download_to(&dir, &rel),
+                };
+                match ready {
+                    Ok(ready) => UpdateFound::Ready(ready),
+                    Err(e) => {
+                        eprintln!("update download failed: {e:#}");
+                        UpdateFound::Failed(format!("{e:#}"))
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_update_found(&mut self, found: UpdateFound, window: &mut Window, cx: &mut Context<Self>) {
+        match found {
+            UpdateFound::Nothing => {}
+            UpdateFound::Offer(rel) => self.update_toast(UpdateToast::Offer(rel), window, cx),
+            UpdateFound::Ready(ready) => {
+                let version = ready.version.clone();
+                update::set_pending(ready, false);
+                self.workspace.update(cx, |_, cx| cx.notify());
+                self.update_toast(UpdateToast::Ready(version), window, cx);
+            }
+            // Quiet: Settings > Updates shows it, no popup.
+            UpdateFound::Failed(e) => self.workspace.update(cx, |ws, cx| {
+                ws.install = Some(Install::Failed(e));
+                cx.notify();
+            }),
+        }
+    }
+
+    /// The update toast, at most once per version and run. It stays until
+    /// dismissed (it has a button).
+    pub(super) fn update_toast(
+        &mut self,
+        toast: UpdateToast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let version = match &toast {
+            UpdateToast::Offer(rel) => rel.version.clone(),
+            UpdateToast::Ready(v) => v.clone(),
+        };
+        if self.update_toasted.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        self.update_toasted = Some(version.clone());
+        let workspace = self.workspace.clone();
+        let (message, label) = match &toast {
+            UpdateToast::Offer(_) => (
+                t!("settings.updates.available", version = version),
+                t!("settings.updates.install"),
+            ),
+            UpdateToast::Ready(_) => (
+                t!("app.update_ready", version = version),
+                t!("settings.updates.restart_now"),
+            ),
+        };
+        let (message, label) = (message.to_string(), label.to_string());
+        let note = Notification::new()
+            .id::<UpdateToast>()
+            .message(message)
+            .action(move |_, _, cx| {
+                let (workspace, toast) = (workspace.clone(), toast.clone());
+                let note = cx.entity().downgrade();
+                Button::new("update-toast-action")
+                    .primary()
+                    .small()
+                    .label(label.clone())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let n = super::tab_window::all_open_sessions(cx);
+                        match &toast {
+                            UpdateToast::Offer(rel) => {
+                                request_install(&workspace, rel.clone(), n, window, cx)
+                            }
+                            UpdateToast::Ready(_) => {
+                                let settings = workspace.read(cx).config.settings.clone();
+                                request_restart(n, &settings, window, cx)
+                            }
+                        }
+                        note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                    })
+            });
+        window.push_notification(note, cx);
     }
 
     /// Toasts sit in the bottom right corner. At the top they covered page
@@ -1836,60 +1996,6 @@ impl RiftApp {
             n.placement = gpui::Anchor::BottomRight;
             n.margins.bottom = px(16.);
         }
-    }
-
-    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let rel = self.update.clone()?;
-        let install = self.workspace.read(cx).install.clone();
-        let theme = cx.theme();
-        let (bg, fg) = (theme.primary.opacity(0.15), theme.foreground);
-        let text = match &install {
-            None => t!("settings.updates.available", version = rel.version).to_string(),
-            Some(Install::Running) => t!("settings.updates.installing").to_string(),
-            Some(Install::Failed(e)) => t!("settings.updates.failed", error = e).to_string(),
-        };
-        Some(
-            div()
-                .id("update-banner")
-                .flex_none()
-                .h_flex()
-                .gap_2()
-                .mx_2()
-                .mb_1()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(bg)
-                .text_color(fg)
-                .text_sm()
-                .child(div().flex_1().min_w_0().child(text))
-                .when(install.is_none(), |d| {
-                    d.child(
-                        Button::new("update-install")
-                            .primary()
-                            .small()
-                            .label(t!("settings.updates.install").to_string())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let n = super::tab_window::all_open_sessions(cx);
-                                request_install(&this.workspace, rel.clone(), n, window, cx)
-                            })),
-                    )
-                })
-                .when(!matches!(install, Some(Install::Running)), |d| {
-                    d.child(
-                        Button::new("update-dismiss")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip(t!("app.banner.dismiss").to_string())
-                            .accessibility_label(t!("app.banner.dismiss").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.update = None;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
     }
 
     /// Opens `target` (SSH terminal, RDP desktop or FTP/SFTP file panel) at
@@ -2511,7 +2617,6 @@ impl Render for RiftApp {
                 t.toggle_zoom(cx)
             }))
             .child(self.render_title_bar(cx))
-            .children(self.render_update_banner(cx))
             .children(self.render_banners(cx))
             .child(
                 div()

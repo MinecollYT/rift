@@ -441,6 +441,12 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   binary. Rift verifies signature and hash, requires a strictly newer version (no downgrade) and runs
   nothing otherwise. You can verify a download yourself with `ssh-keygen -Y verify`; the public key is
   `RELEASE_PUBKEY` in `src/update.rs`.
+  With "Install updates automatically" (on by default, only while the check is on) a new release is
+  downloaded and verified in the background into `%LOCALAPPDATA%\Rift\updates`, a toast offers
+  "Restart now", and otherwise it installs silently when you close Rift. Right before the installer
+  runs, Rift locks the file and checks signature and hash again, so a file swapped on disk never runs.
+  With the switch off, a toast offers the one-click install instead. Rift restarts on its own after
+  "Restart now" or "Install and restart", never with admin rights.
 - **Shell integration types only a fixed script.** In Automatic mode Rift sends one fixed line from
   the binary (no user data or server output interpolated) into SSH terminal sessions only (never SFTP,
   FTP or RDP), only after the login shell reported itself as bash, zsh or fish, only before you typed
