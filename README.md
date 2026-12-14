@@ -123,6 +123,9 @@ Click an area to expand it.
 - Sort by name or in your own order: drag connections and folders above, below or into a folder
   (Alt+Up/Down, "Move to folder..." in the right-click menu), with Undo in the toast. The order
   travels with profile export.
+- Deleting a connection or folder shows a toast with Undo: the entry comes back in the same place
+  with all its settings, a folder takes its content back, saved passwords and passphrases are kept
+  until the toast is gone.
 - Icons for connections and folders: about 240 to pick from (Lucide symbols plus OS and service logos
   like Debian, Proxmox, Docker or PostgreSQL), searchable in English and German, tinted with the
   color tag. Sidebar and tabs show them.
@@ -538,8 +541,8 @@ Limits:
 - Windows 11 x64 only. No Authenticode signature (SmartScreen warning).
 - Most features added on 2026-12-13 (palette, quick connect, windows, local shells, file panel, SFTP
   tabs, key manager, tools, logging, highlighting, agent forwarding, Windows Hello, RDP, docking,
-  shell integration) and the sidebar drag and drop order (2026-12-14) have automated tests for their
-  logic but are not yet clicked through by hand against real servers.
+  shell integration), the sidebar drag and drop order and Undo for delete (2026-12-14) have
+  automated tests for their logic but are not yet clicked through by hand against real servers.
 - RDP: not yet tested by hand against a Windows host with NLA. No audio, drive redirection, RD
   Gateway or Kerberos; text clipboard only.
 - Shell integration: zsh and fish snippets are untested against real shells (bash and PowerShell were

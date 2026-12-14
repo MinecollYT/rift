@@ -289,6 +289,118 @@ pub fn restore(p: &mut Profile, l: &Layout) {
     );
 }
 
+/// The entry a delete took out, at its place in its list.
+#[derive(Debug, Clone)]
+enum Taken {
+    Folder(usize, Folder),
+    Connection(usize, Box<Connection>),
+}
+
+/// What a delete changed, to put back on undo: the entry itself (every
+/// setting, icon and its place in the list) and, for a folder, the
+/// entries that moved up out of it.
+#[derive(Debug, Clone)]
+pub struct Removed {
+    taken: Taken,
+    /// Where the folder's content went (its parent).
+    moved_to: Option<Uuid>,
+    /// Subfolders and connections that were directly in the folder.
+    moved: Vec<Uuid>,
+}
+
+impl Removed {
+    /// Id of the deleted entry.
+    pub fn id(&self) -> Uuid {
+        match &self.taken {
+            Taken::Folder(_, f) => f.id,
+            Taken::Connection(_, c) => c.id,
+        }
+    }
+
+    /// The connection's id, `None` for a folder.
+    pub fn connection(&self) -> Option<Uuid> {
+        match &self.taken {
+            Taken::Connection(_, c) => Some(c.id),
+            Taken::Folder(..) => None,
+        }
+    }
+
+    /// Name as the sidebar shows it.
+    pub fn name(&self) -> &str {
+        match &self.taken {
+            Taken::Folder(_, f) => &f.name,
+            Taken::Connection(_, c) => conn_label(c),
+        }
+    }
+}
+
+/// Deletes a folder or connection. A folder's subfolders and connections
+/// move up to its parent, so deleting a folder never deletes connections.
+/// `None` if there is no such entry.
+pub fn remove(p: &mut Profile, id: Uuid) -> Option<Removed> {
+    if let Some(ix) = p.connections.iter().position(|c| c.id == id) {
+        return Some(Removed {
+            taken: Taken::Connection(ix, Box::new(p.connections.remove(ix))),
+            moved_to: None,
+            moved: Vec::new(),
+        });
+    }
+    let ix = p.folders.iter().position(|f| f.id == id)?;
+    let parent = effective_parents(p)[&id];
+    let folder = p.folders.remove(ix);
+    let mut moved = Vec::new();
+    for f in p.folders.iter_mut().filter(|f| f.parent == Some(id)) {
+        f.parent = parent;
+        moved.push(f.id);
+    }
+    for c in p.connections.iter_mut().filter(|c| c.folder == Some(id)) {
+        c.folder = parent;
+        moved.push(c.id);
+    }
+    Some(Removed {
+        taken: Taken::Folder(ix, folder),
+        moved_to: parent,
+        moved,
+    })
+}
+
+/// Undoes [`remove`]: the entry goes back to its old place in its list
+/// (clamped if the list got shorter) with all its settings, and the
+/// content of a folder goes back into it, unless it was moved elsewhere
+/// since. `false` (and nothing changes) when an entry with that id exists
+/// again.
+pub fn put_back(p: &mut Profile, r: &Removed) -> bool {
+    let exists =
+        |id| p.folders.iter().any(|f| f.id == id) || p.connections.iter().any(|c| c.id == id);
+    match &r.taken {
+        Taken::Connection(ix, c) => {
+            if exists(c.id) {
+                return false;
+            }
+            p.connections
+                .insert((*ix).min(p.connections.len()), (**c).clone());
+        }
+        Taken::Folder(ix, f) => {
+            if exists(f.id) {
+                return false;
+            }
+            p.folders.insert((*ix).min(p.folders.len()), f.clone());
+            let back = Some(f.id);
+            for x in p.folders.iter_mut() {
+                if r.moved.contains(&x.id) && x.parent == r.moved_to && x.id != f.id {
+                    x.parent = back;
+                }
+            }
+            for c in p.connections.iter_mut() {
+                if r.moved.contains(&c.id) && c.folder == r.moved_to {
+                    c.folder = back;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +613,67 @@ mod tests {
         assert_eq!(p.sort, SortMode::Name);
         assert_eq!(conn_names(&p), ["web", "api", "pg", "top", "new"]);
         assert_eq!(p.folders, original.folders);
+    }
+
+    #[test]
+    fn deleted_connection_comes_back_unchanged_in_place() {
+        let mut p = tree();
+        let api = id(&p, "api");
+        p.connections[1].icon = Some("server".into());
+        let with_icon = p.clone();
+        let r = remove(&mut p, api).unwrap();
+        assert_eq!(r.connection(), Some(api));
+        assert_eq!(r.name(), "api");
+        assert_eq!(conn_names(&p), ["web", "pg", "top"]);
+        assert!(put_back(&mut p, &r));
+        assert_eq!(p, with_icon);
+        // A second undo (or an entry with that id again) changes nothing.
+        assert!(!put_back(&mut p, &r));
+        assert_eq!(p, with_icon);
+        assert!(remove(&mut p, Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn deleted_folder_takes_its_content_back() {
+        let mut p = tree();
+        let original = p.clone();
+        let (prod, db) = (id(&p, "prod"), id(&p, "db"));
+        let r = remove(&mut p, prod).unwrap();
+        assert_eq!(r.connection(), None);
+        assert_eq!(r.name(), "prod");
+        // Content moved up to the top level, nothing deleted.
+        assert_eq!(folder_names(&p), ["db", "lab"]);
+        assert_eq!(p.connections.len(), 4);
+        assert!(p.connections.iter().take(2).all(|c| c.folder.is_none()));
+        assert_eq!(p.folders[0].parent, None);
+        assert!(put_back(&mut p, &r));
+        assert_eq!(p, original);
+        // Nested delete undone in reverse order, with a move in between:
+        // what the user moved since stays where they put it.
+        let outer = remove(&mut p, prod).unwrap();
+        let inner = remove(&mut p, db).unwrap();
+        let (web, lab) = (id(&p, "web"), id(&p, "lab"));
+        move_item(&mut p, web, Target::Into(Some(lab))).unwrap();
+        assert!(put_back(&mut p, &inner));
+        assert!(put_back(&mut p, &outer));
+        assert_eq!(folder_names(&p), ["prod", "db", "lab"]);
+        assert_eq!(p.folders[1].parent, Some(prod));
+        let pg = p.connections.iter().find(|c| c.name == "pg").unwrap();
+        assert_eq!(pg.folder, Some(db));
+        let web = p.connections.iter().find(|c| c.name == "web").unwrap();
+        assert_eq!(web.folder, Some(lab));
+        let api = p.connections.iter().find(|c| c.name == "api").unwrap();
+        assert_eq!(api.folder, Some(prod));
+    }
+
+    #[test]
+    fn put_back_clamps_to_a_shorter_list() {
+        let mut p = tree();
+        let top = id(&p, "top");
+        let r = remove(&mut p, top).unwrap();
+        p.connections.clear();
+        assert!(put_back(&mut p, &r));
+        assert_eq!(conn_names(&p), ["top"]);
     }
 
     #[test]
