@@ -12,6 +12,8 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="License: PolyForm Strict 1.0.0"></a>
 </p>
 
+<p align="center"><b>English</b> · <a href="README.de.md">Deutsch</a></p>
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png">
   <img src="docs/screenshots/hero.png" alt="Rift main window: connection folders in the sidebar with server widgets below, three tabs, the active one split into an SSH terminal showing fastfetch and the SFTP file panel of the same server">
@@ -571,7 +573,8 @@ Test servers for trying things out:
   (`fastfetch`, `htop`, `df -h`, `git pull`, ...) with shell integration marks, feeds the server
   widgets and serves a small fake web root over SFTP.
 - `scripts/audit-tour.ps1 -Out <folder> -Readme` rebuilds the README screenshots with a demo profile
-  in an isolated portable config (dev-only `audit-tour` feature, never in release builds). Without
+  in an isolated portable config (dev-only `audit-tour` feature, never in release builds). With
+  `-Lang de` it takes the German images for `docs/screenshots/de/`. Without
   `-Readme` it captures every view for a visual check.
 
 ## Credits
