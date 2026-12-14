@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod credentials;
+// Opt-in tests against real servers in Docker (scripts/docker-tests.ps1).
+#[cfg(test)]
+mod docker_tests;
 mod hello;
 mod i18n;
 mod import;

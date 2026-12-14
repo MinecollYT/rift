@@ -1,0 +1,45 @@
+# Real servers for the opt-in integration tests (`scripts/docker-tests.ps1`).
+# Every port is published on 127.0.0.1 only. `target` sits on an internal
+# network that only `sshd` (the jump host) reaches. No volumes.
+name: rift-docker-tests
+
+services:
+  sshd:
+    build: ./sshd
+    image: rift-test-sshd:local
+    init: true
+    ports:
+      - "127.0.0.1:22201:22"
+      - "127.0.0.1:22203:2223"
+    networks: [outer, inner]
+
+  target:
+    build: ./sshd
+    image: rift-test-sshd:local
+    init: true
+    hostname: target
+    networks: [inner]
+
+  ftp:
+    build: ../ftps-docker
+    image: rift-test-ftp:local
+    init: true
+    ports:
+      - "127.0.0.1:21021:21"
+      - "127.0.0.1:21990:990"
+      - "127.0.0.1:21022:2121"
+      - "127.0.0.1:21100-21129:21100-21129"
+    networks: [outer]
+
+  xrdp:
+    build: ./xrdp
+    image: rift-test-xrdp:local
+    init: true
+    ports:
+      - "127.0.0.1:33389:3389"
+    networks: [outer]
+
+networks:
+  outer: {}
+  inner:
+    internal: true

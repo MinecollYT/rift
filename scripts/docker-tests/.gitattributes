@@ -1,0 +1,2 @@
+# The container reads these files as is: keep LF line endings on Windows.
+* text eol=lf
