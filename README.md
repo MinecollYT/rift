@@ -538,8 +538,8 @@ Limits:
 - Windows 11 x64 only. No Authenticode signature (SmartScreen warning).
 - Most features added on 2026-12-13 (palette, quick connect, windows, local shells, file panel, SFTP
   tabs, key manager, tools, logging, highlighting, agent forwarding, Windows Hello, RDP, docking,
-  shell integration) have automated tests for their logic but are not yet clicked through by hand
-  against real servers.
+  shell integration) and the sidebar drag and drop order (2026-12-14) have automated tests for their
+  logic but are not yet clicked through by hand against real servers.
 - RDP: not yet tested by hand against a Windows host with NLA. No audio, drive redirection, RD
   Gateway or Kerberos; text clipboard only.
 - Shell integration: zsh and fish snippets are untested against real shells (bash and PowerShell were
@@ -580,7 +580,7 @@ Built on [GPUI](https://www.gpui.rs/), [gpui-component](https://github.com/longb
 [russh](https://github.com/warp-tech/russh), [alacritty_terminal](https://github.com/alacritty/alacritty),
 [IronRDP](https://github.com/Devolutions/IronRDP) and many other open source crates. Licenses and
 sources: [THIRD_PARTY.md](THIRD_PARTY.md); the installer adds every license text as
-`THIRD_PARTY_LICENSES.txt`. Rift copies no code from GPL or AGPL projects. The look is inspired by
+`THIRD_PARTY_LICENSES.txt`; Settings > About opens the license files. Rift copies no code from GPL or AGPL projects. The look is inspired by
 [Arke](https://github.com/Koimsurai/Arke) and rebuilt from scratch.
 
 ## License
