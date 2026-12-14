@@ -64,6 +64,9 @@ const TERMINAL_ACTIONS: &[Action] = &[
     Action::CopyCommand,
 ];
 
+/// Shortcut actions that only the focused sidebar list handles.
+const SIDEBAR_ACTIONS: &[Action] = &[Action::SidebarMoveUp, Action::SidebarMoveDown];
+
 /// Where connections, shells and the tools can open from the palette.
 const PLACES: [Place; 3] = [
     Place::Tab,
@@ -367,9 +370,11 @@ impl RiftApp {
     fn action_commands(&self, cmds: &mut PaletteCommands, focus: &FocusHandle, cx: &App) {
         let keymap = keymap::effective(&self.workspace.read(cx).config.settings);
         let terminal = self.focused_terminal(cx).is_some();
+        let sidebar = focus == self.sidebar.read(cx).list_focus();
         let actions = ACTIONS
             .iter()
-            .chain(terminal.then_some(TERMINAL_ACTIONS).into_iter().flatten());
+            .chain(terminal.then_some(TERMINAL_ACTIONS).into_iter().flatten())
+            .chain(sidebar.then_some(SIDEBAR_ACTIONS).into_iter().flatten());
         for &action in actions {
             let key = settings::action_key(action);
             let focus = focus.clone();

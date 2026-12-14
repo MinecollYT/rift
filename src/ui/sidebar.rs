@@ -5,15 +5,17 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, UniformListScrollHandle, WeakEntity, Window, div, prelude::FluentBuilder as _,
-    px, uniform_list,
+    AnyView, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, DragMoveEvent,
+    ElementId, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window, div, point, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
 use gpui_component::menu::ShowContextMenu;
+use gpui_component::notification::Notification;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -33,8 +35,10 @@ use crate::credentials::username;
 use crate::import::{self, Preview, Source};
 use crate::keymap::cmd;
 use crate::model::{
-    Connection, Folder, Identity, JumpError, MAX_JUMPS, Macro, Profile, TagColor, jump_problems,
+    Connection, Folder, Identity, JumpError, MAX_JUMPS, Macro, Profile, SortMode, TagColor,
+    jump_problems,
 };
+use crate::order::{self, Target, conn_folder, effective_parents, name_key as sort_key};
 use crate::platform;
 
 /// Ids of the connections whose name, host, user or note contains `query`
@@ -95,11 +99,7 @@ impl Row {
 
 /// Label of a connection: its name, or the host if it has none.
 pub fn display_name(c: &Connection) -> &str {
-    if c.name.trim().is_empty() {
-        &c.host
-    } else {
-        &c.name
-    }
+    crate::order::conn_label(c)
 }
 
 /// What is wrong with a jump host setting, in one short line.
@@ -132,39 +132,8 @@ fn detail(c: &Connection, identities: &[Identity]) -> String {
     s
 }
 
-/// Parent of every folder as the tree shows it: a missing parent or a
-/// parent cycle (hand-edited file) puts the folder at the top level.
-fn effective_parents(p: &Profile) -> HashMap<Uuid, Option<Uuid>> {
-    let parent: HashMap<Uuid, Option<Uuid>> = p.folders.iter().map(|f| (f.id, f.parent)).collect();
-    p.folders
-        .iter()
-        .map(|f| {
-            let mut seen = HashSet::from([f.id]);
-            let mut cur = f.parent;
-            let ok = loop {
-                match cur {
-                    None => break true,
-                    Some(id) if !parent.contains_key(&id) || !seen.insert(id) => break false,
-                    Some(id) => cur = parent[&id],
-                }
-            };
-            (f.id, if ok { f.parent } else { None })
-        })
-        .collect()
-}
-
-/// Folder of a connection as the tree shows it (top level if the folder
-/// does not exist).
-fn conn_folder(c: &Connection, folders: &HashMap<Uuid, Option<Uuid>>) -> Option<Uuid> {
-    c.folder.filter(|f| folders.contains_key(f))
-}
-
-fn sort_key(s: &str) -> String {
-    s.to_lowercase()
-}
-
 /// Folders and connections in tree order: folders first, then connections,
-/// each sorted by name. With `matches`, only matching connections and the
+/// each sorted by name (or in list order with manual sorting). With `matches`, only matching connections and the
 /// folders above them are listed, all expanded; otherwise folders in
 /// `collapsed` hide their content.
 pub fn build_rows(
@@ -183,11 +152,13 @@ pub fn build_rows(
             conns.entry(conn_folder(c, &parents)).or_default().push(c);
         }
     }
-    for v in sub.values_mut() {
-        v.sort_by_cached_key(|f| sort_key(&f.name));
-    }
-    for v in conns.values_mut() {
-        v.sort_by_cached_key(|c| sort_key(display_name(c)));
+    if p.sort == SortMode::Name {
+        for v in sub.values_mut() {
+            v.sort_by_cached_key(|f| sort_key(&f.name));
+        }
+        for v in conns.values_mut() {
+            v.sort_by_cached_key(|c| sort_key(display_name(c)));
+        }
     }
     // With a search, a folder shows only if a match is somewhere below it.
     let mut has_match: HashSet<Uuid> = HashSet::new();
@@ -282,6 +253,64 @@ pub fn folder_connections(p: &Profile, folder: Uuid) -> Vec<Uuid> {
         .collect()
 }
 
+/// What dropping `dragged` would do: over row `ix` at `frac` of its height
+/// (0 = top edge), or with `at = None` below the last row (top level).
+/// `None`: not allowed there.
+///
+/// A connection goes above or below another connection, or into a folder
+/// (whole row). A folder goes above a folder (top quarter), below it
+/// (bottom quarter, collapsed folders only: below an open folder its
+/// content follows) or into it; never into itself or below it, and not
+/// onto connection rows (folders always come first).
+pub fn drop_target(
+    p: &Profile,
+    rows: &[Row],
+    dragged: Uuid,
+    at: Option<(usize, f32)>,
+) -> Option<Target> {
+    let parents = effective_parents(p);
+    let Some((ix, frac)) = at else {
+        return Some(Target::Into(None));
+    };
+    let row = rows.get(ix)?;
+    if row.id() == dragged {
+        return None;
+    }
+    if !parents.contains_key(&dragged) {
+        return Some(match row {
+            Row::Conn { id, .. } if frac < 0.5 => Target::Before(*id),
+            Row::Conn { id, .. } => Target::After(*id),
+            Row::Folder { id, .. } => Target::Into(Some(*id)),
+        });
+    }
+    match row {
+        Row::Conn { .. } => None,
+        Row::Folder { id, .. } if order::is_within(&parents, *id, dragged) => None,
+        Row::Folder { id, .. } if frac < 0.25 => Some(Target::Before(*id)),
+        Row::Folder {
+            id,
+            expanded: false,
+            ..
+        } if frac > 0.75 => Some(Target::After(*id)),
+        Row::Folder { id, .. } => Some(Target::Into(Some(*id))),
+    }
+}
+
+/// Folders a "Move to folder..." dialog offers for `id`, in tree order as
+/// (id, depth, name): every folder but `id` itself and its subfolders.
+pub fn move_choices(p: &Profile, id: Uuid) -> Vec<(Uuid, usize, String)> {
+    let parents = effective_parents(p);
+    build_rows(p, &HashSet::new(), None)
+        .into_iter()
+        .filter_map(|r| match r {
+            Row::Folder {
+                id: f, depth, name, ..
+            } if !order::is_within(&parents, f, id) => Some((f, depth, name)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Removes a folder. Its subfolders and connections move up to its parent,
 /// so deleting a folder never deletes connections.
 pub fn delete_folder(p: &mut Profile, id: Uuid) {
@@ -321,6 +350,49 @@ const ROW_H: f32 = 44.;
 const ROW_GAP: f32 = 4.;
 /// Indent per folder level.
 const INDENT: f32 = 14.;
+
+/// Distance from the list's top/bottom edge in which a drag scrolls it.
+const SCROLL_EDGE: f32 = 32.;
+/// Hovering a collapsed folder this long while dragging opens it.
+const EXPAND_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Payload of a sidebar row drag.
+struct RowDrag {
+    id: Uuid,
+}
+
+/// What follows the cursor while a row is dragged: its name, just below
+/// and right of the cursor (GPUI puts the view where the row was grabbed,
+/// `grab` from its top left), so the row under the cursor stays visible.
+struct RowGhost {
+    label: SharedString,
+    grab: Point<Pixels>,
+}
+
+impl Render for RowGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .pl(self.grab.x + px(14.))
+            .pt(self.grab.y + px(12.))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .text_sm()
+                    .shadow_md()
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+/// Toast id of the "moved, undo" notification (a new move replaces it).
+struct MoveToast;
 
 /// What the sidebar asks the window to do.
 pub enum SidebarEvent {
@@ -366,6 +438,16 @@ pub struct SidebarView {
     /// Import sources with data on this PC, found in the background after
     /// start; app imports are only offered when listed here.
     found_sources: Vec<Source>,
+    /// While a row is dragged over the list: where it would go (`None`
+    /// inside: not allowed there).
+    drop: Option<Option<Target>>,
+    /// List bounds from the last drag move (the drop recomputes from them).
+    drag_bounds: Option<Bounds<Pixels>>,
+    /// -1 / 1 while a drag is near the top / bottom edge.
+    scroll_dir: f32,
+    autoscroll: Option<Task<()>>,
+    /// Collapsed folder a drag hovers, opened after [`EXPAND_AFTER`].
+    expand: Option<(Uuid, Task<()>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -418,6 +500,11 @@ impl SidebarView {
             quick: None,
             reach: None,
             found_sources: Vec::new(),
+            drop: None,
+            drag_bounds: None,
+            scroll_dir: 0.,
+            autoscroll: None,
+            expand: None,
             _subs: subs,
         };
         this.rebuild(cx);
@@ -636,6 +723,350 @@ impl SidebarView {
                 false
             }
         }
+    }
+
+    /// A search is typed: the list shows matches only, so nothing moves.
+    fn searching(&self, cx: &App) -> bool {
+        !self.search.read(cx).value().trim().is_empty()
+    }
+
+    /// Entries can be dragged and moved: writable profile, no search.
+    fn can_move(&self, cx: &App) -> bool {
+        self.workspace.read(cx).profile_writable() && !self.searching(cx)
+    }
+
+    /// Shortcut labels of Move up / Move down, as the keymap binds them.
+    fn move_keys(&self, cx: &App) -> (Option<String>, Option<String>) {
+        let keymap = crate::keymap::effective(&self.workspace.read(cx).config.settings);
+        let label = |a| {
+            keymap
+                .get(&a)
+                .cloned()
+                .flatten()
+                .map(|k| super::menu::binding_label(&k))
+        };
+        (
+            label(crate::model::Action::SidebarMoveUp),
+            label(crate::model::Action::SidebarMoveDown),
+        )
+    }
+
+    /// Drop target for the cursor at `pos` in the list `bounds`.
+    fn target_at(
+        &self,
+        dragged: Uuid,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &App,
+    ) -> Option<Target> {
+        let offset = self.scroll.0.borrow().base_handle.offset().y;
+        let y = f32::from(pos.y - bounds.top() - offset).max(0.);
+        let ix = (y / ROW_H).floor();
+        let frac = (y - ix * ROW_H) / ROW_H;
+        let ix = ix as usize;
+        let at = (ix < self.rows.len()).then_some((ix, frac));
+        drop_target(&self.workspace.read(cx).profile, &self.rows, dragged, at)
+    }
+
+    fn drag_move(
+        &mut self,
+        dragged: Uuid,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !bounds.contains(&pos) {
+            self.scroll_dir = 0.;
+            if self.drop.take().is_some() {
+                self.expand = None;
+                cx.notify();
+            }
+            return;
+        }
+        self.drag_bounds = Some(bounds);
+        let edge = px(SCROLL_EDGE);
+        self.scroll_dir = if pos.y < bounds.top() + edge {
+            -1.
+        } else if pos.y > bounds.bottom() - edge {
+            1.
+        } else {
+            0.
+        };
+        if self.scroll_dir != 0. {
+            self.start_autoscroll(cx);
+        }
+        let target = Some(self.target_at(dragged, pos, bounds, cx));
+        if target != self.drop {
+            self.drop = target;
+            self.schedule_expand(cx);
+            cx.notify();
+        }
+    }
+
+    /// Scrolls while a drag stays near an edge (mouse moves stop then).
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.is_some() {
+            return;
+        }
+        self.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let go = this
+                    .update(cx, |this, cx| {
+                        if this.scroll_dir == 0. || !cx.has_active_drag() {
+                            this.autoscroll = None;
+                            return false;
+                        }
+                        let state = this.scroll.0.borrow();
+                        let h = &state.base_handle;
+                        let (off, max) = (h.offset(), h.max_offset());
+                        let y = (off.y - px(this.scroll_dir * 8.)).max(-max.y).min(px(0.));
+                        h.set_offset(point(off.x, y));
+                        drop(state);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Opens a collapsed folder the drag rests on, after [`EXPAND_AFTER`].
+    fn schedule_expand(&mut self, cx: &mut Context<Self>) {
+        let folder = match self.drop {
+            Some(Some(Target::Into(Some(f)))) if self.collapsed.contains(&f) => f,
+            _ => {
+                self.expand = None;
+                return;
+            }
+        };
+        if self.expand.as_ref().is_some_and(|(f, _)| *f == folder) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EXPAND_AFTER).await;
+            this.update(cx, |this, cx| {
+                if this.drop == Some(Some(Target::Into(Some(folder)))) && cx.has_active_drag() {
+                    this.collapsed.remove(&folder);
+                    this.rebuild(cx);
+                }
+                this.expand = None;
+            })
+            .ok();
+        });
+        self.expand = Some((folder, task));
+    }
+
+    /// Forgets the drag state (drop, or the drag ended elsewhere).
+    fn end_drag(&mut self) {
+        self.drop = None;
+        self.drag_bounds = None;
+        self.scroll_dir = 0.;
+        self.autoscroll = None;
+        self.expand = None;
+    }
+
+    fn finish_drop(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
+        // Recomputed at the release point: the list may have scrolled
+        // since the last mouse move.
+        let pos = window.mouse_position();
+        let target = self
+            .drag_bounds
+            .filter(|b| b.contains(&pos))
+            .and_then(|b| self.target_at(drag.id, pos, b, cx));
+        self.end_drag();
+        if let Some(target) = target {
+            self.apply_move(drag.id, target, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves an entry, saves, selects it and offers Undo in a toast.
+    fn apply_move(
+        &mut self,
+        id: Uuid,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_move(cx) {
+            return;
+        }
+        let ws = self.workspace.read(cx);
+        let snapshot = order::layout(&ws.profile);
+        // Undo only applies to the profile the move happened in.
+        let profile_name = ws.profile_name.clone();
+        let was_name = ws.profile.sort == SortMode::Name;
+        let name = ws
+            .profile
+            .folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.name.clone())
+            .or_else(|| {
+                ws.profile
+                    .connections
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| display_name(c).to_string())
+            })
+            .unwrap_or_default();
+        // Tried on a copy first: an invalid or empty move writes nothing.
+        let mut probe = ws.profile.clone();
+        if order::move_item(&mut probe, id, target) != Ok(true) {
+            return;
+        }
+        let manual_now = was_name && probe.sort == SortMode::Manual;
+        if !self.edit(window, cx, |p| {
+            let _ = order::move_item(p, id, target);
+        }) {
+            return;
+        }
+        if let Target::Into(Some(f)) = target {
+            self.collapsed.remove(&f);
+        }
+        self.rebuild(cx);
+        self.select(id, cx);
+        let message = if manual_now {
+            t!("sidebar.moved_manual", name = name)
+        } else {
+            t!("sidebar.moved", name = name)
+        };
+        let this = cx.entity().downgrade();
+        let note = Notification::new()
+            .id::<MoveToast>()
+            .message(message.to_string())
+            .action(move |_, _, cx| {
+                let (this, snapshot) = (this.clone(), snapshot.clone());
+                let profile_name = profile_name.clone();
+                let note = cx.entity().downgrade();
+                Button::new("sidebar-undo-move")
+                    .outline()
+                    .small()
+                    .label(t!("sidebar.undo").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        this.update(cx, |this, cx| {
+                            let ws = this.workspace.read(cx);
+                            if ws.profile_name == profile_name && ws.profile_writable() {
+                                this.edit(window, cx, |p| order::restore(p, &snapshot));
+                                this.rebuild(cx);
+                            }
+                        })
+                        .ok();
+                        note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                    })
+            })
+            // An action turns autohide off; a move toast still goes away.
+            .autohide(true);
+        window.push_notification(note, cx);
+    }
+
+    /// Alt+Up / Alt+Down: the selected entry one place up or down among
+    /// its siblings.
+    fn step(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        if !self.can_move(cx) {
+            return;
+        }
+        if let Some(target) = order::step_target(&self.workspace.read(cx).profile, id, up) {
+            self.apply_move(id, target, window, cx);
+        }
+    }
+
+    /// Sort by name or keep the manual order. Neither changes the stored
+    /// manual order.
+    fn set_sort(&mut self, sort: SortMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.read(cx).profile.sort != sort {
+            self.edit(window, cx, |p| p.sort = sort);
+            self.rebuild(cx);
+        }
+    }
+
+    /// "Move to folder...": the folders (and the top level) to pick from.
+    fn move_to_folder(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_move(cx) {
+            return;
+        }
+        let p = &self.workspace.read(cx).profile;
+        let parents = effective_parents(p);
+        let (name, current) = if let Some(f) = p.folders.iter().find(|f| f.id == id) {
+            (f.name.clone(), parents[&id])
+        } else if let Some(c) = p.connections.iter().find(|c| c.id == id) {
+            (display_name(c).to_string(), conn_folder(c, &parents))
+        } else {
+            return;
+        };
+        let mut choices = vec![(None, 0, t!("sidebar.top_level").to_string())];
+        choices.extend(
+            move_choices(p, id)
+                .into_iter()
+                .map(|(f, depth, name)| (Some(f), depth + 1, name)),
+        );
+        let this = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        let title = t!("sidebar.move_to_folder_title", name = name).to_string();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let list = div()
+                .v_flex()
+                .gap_0p5()
+                .children(
+                    choices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (folder, depth, label))| {
+                            let (this, folder) = (this.clone(), *folder);
+                            let here = folder == current;
+                            let icon = match folder {
+                                None => Icon::new(IconName::Inbox),
+                                Some(_) => conn_icons::folder_icon(None, false),
+                            };
+                            Button::new(("move-to", i))
+                                .ghost()
+                                .w_full()
+                                .disabled(here)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_flex()
+                                        .gap_2()
+                                        .pl(px(*depth as f32 * INDENT))
+                                        .child(
+                                            icon.small().flex_none().text_color(folder_color(cx)),
+                                        )
+                                        .child(div().min_w_0().truncate().child(label.clone())),
+                                )
+                                .when(here, |b| b.child(Icon::new(IconName::Check).small()))
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    window.close_dialog(cx);
+                                    this.update(cx, |this, cx| {
+                                        this.apply_move(id, Target::Into(folder), window, cx)
+                                    })
+                                    .ok();
+                                })
+                        }),
+                );
+            alert
+                .close_button(true)
+                .bg(dialog_bg(cx))
+                .title(title.clone())
+                .w(px(400.))
+                .child(super::dialogs::scroll_body(
+                    "move-to-folder",
+                    &scroll,
+                    px(360.),
+                    list,
+                    cx,
+                ))
+                .ok_text(t!("sidebar.cancel").to_string())
+        });
     }
 
     /// Macro list for the folder dialog.
@@ -1054,8 +1485,17 @@ impl SidebarView {
         row: &Row,
         writable: bool,
         focused_list: bool,
+        draggable: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let drop_into = self.drop == Some(Some(Target::Into(Some(row.id()))));
+        let (up, down) = self.move_keys(cx);
+        let moves = MoveMenu {
+            enabled: draggable,
+            up,
+            down,
+        };
+        let drop_color = drop_color(cx);
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
         let selected = self.selected == Some(row.id());
@@ -1102,7 +1542,21 @@ impl SidebarView {
                 if ev.click_count() == 2 {
                     this.open_row(id, Place::Tab, cx);
                 }
-            }));
+            }))
+            .when(drop_into, |d| {
+                d.border_1()
+                    .border_color(drop_color)
+                    .bg(drop_color.opacity(0.14))
+            })
+            .when(draggable, |d| {
+                let label: SharedString = match row {
+                    Row::Folder { name, .. } | Row::Conn { name, .. } => name.clone().into(),
+                };
+                d.on_drag(RowDrag { id }, move |_, grab, _, cx| {
+                    let label = label.clone();
+                    cx.new(|_| RowGhost { label, grab })
+                })
+            });
         match row {
             Row::Folder {
                 depth,
@@ -1146,7 +1600,9 @@ impl SidebarView {
                             .text_sm()
                             .child(name.clone()),
                     )
-                    .context_menu(move |menu, _, _| folder_menu(menu, &this, &row, writable))
+                    .context_menu(move |menu, _, _| {
+                        folder_menu(menu, &this, &row, writable, &moves)
+                    })
                     .into_any_element()
             }
             Row::Conn {
@@ -1214,7 +1670,7 @@ impl SidebarView {
                                 ),
                         )
                     })
-                    .context_menu(move |menu, _, _| conn_menu(menu, &this, &row, writable))
+                    .context_menu(move |menu, _, _| conn_menu(menu, &this, &row, writable, &moves))
                     .into_any_element()
             }
         }
@@ -1270,63 +1726,117 @@ fn entry(
     }
 }
 
-fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bool) -> Menu {
-    let id = row.id();
-    let row = row.clone();
-    menu.item(entry(
-        t!("sidebar.open_all").to_string(),
+/// Move entries of a row menu: enabled (writable, no search) and the
+/// shortcut labels of Move up / Move down.
+#[derive(Clone, Default)]
+struct MoveMenu {
+    enabled: bool,
+    up: Option<String>,
+    down: Option<String>,
+}
+
+/// Move up, Move down, Move to folder...
+fn move_items(menu: Menu, this: &WeakEntity<SidebarView>, id: Uuid, m: &MoveMenu) -> Menu {
+    let with_key = |item: MenuItem, key: &Option<String>| match key {
+        Some(k) => item.shortcut(k.clone()),
+        None => item,
+    };
+    menu.item(with_key(
+        entry(
+            t!("sidebar.move_up").to_string(),
+            IconName::ArrowUp,
+            None,
+            this,
+            m.enabled,
+            |s, w, cx| s.step(true, w, cx),
+        ),
+        &m.up,
+    ))
+    .item(with_key(
+        entry(
+            t!("sidebar.move_down").to_string(),
+            IconName::ArrowDown,
+            None,
+            this,
+            m.enabled,
+            |s, w, cx| s.step(false, w, cx),
+        ),
+        &m.down,
+    ))
+    .item(entry(
+        t!("sidebar.move_to_folder").to_string(),
         RiftIcon::Folders,
         None,
         this,
-        true,
-        move |s, _, cx| {
-            let ids = folder_connections(&s.workspace.read(cx).profile, id);
-            if !ids.is_empty() {
-                cx.emit(SidebarEvent::Open {
-                    ids,
-                    place: Place::Tab,
-                });
-            }
-        },
+        m.enabled,
+        move |s, w, cx| s.move_to_folder(id, w, cx),
     ))
-    .separator()
-    .item(entry(
-        t!("sidebar.new_connection").to_string(),
-        IconName::Plus,
-        None,
-        this,
-        writable,
-        move |_, _, cx| cx.emit(SidebarEvent::NewConnection(Some(id))),
-    ))
-    .item(entry(
-        t!("sidebar.new_folder").to_string(),
-        RiftIcon::FolderPlus,
-        None,
-        this,
-        writable,
-        move |s, w, cx| s.new_folder(Some(id), w, cx),
-    ))
-    .item(entry(
-        t!("sidebar.edit").to_string(),
-        RiftIcon::Pencil,
-        Some("sidebar.key_f2"),
-        this,
-        writable,
-        move |s, w, cx| s.rename_folder(id, w, cx),
-    ))
-    .item({
-        let row = row.clone();
-        entry(
-            t!("sidebar.change_icon").to_string(),
-            RiftIcon::Shapes,
+}
+
+fn folder_menu(
+    menu: Menu,
+    this: &WeakEntity<SidebarView>,
+    row: &Row,
+    writable: bool,
+    moves: &MoveMenu,
+) -> Menu {
+    let id = row.id();
+    let row = row.clone();
+    let menu = menu
+        .item(entry(
+            t!("sidebar.open_all").to_string(),
+            RiftIcon::Folders,
+            None,
+            this,
+            true,
+            move |s, _, cx| {
+                let ids = folder_connections(&s.workspace.read(cx).profile, id);
+                if !ids.is_empty() {
+                    cx.emit(SidebarEvent::Open {
+                        ids,
+                        place: Place::Tab,
+                    });
+                }
+            },
+        ))
+        .separator()
+        .item(entry(
+            t!("sidebar.new_connection").to_string(),
+            IconName::Plus,
             None,
             this,
             writable,
-            move |s, w, cx| s.change_icon(&row, w, cx),
-        )
-    })
-    .separator()
-    .item(entry(
+            move |_, _, cx| cx.emit(SidebarEvent::NewConnection(Some(id))),
+        ))
+        .item(entry(
+            t!("sidebar.new_folder").to_string(),
+            RiftIcon::FolderPlus,
+            None,
+            this,
+            writable,
+            move |s, w, cx| s.new_folder(Some(id), w, cx),
+        ))
+        .item(entry(
+            t!("sidebar.edit").to_string(),
+            RiftIcon::Pencil,
+            Some("sidebar.key_f2"),
+            this,
+            writable,
+            move |s, w, cx| s.rename_folder(id, w, cx),
+        ))
+        .item({
+            let row = row.clone();
+            entry(
+                t!("sidebar.change_icon").to_string(),
+                RiftIcon::Shapes,
+                None,
+                this,
+                writable,
+                move |s, w, cx| s.change_icon(&row, w, cx),
+            )
+        })
+        .separator();
+    move_items(menu, this, id, moves).separator().item(entry(
         t!("sidebar.delete").to_string(),
         RiftIcon::Trash,
         Some("sidebar.key_delete"),
@@ -1336,71 +1846,78 @@ fn folder_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: 
     ))
 }
 
-fn conn_menu(menu: Menu, this: &WeakEntity<SidebarView>, row: &Row, writable: bool) -> Menu {
+fn conn_menu(
+    menu: Menu,
+    this: &WeakEntity<SidebarView>,
+    row: &Row,
+    writable: bool,
+    moves: &MoveMenu,
+) -> Menu {
     let id = row.id();
     let row = row.clone();
-    menu.item(entry(
-        t!("sidebar.open").to_string(),
-        IconName::SquareTerminal,
-        Some("sidebar.key_enter"),
-        this,
-        true,
-        move |s, _, cx| s.open_row(id, Place::Tab, cx),
-    ))
-    .item(entry(
-        t!("sidebar.open_split").to_string(),
-        RiftIcon::Columns2,
-        Some("sidebar.key_shift_enter"),
-        this,
-        true,
-        move |s, _, cx| s.open_row(id, Place::Split(Axis::Horizontal), cx),
-    ))
-    .item(entry(
-        t!("sidebar.open_split_down").to_string(),
-        RiftIcon::Rows2,
-        None,
-        this,
-        true,
-        move |s, _, cx| s.open_row(id, Place::Split(Axis::Vertical), cx),
-    ))
-    .separator()
-    .item(entry(
-        t!("sidebar.edit").to_string(),
-        RiftIcon::SquarePen,
-        Some("sidebar.key_f2"),
-        this,
-        writable,
-        move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
-    ))
-    .item({
-        let row = row.clone();
-        entry(
-            t!("sidebar.change_icon").to_string(),
-            RiftIcon::Shapes,
+    let menu = menu
+        .item(entry(
+            t!("sidebar.open").to_string(),
+            IconName::SquareTerminal,
+            Some("sidebar.key_enter"),
+            this,
+            true,
+            move |s, _, cx| s.open_row(id, Place::Tab, cx),
+        ))
+        .item(entry(
+            t!("sidebar.open_split").to_string(),
+            RiftIcon::Columns2,
+            Some("sidebar.key_shift_enter"),
+            this,
+            true,
+            move |s, _, cx| s.open_row(id, Place::Split(Axis::Horizontal), cx),
+        ))
+        .item(entry(
+            t!("sidebar.open_split_down").to_string(),
+            RiftIcon::Rows2,
+            None,
+            this,
+            true,
+            move |s, _, cx| s.open_row(id, Place::Split(Axis::Vertical), cx),
+        ))
+        .separator()
+        .item(entry(
+            t!("sidebar.edit").to_string(),
+            RiftIcon::SquarePen,
+            Some("sidebar.key_f2"),
+            this,
+            writable,
+            move |_, _, cx| cx.emit(SidebarEvent::Edit(id)),
+        ))
+        .item({
+            let row = row.clone();
+            entry(
+                t!("sidebar.change_icon").to_string(),
+                RiftIcon::Shapes,
+                None,
+                this,
+                writable,
+                move |s, w, cx| s.change_icon(&row, w, cx),
+            )
+        })
+        .item(entry(
+            t!("sidebar.duplicate").to_string(),
+            RiftIcon::CopyPlus,
             None,
             this,
             writable,
-            move |s, w, cx| s.change_icon(&row, w, cx),
-        )
-    })
-    .item(entry(
-        t!("sidebar.duplicate").to_string(),
-        RiftIcon::CopyPlus,
-        None,
-        this,
-        writable,
-        move |_, _, cx| cx.emit(SidebarEvent::Duplicate(id)),
-    ))
-    .item(entry(
-        t!("tools.check_port").to_string(),
-        conn_icons::connection_icon(Some("ethernet-port")),
-        None,
-        this,
-        true,
-        move |_, _, cx| cx.emit(SidebarEvent::CheckPort(id)),
-    ))
-    .separator()
-    .item(entry(
+            move |_, _, cx| cx.emit(SidebarEvent::Duplicate(id)),
+        ))
+        .item(entry(
+            t!("tools.check_port").to_string(),
+            conn_icons::connection_icon(Some("ethernet-port")),
+            None,
+            this,
+            true,
+            move |_, _, cx| cx.emit(SidebarEvent::CheckPort(id)),
+        ))
+        .separator();
+    move_items(menu, this, id, moves).separator().item(entry(
         t!("sidebar.delete").to_string(),
         RiftIcon::Trash,
         Some("sidebar.key_delete"),
@@ -1430,6 +1947,30 @@ fn root_menu(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool, cx: &Ap
             |s, w, cx| s.new_folder(None, w, cx),
         ))
         .separator();
+    let sort = this
+        .upgrade()
+        .map(|s| s.read(cx).workspace.read(cx).profile.sort)
+        .unwrap_or_default();
+    let menu = [
+        (SortMode::Name, t!("sidebar.sort_by_name")),
+        (SortMode::Manual, t!("sidebar.sort_manual")),
+    ]
+    .into_iter()
+    .fold(
+        menu.label(t!("sidebar.order").to_string()),
+        |menu, (mode, label)| {
+            let this = this.clone();
+            menu.item(
+                MenuItem::new(label.to_string())
+                    .checked(sort == mode)
+                    .disabled(!writable)
+                    .on_click(move |window, cx| {
+                        this.update(cx, |s, cx| s.set_sort(mode, window, cx)).ok();
+                    }),
+            )
+        },
+    )
+    .separator();
     import_items(menu, this, writable, cx)
 }
 
@@ -1602,6 +2143,13 @@ fn folder_color(cx: &App) -> gpui::Hsla {
     }
 }
 
+/// Drop indicator (line, folder highlight): the accent with at least 3:1
+/// against the window, like other non-text UI.
+fn drop_color(cx: &App) -> gpui::Hsla {
+    let dark = cx.theme().is_dark();
+    super::style::with_contrast(cx.theme().primary, super::style::window_bg(dark), 3.)
+}
+
 /// The theme background is cleared for Mica, so dialogs need their own.
 fn dialog_bg(cx: &App) -> gpui::Hsla {
     cx.theme().popover
@@ -1733,6 +2281,14 @@ impl Render for SidebarView {
                 s.set_placeholder(placeholder.to_string(), window, cx)
             });
         }
+        // A drag that ended anywhere else leaves no indicator behind.
+        if self.drop.is_some() && !cx.has_active_drag() {
+            self.end_drag();
+        }
+        let draggable = self.can_move(cx);
+        let not_allowed = self.drop == Some(None);
+        let drop_root = self.drop == Some(Some(Target::Into(None)));
+        let drop_color = drop_color(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let ws = self.workspace.read(cx);
@@ -1803,14 +2359,37 @@ impl Render for SidebarView {
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     let focused = this.list_focus.is_focused(window);
+                    let color = self::drop_color(cx);
                     range
                         .map(|ix| {
                             let row = this.rows[ix].clone();
+                            // Insertion line above or below the row.
+                            let line = match this.drop {
+                                Some(Some(Target::Before(t))) if t == row.id() => Some(true),
+                                Some(Some(Target::After(t))) if t == row.id() => Some(false),
+                                _ => None,
+                            };
+                            let depth = match row {
+                                Row::Folder { depth, .. } | Row::Conn { depth, .. } => depth,
+                            };
                             // Entries are blocks with a gap between them.
                             div()
+                                .relative()
                                 .h(px(ROW_H))
                                 .py(px(ROW_GAP / 2.))
-                                .child(this.render_row(&row, writable, focused, cx))
+                                .child(this.render_row(&row, writable, focused, draggable, cx))
+                                .when_some(line, |d, top| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(4. + depth as f32 * INDENT))
+                                            .right(px(4.))
+                                            .h(px(2.))
+                                            .rounded_full()
+                                            .bg(color)
+                                            .map(|l| if top { l.top_0() } else { l.bottom_0() }),
+                                    )
+                                })
                                 .into_any_element()
                         })
                         .collect()
@@ -1875,9 +2454,43 @@ impl Render for SidebarView {
                         this.keyboard_menu.set(this.selected.is_some());
                         cx.propagate();
                     }))
+                    .on_action(cx.listener(|this, _: &cmd::SidebarMoveUp, window, cx| {
+                        this.step(true, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &cmd::SidebarMoveDown, window, cx| {
+                        this.step(false, window, cx)
+                    }))
+                    .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<RowDrag>, _, cx| {
+                        let id = ev.drag(cx).id;
+                        this.drag_move(id, ev.event.position, ev.bounds, cx);
+                    }))
+                    .on_drop(
+                        cx.listener(|this, d: &RowDrag, window, cx| {
+                            this.finish_drop(d, window, cx)
+                        }),
+                    )
+                    .relative()
+                    .when(not_allowed, |d| d.cursor(CursorStyle::OperationNotAllowed))
                     .child(list)
+                    .when(drop_root, |d| {
+                        // Dropped here: top level, at the end.
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_md()
+                                .border_2()
+                                .border_color(drop_color),
+                        )
+                    })
                     .context_menu({
                         let keyboard = self.keyboard_menu.clone();
+                        let (up, down) = self.move_keys(cx);
+                        let moves = MoveMenu {
+                            enabled: draggable,
+                            up,
+                            down,
+                        };
                         move |menu, _, cx| {
                             let row = keyboard
                                 .replace(false)
@@ -1886,10 +2499,10 @@ impl Render for SidebarView {
                                 .and_then(|s| s.read(cx).selected_row());
                             match row {
                                 Some(row @ Row::Folder { .. }) => {
-                                    folder_menu(menu, &this, &row, writable)
+                                    folder_menu(menu, &this, &row, writable, &moves)
                                 }
                                 Some(row @ Row::Conn { .. }) => {
-                                    conn_menu(menu, &this, &row, writable)
+                                    conn_menu(menu, &this, &row, writable, &moves)
                                 }
                                 None => root_menu(menu, &this, writable, cx),
                             }
@@ -2202,5 +2815,118 @@ mod tests {
         assert_eq!(copy.name, "web (copy)");
         assert_eq!(copy.folder, web.folder);
         assert_eq!(copy.host, web.host);
+    }
+
+    #[test]
+    fn drop_targets_for_connections() {
+        let p = tree();
+        let rows = build_rows(&p, &HashSet::new(), None);
+        // prod/, db/, pg, web, lab
+        let (prod, pg, web) = (rows[0].id(), rows[2].id(), rows[3].id());
+        let lab = rows[4].id();
+        assert_eq!(
+            drop_target(&p, &rows, lab, Some((3, 0.2))),
+            Some(Target::Before(web))
+        );
+        assert_eq!(
+            drop_target(&p, &rows, lab, Some((3, 0.8))),
+            Some(Target::After(web))
+        );
+        assert_eq!(
+            drop_target(&p, &rows, lab, Some((0, 0.9))),
+            Some(Target::Into(Some(prod)))
+        );
+        assert_eq!(drop_target(&p, &rows, lab, None), Some(Target::Into(None)));
+        assert_eq!(
+            drop_target(&p, &rows, pg, Some((2, 0.5))),
+            None,
+            "onto itself"
+        );
+        assert_eq!(drop_target(&p, &rows, pg, Some((99, 0.5))), None);
+    }
+
+    #[test]
+    fn drop_targets_for_folders_never_inside_themselves() {
+        let mut p = tree();
+        let other = folder("other", None);
+        p.folders.push(other);
+        let rows = build_rows(&p, &HashSet::new(), None);
+        // other/, prod/, db/, pg, web, lab
+        let names_ = names(&rows);
+        assert_eq!(names_[0], "other/");
+        let (other, prod, db) = (rows[0].id(), rows[1].id(), rows[2].id());
+        // prod onto its own subfolder or itself: not allowed.
+        assert_eq!(drop_target(&p, &rows, prod, Some((2, 0.5))), None);
+        assert_eq!(drop_target(&p, &rows, prod, Some((2, 0.1))), None);
+        assert_eq!(drop_target(&p, &rows, prod, Some((1, 0.5))), None);
+        // Onto connection rows: not allowed (folders come first).
+        assert_eq!(drop_target(&p, &rows, db, Some((5, 0.5))), None);
+        // Edges of a collapsed folder: before / after; middle: into.
+        assert_eq!(
+            drop_target(&p, &rows, db, Some((0, 0.1))),
+            Some(Target::Before(other))
+        );
+        assert_eq!(
+            drop_target(&p, &rows, db, Some((0, 0.5))),
+            Some(Target::Into(Some(other)))
+        );
+        // other has no children, so it shows expanded (nothing below it):
+        // the bottom edge is "into" for an expanded folder.
+        assert_eq!(
+            drop_target(&p, &rows, db, Some((0, 0.9))),
+            Some(Target::Into(Some(other)))
+        );
+        let collapsed = HashSet::from([other]);
+        let rows = build_rows(&p, &collapsed, None);
+        assert_eq!(
+            drop_target(&p, &rows, db, Some((0, 0.9))),
+            Some(Target::After(other))
+        );
+        assert_eq!(drop_target(&p, &rows, db, None), Some(Target::Into(None)));
+    }
+
+    #[test]
+    fn manual_order_shows_list_order() {
+        let mut p = tree();
+        let rows = build_rows(&p, &HashSet::new(), None);
+        assert_eq!(names(&rows), ["prod/", " db/", "  pg", " web", "lab"]);
+        p.sort = SortMode::Manual;
+        let a = conn("alpha", "a", "", "");
+        p.connections.insert(0, conn("zulu", "z", "", ""));
+        p.connections.push(a);
+        let rows = build_rows(&p, &HashSet::new(), None);
+        assert_eq!(
+            names(&rows),
+            ["prod/", " db/", "  pg", " web", "zulu", "lab", "alpha"]
+        );
+    }
+
+    #[test]
+    fn move_choices_leave_out_the_folder_and_its_subfolders() {
+        let p = tree();
+        let (db, prod) = (p.folders[0].id, p.folders[1].id);
+        let all: Vec<Uuid> = move_choices(&p, p.connections[0].id)
+            .iter()
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(all, vec![prod, db]);
+        assert!(move_choices(&p, prod).is_empty());
+        let for_db: Vec<Uuid> = move_choices(&p, db).iter().map(|c| c.0).collect();
+        assert_eq!(for_db, vec![prod]);
+    }
+
+    #[test]
+    fn order_texts_exist_in_locales() {
+        for key in [
+            "sidebar.moved",
+            "sidebar.moved_manual",
+            "sidebar.undo",
+            "sidebar.move_to_folder",
+            "action.sidebar_move_up",
+        ] {
+            for locale in ["en", "de"] {
+                assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
+            }
+        }
     }
 }
