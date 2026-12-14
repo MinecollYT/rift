@@ -152,6 +152,20 @@ impl Probe {
     pub fn line(&self, shell: Shell) -> String {
         shell.probe_line(&self.token)
     }
+
+    /// The token its report must carry (for the terminal's echo wipe).
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+/// The token of a `RiftReady` report (`<token>,<bash>,<zsh>,<fish>`), `None`
+/// when it has none.
+pub fn ready_token(payload: &str) -> Option<&str> {
+    payload
+        .split_once(',')
+        .map(|(t, _)| t)
+        .filter(|t| !t.is_empty())
 }
 
 /// What to type for a `RiftReady` report (`<token>,<bash>,<zsh>,<fish>`):
@@ -159,11 +173,12 @@ impl Probe {
 /// probe is used up. Anything else (no probe, wrong or missing token, a
 /// second report) gets nothing and leaves `pending` as it is.
 pub fn reply_to_ready(pending: &mut Option<Probe>, payload: &str, nonce: &str) -> Option<String> {
-    let (token, report) = payload.split_once(',')?;
+    let token = ready_token(payload)?;
     if pending.as_ref()?.token != token {
         return None;
     }
     *pending = None;
+    let (_, report) = payload.split_once(',')?;
     Some(answer(report, nonce))
 }
 

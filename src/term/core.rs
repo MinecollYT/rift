@@ -61,8 +61,9 @@ pub struct TermCore {
     osc133: super::osc133::Scanner,
     pub(super) blocks: super::blocks::Blocks,
     /// Rows of an injected integration line to wipe when the shell reports
-    /// it is ready (see `shell_integration`).
-    erase_on_ready: Option<u16>,
+    /// it is ready (see `shell_integration`), and the probe token that
+    /// report must carry. Never logged.
+    erase_on_ready: Option<(u16, String)>,
 }
 
 /// alacritty asserts on degenerate sizes, so clamp to its minimum.
@@ -107,10 +108,15 @@ impl TermCore {
             if self.parser.sync_timeout().sync_timeout().is_some() {
                 self.parser.stop_sync(&mut self.term);
             }
-            if let super::osc133::Mark::Property(key, _) = &found.mark
+            if let super::osc133::Mark::Property(key, value) = &found.mark
                 && key == crate::shell_integration::READY
-                && let Some(rows) = self.erase_on_ready.take()
+                && let Some((rows, token)) = &self.erase_on_ready
+                && crate::shell_integration::ready_token(value) == Some(token.as_str())
             {
+                // Only the probe's own report: a `RiftReady` printed by the
+                // server (or `cat` of a file) must not wipe anything.
+                let rows = *rows;
+                self.erase_on_ready = None;
                 // Wipe the echoed setup line locally (the prompt it was
                 // typed at goes too; the shell draws a new one).
                 let wipe = format!("\r\x1b[{rows}A\x1b[J");
@@ -159,14 +165,16 @@ impl TermCore {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// An integration setup line of `len` characters is about to be typed at
-    /// the cursor: remembers how many rows its echo takes, to wipe them when
-    /// the shell reports ready. `None` cancels.
-    pub fn arm_erase(&mut self, len: Option<usize>) {
-        self.erase_on_ready = len.map(|len| {
+    /// An integration probe line of `len` characters carrying `token` is
+    /// about to be typed at the cursor: remembers how many rows its echo
+    /// takes, to wipe them when the shell reports ready with that token.
+    /// `None` cancels.
+    pub fn arm_erase(&mut self, armed: Option<(usize, String)>) {
+        self.erase_on_ready = armed.map(|(len, token)| {
             let cols = self.term.columns().max(1);
             let col = self.term.grid().cursor.point.column.0;
-            u16::try_from((col + len).div_ceil(cols).max(1)).unwrap_or(u16::MAX)
+            let rows = u16::try_from((col + len).div_ceil(cols).max(1)).unwrap_or(u16::MAX);
+            (rows, token)
         });
     }
 
@@ -321,6 +329,27 @@ impl TermCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_probes_ready_mark_wipes_its_echo() {
+        let mut t = TermCore::new(80, 24, 1000);
+        t.feed(b"keep 1\r\nkeep 2\r\n$ ");
+        t.arm_erase(Some((10, "tok1".to_string())));
+        // The echo, then the Enter the probe line ends in.
+        t.feed(b"probe echo\r\n");
+        // A spoofed mark (server output, `cat` of a file) wipes nothing and
+        // leaves the wipe armed.
+        t.feed(b"\x1b]633;P;RiftReady=5.2.21(1)-release,,\x07");
+        t.feed(b"\x1b]633;P;RiftReady=evil,5.2,,\x07");
+        assert_eq!(t.grid_text()[..3], ["keep 1", "keep 2", "$ probe echo"]);
+        // The probe's own token wipes the echo row once.
+        t.feed(b"\x1b]633;P;RiftReady=tok1,5.2,,\x07");
+        assert_eq!(t.grid_text()[..3], ["keep 1", "keep 2", ""]);
+        t.feed(b"\r\n$ again");
+        t.feed(b"\x1b]633;P;RiftReady=tok1,5.2,,\x07");
+        assert_eq!(t.grid_text()[2], "");
+        assert_eq!(t.grid_text()[3], "$ again");
+    }
 
     #[test]
     fn feed_plain_text() {

@@ -586,7 +586,10 @@ impl TerminalView {
             let sent = this.update(cx, |v, _| {
                 let probe = Probe::fresh();
                 let line = probe.line(shell);
-                v.term.ui().arm_erase(Some(line.trim_end().chars().count()));
+                v.term.ui().arm_erase(Some((
+                    line.trim_end().chars().count(),
+                    probe.token().to_string(),
+                )));
                 v.shell.probe = Some(probe);
                 // Raw keys, never a bracketed paste.
                 v.session.write(line.as_bytes().to_vec());
