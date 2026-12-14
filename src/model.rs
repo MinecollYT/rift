@@ -353,6 +353,10 @@ pub enum Action {
     CommandHistory,
     /// Shows the lines for setting up shell integration by hand.
     ShellIntegrationHelp,
+    /// Moves the selected sidebar entry one place up (sidebar list only).
+    SidebarMoveUp,
+    /// Moves the selected sidebar entry one place down (sidebar list only).
+    SidebarMoveDown,
 }
 
 /// TOML has no null, so an unbound key (`None`) is stored as an empty string.
@@ -1123,6 +1127,26 @@ impl Default for Identity {
     }
 }
 
+/// How the sidebar orders folders and connections within a folder.
+/// Folders always come before connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortMode {
+    /// Alphabetical by name (case-insensitive). The default, and what every
+    /// profile without the field shows.
+    #[default]
+    Name,
+    /// The order of `folders` and `connections` in the profile file, as
+    /// arranged by drag and drop or Alt+Up/Down.
+    Manual,
+}
+
+impl SortMode {
+    pub fn is_name(&self) -> bool {
+        *self == SortMode::Name
+    }
+}
+
 /// Current profile file format. 1: user and password flag on the
 /// connection, identities were keys only.
 pub const PROFILE_VERSION: u32 = 2;
@@ -1131,6 +1155,10 @@ pub const PROFILE_VERSION: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Profile {
     pub version: u32,
+    /// Sidebar order. Manual order is the order of the two lists below;
+    /// they keep it in every mode, so switching back loses nothing.
+    #[serde(skip_serializing_if = "SortMode::is_name")]
+    pub sort: SortMode,
     pub folders: Vec<Folder>,
     pub identities: Vec<Identity>,
     pub connections: Vec<Connection>,
@@ -1151,6 +1179,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             version: PROFILE_VERSION,
+            sort: SortMode::Name,
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
@@ -1166,6 +1195,7 @@ impl Default for Profile {
 #[serde(default)]
 struct ProfileFile {
     version: u32,
+    sort: SortMode,
     folders: Vec<Folder>,
     identities: Vec<Identity>,
     connections: Vec<Connection>,
@@ -1178,6 +1208,7 @@ impl Default for ProfileFile {
         Self {
             // A file without a version predates the field: version 1.
             version: 1,
+            sort: SortMode::Name,
             folders: Vec::new(),
             identities: Vec::new(),
             connections: Vec::new(),
@@ -1204,6 +1235,7 @@ impl<'de> Deserialize<'de> for Profile {
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
             version: f.version.max(PROFILE_VERSION),
+            sort: f.sort,
             folders: f.folders,
             identities: f.identities,
             connections: f.connections,

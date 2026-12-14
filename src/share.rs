@@ -70,8 +70,9 @@ const T_RANGE: RangeInclusive<u32> = 1..=10;
 const P_RANGE: RangeInclusive<u32> = 1..=16;
 
 /// Top-level keys of a profile file; anything else is not a profile.
-const PROFILE_KEYS: [&str; 6] = [
+const PROFILE_KEYS: [&str; 7] = [
     "version",
+    "sort",
     "folders",
     "identities",
     "connections",

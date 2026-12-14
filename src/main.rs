@@ -13,6 +13,7 @@ mod local;
 mod macros;
 mod model;
 mod onboarding;
+mod order;
 mod palette;
 mod platform;
 mod rdp;

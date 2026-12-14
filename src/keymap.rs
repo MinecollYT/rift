@@ -66,6 +66,8 @@ pub mod cmd {
             CopyCommand,
             CommandHistory,
             ShellIntegrationHelp,
+            SidebarMoveUp,
+            SidebarMoveDown,
         ]
     );
 
@@ -241,7 +243,27 @@ const TABLE: &[(Action, [&str; 5])] = &[
         ],
     ),
     (Action::ShellIntegrationHelp, ["", "", "", "", ""]),
+    // Rift's own, only while the sidebar list has the focus (see
+    // [`context`]); there they win over the pane focus keys.
+    (
+        Action::SidebarMoveUp,
+        ["alt-up", "alt-up", "alt-up", "alt-up", "alt-up"],
+    ),
+    (
+        Action::SidebarMoveDown,
+        ["alt-down", "alt-down", "alt-down", "alt-down", "alt-down"],
+    ),
 ];
+
+/// Key context an action is bound in (`None` = everywhere). A binding in a
+/// context wins over a global one with the same keys while that context
+/// has the focus, so such pairs are no conflict.
+pub fn context(action: Action) -> Option<&'static str> {
+    match action {
+        Action::SidebarMoveUp | Action::SidebarMoveDown => Some("ConnectionList"),
+        _ => None,
+    }
+}
 
 /// Every action with its documented binding in `p`, `None` where the origin
 /// app documents none.
@@ -275,7 +297,7 @@ pub fn effective(settings: &Settings) -> BTreeMap<Action, Option<String>> {
 /// Bindings used by more than one action, as (binding, actions) sorted by
 /// binding. Compared case-insensitively with whitespace collapsed.
 pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Action>)> {
-    let mut by_keys: BTreeMap<String, Vec<Action>> = BTreeMap::new();
+    let mut by_keys: BTreeMap<(String, Option<&str>), Vec<Action>> = BTreeMap::new();
     for (action, keys) in map {
         let Some(keys) = keys else { continue };
         let norm = keys
@@ -284,12 +306,16 @@ pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Act
             .join(" ")
             .to_lowercase();
         if !norm.is_empty() {
-            by_keys.entry(norm).or_default().push(*action);
+            by_keys
+                .entry((norm, context(*action)))
+                .or_default()
+                .push(*action);
         }
     }
     by_keys
         .into_iter()
         .filter(|(_, actions)| actions.len() > 1)
+        .map(|((keys, _), actions)| (keys, actions))
         .collect()
 }
 
@@ -730,6 +756,8 @@ pub fn gpui_action(action: Action) -> Box<dyn gpui::Action> {
         Action::CopyCommand => Box::new(CopyCommand),
         Action::CommandHistory => Box::new(CommandHistory),
         Action::ShellIntegrationHelp => Box::new(ShellIntegrationHelp),
+        Action::SidebarMoveUp => Box::new(SidebarMoveUp),
+        Action::SidebarMoveDown => Box::new(SidebarMoveDown),
     }
 }
 
@@ -811,7 +839,10 @@ fn bind_all(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     for (action, keys) in effective(settings) {
         let Some(keys) = keys else { continue };
         let (strokes, physical) = to_gpui(&keys);
-        match KeyBinding::load(&strokes, gpui_action(action), None, physical, None, cx) {
+        let ctx = context(action).map(|c| {
+            std::rc::Rc::new(gpui::KeyBindingContextPredicate::parse(c).expect("valid context"))
+        });
+        match KeyBinding::load(&strokes, gpui_action(action), ctx, physical, None, cx) {
             Ok(b) => bindings.push(b),
             Err(e) => eprintln!("skipping key binding {keys:?} for {action:?}: {e}"),
         }
@@ -1163,5 +1194,20 @@ mod tests {
         let shifted = |_: &str, shift: bool| shift.then_some('x');
         assert!(altgr_chars("ctrl-alt-q", shifted).is_empty());
         assert_eq!(altgr_chars("ctrl-alt-shift-q", shifted).len(), 1);
+    }
+
+    #[test]
+    fn sidebar_moves_share_alt_arrows_with_pane_focus_without_conflict() {
+        for p in ALL {
+            let map = preset(p);
+            assert_eq!(map[&Action::SidebarMoveUp].as_deref(), Some("alt-up"));
+            assert!(!clashes_with(&map, Action::SidebarMoveUp).contains(&Action::FocusUp));
+        }
+        assert_eq!(context(Action::SidebarMoveDown), Some("ConnectionList"));
+        assert_eq!(context(Action::FocusUp), None);
+        // Two list actions on the same keys still clash.
+        let mut map = preset(KeymapPreset::WindowsTerminal);
+        map.insert(Action::SidebarMoveDown, Some("alt-up".into()));
+        assert!(clashes_with(&map, Action::SidebarMoveUp).contains(&Action::SidebarMoveDown));
     }
 }

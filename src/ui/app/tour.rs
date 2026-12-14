@@ -252,6 +252,53 @@ impl Tour {
         self.wait(cx, 300).await;
     }
 
+    /// Like [`Self::drag`], but releases far away from `to` (over the tab
+    /// area, where nothing takes the drop), so the capture shows the drop
+    /// indicator without changing the demo profile.
+    async fn drag_preview(&self, cx: &mut Cx, from: (f32, f32), to: (f32, f32), name: &str) {
+        let away = (900., 600.);
+        let ev = |pos: (f32, f32)| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(pos.0), px(pos.1)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            })
+        };
+        self.hover(cx, from.0, from.1).await;
+        self.win(cx, |window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(from.0), px(from.1)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        for i in 1..=10 {
+            let f = i as f32 / 10.;
+            let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            self.win(cx, |window, cx| window.dispatch_event(ev(p), cx));
+            self.wait(cx, 40).await;
+        }
+        self.shot(cx, name).await;
+        self.win(cx, |window, cx| {
+            window.dispatch_event(ev(away), cx);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: point(px(away.0), px(away.1)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        self.wait(cx, 300).await;
+    }
+
     /// A synthetic click at window position `(x, y)` (logical pixels).
     async fn click(&self, cx: &mut Cx, x: f32, y: f32, button: MouseButton) {
         let position: Point<Pixels> = point(px(x), px(y));
@@ -432,6 +479,40 @@ impl Tour {
             app.update = None;
             cx.notify();
         });
+        self.reset(cx).await;
+
+        // ---- sidebar drag and drop (released outside: nothing moves) ----
+        // Rows by name: Lab/ (165), broken-jump (210), files-sftp (254),
+        // legacy-ftp (298). Insertion line above files-sftp, then the Lab
+        // folder highlighted as the target.
+        self.drag_preview(cx, (130., 298.), (130., 238.), "06_sidebar_drag_line")
+            .await;
+        self.drag_preview(
+            cx,
+            (130., 254.),
+            (110., 168.),
+            "06_sidebar_drag_into_folder",
+        )
+        .await;
+        // A real drop (manual order starts, toast with Undo), then the
+        // demo profile is put back as it was.
+        if self.wanted("06_") {
+            let before = self.app(cx, |app, _, cx| {
+                crate::order::layout(&app.workspace.read(cx).profile)
+            });
+            self.drag(cx, (130., 298.), (130., 238.), "06_sidebar_drop_hover")
+                .await;
+            self.shot(cx, "06_sidebar_dropped_toast").await;
+            if let Some(before) = before {
+                self.app(cx, |app, _, cx| {
+                    app.workspace.update(cx, |ws, cx| {
+                        let _ = ws.edit_profile(|p| crate::order::restore(p, &before));
+                        cx.notify();
+                    });
+                });
+            }
+            self.win(cx, |window, cx| window.clear_notifications(cx));
+        }
         self.reset(cx).await;
 
         // ---- settings, every page, scrolled through ----
