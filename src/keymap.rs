@@ -69,6 +69,9 @@ pub mod cmd {
         ]
     );
 
+    // Tab and Shift+Tab inside a terminal (see [`super::terminal_bindings`]).
+    gpui::actions!(rift, [TerminalTab, TerminalBackTab]);
+
     /// A macro shortcut was pressed. Bound once per distinct shortcut; the
     /// window picks the macro of the focused session (see `crate::macros`).
     #[derive(Debug, Clone, PartialEq, gpui::Action)]
@@ -774,13 +777,27 @@ pub fn bind(settings: &Settings, cx: &mut App) {
     bind_all(settings, &[], cx);
 }
 
+/// Tab and Shift+Tab in a focused terminal go to the shell. gpui-component
+/// binds them to focus traversal in its `Root` context, and GPUI runs key
+/// bindings before an element's `on_key_down`, so the terminal never saw
+/// Tab. A binding in the deeper `Terminal` context wins over `Root`; the
+/// terminal propagates the action (back to traversal) when it is not the
+/// focused element itself, e.g. while its search bar has the focus.
+pub(crate) fn terminal_bindings() -> [KeyBinding; 2] {
+    [
+        KeyBinding::new("tab", cmd::TerminalTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", cmd::TerminalBackTab, Some("Terminal")),
+    ]
+}
+
 fn bind_all(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if !cx.has_global::<BaseBindings>() {
         let base = cx.key_bindings().borrow().bindings().cloned().collect();
         cx.set_global(BaseBindings(base));
     }
     cx.set_global(BoundKeymap(effective(settings), macro_keys.to_vec()));
-    let mut bindings = Vec::new();
+    // First, so a user shortcut on plain Tab still wins over it.
+    let mut bindings = Vec::from(terminal_bindings());
     // Macro shortcuts first: on an exact clash with an action (the macro
     // editor warns about it) the action, bound later, wins.
     for keys in macro_keys {
@@ -814,6 +831,54 @@ mod tests {
         KeymapPreset::Putty,
         KeymapPreset::Tmux,
     ];
+
+    gpui::actions!(test_root, [RootTab, RootTabPrev]);
+
+    /// The terminal's Tab bindings out-rank gpui-component's `Root` focus
+    /// traversal (same keys, `Root` context) whenever a terminal is in the
+    /// context stack, also below it (search bar input): there the terminal
+    /// propagates and `Root` comes next. Elsewhere only `Root` matches.
+    #[test]
+    fn terminal_tab_beats_root_focus_traversal() {
+        let mut bindings = vec![
+            KeyBinding::new("tab", RootTab, Some("Root")),
+            KeyBinding::new("shift-tab", RootTabPrev, Some("Root")),
+        ];
+        bindings.extend(terminal_bindings());
+        let keymap = gpui::Keymap::new(bindings);
+        let stack = |names: &[&str]| -> Vec<gpui::KeyContext> {
+            names
+                .iter()
+                .map(|n| gpui::KeyContext::parse(n).unwrap())
+                .collect()
+        };
+        let names = |key: &str, ctx: &[gpui::KeyContext]| -> Vec<&'static str> {
+            let stroke = Keystroke::parse_with_os(key, OperatingSystem::Windows).unwrap();
+            keymap
+                .bindings_for_input(&[stroke], ctx)
+                .0
+                .iter()
+                .map(|b| b.action().name())
+                .collect()
+        };
+
+        let term = stack(&["Root", "Rift", "Tabs", "Terminal"]);
+        assert_eq!(
+            names("tab", &term),
+            ["rift::TerminalTab", "test_root::RootTab"]
+        );
+        assert_eq!(
+            names("shift-tab", &term),
+            ["rift::TerminalBackTab", "test_root::RootTabPrev"]
+        );
+        let search = stack(&["Root", "Rift", "Terminal", "TerminalSearch", "Input"]);
+        assert_eq!(names("tab", &search)[0], "rift::TerminalTab");
+        let form = stack(&["Root", "Rift", "Dialog"]);
+        assert_eq!(names("tab", &form), ["test_root::RootTab"]);
+        assert_eq!(names("shift-tab", &form), ["test_root::RootTabPrev"]);
+        // Ctrl+Tab is no focus traversal; it stays free for the tab switch.
+        assert!(names("ctrl-tab", &term).is_empty());
+    }
 
     fn parse_all(binding: &str) -> Vec<Keystroke> {
         let (strokes, _) = to_gpui(binding);

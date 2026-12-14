@@ -1185,6 +1185,23 @@ impl TerminalView {
         }
     }
 
+    /// Tab / Shift+Tab bound in the `Terminal` context (see
+    /// `keymap::terminal_bindings`): sent to the shell when the terminal
+    /// itself has the focus, else left to focus traversal (search bar,
+    /// prompts, a disconnected pane's buttons).
+    fn tab_key(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() || !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let bytes = if back {
+            b"\x1b[Z".to_vec()
+        } else {
+            vec![b'\t']
+        };
+        self.send(bytes, cx);
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         if self.gutter_click(ev, cx) {
@@ -2053,6 +2070,14 @@ impl Render for TerminalView {
             .py_1p5()
             .cursor_text()
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(
+                cx.listener(|this, _: &cmd::TerminalTab, window, cx| {
+                    this.tab_key(false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &cmd::TerminalBackTab, window, cx| {
+                this.tab_key(true, window, cx)
+            }))
             // In the search bar or a prompt, Copy and Paste go to its field.
             .on_action(cx.listener(|this, _: &cmd::Copy, window, cx| {
                 if this.focus.is_focused(window) {
