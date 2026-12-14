@@ -993,7 +993,7 @@ impl RiftApp {
         let widgets = cx.new(|cx| WidgetHub::new(workspace.clone(), window, cx));
         let side_area = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::Sidebar, cx));
         sidebar.update(cx, |s, cx| s.set_widgets(side_area.into(), cx));
-        // Only a timer until the setting is on; no network on startup.
+        // Only a timer until the setting is on; checks start after the first frame.
         let reach = cx.new(|cx| super::reach::Reachability::new(workspace.clone(), window, cx));
         sidebar.update(cx, |s, cx| s.set_reachability(reach, cx));
         let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));

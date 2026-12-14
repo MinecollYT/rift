@@ -1221,27 +1221,34 @@ impl SidebarView {
     }
 }
 
-/// Green or red dot after a connection's name: reachable or not.
+/// Dot after a connection's name: green reachable, red not, a hollow grey
+/// ring while the first answer is out.
 fn reach_dot(
     row: gpui::Stateful<gpui::Div>,
     id: Uuid,
-    up: bool,
+    reach: super::reach::Reach,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
+    use super::reach::Reach;
     let theme = cx.theme();
-    let (color, label) = if up {
-        (theme.success, t!("tools.reach.up").to_string())
+    let (color, label) = match reach {
+        Reach::Up => (theme.success, t!("tools.reach.up")),
+        Reach::Down => (theme.danger, t!("tools.reach.down")),
+        Reach::Checking => (theme.muted_foreground, t!("tools.reach.checking")),
+    };
+    let label = label.to_string();
+    let dot = div()
+        .id(("conn-reach", id.as_u64_pair().0))
+        .flex_none()
+        .size(px(8.))
+        .rounded_full();
+    let dot = if reach == Reach::Checking {
+        dot.border_1().border_color(color)
     } else {
-        (theme.danger, t!("tools.reach.down").to_string())
+        dot.bg(color)
     };
     row.child(
-        div()
-            .id(("conn-reach", id.as_u64_pair().0))
-            .flex_none()
-            .size(px(8.))
-            .rounded_full()
-            .bg(color)
-            .aria_label(label.clone())
+        dot.aria_label(label.clone())
             .tooltip(move |window, cx| crate::ui::menu::tip(label.clone())(window, cx)),
     )
 }

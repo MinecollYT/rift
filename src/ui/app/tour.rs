@@ -394,7 +394,7 @@ impl Tour {
         self.wait(cx, 400).await;
         let ids = self.app(cx, seed).unwrap();
         self.wait(cx, 2500).await;
-        // Reachability dots: the first round starts a tick after launch.
+        // Reachability dots: wait for the first pass to finish.
         for _ in 0..60 {
             let ready = self.app(cx, |app, _, cx| app.sidebar.read(cx).tour_reach_ready(cx));
             if ready != Some(false) {
