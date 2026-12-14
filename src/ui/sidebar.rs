@@ -311,26 +311,6 @@ pub fn move_choices(p: &Profile, id: Uuid) -> Vec<(Uuid, usize, String)> {
         .collect()
 }
 
-/// Removes a folder. Its subfolders and connections move up to its parent,
-/// so deleting a folder never deletes connections.
-pub fn delete_folder(p: &mut Profile, id: Uuid) {
-    let Some(ix) = p.folders.iter().position(|f| f.id == id) else {
-        return;
-    };
-    let parent = effective_parents(p)[&id];
-    p.folders.remove(ix);
-    for f in &mut p.folders {
-        if f.parent == Some(id) {
-            f.parent = parent;
-        }
-    }
-    for c in &mut p.connections {
-        if c.folder == Some(id) {
-            c.folder = parent;
-        }
-    }
-}
-
 /// Copy of a connection with a new id and `suffix` appended to the name.
 pub fn duplicate_of(conn: &Connection, suffix: &str) -> Connection {
     Connection {
@@ -394,6 +374,49 @@ impl Render for RowGhost {
 /// Toast id of the "moved, undo" notification (a new move replaces it).
 struct MoveToast;
 
+/// Toast ids of the "deleted, undo" notifications (one per delete).
+struct DeleteToast;
+
+/// Deleted connections whose saved secrets stay in Credential Manager
+/// while their Undo toast is up: (toast number, connection id). The
+/// secrets go when the toast closes without Undo, when the sidebar goes
+/// away (window closed) or when the app quits. Only ids are kept, never a
+/// secret value.
+// ponytail: a crash (or kill) while a delete toast is up leaves that one
+// connection's secrets in Credential Manager without an owner. Nothing
+// reads them again (the id is gone from every profile); `--purge-secrets`
+// (uninstaller) removes them. Persisting the ids for a startup sweep was
+// not worth it for at most one connection per crash.
+#[derive(Clone, Default)]
+struct PendingSecrets(Rc<RefCell<Vec<(usize, Uuid)>>>);
+
+impl PendingSecrets {
+    fn add(&self, toast: usize, id: Uuid) {
+        self.0.borrow_mut().push((toast, id));
+    }
+
+    /// Takes the entry of `toast` (Undo keeps the secrets).
+    fn take(&self, toast: usize) -> Option<Uuid> {
+        let mut v = self.0.borrow_mut();
+        let ix = v.iter().position(|(t, _)| *t == toast)?;
+        Some(v.remove(ix).1)
+    }
+
+    fn take_all(&self) -> Vec<Uuid> {
+        self.0.borrow_mut().drain(..).map(|(_, id)| id).collect()
+    }
+}
+
+/// Deletes every saved secret of these connections. Blocking (Credential
+/// Manager): call off the UI thread.
+fn delete_secrets(ids: &[Uuid]) {
+    for id in ids {
+        if let Err(e) = crate::secrets::delete_all(*id) {
+            eprintln!("could not delete saved secrets: {e:#}");
+        }
+    }
+}
+
 /// What the sidebar asks the window to do.
 pub enum SidebarEvent {
     /// Open these connections at `place` (each in its own tab, or next to
@@ -448,6 +471,10 @@ pub struct SidebarView {
     autoscroll: Option<Task<()>>,
     /// Collapsed folder a drag hovers, opened after [`EXPAND_AFTER`].
     expand: Option<(Uuid, Task<()>)>,
+    /// Secrets of deleted connections kept for Undo.
+    pending_secrets: PendingSecrets,
+    /// Number of the next delete toast.
+    next_delete: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -463,7 +490,28 @@ impl SidebarView {
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.search").to_string()));
+        let pending_secrets = PendingSecrets::default();
+        // Deferred secret deletes still happen when the window closes or
+        // the app quits while a delete toast is up.
+        cx.on_release({
+            let pending = pending_secrets.clone();
+            move |_, cx| {
+                let ids = pending.take_all();
+                if !ids.is_empty() {
+                    cx.background_spawn(async move { delete_secrets(&ids) })
+                        .detach();
+                }
+            }
+        })
+        .detach();
         let subs = vec![
+            cx.on_app_quit({
+                let pending = pending_secrets.clone();
+                move |_, _| {
+                    let ids = pending.take_all();
+                    async move { delete_secrets(&ids) }
+                }
+            }),
             cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::Change => this.rebuild(cx),
@@ -505,6 +553,8 @@ impl SidebarView {
             scroll_dir: 0.,
             autoscroll: None,
             expand: None,
+            pending_secrets,
+            next_delete: 0,
             _subs: subs,
         };
         this.rebuild(cx);
@@ -1194,25 +1244,103 @@ impl SidebarView {
         });
     }
 
+    /// Deletes the entry, saves and offers Undo in a toast. Secrets of own
+    /// credentials belong to the connection: they are only deleted once the
+    /// deletion is on disk and the toast closed without Undo (see
+    /// [`PendingSecrets`]); Credential Manager calls are slow, so off the UI
+    /// thread.
     fn delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
-        match *row {
-            Row::Folder { id, .. } => {
-                self.edit(window, cx, |p| delete_folder(p, id));
-            }
-            Row::Conn { id, .. } => {
-                // Secrets of own credentials belong to the connection. Only
-                // drop them once the deletion is on disk; Credential Manager
-                // calls are slow, so off the UI thread.
-                if self.edit(window, cx, |p| p.connections.retain(|c| c.id != id)) {
-                    crate::ssh::key_cache::forget(id);
-                    cx.background_spawn(async move {
-                        if let Err(e) = crate::secrets::delete_all(id) {
-                            eprintln!("could not delete saved secrets: {e:#}");
-                        }
+        let id = match *row {
+            Row::Folder { id, .. } | Row::Conn { id, .. } => id,
+        };
+        let profile_name = self.workspace.read(cx).profile_name.clone();
+        let mut removed = None;
+        if !self.edit(window, cx, |p| removed = order::remove(p, id)) {
+            return;
+        }
+        let Some(removed) = removed else {
+            return;
+        };
+        let toast = self.next_delete;
+        self.next_delete += 1;
+        if let Some(conn) = removed.connection() {
+            // Decrypted keys never outlive the connection in memory; Undo
+            // reads them from Credential Manager again.
+            crate::ssh::key_cache::forget(conn);
+            self.pending_secrets.add(toast, conn);
+        }
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.rebuild(cx);
+        let message = t!("sidebar.deleted", name = removed.name()).to_string();
+        let this = cx.entity().downgrade();
+        let pending = self.pending_secrets.clone();
+        let note = Notification::new()
+            .id1::<DeleteToast>(toast)
+            .message(message)
+            .action(move |_, _, cx| {
+                let (this, removed) = (this.clone(), removed.clone());
+                let profile_name = profile_name.clone();
+                let note = cx.entity().downgrade();
+                Button::new(("sidebar-undo-delete", toast))
+                    .outline()
+                    .small()
+                    .label(t!("sidebar.undo").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.undo_delete(toast, &profile_name, &removed, window, cx)
+                        })
+                        .ok();
+                        note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
                     })
-                    .detach();
+            })
+            // Closed without Undo (timeout, close button, replaced): the
+            // connection's secrets go now.
+            .on_close(move |_, cx| {
+                if let Some(id) = pending.take(toast) {
+                    cx.background_spawn(async move { delete_secrets(&[id]) })
+                        .detach();
                 }
+            })
+            // An action turns autohide off; a delete toast still goes away.
+            .autohide(true);
+        window.push_notification(note, cx);
+    }
+
+    /// Undo of delete number `toast`: puts the entry back, only in the
+    /// profile it was deleted from and only while its secrets are still
+    /// kept. If that fails, the secrets go when the toast closes.
+    fn undo_delete(
+        &mut self,
+        toast: usize,
+        profile_name: &str,
+        removed: &order::Removed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.workspace.read(cx);
+        if ws.profile_name != profile_name || !ws.profile_writable() {
+            return;
+        }
+        let conn = removed.connection();
+        if conn.is_some()
+            && !self
+                .pending_secrets
+                .0
+                .borrow()
+                .iter()
+                .any(|(t, _)| *t == toast)
+        {
+            return;
+        }
+        let mut back = false;
+        if self.edit(window, cx, |p| back = order::put_back(p, removed)) && back {
+            if conn.is_some() {
+                self.pending_secrets.take(toast);
             }
+            self.rebuild(cx);
+            self.select(removed.id(), cx);
         }
     }
 
@@ -2804,11 +2932,11 @@ mod tests {
     fn delete_folder_moves_content_to_parent() {
         let mut p = tree();
         let (db, prod) = (p.folders[0].id, p.folders[1].id);
-        delete_folder(&mut p, db);
+        order::remove(&mut p, db).unwrap();
         assert_eq!(p.folders.len(), 1);
         assert_eq!(p.connections.len(), 3);
         assert_eq!(p.connections[2].folder, Some(prod));
-        delete_folder(&mut p, prod);
+        order::remove(&mut p, prod).unwrap();
         assert!(p.folders.is_empty());
         assert!(p.connections.iter().all(|c| c.folder.is_none()));
     }
@@ -2928,6 +3056,7 @@ mod tests {
             "sidebar.moved",
             "sidebar.moved_manual",
             "sidebar.undo",
+            "sidebar.deleted",
             "sidebar.move_to_folder",
             "action.sidebar_move_up",
         ] {
