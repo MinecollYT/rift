@@ -191,7 +191,9 @@ pub fn known_hosts_path() -> PathBuf {
     sys::home_dir().join(".ssh").join("known_hosts")
 }
 
-fn exe_dir() -> Option<PathBuf> {
+/// Folder of `rift.exe` (the install folder; the installer puts the license
+/// files next to it).
+pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
         .parent()

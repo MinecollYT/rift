@@ -19,6 +19,7 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
     img, prelude::FluentBuilder as _, px, rgb,
 };
+use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
@@ -1048,7 +1049,6 @@ enum Control {
     Text(Get<String>, Set<String>),
     /// Any element (buttons, custom inputs).
     Element(ElementFn),
-    None,
 }
 
 struct Row {
@@ -1345,7 +1345,6 @@ fn render_control(
 ) -> AnyElement {
     let m = m.clone();
     match control {
-        Control::None => div().into_any_element(),
         Control::Element(f) => f(window, cx),
         Control::Switch(get, set) => {
             let on = get(m.read(cx).settings(cx));
@@ -2618,13 +2617,19 @@ fn about_page(m: &Entity<SettingsModel>) -> Page {
                 "license",
                 IconName::FileText,
                 "settings.about.license",
-                Control::None,
+                open_install_file("open-license", "LICENSE.txt"),
             ))
             .row(Row::new(
                 "third-party",
                 IconName::BookOpen,
                 "settings.about.third_party",
-                Control::None,
+                open_install_file("open-third-party", "THIRD_PARTY.md"),
+            ))
+            .row(Row::new(
+                "third-party-texts",
+                IconName::BookOpen,
+                "settings.about.third_party_texts",
+                open_install_file("open-third-party-texts", "THIRD_PARTY_LICENSES.txt"),
             ))
             .row(Row::new(
                 "show-welcome",
@@ -2641,6 +2646,30 @@ fn about_page(m: &Entity<SettingsModel>) -> Page {
                 })),
             )),
     ])
+}
+
+/// "Open" button for a file the installer puts next to `rift.exe` (license
+/// texts). Opens it in the default app; a toast if it is missing (dev builds).
+fn open_install_file(id: &'static str, file: &'static str) -> Control {
+    Control::Element(element(move |_, _| {
+        let path = crate::platform::exe_dir().map(|d| d.join(file));
+        let shown = path
+            .as_ref()
+            .map_or_else(|| file.to_string(), |p| p.display().to_string());
+        Button::new(id)
+            .label(t!("settings.about.open").to_string())
+            .tooltip(shown.clone())
+            .on_click(move |_: &ClickEvent, window, cx| {
+                match path.as_deref().filter(|p| p.is_file()) {
+                    Some(p) => cx.open_with_system(p),
+                    None => window.push_notification(
+                        t!("settings.about.file_missing", path = shown).to_string(),
+                        cx,
+                    ),
+                }
+            })
+            .into_any_element()
+    }))
 }
 
 // ---- Windows Hello ----
