@@ -88,7 +88,7 @@ struct Cx<'a> {
 }
 
 /// Whether `code` is worth a look at all. Ctrl+C and crashes are not typos.
-fn failed(code: Option<i32>) -> bool {
+pub fn failed(code: Option<i32>) -> bool {
     /// Ctrl+C on Windows (`STATUS_CONTROL_C_EXIT`).
     const CTRL_C: i32 = 0xC000_013A_u32 as i32;
     !matches!(

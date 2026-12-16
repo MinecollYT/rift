@@ -117,6 +117,9 @@ pub struct OpenPrompt {
     pub id: u64,
     /// The cursor is where the input begins and nothing was entered yet.
     pub untouched: bool,
+    /// The cursor's column, and its row on a screen that is not scrolled back.
+    pub col: usize,
+    pub row: usize,
 }
 
 /// A command that just finished (for notifications and the history).
@@ -125,6 +128,8 @@ pub struct Finished {
     pub id: u64,
     pub command: String,
     pub exit: Option<i32>,
+    /// When it started, `None` if the shell does not say.
+    pub started: Option<Instant>,
     pub duration: Option<Duration>,
     /// Belongs in this connection's command history: from Rift's own
     /// snippet (nonce) or, without one, not from a nested shell.
@@ -460,6 +465,7 @@ impl Blocks {
             id: b.id,
             command: b.command.clone(),
             exit: code,
+            started: b.started,
             duration: b.started.map(|s| s.elapsed()),
             record,
         });
@@ -476,9 +482,12 @@ impl Blocks {
         let (rows, column) = b.input_at?;
         let marker = self.find(b.id, Kind::Prompt)?;
         let start = Point::new(marker.line + rows, column);
+        let cursor = cursor_point(term);
         Some(OpenPrompt {
             id: b.id,
-            untouched: cursor_point(term) == start,
+            untouched: cursor == start,
+            col: cursor.column.0,
+            row: cursor.line.0.max(0) as usize,
         })
     }
 

@@ -21,6 +21,7 @@ use super::TerminalView;
 use crate::model::{Settings, ShellIntegration};
 use crate::shell_integration::READY;
 use crate::term::blocks::{Finished, Phase, Span};
+use crate::term::correction::Correction;
 use crate::term::history;
 use crate::term::input as keys;
 use crate::term::setup::Setup;
@@ -40,12 +41,15 @@ pub(super) struct ShellUi {
     pub(super) session: u64,
     /// Automatic setup of the current session; holds input while it runs.
     pub(super) setup: Setup,
+    /// Correction offered for the last failed command, and the search for it.
+    pub(super) correction: Correction,
+    pub(super) correction_task: Option<Task<()>>,
     /// Block under the mouse (hover badge).
     hovered: Option<u64>,
     /// Block under the last right click (context menu target).
     menu_block: Option<u64>,
     /// Blocks and view of the last frame.
-    spans: Vec<Span>,
+    pub(super) spans: Vec<Span>,
     view_top: Line,
     /// Output generation when the current session began.
     pub(super) generation: u64,
@@ -61,6 +65,8 @@ impl ShellUi {
             command_in_system: settings.command_in_system_notifications,
             session: history::new_session(),
             setup: Setup::off(),
+            correction: Correction::new(settings.suggest_corrections),
+            correction_task: None,
             hovered: None,
             menu_block: None,
             spans: Vec::new(),
@@ -133,10 +139,11 @@ impl TerminalView {
         };
         self.shell.notify_secs = settings.command_notify_secs;
         self.shell.command_in_system = settings.command_in_system_notifications;
+        self.shell.correction.enabled = settings.suggest_corrections;
     }
 
     /// Key of this tab's connection in the command history.
-    fn history_key(&self) -> String {
+    pub(super) fn history_key(&self) -> String {
         match (&self.target, &self.local) {
             (Some(t), _) => history::connection_key(t.conn.id),
             (None, Some(l)) => history::local_key(&l.title),
@@ -341,8 +348,10 @@ impl TerminalView {
             let key = self.history_key();
             for f in &finished {
                 if f.record {
-                    history::add(&key, self.shell.session, &f.command);
+                    let worked = f.exit == Some(0);
+                    history::add(&key, self.shell.session, &f.command, worked);
                 }
+                self.correct(f, cx);
                 self.notify_finished(f, window, cx);
             }
         }
@@ -581,6 +590,8 @@ impl TerminalView {
         }
         let mut out = self.shell.setup.tick(&mut self.term.ui(), Instant::now());
         if !out.is_empty() {
+            // Held input counts as typed now, when the shell gets it.
+            self.shell.correction.input(&out, Instant::now());
             self.session.write(std::mem::take(&mut *out));
         }
     }
@@ -590,6 +601,9 @@ impl TerminalView {
     pub(super) fn stop_shell_setup(&mut self) {
         self.shell.setup_task = None;
         self.shell.setup.cancel();
+        // The correction belonged to the same session.
+        self.shell.correction_task = None;
+        self.shell.correction.clear();
     }
 
     /// Says that typed input is waiting for the setup, so a slow login does

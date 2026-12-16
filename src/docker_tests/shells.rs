@@ -8,6 +8,8 @@ use super::*;
 use crate::shell_integration::READY;
 use crate::term::blocks::Finished;
 use crate::term::core::TermCore;
+use crate::term::correction::Correction;
+use crate::term::fix::{self, Failed};
 use crate::term::setup::Setup;
 
 /// A logged-in terminal whose setup is running.
@@ -197,6 +199,66 @@ async fn docker_shell_secret_question_at_login_is_left_alone() {
             assert!(!history.contains(trace), "{wait_ms}: {history}");
             assert!(!s.screen().contains(trace), "{wait_ms}:\n{}", s.screen());
         }
+        s.live.close().await;
+    }
+}
+
+/// The way of a correction from the typo to the prompt: it shows at the empty
+/// prompt of each shell, and Tab only types it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_correction_lands_at_the_prompt() {
+    let env = env();
+    for user in ["bash", "zsh", "fish"] {
+        let mut s = Shell::login(user, &env).await;
+        s.until("the setup", |s| !s.setup.active()).await;
+        let mut correction = Correction::new(true);
+        correction.input(b"gti status\r", Clock::now());
+        s.key(b"gti status\r");
+        s.until("the typo", |s| !s.finished.is_empty()).await;
+        let f = s.finished.remove(0);
+        assert!(correction.finished(&f), "{user}");
+        let output = s
+            .term
+            .spans()
+            .into_iter()
+            .find(|span| span.id == f.id)
+            .and_then(|span| span.output)
+            .map(|(from, to)| s.term.rows_text(from, to))
+            .unwrap_or_default();
+        let found = fix::suggest(&Failed {
+            command: &f.command,
+            exit: f.exit,
+            output: &output,
+            history: &[],
+            shell: fix::Shell::Unknown,
+        });
+        correction.found(f.id, found.into_iter().next());
+        // The shell draws its prompt in several steps, wait until it is done.
+        let rest = Clock::now() + Duration::from_millis(500);
+        s.until("the prompt", |_| Clock::now() >= rest).await;
+        let prompt = s.term.open_prompt();
+        let now = Clock::now();
+        let shown = correction.visible(prompt.as_ref(), now);
+        assert!(
+            shown.is_some_and(|f| f.command == "git status"),
+            "{user}: {prompt:?} {output:?}\n{}",
+            s.screen()
+        );
+        let typed = correction
+            .tab(
+                prompt.as_ref(),
+                s.term.bracketed_paste(),
+                now + Duration::from_millis(300),
+            )
+            .expect("Tab takes it");
+        s.key(&typed);
+        s.until("the typed command", |s| s.screen().ends_with("git status"))
+            .await;
+        // It stays there: nothing ran.
+        let rest = Clock::now() + Duration::from_millis(500);
+        s.until("a moment", |_| Clock::now() >= rest).await;
+        assert!(s.finished.is_empty(), "{user}");
         s.live.close().await;
     }
 }

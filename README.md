@@ -185,6 +185,9 @@ the output into command blocks:
 - Ctrl+Up / Ctrl+Down jumps between prompts. Copy a command or its output from the right-click menu,
   the palette or a key.
 - Command history picker (Ctrl+Shift+R): Enter inserts, Shift+Enter runs. Kept in memory only.
+- Corrections for failed commands: after `gti status` a small `git status` appears next to the cursor.
+  Tab or a click inserts it, Esc or typing on hides it; it never runs by itself. Worked out on your
+  PC from built-in rules (inspired by [thefuck](https://github.com/nvbn/thefuck)), can be switched off.
 - A notification when a long command (default 10 s) finishes while its tab is out of view; a click
   focuses the pane.
 - Setup, globally and per connection: Automatic (default; Rift sends a small one-line script into the

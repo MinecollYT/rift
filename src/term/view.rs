@@ -47,6 +47,7 @@ use crate::ssh::{
 };
 use crate::ui::notice::{self, Tone};
 
+mod correction;
 mod search_bar;
 mod shell_ui;
 
@@ -1102,7 +1103,10 @@ impl TerminalView {
     /// while shell integration is being set up the input is held, and what is
     /// written past the hold could end up in the setup line. Replies of the
     /// terminal itself are no user input and go out directly.
+    /// It also hides the correction of the last command, which is only meant
+    /// for an untouched prompt.
     fn write_input(&mut self, bytes: Vec<u8>) {
+        self.shell.correction.input(&bytes, Instant::now());
         let mut now = self.shell.setup.input(bytes, Instant::now());
         if !now.is_empty() {
             self.session.write(std::mem::take(&mut *now));
@@ -1193,6 +1197,11 @@ impl TerminalView {
                 _ => {}
             }
         }
+        // Esc without modifiers hides a visible correction and ends there.
+        if key.key == "escape" && !m.modified() && self.correction_esc(cx) {
+            cx.stop_propagation();
+            return;
+        }
         let app_cursor = self.term.app_cursor.load(Ordering::Relaxed);
         if let Some(bytes) = keys::key_to_bytes(key, app_cursor) {
             self.send(bytes, cx);
@@ -1207,6 +1216,10 @@ impl TerminalView {
     fn tab_key(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.connected() || !self.focus.is_focused(window) {
             cx.propagate();
+            return;
+        }
+        // Tab takes a visible correction, otherwise it is the shell's.
+        if !back && self.correction_tab(cx) {
             return;
         }
         let bytes = if back {
@@ -2071,6 +2084,7 @@ impl Render for TerminalView {
         let sticky = self.render_sticky(cx);
         let badge = self.render_hover_badge(cx);
         let setup_hint = self.render_setup_hint(cx);
+        let correction = self.render_correction(cx);
         let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
         let log_error = self.render_log_error(cx);
@@ -2146,6 +2160,7 @@ impl Render for TerminalView {
             .child(grid)
             .children(sticky)
             .children(badge)
+            .children(correction)
             .children(setup_hint)
             .children(search)
             .children(overlay)

@@ -199,6 +199,10 @@ und macht aus der Ausgabe Befehlsblöcke:
   kopierst du über das Kontextmenü, die Palette oder eine Taste.
 - Befehlsverlauf (Strg+Umschalt+R): Enter fügt ein, Umschalt+Enter führt aus. Liegt nur im
   Arbeitsspeicher.
+- Korrekturen für fehlgeschlagene Befehle: Nach `gti status` erscheint klein `git status` neben dem
+  Cursor. Tab oder ein Klick fügt es ein, Esc oder Weitertippen blendet es aus; von selbst läuft nie
+  etwas. Das passiert auf deinem PC mit eingebauten Regeln (angelehnt an
+  [thefuck](https://github.com/nvbn/thefuck)) und ist abschaltbar.
 - Eine Benachrichtigung, wenn ein langer Befehl (Standard 10 s) fertig wird, während sein Tab nicht
   sichtbar ist; ein Klick holt den Bereich in den Fokus.
 - Einrichtung, global und pro Verbindung: Automatisch (Standard; Rift schickt nach dem Login für bash,
