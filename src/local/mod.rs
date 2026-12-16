@@ -9,6 +9,7 @@ pub mod pty;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{App, Global, Task};
 use rust_i18n::t;
@@ -122,10 +123,7 @@ pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> 
             if !found.wsl.contains(name) {
                 return None;
             }
-            let wsl = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-                .join(r"System32\wsl.exe");
+            let wsl = detect::system32_dir().join("wsl.exe");
             let mut l = builtin(&Some(wsl), &["-d", name, "--cd", "~"])?;
             l.icon = Some(wsl_icon(name));
             Some(l)
@@ -202,6 +200,9 @@ pub fn detect_in_background(cx: &mut App) {
     .detach();
 }
 
+/// How often [`when_detected`] looks whether the running detection has ended.
+const DETECT_POLL: Duration = Duration::from_millis(50);
+
 /// The detection result, running detection first when there is none yet.
 pub fn when_detected(cx: &mut App) -> Task<Arc<Detected>> {
     if let Some(found) = detected(cx) {
@@ -214,7 +215,7 @@ pub fn when_detected(cx: &mut App) -> Task<Arc<Detected>> {
             if let Some(found) = cx.update(|cx| detected(cx)) {
                 return found;
             }
-            executor.timer(std::time::Duration::from_millis(50)).await;
+            executor.timer(DETECT_POLL).await;
         }
     })
 }

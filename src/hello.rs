@@ -24,6 +24,9 @@ use crate::model::Settings;
 const POLL: Duration = Duration::from_secs(5);
 /// A wall clock jump this much longer than [`POLL`] means the PC slept.
 const SLEEP_SLACK: Duration = Duration::from_secs(30);
+/// With `hello_on_start`, the prompt waits this long so the main window is on
+/// screen before the dialog that belongs to it.
+const START_PROMPT_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -127,6 +130,16 @@ impl LockState {
         }
     }
 
+    /// Whether a caller may pass at `now`. A pass counts as activity and
+    /// restarts the idle time.
+    fn pass(&mut self, now: Instant) -> bool {
+        let open = self.open(now);
+        if open {
+            self.touch(now, now);
+        }
+        open
+    }
+
     fn lock(&mut self) {
         self.active = None;
     }
@@ -184,9 +197,7 @@ impl Gate {
     pub fn check(&self) -> Result<(), Denied> {
         let seen = {
             let mut s = self.state();
-            let now = (self.clock)();
-            if s.open(now) {
-                s.touch(now, now);
+            if s.pass((self.clock)()) {
                 return Ok(());
             }
             s.lock();
@@ -195,9 +206,7 @@ impl Gate {
         let _one = self.prompt.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut s = self.state();
-            let now = (self.clock)();
-            if s.open(now) {
-                s.touch(now, now);
+            if s.pass((self.clock)()) {
                 return Ok(());
             }
             // A prompt finished while this call waited: same answer.
@@ -293,20 +302,7 @@ fn start_watcher() {
         .name("rift-hello".into())
         .spawn(|| {
             loop {
-                let mut wall = std::time::SystemTime::now();
-                loop {
-                    std::thread::sleep(POLL);
-                    let now = std::time::SystemTime::now();
-                    let o = Observation {
-                        idle: crate::platform::input_idle_time(),
-                        wall_gap: now.duration_since(wall).unwrap_or_default(),
-                        session_locked: crate::platform::session_locked(),
-                    };
-                    wall = now;
-                    if !gate().observe(o) {
-                        break;
-                    }
-                }
+                watch_until_locked();
                 WATCHING.store(false, Ordering::Release);
                 // Unlocked again between the last look and the store above:
                 // keep watching instead of leaving it unwatched.
@@ -317,6 +313,25 @@ fn start_watcher() {
         });
     if spawned.is_err() {
         WATCHING.store(false, Ordering::Release);
+    }
+}
+
+/// Looks at the PC every [`POLL`] and returns once Rift is locked or Hello was
+/// switched off.
+fn watch_until_locked() {
+    let mut last_look = std::time::SystemTime::now();
+    loop {
+        std::thread::sleep(POLL);
+        let now = std::time::SystemTime::now();
+        let seen = Observation {
+            idle: crate::platform::input_idle_time(),
+            wall_gap: now.duration_since(last_look).unwrap_or_default(),
+            session_locked: crate::platform::session_locked(),
+        };
+        last_look = now;
+        if !gate().observe(seen) {
+            return;
+        }
     }
 }
 
@@ -335,7 +350,7 @@ pub fn start(s: &Settings, window: &gpui::Window, cx: &gpui::App) {
     if s.hello_required && s.hello_on_start {
         let ex = cx.background_executor().clone();
         cx.background_spawn(async move {
-            ex.timer(Duration::from_millis(300)).await;
+            ex.timer(START_PROMPT_DELAY).await;
             let _ = check();
         })
         .detach();

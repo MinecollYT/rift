@@ -111,17 +111,22 @@ fn link_arg(mut args: impl Iterator<Item = String>) -> Option<String> {
         .then_some(first)
 }
 
+/// Deletes every secret Rift stored in Credential Manager. Returns the process
+/// exit code, so the uninstaller can tell whether it worked.
+fn purge_secrets() -> i32 {
+    match secrets::purge_credentials() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("purging credentials failed: {e:#}");
+            1
+        }
+    }
+}
+
 fn main() {
     // Run by the uninstaller when the user chose to remove Rift's data.
     if std::env::args().nth(1).as_deref() == Some("--purge-secrets") {
-        let code = match secrets::purge_credentials() {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("purging credentials failed: {e:#}");
-                1
-            }
-        };
-        std::process::exit(code);
+        std::process::exit(purge_secrets());
     }
     // Started from an ssh:// link: a running Rift of this user takes it.
     // Only then is the pipe touched, so normal starts pay nothing.

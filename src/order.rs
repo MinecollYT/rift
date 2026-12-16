@@ -125,74 +125,86 @@ pub fn move_item(p: &mut Profile, id: Uuid, to: Target) -> Result<bool, MoveErro
     if !is_folder && !p.connections.iter().any(|c| c.id == id) {
         return Err(MoveError::NotFound);
     }
-    if let Target::Into(Some(f)) = to
-        && !parents.contains_key(&f)
-    {
-        return Err(MoveError::NotFound);
+    match to {
+        Target::Into(Some(f)) if !parents.contains_key(&f) => return Err(MoveError::NotFound),
+        Target::Before(t) | Target::After(t) if t == id => return Ok(false),
+        _ => {}
     }
+    let new_parent = if is_folder {
+        folder_destination(p, &parents, id, to)?
+    } else {
+        connection_destination(p, &parents, to)?
+    };
     let before = layout(p);
+    if to.reorders() {
+        make_manual(p);
+    }
+    // Looked up only now: `make_manual` may have sorted the lists.
     if is_folder {
-        let new_parent = match to {
-            Target::Into(parent) => {
-                if parent.is_some_and(|f| is_within(&parents, f, id)) {
-                    return Err(MoveError::IntoItself);
-                }
-                parent
-            }
-            Target::Before(t) | Target::After(t) => {
-                if t == id {
-                    return Ok(false);
-                }
-                let Some(tp) = parents.get(&t) else {
-                    return Err(if p.connections.iter().any(|c| c.id == t) {
-                        MoveError::KindMismatch
-                    } else {
-                        MoveError::NotFound
-                    });
-                };
-                if is_within(&parents, t, id) {
-                    return Err(MoveError::IntoItself);
-                }
-                *tp
-            }
-        };
-        if to.reorders() {
-            make_manual(p);
-        }
         let ix = p.folders.iter().position(|f| f.id == id).expect("checked");
         let mut f = p.folders.remove(ix);
         f.parent = new_parent;
         insert(&mut p.folders, f, to, |f: &Folder| f.id);
     } else {
-        let new_folder = match to {
-            Target::Into(folder) => folder,
-            Target::Before(t) | Target::After(t) => {
-                if t == id {
-                    return Ok(false);
-                }
-                let Some(c) = p.connections.iter().find(|c| c.id == t) else {
-                    return Err(if parents.contains_key(&t) {
-                        MoveError::KindMismatch
-                    } else {
-                        MoveError::NotFound
-                    });
-                };
-                conn_folder(c, &parents)
-            }
-        };
-        if to.reorders() {
-            make_manual(p);
-        }
         let ix = p
             .connections
             .iter()
             .position(|c| c.id == id)
             .expect("checked");
         let mut c = p.connections.remove(ix);
-        c.folder = new_folder;
+        c.folder = new_parent;
         insert(&mut p.connections, c, to, |c: &Connection| c.id);
     }
     Ok(layout(p) != before)
+}
+
+/// The parent folder `id` (a folder) gets when it is moved to `to`. Fails if
+/// that is the folder itself or lies below it, or if the sibling to go next to
+/// is a connection or does not exist.
+fn folder_destination(
+    p: &Profile,
+    parents: &HashMap<Uuid, Option<Uuid>>,
+    id: Uuid,
+    to: Target,
+) -> Result<Option<Uuid>, MoveError> {
+    match to {
+        Target::Into(parent) => {
+            if parent.is_some_and(|f| is_within(parents, f, id)) {
+                return Err(MoveError::IntoItself);
+            }
+            Ok(parent)
+        }
+        Target::Before(t) | Target::After(t) => {
+            let Some(parent) = parents.get(&t) else {
+                return Err(if p.connections.iter().any(|c| c.id == t) {
+                    MoveError::KindMismatch
+                } else {
+                    MoveError::NotFound
+                });
+            };
+            if is_within(parents, t, id) {
+                return Err(MoveError::IntoItself);
+            }
+            Ok(*parent)
+        }
+    }
+}
+
+/// The folder a connection gets when it is moved to `to`. Fails if the sibling
+/// to go next to is a folder or does not exist.
+fn connection_destination(
+    p: &Profile,
+    parents: &HashMap<Uuid, Option<Uuid>>,
+    to: Target,
+) -> Result<Option<Uuid>, MoveError> {
+    match to {
+        Target::Into(folder) => Ok(folder),
+        Target::Before(t) | Target::After(t) => match p.connections.iter().find(|c| c.id == t) {
+            Some(c) => Ok(conn_folder(c, parents)),
+            None if parents.contains_key(&t) => Err(MoveError::KindMismatch),
+            None => Err(MoveError::NotFound),
+        },
+    }
 }
 
 /// Inserts `item` before/after its target, or at the end for `Into`.

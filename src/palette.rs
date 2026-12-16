@@ -153,20 +153,26 @@ pub fn rank(items: &[Item], query: &str, recent: &Recent) -> Vec<usize> {
     {
         hits.retain(|(s, _)| *s >= top - WEAK_GAP);
     }
-    // Entries of one family ("Local shell below: ...") stay together, at
-    // the place of their best member.
+    group_families(items, hits.into_iter().map(|(_, i)| i).collect())
+}
+
+/// Keeps entries of one family together, at the place of their best member. A
+/// family is everything with the same text before `": "` in the label, such as
+/// "Local shell below: PowerShell" and "Local shell below: Ubuntu". `ranked`
+/// holds indexes into `items`, best first; labels without `": "` stay put.
+fn group_families(items: &[Item], ranked: Vec<usize>) -> Vec<usize> {
     let family = |i: usize| items[i].label.split_once(": ").map(|(f, _)| f);
-    let mut out: Vec<usize> = Vec::with_capacity(hits.len());
-    let mut done = vec![false; hits.len()];
-    for a in 0..hits.len() {
+    let mut out: Vec<usize> = Vec::with_capacity(ranked.len());
+    let mut done = vec![false; ranked.len()];
+    for a in 0..ranked.len() {
         if done[a] {
             continue;
         }
-        let fa = family(hits[a].1);
-        for b in a..hits.len() {
-            if !done[b] && (b == a || (fa.is_some() && family(hits[b].1) == fa)) {
+        let fa = family(ranked[a]);
+        for b in a..ranked.len() {
+            if !done[b] && (b == a || (fa.is_some() && family(ranked[b]) == fa)) {
                 done[b] = true;
-                out.push(hits[b].1);
+                out.push(ranked[b]);
             }
         }
     }

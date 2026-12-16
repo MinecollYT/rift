@@ -87,17 +87,7 @@ fn parse(text: &str) -> (Vec<Part>, Vec<String>) {
             let end = rest[1..].find(['}', '{', '\n']).map(|i| i + 1);
             match end.filter(|&i| rest.as_bytes()[i] == b'}') {
                 Some(end) => {
-                    let inner = &rest[1..end];
-                    let part = if let Some(v) = VARS.iter().find(|v| **v == inner) {
-                        Some(Part::Var(v))
-                    } else {
-                        inner
-                            .strip_prefix("input:")
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .map(|l| Part::Input(l.to_string()))
-                    };
-                    match part {
+                    match placeholder(&rest[1..end]) {
                         Some(part) => {
                             if !lit.is_empty() {
                                 parts.push(Part::Text(std::mem::take(&mut lit)));
@@ -127,6 +117,19 @@ fn parse(text: &str) -> (Vec<Part>, Vec<String>) {
     }
     unknown.dedup();
     (parts, unknown)
+}
+
+/// The placeholder whose text between the braces is `inner`, `None` if there is
+/// no such placeholder. Names are case-sensitive.
+fn placeholder(inner: &str) -> Option<Part> {
+    if let Some(v) = VARS.iter().find(|v| **v == inner) {
+        return Some(Part::Var(v));
+    }
+    inner
+        .strip_prefix("input:")
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| Part::Input(l.to_string()))
 }
 
 /// Placeholders in `text` that are not known (shown as a warning in the
@@ -267,38 +270,50 @@ pub fn sent_lines(bytes: &[u8]) -> Vec<Line> {
         if !enter && part.is_empty() {
             break;
         }
-        let body = part.trim_end_matches(' ');
-        let mut segs: Vec<Seg> = Vec::new();
-        for c in body.chars() {
-            let special = is_hidden(c);
-            let shown = if special {
-                escape_char(c)
-            } else {
-                c.to_string()
-            };
-            match segs.last_mut() {
-                Some(s) if s.special == special && !special => {
-                    s.raw.push(c);
-                    s.shown.push_str(&shown);
-                }
-                _ => segs.push(Seg {
-                    raw: c.to_string(),
-                    shown,
-                    special,
-                }),
-            }
-        }
-        let trailing = part.len() - body.len();
-        if trailing > 0 {
-            segs.push(Seg {
-                raw: " ".repeat(trailing),
-                shown: "\u{00b7}".repeat(trailing),
-                special: true,
-            });
-        }
-        lines.push(Line { segs, enter });
+        lines.push(Line {
+            segs: line_segs(part),
+            enter,
+        });
     }
     lines
+}
+
+/// The runs of one preview line (`line` holds no CR). Ordinary characters are
+/// collected into one run; every hidden character gets a run of its own, and
+/// all trailing spaces share one.
+fn line_segs(line: &str) -> Vec<Seg> {
+    let body = line.trim_end_matches(' ');
+    let mut segs: Vec<Seg> = Vec::new();
+    for c in body.chars() {
+        if is_hidden(c) {
+            segs.push(Seg {
+                raw: c.to_string(),
+                shown: escape_char(c),
+                special: true,
+            });
+            continue;
+        }
+        match segs.last_mut() {
+            Some(s) if !s.special => {
+                s.raw.push(c);
+                s.shown.push(c);
+            }
+            _ => segs.push(Seg {
+                raw: c.to_string(),
+                shown: c.to_string(),
+                special: false,
+            }),
+        }
+    }
+    let trailing = line.len() - body.len();
+    if trailing > 0 {
+        segs.push(Seg {
+            raw: " ".repeat(trailing),
+            shown: "\u{00b7}".repeat(trailing),
+            special: true,
+        });
+    }
+    segs
 }
 
 /// True if a preview holds hidden characters (the dialog warns).

@@ -31,6 +31,10 @@ const NAMESPACE: &str = "rift-release";
 const LATEST_URL: &str = "https://api.github.com/repos/MinecollYT/rift/releases/latest";
 const MAX_INSTALLER_BYTES: u64 = 300 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Size limit for the manifest and for the signature (both are a few hundred
+/// bytes).
+const MAX_TEXT_BYTES: u64 = 64 * 1024;
+const USER_AGENT: &str = concat!("rift/", env!("CARGO_PKG_VERSION"));
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Body read budget for the installer download (the 30 s phase timeouts do not cover it).
 const INSTALLER_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -159,7 +163,7 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
     let body = agent(TIMEOUT)
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .call()
         .context("update check failed")?
         .body_mut()
@@ -173,7 +177,7 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
 fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
     let mut resp = agent(body_timeout)
         .get(url)
-        .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .call()
         .with_context(|| format!("download failed: {url}"))?;
     let mut buf = Vec::new();
@@ -242,7 +246,7 @@ pub fn download_to(dir: &Path, rel: &Release) -> Result<Ready> {
     }
     let ready = Ready::at(dir, &rel.version)?;
     let text = |url: &str| -> Result<String> {
-        String::from_utf8(download(url, 64 * 1024, TIMEOUT)?).context("not text")
+        String::from_utf8(download(url, MAX_TEXT_BYTES, TIMEOUT)?).context("not text")
     };
     let manifest = text(&rel.manifest_url)?;
     let sig = text(&rel.sig_url)?;

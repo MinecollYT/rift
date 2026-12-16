@@ -11,6 +11,8 @@ pub const MIN_LEN: usize = 4;
 pub const MAX_LEN: usize = 128;
 pub const MIN_WORDS: usize = 4;
 pub const MAX_WORDS: usize = 12;
+/// Upper bound for the rejection sampling in [`generate_with`].
+const MAX_TRIES: usize = 10_000;
 
 /// EFF short wordlist 1 (1296 words, 4 dice; CC BY 3.0, see THIRD_PARTY.md).
 /// Lines are `1111<TAB>word`.
@@ -90,12 +92,16 @@ impl Options {
         self.length.clamp(MIN_LEN, MAX_LEN)
     }
 
+    fn word_count(&self) -> usize {
+        self.words.clamp(MIN_WORDS, MAX_WORDS)
+    }
+
     /// Entropy in bits: length * log2(pool size). Requiring every class once
     /// lowers it slightly; the difference is far below one bit for sane
     /// lengths. 0 without any class.
     pub fn entropy_bits(&self) -> f64 {
         if self.passphrase {
-            let n = self.words.clamp(MIN_WORDS, MAX_WORDS) as f64;
+            let n = self.word_count() as f64;
             let digit = if self.digits {
                 10f64.log2() + n.log2()
             } else {
@@ -136,7 +142,7 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
     let mut out = Zeroizing::new(String::with_capacity(len * 4));
     // With at least 4 characters and at most 4 classes this ends quickly;
     // the bound only guards against a logic error.
-    for _ in 0..10_000 {
+    for _ in 0..MAX_TRIES {
         out.clear();
         for _ in 0..len {
             out.push(pool[rng.random_range(0..pool.len())]);
@@ -154,7 +160,7 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
 /// Words joined by `-`; capitalized and with one digit if chosen.
 fn passphrase<R: rand::Rng + ?Sized>(opts: &Options, rng: &mut R) -> Zeroizing<String> {
     let list = words();
-    let n = opts.words.clamp(MIN_WORDS, MAX_WORDS);
+    let n = opts.word_count();
     let digit_at = opts.digits.then(|| rng.random_range(0..n));
     let mut out = Zeroizing::new(String::with_capacity(n * 8));
     for i in 0..n {

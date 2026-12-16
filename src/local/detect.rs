@@ -81,13 +81,18 @@ pub fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// `%SystemRoot%\System32`.
+pub fn system32_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+}
+
 /// Looks for every shell. Blocking (file checks, `wsl.exe`); never call it
 /// on the UI thread.
 pub fn detect() -> Detected {
-    let windir = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let system32 = windir.join("System32");
+    let system32 = system32_dir();
     let path = std::env::var("PATH").unwrap_or_default();
     let pwsh = std::env::var_os("ProgramFiles")
         .map(|p| PathBuf::from(p).join(r"PowerShell\7\pwsh.exe"))
@@ -140,24 +145,32 @@ fn list_distros(wsl_exe: &Path) -> Vec<String> {
         let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
         buf
     });
-    let start = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < WSL_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(25))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
+    let status = wait_or_kill(&mut child, WSL_TIMEOUT);
     let out = reader.join().unwrap_or_default();
     match status {
         Some(s) if s.success() => parse_wsl_list(&out),
         _ => Vec::new(),
+    }
+}
+
+/// Waits for `child` to end, at most `timeout`; a child still running then is
+/// killed. `None` if it did not end by itself.
+#[cfg(windows)]
+fn wait_or_kill(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 

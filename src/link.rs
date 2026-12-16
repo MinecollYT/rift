@@ -13,6 +13,8 @@ pub const MAX_LEN: usize = 512;
 const MAX_USER: usize = 64;
 const MAX_HOST: usize = 253;
 const MAX_LABEL: usize = 63;
+const SSH_SCHEME: &str = "ssh://";
+const SFTP_SCHEME: &str = "sftp://";
 
 /// Where to connect, as typed. `None` parts take the settings' defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,9 +78,9 @@ pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
         return Err(ParseError::BadChar);
     }
     if is_link(s) {
-        parse_url(s, 6)
+        parse_url(s, SSH_SCHEME.len())
     } else if is_sftp(s) {
-        parse_url(s, 7).map(|spec| HostSpec { sftp: true, ..spec })
+        parse_url(s, SFTP_SCHEME.len()).map(|spec| HostSpec { sftp: true, ..spec })
     } else if s.contains("://") {
         Err(ParseError::BadUrl)
     } else {
@@ -89,8 +91,8 @@ pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
 /// Whether `s` starts with `sftp://` (case-insensitive). Quick connect
 /// only: Rift registers no `sftp://` handler.
 fn is_sftp(s: &str) -> bool {
-    s.get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("sftp://"))
+    s.get(..SFTP_SCHEME.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(SFTP_SCHEME))
 }
 
 /// `ssh://[user[;params]@]host[:port][/]` (or `sftp://`); `scheme`: the
@@ -252,7 +254,7 @@ impl HostSpec {
     pub fn canonical(&self) -> String {
         let mut s = String::new();
         if self.sftp {
-            s.push_str("sftp://");
+            s.push_str(SFTP_SCHEME);
         }
         if let Some(u) = &self.user {
             s.push_str(u);
@@ -281,7 +283,7 @@ impl HostSpec {
         let user = self.user_or(settings);
         let host = self.host_display();
         let port = self.port_or(settings);
-        let scheme = if self.sftp { "sftp://" } else { "" };
+        let scheme = if self.sftp { SFTP_SCHEME } else { "" };
         if user.is_empty() {
             format!("{scheme}{host}:{port}")
         } else {

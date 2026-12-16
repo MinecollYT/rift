@@ -123,7 +123,7 @@ mod imp {
     fn run(
         launch: &Launch,
         size: (u16, u16),
-        mut commands: mpsc::UnboundedReceiver<Command>,
+        commands: mpsc::UnboundedReceiver<Command>,
         events: &mpsc::Sender<SessionEvent>,
     ) -> ConnectError {
         let mut pty = match tty::new(&options(launch), window_size(size), 0) {
@@ -144,21 +144,7 @@ mod imp {
             return ConnectError::by_user();
         }
 
-        // Commands arrive on a tokio channel; a small task moves them to
-        // this thread and wakes the poller.
-        let (cmd_tx, cmd_rx) = std_mpsc::channel();
-        let waker = poller.clone();
-        crate::ssh::runtime::get().spawn(async move {
-            while let Some(c) = commands.recv().await {
-                if cmd_tx.send(c).is_err() {
-                    break;
-                }
-                let _ = waker.notify();
-            }
-            // Every handle is gone: the view closed.
-            let _ = waker.notify();
-        });
-
+        let cmd_rx = forward_commands(commands, poller.clone());
         let mut buf = vec![0u8; READ_CHUNK];
         let mut pending: Vec<u8> = Vec::new();
         let mut list = Events::with_capacity(NonZeroUsize::new(64).expect("non-zero"));
@@ -167,24 +153,10 @@ mod imp {
             if let Err(e) = poller.wait(&mut list, None)
                 && e.kind() != std::io::ErrorKind::Interrupted
             {
-                break 'run ConnectError::new(ErrorKind::ConnectionLost, t!("local.io_error"))
-                    .detail(t!("ssh.detail.error"), e);
+                break 'run io_failed(e);
             }
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Command::Write(bytes)) => pending.extend_from_slice(&bytes),
-                    Ok(Command::Resize(c, r)) => pty.on_resize(window_size((c, r))),
-                    Ok(Command::Exec(_, reply)) | Ok(Command::ExecInput(_, _, reply)) => {
-                        let _ = reply.send(Err(ExecError::NotConnected));
-                    }
-                    Ok(Command::Sftp(reply)) => {
-                        let _ = reply.send(Err(ExecError::NotConnected));
-                    }
-                    Ok(Command::Close) | Err(std_mpsc::TryRecvError::Disconnected) => {
-                        break 'run ConnectError::by_user();
-                    }
-                    Err(std_mpsc::TryRecvError::Empty) => break,
-                }
+            if !take_commands(&cmd_rx, &mut pty, &mut pending) {
+                break 'run ConnectError::by_user();
             }
             for ev in list.iter() {
                 match ev.key {
@@ -206,21 +178,8 @@ mod imp {
                 }
             }
             // Input: as much as the pipe takes now, the rest when writable.
-            while !pending.is_empty() {
-                match pty.writer().write(&pending) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        pending.drain(..n);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        break 'run ConnectError::new(
-                            ErrorKind::ConnectionLost,
-                            t!("local.io_error"),
-                        )
-                        .detail(t!("ssh.detail.error"), e);
-                    }
-                }
+            if let Err(e) = write_pending(&mut pty, &mut pending) {
+                break 'run io_failed(e);
             }
             let want_write = !pending.is_empty();
             if want_write != interest.writable {
@@ -232,6 +191,75 @@ mod imp {
         // Closing the pseudo console ends the shell (and what runs in it).
         drop(pty);
         reason
+    }
+
+    /// The reason when reading, writing or waiting on the PTY itself failed.
+    fn io_failed(e: std::io::Error) -> ConnectError {
+        ConnectError::new(ErrorKind::ConnectionLost, t!("local.io_error"))
+            .detail(t!("ssh.detail.error"), e)
+    }
+
+    /// Commands arrive on a tokio channel, but the PTY thread sleeps in
+    /// `poller`. A small task moves each command to a channel that thread can
+    /// read without blocking and wakes it up. When every handle to the session
+    /// is gone (the view closed), the returned channel disconnects.
+    fn forward_commands(
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        poller: Arc<Poller>,
+    ) -> std_mpsc::Receiver<Command> {
+        let (tx, rx) = std_mpsc::channel();
+        crate::ssh::runtime::get().spawn(async move {
+            while let Some(c) = commands.recv().await {
+                if tx.send(c).is_err() {
+                    break;
+                }
+                let _ = poller.notify();
+            }
+            // Every handle is gone: the view closed.
+            let _ = poller.notify();
+        });
+        rx
+    }
+
+    /// Handles every command waiting in `commands`: input is appended to
+    /// `pending`, a resize goes to the console at once. `false` when the view
+    /// closed the session or is gone.
+    fn take_commands(
+        commands: &std_mpsc::Receiver<Command>,
+        pty: &mut tty::Pty,
+        pending: &mut Vec<u8>,
+    ) -> bool {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Write(bytes)) => pending.extend_from_slice(&bytes),
+                Ok(Command::Resize(c, r)) => pty.on_resize(window_size((c, r))),
+                // A local shell has no server to run extra commands or SFTP on.
+                Ok(Command::Exec(_, reply)) | Ok(Command::ExecInput(_, _, reply)) => {
+                    let _ = reply.send(Err(ExecError::NotConnected));
+                }
+                Ok(Command::Sftp(reply)) => {
+                    let _ = reply.send(Err(ExecError::NotConnected));
+                }
+                Ok(Command::Close) | Err(std_mpsc::TryRecvError::Disconnected) => return false,
+                Err(std_mpsc::TryRecvError::Empty) => return true,
+            }
+        }
+    }
+
+    /// Writes as much of `pending` as the pipe takes right now and removes it
+    /// from the buffer. What is left goes out once the pipe is writable again.
+    fn write_pending(pty: &mut tty::Pty, pending: &mut Vec<u8>) -> std::io::Result<()> {
+        while !pending.is_empty() {
+            match pty.writer().write(pending) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending.drain(..n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Reads what the shell wrote so far and sends it on. `false` when the
