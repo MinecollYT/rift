@@ -88,7 +88,8 @@ fn cred_lock() -> Option<cred_mutex::Guard> {
 }
 
 /// Stores `value` where its size belongs, then removes an older value from
-/// the other place. In this order a failed write loses nothing. The removal
+/// the other place. In this order a failed write loses nothing; a key file is
+/// replaced atomically, so an older key in it survives as well. The removal
 /// matters: [`get_in`] looks into Credential Manager first, so an old entry
 /// there would hide a new file.
 fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) -> Result<()> {
@@ -99,11 +100,11 @@ fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) 
         entry
             .set_secret(value.as_bytes())
             .context("writing credential")?;
-        remove_file(&path)?;
+        remove_key_file(&path)?;
     } else {
         let blob = dpapi::protect(value.as_bytes()).context("DPAPI encrypt")?;
-        fs::create_dir_all(dir).context("creating keys folder")?;
-        fs::write(&path, blob).context("writing key file")?;
+        // The temp file of the save only ever holds the encrypted blob.
+        crate::store::save_bytes(&path, &blob).context("writing key file")?;
         delete_credential(&entry)?;
     }
     Ok(())
@@ -137,7 +138,7 @@ fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<
 fn delete_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<()> {
     let _lock = cred_lock();
     delete_credential(&entry(owner, kind)?)?;
-    remove_file(&file_path(dir, owner, kind))
+    remove_key_file(&file_path(dir, owner, kind))
 }
 
 /// Deletes an entry; a missing one is fine.
@@ -148,13 +149,17 @@ fn delete_credential(entry: &keyring_core::Entry) -> Result<()> {
     }
 }
 
-/// Deletes a key file; a missing one is fine.
-fn remove_file(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("deleting key file"),
+/// Deletes a key file and the temp file a crash during a save may have left
+/// next to it, which holds the same kind of secret. Missing ones are fine.
+fn remove_key_file(path: &Path) -> Result<()> {
+    for p in [path, &crate::store::tmp_path(path)] {
+        match fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("deleting key file"),
+        }
     }
+    Ok(())
 }
 
 /// Folder of the DPAPI-encrypted key files.
@@ -565,6 +570,35 @@ mod tests {
     fn delete_missing_is_ok() {
         let (id, c) = setup();
         delete_in(c.1.path(), id, SecretKind::Passphrase).unwrap();
+    }
+
+    /// Replacing a large key keeps the old one if the write fails, and leaves
+    /// no temp file either way.
+    #[test]
+    fn failed_write_keeps_the_old_key_file() {
+        let (id, c) = setup();
+        let d = c.1.path();
+        let kind = SecretKind::PrivateKey;
+        let large = |s: &str| z(&s.repeat(BLOB_LIMIT + 1));
+        let stored = || get_in(d, id, kind).unwrap().unwrap();
+        let tmp = crate::store::tmp_path(&file_path(d, id, kind));
+        put_in(d, id, kind, &large("a")).unwrap();
+        assert!(!tmp.exists());
+
+        // A folder in the place of the temp file makes the write fail.
+        fs::create_dir(&tmp).unwrap();
+        assert!(put_in(d, id, kind, &large("b")).is_err());
+        assert_eq!(stored(), large("a"));
+        fs::remove_dir(&tmp).unwrap();
+
+        put_in(d, id, kind, &large("b")).unwrap();
+        assert_eq!(stored(), large("b"));
+        assert!(!tmp.exists());
+
+        // Deleting also takes a temp file that a crash left behind.
+        fs::write(&tmp, "leftover").unwrap();
+        delete_in(d, id, kind).unwrap();
+        assert_eq!(fs::read_dir(d).unwrap().count(), 0);
     }
 
     /// 4096-bit RSA PEM is about 3.2 KB, above the 2560-byte blob limit.

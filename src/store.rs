@@ -164,20 +164,30 @@ pub fn save_text(path: &Path, text: &str) -> io::Result<()> {
 
 /// Writes `<file>.tmp`, flushes it to the disk and renames it over `path`.
 /// The flush comes first, so that the rename never makes a file visible whose
-/// content is not on the disk yet. Creates the folder if it is missing.
+/// content is not on the disk yet. Creates the folder if it is missing. If
+/// anything fails, `path` keeps its old content and the temp file is removed.
 pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let tmp = tmp_path(path);
+    let mut f = fs::File::create(&tmp)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    // Windows neither renames nor deletes a file that is still open.
+    drop(f);
+    written
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// The temp file [`save_bytes`] uses for `path`. A crash can leave it behind;
+/// the next save overwrites it.
+pub fn tmp_path(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.flush()?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)
+    PathBuf::from(tmp)
 }
 
 /// File of profile `name` below the config folder `dir`. `name` becomes part
@@ -483,6 +493,18 @@ mod tests {
             .insert(Action::NewTab, Some("ctrl-n".into()));
         c.settings.keymap_overrides.insert(Action::GotoTab9, None);
         c
+    }
+
+    #[test]
+    fn failed_save_leaves_no_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        // A folder in the place of the file makes the final rename fail.
+        let path = d.path().join("p.toml");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), "x").unwrap();
+        assert!(save_bytes(&path, b"new").is_err());
+        assert!(!tmp_path(&path).exists());
+        assert!(path.join("inside").exists());
     }
 
     #[test]
