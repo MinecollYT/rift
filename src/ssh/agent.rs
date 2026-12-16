@@ -15,7 +15,7 @@ use russh::keys::ssh_key::{Certificate, PublicKey};
 
 /// Default pipe of the Win32-OpenSSH `ssh-agent` service.
 #[cfg(windows)]
-const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+pub const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 /// Limit for connecting to one agent. While every instance of the pipe is
 /// busy (`ERROR_PIPE_BUSY`), russh retries without a limit of its own.

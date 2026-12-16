@@ -1,7 +1,11 @@
 //! The key list: keys in `~/.ssh`, keys the profile's identities use and
-//! keys in a running agent, merged by public key. Only public parts are
-//! read; nothing is decrypted (unencrypted PEM keys are parsed once to
-//! derive their public half). Runs when the page opens, never at startup.
+//! keys in a running agent, merged by public key. Only the public half of a
+//! key is kept and nothing is decrypted (unencrypted PEM keys are parsed
+//! once to derive their public half). Runs when the page opens, never at
+//! startup.
+//!
+//! [`scan_dir`] reads the folder, [`build`] merges the three sources into
+//! one [`KeyEntry`] per key.
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +15,7 @@ use uuid::Uuid;
 use super::{PrivateFormat, detect, is_encrypted, ppk};
 use crate::model::{Auth, Identity, KeySource};
 
-/// Larger files in `~/.ssh` are not keys.
+/// Larger files in `~/.ssh` are not keys and are not read. In bytes.
 const MAX_FILE: u64 = 64 * 1024;
 
 /// What a key file on disk holds.
@@ -25,6 +29,7 @@ pub enum FileKind {
     PublicOnly,
 }
 
+/// One file that belongs to a key in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyFile {
     pub path: PathBuf,
@@ -75,7 +80,8 @@ pub fn path_ok(path: &Path, allow_network: bool) -> bool {
 }
 
 /// Reads one key file: private (OpenSSH, PPK, PEM) or `.pub`. `None` if it
-/// is no key or its public half is not readable without the passphrase.
+/// is no key, its public half is not readable without the passphrase, or
+/// the path is not allowed ([`path_ok`], checked before the file is touched).
 pub fn read_file(path: &Path, allow_network: bool) -> Option<(PublicKey, FileKind)> {
     if !path_ok(path, allow_network) {
         return None;
@@ -114,7 +120,9 @@ pub fn read_file(path: &Path, allow_network: bool) -> Option<(PublicKey, FileKin
     Some((public, FileKind::Private { format, encrypted }))
 }
 
-/// Key files in `dir` (not recursive). Skips OpenSSH's other files.
+/// Key files in `dir` (not recursive), sorted by path. Skips OpenSSH's other
+/// files, certificates and the temporary files of `files`. Empty if the
+/// folder cannot be read.
 pub fn scan_dir(dir: &Path, allow_network: bool) -> Vec<(PathBuf, PublicKey, FileKind)> {
     const SKIP: [&str; 6] = [
         "config",
@@ -144,15 +152,94 @@ pub fn scan_dir(dir: &Path, allow_network: bool) -> Vec<(PathBuf, PublicKey, Fil
         .collect()
 }
 
+/// Whether two paths name the same file as far as the text tells: Windows
+/// ignores case and takes both kinds of slash.
 fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .replace('/', "\\")
         .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
 }
 
+/// The entry for key `k` in `out`, added if it is not there yet.
+fn entry<'a>(out: &'a mut Vec<KeyEntry>, k: &PublicKey) -> &'a mut KeyEntry {
+    if let Some(i) = out.iter().position(|e| e.public.key_data() == k.key_data()) {
+        // Prefer a comment from wherever one exists.
+        if out[i].public.comment().is_empty() && !k.comment().is_empty() {
+            out[i].public.set_comment(k.comment().as_str_lossy());
+        }
+        return &mut out[i];
+    }
+    out.push(KeyEntry {
+        public: k.clone(),
+        files: Vec::new(),
+        in_agent: false,
+        used_by: Vec::new(),
+    });
+    out.last_mut().expect("just pushed")
+}
+
+/// Adds `path` to the entry of key `k`, unless it is listed there already.
+fn add_file(out: &mut Vec<KeyEntry>, path: PathBuf, k: &PublicKey, kind: FileKind) {
+    let e = entry(out, k);
+    if !e.files.iter().any(|f| same_path(&f.path, &path)) {
+        e.files.push(KeyFile { path, kind });
+    }
+}
+
+/// Notes on the key `ident` logs in with that the identity uses it. Its key
+/// file is added to the list if it lies outside the scanned folder.
+fn add_identity(out: &mut Vec<KeyEntry>, ident: &Identity, allow_network: bool) {
+    let login = &ident.login;
+    if matches!(login.auth, Auth::Password { .. }) {
+        return;
+    }
+    // The public key stored with the identity. The key file wins over it,
+    // because the file may have been replaced since.
+    let mut key = login
+        .public_key
+        .as_deref()
+        .and_then(|l| PublicKey::from_openssh(l.trim()).ok());
+    if let Auth::Key {
+        source: KeySource::File { path },
+        ..
+    } = &login.auth
+    {
+        let known = out
+            .iter()
+            .find(|e| e.files.iter().any(|f| same_path(&f.path, path)))
+            .map(|e| e.public.clone());
+        if let Some(k) = known {
+            key = Some(k);
+        } else if let Some((k, kind)) = read_file(path, allow_network) {
+            add_file(out, path.clone(), &k, kind);
+            key = Some(k);
+        }
+    }
+    if let Some(k) = key {
+        let e = entry(out, &k);
+        if !e.used_by.iter().any(|(id, _)| *id == ident.id) {
+            e.used_by.push((ident.id, ident.name.clone()));
+        }
+    }
+}
+
+/// Drops a `.pub` that sits next to its private key: it is not listed on
+/// its own.
+fn fold_public_files(e: &mut KeyEntry) {
+    let of_private: Vec<PathBuf> = e
+        .files
+        .iter()
+        .filter(|f| matches!(f.kind, FileKind::Private { .. }))
+        .map(|f| super::files::pub_path(&f.path))
+        .collect();
+    e.files.retain(|f| {
+        !(f.kind == FileKind::PublicOnly && of_private.iter().any(|p| same_path(p, &f.path)))
+    });
+}
+
 /// Merges files, identities and agent keys into one list by public key.
-/// `files` from [`scan_dir`]; identity key files are read here (local paths
-/// passing [`path_ok`] only). A `.pub` next to a private file of the same key is folded into it.
+/// `files` comes from [`scan_dir`]; key files of identities are read here,
+/// if [`path_ok`] allows their path.
 pub fn build(
     files: Vec<(PathBuf, PublicKey, FileKind)>,
     identities: &[Identity],
@@ -160,90 +247,32 @@ pub fn build(
     allow_network: bool,
 ) -> Vec<KeyEntry> {
     let mut out: Vec<KeyEntry> = Vec::new();
-    fn entry<'a>(out: &'a mut Vec<KeyEntry>, k: &PublicKey) -> &'a mut KeyEntry {
-        if let Some(i) = out.iter().position(|e| e.public.key_data() == k.key_data()) {
-            // Prefer a comment from wherever one exists.
-            if out[i].public.comment().is_empty() && !k.comment().is_empty() {
-                out[i].public.set_comment(k.comment().as_str_lossy());
-            }
-            return &mut out[i];
-        }
-        out.push(KeyEntry {
-            public: k.clone(),
-            files: Vec::new(),
-            in_agent: false,
-            used_by: Vec::new(),
-        });
-        out.last_mut().expect("just pushed")
-    }
-    let add_file = |out: &mut Vec<KeyEntry>, path: PathBuf, k: &PublicKey, kind: FileKind| {
-        let e = entry(out, k);
-        if !e.files.iter().any(|f| same_path(&f.path, &path)) {
-            e.files.push(KeyFile { path, kind });
-        }
-    };
     for (path, k, kind) in files {
         add_file(&mut out, path, &k, kind);
     }
     for ident in identities {
-        let login = &ident.login;
-        let mut key = login
-            .public_key
-            .as_deref()
-            .and_then(|l| PublicKey::from_openssh(l.trim()).ok());
-        if let Auth::Key {
-            source: KeySource::File { path },
-            ..
-        } = &login.auth
-        {
-            let known = out
-                .iter()
-                .find(|e| e.files.iter().any(|f| same_path(&f.path, path)))
-                .map(|e| e.public.clone());
-            if let Some(k) = known {
-                key = Some(k);
-            } else if let Some((k, kind)) = read_file(path, allow_network) {
-                add_file(&mut out, path.clone(), &k, kind);
-                key = Some(k);
-            }
-        }
-        if matches!(login.auth, Auth::Password { .. }) {
-            continue;
-        }
-        if let Some(k) = key {
-            let e = entry(&mut out, &k);
-            if !e.used_by.iter().any(|(id, _)| *id == ident.id) {
-                e.used_by.push((ident.id, ident.name.clone()));
-            }
-        }
+        add_identity(&mut out, ident, allow_network);
     }
     for k in agent {
         entry(&mut out, k).in_agent = true;
     }
-    // A .pub that sits next to its private key is not listed on its own.
-    for e in &mut out {
-        let privs: Vec<PathBuf> = e
-            .files
-            .iter()
-            .filter(|f| matches!(f.kind, FileKind::Private { .. }))
-            .map(|f| super::files::pub_path(&f.path))
-            .collect();
-        e.files.retain(|f| {
-            !(f.kind == FileKind::PublicOnly && privs.iter().any(|p| same_path(p, &f.path)))
-        });
-    }
+    out.iter_mut().for_each(fold_public_files);
     out
 }
 
+/// How long the agent may take to accept the connection.
+#[cfg(windows)]
+const AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Adds a decrypted key to the Windows OpenSSH agent (not Pageant: it has
-/// no add request).
+/// no add request). Fails if the agent does not run or refuses the key.
 pub async fn add_to_agent(key: &russh::keys::ssh_key::PrivateKey) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use russh::keys::agent::client::AgentClient;
         let mut client = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+            AGENT_TIMEOUT,
+            AgentClient::connect_named_pipe(crate::ssh::agent::OPENSSH_PIPE),
         )
         .await
         .map_err(|_| anyhow::anyhow!("agent did not answer"))??;
