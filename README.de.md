@@ -11,7 +11,7 @@ Auf der GPU gezeichnet, in Rust geschrieben. Eine kleine exe, kein Electron, kei
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="Lizenz: PolyForm Strict 1.0.0"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>Deutsch</b></p>
+<p align="center"><a href="README.md">English</a> · <b>Deutsch</b> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ru.md">Русский</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/de/hero-light.png">
@@ -113,7 +113,7 @@ Auf der GPU gezeichnet, in Rust geschrieben. Eine kleine exe, kein Electron, kei
 - **Schnellverbindung und Tastenkürzel**: `user@host` aus einem Feld oder der Palette, `ssh://`-Links
   auf Wunsch, fünf Kürzel-Vorlagen, jede Taste neu belegbar.
 - **Aussehen und Einstellungen**: hell, dunkel, Akzentfarbe, Mica, Acrylic oder ein Bild als
-  Hintergrund, Profile, portabler Modus, Englisch und Deutsch.
+  Hintergrund, Profile, portabler Modus, zehn Sprachen.
 
 [Alle Funktionen im Detail](#alle-funktionen) · [Standard-Tastenkürzel](#standard-tastenkürzel) · [Sicherheitsmodell](#sicherheitsmodell)
 
@@ -136,7 +136,7 @@ Zum Aufklappen auf einen Bereich klicken.
   Passwörter und Passphrasen bleiben erhalten, bis die Meldung verschwunden ist.
 - Symbole für Verbindungen und Ordner: rund 240 zur Auswahl (Lucide-Symbole plus Logos von
   Betriebssystemen und Diensten wie Debian, Proxmox, Docker oder PostgreSQL), auf Englisch und
-  Deutsch durchsuchbar, in der Farbe der Markierung eingefärbt. Seitenleiste und Tabs zeigen sie an.
+  in der UI-Sprache durchsuchbar, in der Farbe der Markierung eingefärbt. Seitenleiste und Tabs zeigen sie an.
 - Doppelklick oder Enter öffnet eine Verbindung in einem neuen Tab, Umschalt+Enter öffnet sie in
   einem Split neben dem aktuellen Bereich. „Alle öffnen“ auf einem Ordner öffnet jede Verbindung
   darin als Tab.
@@ -399,7 +399,10 @@ und macht aus der Ausgabe Befehlsblöcke:
   Rückfrage beim Schließen mit offenen Sitzungen.
 - Konfigordner: `%APPDATA%\Rift`, ein beliebiger Ordner deiner Wahl (Rift verschiebt die Dateien)
   oder portabler Modus.
-- **Englisch und Deutsch**, nach der Anzeigesprache von Windows oder von Hand eingestellt.
+- **Zehn Sprachen**: Englisch, Deutsch, Spanisch, Französisch, Portugiesisch (Brasilien), Russisch,
+  Chinesisch (vereinfacht und traditionell), Japanisch und Koreanisch, nach der Anzeigesprache von
+  Windows oder von Hand eingestellt. Alle außer Englisch und Deutsch sind KI-Übersetzungen, die noch
+  kein Muttersprachler geprüft hat.
 
 <img src="docs/animations/background.gif" width="100%" alt="Einstellungen: der Fensterhintergrund wird von Einfarbig auf Bild umgestellt, die Regler für Unschärfe und Abdunkeln werden bewegt, dann das Terminal auf dem neuen Hintergrund (Animation auf Englisch)">
 

@@ -11,7 +11,7 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="License: PolyForm Strict 1.0.0"></a>
 </p>
 
-<p align="center"><b>English</b> · <a href="README.de.md">Deutsch</a></p>
+<p align="center"><b>English</b> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ru.md">Русский</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-light.png">
@@ -106,7 +106,7 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - **Quick connect and shortcuts**: `user@host` from a field or the palette, opt-in `ssh://` links, five
   shortcut presets, every key rebindable.
 - **Look and settings**: light, dark, accent color, Mica, Acrylic or an image background, profiles,
-  portable mode, English and German.
+  portable mode, ten UI languages.
 
 [All features in detail](#all-features) · [Default shortcuts](#default-shortcuts) · [Security model](#security-model)
 
@@ -128,7 +128,7 @@ Click an area to expand it.
   with all its settings, a folder takes its content back, saved passwords and passphrases are kept
   until the toast is gone.
 - Icons for connections and folders: about 240 to pick from (Lucide symbols plus OS and service logos
-  like Debian, Proxmox, Docker or PostgreSQL), searchable in English and German, tinted with the
+  like Debian, Proxmox, Docker or PostgreSQL), searchable in English and your UI language, tinted with the
   color tag. Sidebar and tabs show them.
 - Double-click or Enter opens a connection in a new tab, Shift+Enter opens it in a split next to the
   current pane. "Open all" on a folder opens every connection in it as tabs.
@@ -362,7 +362,9 @@ the output into command blocks:
 - Defaults for new connections (port, user, keepalive), connect timeout, close confirmation with open
   sessions.
 - Config folder: `%APPDATA%\Rift`, any folder you pick (Rift moves the files), or portable mode.
-- **English and German**, following the Windows display language or set by hand.
+- **Ten languages**: English, German, Spanish, French, Portuguese (Brazil), Russian, Chinese
+  (Simplified and Traditional), Japanese and Korean, following the Windows display language or set
+  by hand. All but English and German are AI translations that no native speaker has checked yet.
 
 <img src="docs/animations/background.gif" width="100%" alt="Settings: window background switched from Solid to Image, blur and dim sliders moved, then the terminal on the new background">
 
