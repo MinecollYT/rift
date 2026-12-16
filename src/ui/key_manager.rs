@@ -13,9 +13,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -1136,6 +1135,7 @@ pub(crate) fn generate_dialog(
     cx: &mut App,
 ) {
     let form = cx.new(|cx| GenerateForm::new(window, cx));
+    let scroll = gpui::ScrollHandle::new();
     window.open_dialog(cx, move |dialog, window, cx| {
         let (f, view, workspace) = (form.clone(), view.clone(), workspace.clone());
         let max_h = (window.viewport_size().height - px(180.)).max(px(160.));
@@ -1143,14 +1143,13 @@ pub(crate) fn generate_dialog(
             .title(t!("keys.generate_title").to_string())
             .w(px(520.))
             .bg(cx.theme().popover)
-            .child(
-                div()
-                    .id("keygen-scroll")
-                    .max_h(max_h)
-                    .overflow_y_scroll()
-                    .pr_2()
-                    .child(form.clone()),
-            )
+            .child(dialogs::scroll_body(
+                "keygen-scroll",
+                &scroll,
+                max_h,
+                form.clone(),
+                cx,
+            ))
             .footer(dialogs::footer(
                 "gen-cancel",
                 Button::new("gen-ok")

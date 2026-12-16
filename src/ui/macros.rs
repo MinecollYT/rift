@@ -333,6 +333,7 @@ pub struct MacroEditor {
     siblings: Vec<Macro>,
     /// `t!()` key of the error shown after a failed save.
     error: Option<&'static str>,
+    scroll: gpui::ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -434,6 +435,7 @@ impl MacroEditor {
             keymap,
             siblings,
             error: None,
+            scroll: gpui::ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -617,12 +619,7 @@ impl Render for MacroEditor {
                     .text_color(danger)
                     .child(t!(key).to_string())
             }));
-        div()
-            .id("macro-editor-scroll")
-            .max_h(max_h)
-            .overflow_y_scroll()
-            .pr_2()
-            .child(form)
+        super::dialogs::scroll_body("macro-editor-scroll", &self.scroll, max_h, form, cx)
     }
 }
 

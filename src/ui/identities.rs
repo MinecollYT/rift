@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::form::field;
@@ -488,6 +488,7 @@ impl IdentityEditor {
         .to_string();
         let focus = editor.read(cx).name.clone();
         let first = std::cell::Cell::new(true);
+        let scroll = ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) {
                 focus.update(cx, |s, cx| s.focus(window, cx));
@@ -499,14 +500,13 @@ impl IdentityEditor {
                 .title(title.clone())
                 .w(px(560.))
                 .bg(cx.theme().popover)
-                .child(
-                    div()
-                        .id("identity-editor-scroll")
-                        .max_h(max_h)
-                        .overflow_y_scroll()
-                        .pr_2()
-                        .child(editor.clone()),
-                )
+                .child(dialogs::scroll_body(
+                    "identity-editor-scroll",
+                    &scroll,
+                    max_h,
+                    editor.clone(),
+                    cx,
+                ))
                 .footer(dialogs::footer(
                     "identity-cancel",
                     Button::new("identity-save")
