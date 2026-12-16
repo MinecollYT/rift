@@ -215,7 +215,7 @@ impl Shell {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_shell_snippets_report_the_folder() {
     let env = env();
-    for user in ["bash", "zsh", "fish"] {
+    for user in SHELLS {
         let mut s = Shell::login(user, &env).await;
         s.until("the setup", |s| !s.setup.active()).await;
         assert!(s.term.integrated(), "{user}");
