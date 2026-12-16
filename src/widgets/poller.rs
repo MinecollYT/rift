@@ -190,7 +190,8 @@ fn skip_escape(chars: &mut std::str::Chars) {
         }
         // OSC: up to BEL or ESC \
         Some(']') => {
-            if chars.find(|c| matches!(c, '\x07' | '\x1b')) == Some('\x1b') {
+            let end = chars.find(|c| matches!(c, '\x07' | '\x1b'));
+            if end == Some('\x1b') {
                 chars.next();
             }
         }
