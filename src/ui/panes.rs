@@ -1,5 +1,8 @@
-//! Split-pane layout tree of one tab. Pure data, no GPUI state, so the
-//! split/close/focus logic is unit-testable.
+//! The split layout of one tab: a binary tree whose leaves are panes and whose
+//! inner nodes are dividers. Only ids and ratios live here, no views and no
+//! GPUI state, so splitting, closing, docking and moving the focus can be
+//! tested without a window. `tabs.rs` owns the views, draws the tree and maps
+//! pane ids to them.
 
 pub use gpui::Axis;
 
@@ -7,6 +10,8 @@ pub use gpui::Axis;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PaneId(pub u64);
 
+/// A direction on screen, for moving the focus, swapping panes and moving
+/// dividers with the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Left,
@@ -16,7 +21,9 @@ pub enum Direction {
 }
 
 impl Direction {
-    /// The split axis whose divider moves when focusing/resizing this way.
+    /// Axis of the splits that lie in this direction: left and right cross
+    /// vertical dividers between panes side by side, which is
+    /// [`Axis::Horizontal`].
     fn axis(self) -> Axis {
         match self {
             Direction::Left | Direction::Right => Axis::Horizontal,
@@ -73,6 +80,8 @@ pub fn drop_zone(x: f32, y: f32) -> DropZone {
     }
 }
 
+/// Smallest and largest share of a split that its first half can get. A pane
+/// can therefore never be dragged or resized out of sight.
 pub const MIN_RATIO: f32 = 0.1;
 pub const MAX_RATIO: f32 = 0.9;
 
@@ -85,19 +94,23 @@ pub fn clamp_ratio(ratio: f32) -> f32 {
     }
 }
 
-/// `Horizontal`: `a` left, `b` right. `Vertical`: `a` top, `b` bottom.
-/// `ratio` is the share of `a`.
+/// One node of the layout tree.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaneNode {
+    /// A pane.
     Leaf(PaneId),
+    /// Two halves with a divider between them. `Horizontal` puts `a` left and
+    /// `b` right, `Vertical` puts `a` on top and `b` below.
     Split {
         axis: Axis,
+        /// Share of the space that `a` gets (0 to 1, see [`clamp_ratio`]).
         ratio: f32,
         a: Box<PaneNode>,
         b: Box<PaneNode>,
     },
 }
 
+/// What [`PaneNode::close`] leaves behind.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CloseResult {
     /// The tree after removing the pane (the node itself is updated too).
@@ -106,7 +119,8 @@ pub enum CloseResult {
     Empty,
 }
 
-/// Pane rectangle in the unit square, used for directional focus.
+/// Place of a pane when the whole tab is a square of side 1. Only used to find
+/// neighbours, so neither pixels nor the width of the dividers matter.
 #[derive(Debug, Clone, Copy)]
 struct Rect {
     x: f32,
@@ -115,9 +129,64 @@ struct Rect {
     h: f32,
 }
 
+impl Rect {
+    /// The whole tab.
+    const UNIT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    /// Cuts the rectangle in two; the first half gets the share `ratio`.
+    fn split(self, axis: Axis, ratio: f32) -> (Rect, Rect) {
+        match axis {
+            Axis::Horizontal => {
+                let w = self.w * ratio;
+                (
+                    Rect { w, ..self },
+                    Rect {
+                        x: self.x + w,
+                        w: self.w * (1.0 - ratio),
+                        ..self
+                    },
+                )
+            }
+            Axis::Vertical => {
+                let h = self.h * ratio;
+                (
+                    Rect { h, ..self },
+                    Rect {
+                        y: self.y + h,
+                        h: self.h * (1.0 - ratio),
+                        ..self
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Length that the ranges `a0..a1` and `b0..b1` have in common. Negative if
+/// there is a gap between them.
+fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+    a1.min(b1) - a0.max(b0)
+}
+
+/// Tolerance for comparing edges. The same edge is computed along different
+/// branches of the tree, so the results can differ by rounding.
 const EPS: f32 = 1e-4;
 
 impl PaneNode {
+    /// Whether pane `id` is somewhere in this tree.
     pub fn contains(&self, id: PaneId) -> bool {
         match self {
             PaneNode::Leaf(leaf) => *leaf == id,
@@ -178,7 +247,8 @@ impl PaneNode {
         }
     }
 
-    /// Docks `node` at `zone` of `target`.
+    /// Docks `node` at `zone` of `target`. Returns false if `target` is not in
+    /// this tree.
     pub fn dock(&mut self, target: PaneId, node: PaneNode, zone: DropZone) -> bool {
         let (axis, first) = zone.placement();
         self.insert(target, node, axis, first)
@@ -210,7 +280,8 @@ impl PaneNode {
         }
     }
 
-    /// Removes `target`; its sibling takes the freed space.
+    /// Removes `target`; its sibling takes the freed space. A tree that is only
+    /// `target` is left as it is and reported as [`CloseResult::Empty`].
     pub fn close(&mut self, target: PaneId) -> CloseResult {
         if *self == PaneNode::Leaf(target) {
             return CloseResult::Empty;
@@ -219,10 +290,14 @@ impl PaneNode {
         CloseResult::Remaining(self.clone())
     }
 
+    /// Replaces the split that has `target` as a direct child by the other
+    /// child. Returns false if `target` is not in this tree or is all of it.
     fn remove(&mut self, target: PaneId) -> bool {
         let PaneNode::Split { a, b, .. } = self else {
             return false;
         };
+        // The sibling has to move out of the box it lives in, and something has
+        // to stay behind. The placeholder goes away with the old split below.
         let placeholder = || PaneNode::Leaf(PaneId(u64::MAX));
         let keep = if **a == PaneNode::Leaf(target) {
             Some(std::mem::replace(&mut **b, placeholder()))
@@ -240,9 +315,11 @@ impl PaneNode {
         }
     }
 
-    /// Moves the nearest divider of the matching axis around `target`.
-    /// Left/Up shrink the first half, Right/Down grow it. Ratio stays in
-    /// [`MIN_RATIO`, `MAX_RATIO`]. Returns false if no such divider exists.
+    /// Moves the nearest divider of the matching axis around `target` by
+    /// `delta` (a share of that split, not of the tab). Left and Up make the
+    /// first half smaller, Right and Down make it larger, no matter on which
+    /// side `target` is. The ratio stays in [`MIN_RATIO`, `MAX_RATIO`]. Returns
+    /// false if no such divider exists.
     pub fn resize(&mut self, target: PaneId, dir: Direction, delta: f32) -> bool {
         let PaneNode::Split { axis, ratio, a, b } = self else {
             return false;
@@ -250,6 +327,7 @@ impl PaneNode {
         if !a.contains(target) && !b.contains(target) {
             return false;
         }
+        // The innermost split wins, so the children are asked first.
         if a.resize(target, dir, delta) || b.resize(target, dir, delta) {
             return true;
         }
@@ -292,37 +370,15 @@ impl PaneNode {
         }
     }
 
+    /// Adds the rectangle of every pane below this node to `out`, in reading
+    /// order. `rect` is the space this node itself gets.
     fn layout(&self, rect: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
             PaneNode::Leaf(id) => out.push((*id, rect)),
             PaneNode::Split { axis, ratio, a, b } => {
-                let r = clamp_ratio(*ratio);
-                let (ra, rb) = match axis {
-                    Axis::Horizontal => (
-                        Rect {
-                            w: rect.w * r,
-                            ..rect
-                        },
-                        Rect {
-                            x: rect.x + rect.w * r,
-                            w: rect.w * (1.0 - r),
-                            ..rect
-                        },
-                    ),
-                    Axis::Vertical => (
-                        Rect {
-                            h: rect.h * r,
-                            ..rect
-                        },
-                        Rect {
-                            y: rect.y + rect.h * r,
-                            h: rect.h * (1.0 - r),
-                            ..rect
-                        },
-                    ),
-                };
-                a.layout(ra, out);
-                b.layout(rb, out);
+                let (rect_a, rect_b) = rect.split(*axis, clamp_ratio(*ratio));
+                a.layout(rect_a, out);
+                b.layout(rect_b, out);
             }
         }
     }
@@ -331,39 +387,29 @@ impl PaneNode {
     /// longest shared edge (first in reading order on a tie).
     pub fn neighbor(&self, from: PaneId, dir: Direction) -> Option<PaneId> {
         let mut rects = Vec::new();
-        self.layout(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            },
-            &mut rects,
-        );
-        let f = rects.iter().find(|(id, _)| *id == from)?.1;
-        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        self.layout(Rect::UNIT, &mut rects);
+        // `None` here means that `from` is not in this tree.
+        let origin = rects.iter().find(|(id, _)| *id == from)?.1;
         let mut best: Option<(PaneId, f32)> = None;
-        for (id, c) in &rects {
+        for (id, other) in &rects {
             if *id == from {
                 continue;
             }
-            let (touches, shared) = match dir {
-                Direction::Left => (
-                    (c.x + c.w - f.x).abs() < EPS,
-                    overlap(c.y, c.y + c.h, f.y, f.y + f.h),
-                ),
-                Direction::Right => (
-                    (f.x + f.w - c.x).abs() < EPS,
-                    overlap(c.y, c.y + c.h, f.y, f.y + f.h),
-                ),
-                Direction::Up => (
-                    (c.y + c.h - f.y).abs() < EPS,
-                    overlap(c.x, c.x + c.w, f.x, f.x + f.w),
-                ),
-                Direction::Down => (
-                    (f.y + f.h - c.y).abs() < EPS,
-                    overlap(c.x, c.x + c.w, f.x, f.x + f.w),
-                ),
+            // Distance between the edge of `origin` on side `dir` and the
+            // opposite edge of the other pane: 0 when the two lie next to each
+            // other.
+            let gap = match dir {
+                Direction::Left => other.right() - origin.x,
+                Direction::Right => origin.right() - other.x,
+                Direction::Up => other.bottom() - origin.y,
+                Direction::Down => origin.bottom() - other.y,
+            };
+            let touches = gap.abs() < EPS;
+            // Touching in a single corner is not enough, so the length of the
+            // common edge counts.
+            let shared = match dir.axis() {
+                Axis::Horizontal => overlap(other.y, other.bottom(), origin.y, origin.bottom()),
+                Axis::Vertical => overlap(other.x, other.right(), origin.x, origin.right()),
             };
             if touches && shared > EPS && best.is_none_or(|(_, s)| shared > s + EPS) {
                 best = Some((*id, shared));
