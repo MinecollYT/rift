@@ -9,8 +9,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Window, div,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -419,7 +419,7 @@ impl ConnectionEditor {
             let on_save = on_save.clone();
             dialog
                 .title(title.clone())
-                .w(px(560.))
+                .w(dialog_width(window.viewport_size().width))
                 // The theme background is cleared for Mica.
                 .bg(cx.theme().popover)
                 .child(editor.clone())
@@ -516,7 +516,9 @@ impl ConnectionEditor {
         let owner = conn.id;
         let ftp = conn.protocol.password_only();
         let auth = cx.new(|cx| {
-            let mut a = AuthEditor::new(owner, &own, stored, window, cx);
+            // The settings are not known here, so network paths stay closed: a
+            // key on a share works, only its public half is not shown.
+            let mut a = AuthEditor::new(owner, &own, stored, false, window, cx);
             a.set_password_only(ftp, cx);
             a
         });
@@ -998,6 +1000,22 @@ impl ConnectionEditor {
     }
 }
 
+/// Width of the editor dialog: roomy, but inside small windows.
+fn dialog_width(viewport: Pixels) -> Pixels {
+    (viewport - px(64.)).clamp(px(480.), px(880.))
+}
+
+/// Fields side by side while the dialog is wide enough, else below each other.
+fn pair(dialog: Pixels, left: impl IntoElement, right: impl IntoElement) -> Div {
+    div()
+        .grid()
+        .grid_cols(if dialog >= px(720.) { 2 } else { 1 })
+        .gap_x_4()
+        .gap_y_3()
+        .child(div().min_w_0().child(left))
+        .child(div().min_w_0().child(right))
+}
+
 impl Render for ConnectionEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
@@ -1012,6 +1030,7 @@ impl Render for ConnectionEditor {
         }
         // Keeps title and buttons on screen in small windows.
         let max_h = (window.viewport_size().height - px(180.)).max(px(160.));
+        let width = dialog_width(window.viewport_size().width);
         let err = |text: Option<String>| text.map(|t| div().text_xs().text_color(danger).child(t));
         let input = |id: &'static str, state: &Entity<InputState>, label: String| {
             Input::new(state).id(id).aria_label(label)
@@ -1039,12 +1058,11 @@ impl Render for ConnectionEditor {
         let form = div()
             .v_flex()
             .gap_3()
-            .child(field().label(l("editor.name")).child(input(
-                "name",
-                &self.name,
-                l("editor.name"),
-            )))
-            .child(
+            .child(pair(
+                width,
+                field()
+                    .label(l("editor.name"))
+                    .child(input("name", &self.name, l("editor.name"))),
                 field()
                     .label(l("transfer.protocol.label"))
                     .description(l(match protocol {
@@ -1060,7 +1078,7 @@ impl Render for ConnectionEditor {
                             .id("protocol")
                             .accessibility_label(l("transfer.protocol.label")),
                     ),
-            )
+            ))
             .when(protocol.is_plain(), |form| {
                 form.child(
                     div()
@@ -1086,27 +1104,62 @@ impl Render for ConnectionEditor {
                         ),
                 )
             })
-            .child(
+            .child(pair(
+                width,
+                // Host takes the room, the port only what it needs.
+                div()
+                    .h_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            field()
+                                .label(l("editor.host"))
+                                .required(true)
+                                .child(mark(
+                                    Field::Host,
+                                    input("host", &self.host, l("editor.host")),
+                                ))
+                                .children(err(self.error(Field::Host))),
+                        ),
+                    )
+                    .child(
+                        div().flex_none().w(px(100.)).child(
+                            field()
+                                .label(l("editor.port"))
+                                .child(mark(
+                                    Field::Port,
+                                    input("port", &self.port, l("editor.port")),
+                                ))
+                                .children(err(self.error(Field::Port))),
+                        ),
+                    ),
                 field()
-                    .label(l("editor.host"))
-                    .required(true)
-                    .child(mark(
-                        Field::Host,
-                        input("host", &self.host, l("editor.host")),
-                    ))
-                    .children(err(self.error(Field::Host))),
-            )
-            .child(
-                div().w(px(120.)).child(
-                    field()
-                        .label(l("editor.port"))
-                        .child(mark(
-                            Field::Port,
-                            input("port", &self.port, l("editor.port")),
-                        ))
-                        .children(err(self.error(Field::Port))),
-                ),
-            )
+                    .label(l("editor.credentials"))
+                    // One hint for password-only protocols: which identities
+                    // work and where the password goes.
+                    .description(if protocol.is_rdp() {
+                        l("rdp.credentials_hint")
+                    } else if ftp {
+                        l("transfer.credentials_hint")
+                    } else {
+                        l("editor.credentials_hint")
+                    })
+                    .child(
+                        Select::new(&self.credentials)
+                            .id("credentials")
+                            .accessibility_label(l("editor.credentials")),
+                    ),
+            ))
+            .when(own, |form| {
+                form.child(
+                    div()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(cx.theme().border)
+                        .child(self.auth.clone()),
+                )
+            })
             .when(protocol.is_plain() && self.skip_plain_warning, |form| {
                 form.child(
                     field()
@@ -1148,33 +1201,6 @@ impl Render for ConnectionEditor {
                                         })),
                                 ),
                         ),
-                )
-            })
-            .child(
-                field()
-                    .label(l("editor.credentials"))
-                    // One hint for password-only protocols: which identities
-                    // work and where the password goes.
-                    .description(if protocol.is_rdp() {
-                        l("rdp.credentials_hint")
-                    } else if ftp {
-                        l("transfer.credentials_hint")
-                    } else {
-                        l("editor.credentials_hint")
-                    })
-                    .child(
-                        Select::new(&self.credentials)
-                            .id("credentials")
-                            .accessibility_label(l("editor.credentials")),
-                    ),
-            )
-            .when(own, |form| {
-                form.child(
-                    div()
-                        .pl_3()
-                        .border_l_2()
-                        .border_color(cx.theme().border)
-                        .child(self.auth.clone()),
                 )
             })
             .when(protocol.is_rdp(), |form| {
@@ -1337,7 +1363,8 @@ impl Render for ConnectionEditor {
                 )
             })
             .when(sec.terminal, |form| {
-                form.child(
+                form.child(pair(
+                    width,
                     field()
                         .label(l("log.editor_label"))
                         .description(l("log.editor_hint"))
@@ -1346,8 +1373,6 @@ impl Render for ConnectionEditor {
                                 .id("session-log")
                                 .accessibility_label(l("log.editor_label")),
                         ),
-                )
-                .child(
                     field()
                         .label(l("shell.editor_label"))
                         .description(l("shell.editor_hint"))
@@ -1356,7 +1381,7 @@ impl Render for ConnectionEditor {
                                 .id("shell-integration")
                                 .accessibility_label(l("shell.editor_label")),
                         ),
-                )
+                ))
             })
             .child(field().label(l("editor.note")).child(input(
                 "note",
@@ -1386,6 +1411,13 @@ mod tests {
             port,
             ..Connection::default()
         }
+    }
+
+    #[test]
+    fn dialog_fits_the_window() {
+        assert_eq!(dialog_width(px(1440.)), px(880.));
+        // Smallest Rift window: inside it, with a margin.
+        assert_eq!(dialog_width(px(640.)), px(576.));
     }
 
     #[test]

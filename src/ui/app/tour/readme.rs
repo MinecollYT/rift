@@ -18,6 +18,9 @@ struct Demo {
 }
 
 impl Tour {
+    /// Takes all README images. The order matters: the scenes from
+    /// `readme_hero` to `readme_import` work with the tabs that are already
+    /// open.
     pub(super) async fn readme(&self, cx: &mut Cx) {
         self.wait(cx, 1500).await;
         self.resize(cx, 1440., 900.);
@@ -25,7 +28,23 @@ impl Tour {
         let ids = self.app(cx, seed).unwrap();
         self.wait(cx, 1500).await;
 
-        // ---- connect: unknown host key, trust, shell (frames for a GIF) ----
+        self.readme_connect(cx, &ids).await;
+        self.readme_hero(cx, &ids).await;
+        self.readme_palette(cx).await;
+        self.readme_docking(cx).await;
+        self.readme_shell(cx, &ids).await;
+        self.readme_macro(cx).await;
+        self.readme_editor(cx, &ids).await;
+        self.readme_import(cx).await;
+        self.readme_files(cx, &ids).await;
+        self.readme_rdp(cx, &ids).await;
+        self.readme_tools(cx).await;
+        self.readme_settings(cx).await;
+        self.readme_welcome(cx).await;
+    }
+
+    /// Unknown host key, trust, shell: the frames of a GIF.
+    async fn readme_connect(&self, cx: &mut Cx, ids: &Demo) {
         if self.wanted("connect") {
             forget_demo_host("127.0.0.2");
             self.open_conn(cx, ids.web1);
@@ -41,8 +60,11 @@ impl Tour {
             self.close_tabs(cx);
             self.wait(cx, 500).await;
         }
+    }
 
-        // ---- hero: three tabs, the first split into terminal + files ----
+    /// Three tabs, the first split into terminal and files. The tabs stay
+    /// open for the scenes after it.
+    async fn readme_hero(&self, cx: &mut Cx, ids: &Demo) {
         self.open_conn(cx, ids.db);
         self.wait(cx, 2500).await;
         self.send(cx, b"htop\r");
@@ -74,23 +96,29 @@ impl Tour {
         // Widgets need a few reads for the CPU history.
         self.wait(cx, 20_000).await;
         self.shot(cx, "hero").await;
+    }
 
-        // ---- command palette over the hero ----
+    /// The command palette over the hero scene.
+    async fn readme_palette(&self, cx: &mut Cx) {
         self.win(cx, |window, cx| {
             window.dispatch_action(Box::new(cmd::CommandPalette), cx)
         });
         self.shot(cx, "palette").await;
         self.reset(cx).await;
+    }
 
-        // ---- docking: the terminal's pane header over the file panel ----
+    /// The terminal's pane header dragged over the file panel.
+    async fn readme_docking(&self, cx: &mut Cx) {
         if self.wanted("docking") {
             let (w, _) = self.size(cx);
             self.drag(cx, (420., 87.), (w - 230., 380.), "docking")
                 .await;
             self.reset(cx).await;
         }
+    }
 
-        // ---- shell integration in a fourth tab ----
+    /// Gutter marks, sticky header and command history in a fourth tab.
+    async fn readme_shell(&self, cx: &mut Cx, ids: &Demo) {
         self.open_conn(cx, ids.build);
         self.wait(cx, 2500).await;
         for c in ["ls -la", "git pull", "cat /etc/shadow", "uptime", "df -h"] {
@@ -113,8 +141,10 @@ impl Tour {
             self.shot(cx, "shell-history").await;
             self.reset(cx).await;
         }
+    }
 
-        // ---- macro confirm ----
+    /// Confirmation before a macro runs on two sessions.
+    async fn readme_macro(&self, cx: &mut Cx) {
         self.win(cx, |window, cx| {
             macros_ui::confirm_run(
                 window,
@@ -129,13 +159,17 @@ impl Tour {
         });
         self.shot(cx, "macro-confirm").await;
         self.reset(cx).await;
+    }
 
-        // ---- connection editor ----
+    /// The connection editor.
+    async fn readme_editor(&self, cx: &mut Cx, ids: &Demo) {
         self.edit_conn(cx, ids.web2);
         self.shot(cx, "editor").await;
         self.reset(cx).await;
+    }
 
-        // ---- import preview ----
+    /// Preview of a MobaXterm import, then all tabs are closed.
+    async fn readme_import(&self, cx: &mut Cx) {
         if let Some(fx) = self.fixtures.clone() {
             let home = platform::home_dir();
             if let Ok(mut preview) = crate::import::mobaxterm_file(&fx.join("MobaXterm.ini"), &home)
@@ -150,8 +184,10 @@ impl Tour {
             }
         }
         self.close_tabs(cx);
+    }
 
-        // ---- SFTP tab with the permissions dialog ----
+    /// An SFTP tab and its permissions dialog.
+    async fn readme_files(&self, cx: &mut Cx, ids: &Demo) {
         self.open_conn(cx, ids.files);
         self.wait(cx, 3000).await;
         self.shot(cx, "files").await;
@@ -162,14 +198,18 @@ impl Tour {
         self.shot(cx, "files-permissions").await;
         self.reset(cx).await;
         self.close_tabs(cx);
+    }
 
-        // ---- RDP login card ----
+    /// The RDP login card.
+    async fn readme_rdp(&self, cx: &mut Cx, ids: &Demo) {
         self.open_conn(cx, ids.rdp);
         self.wait(cx, 800).await;
         self.shot(cx, "rdp").await;
         self.close_tabs(cx);
+    }
 
-        // ---- tools ----
+    /// Port scan and password generator.
+    async fn readme_tools(&self, cx: &mut Cx) {
         let tools = self.app(cx, |app, window, cx| app.open_tools(window, cx));
         if let Some(tools) = tools {
             let t = tools.clone();
@@ -191,34 +231,21 @@ impl Tour {
             self.shot(cx, "tools-passphrase").await;
         }
         self.close_tabs(cx);
+    }
 
-        // ---- settings and key manager ----
+    /// Appearance, widgets and the key manager.
+    async fn readme_settings(&self, cx: &mut Cx) {
         self.app(cx, |app, window, cx| {
             app.open_settings(Some(SettingsPage::Appearance), window, cx)
         });
         self.shot(cx, "settings").await;
         self.close_tabs(cx);
-        self.app(cx, |app, window, cx| {
-            app.open_settings(Some(SettingsPage::Widgets), window, cx);
-            if let Some(v) = app.settings.as_ref().and_then(WeakEntity::upgrade) {
-                v.update(cx, |v, cx| v.show_page(SettingsPage::Widgets, window, cx));
-            }
-        });
+        self.show_settings(cx, SettingsPage::Widgets);
         self.shot(cx, "settings-widgets").await;
         self.close_tabs(cx);
-        self.app(cx, |app, window, cx| {
-            app.open_settings(Some(SettingsPage::Identities), window, cx);
-            if let Some(v) = app.settings.as_ref().and_then(WeakEntity::upgrade) {
-                v.update(cx, |v, cx| {
-                    v.show_page(SettingsPage::Identities, window, cx)
-                });
-            }
-        });
+        self.show_settings(cx, SettingsPage::Identities);
         let ident = self.app(cx, |app, _, cx| {
-            app.settings
-                .as_ref()
-                .and_then(WeakEntity::upgrade)
-                .map(|v| v.read(cx).tour_identities())
+            Self::settings_view(app).map(|v| v.read(cx).tour_identities())
         });
         if let Some(ident) = ident.flatten() {
             self.wait(cx, 1500).await;
@@ -230,8 +257,10 @@ impl Tour {
             self.shot(cx, "keys").await;
         }
         self.close_tabs(cx);
+    }
 
-        // ---- welcome ----
+    /// The welcome page, folded and with "Customize" open.
+    async fn readme_welcome(&self, cx: &mut Cx) {
         self.app(cx, |app, window, cx| app.open_welcome(false, window, cx));
         self.shot(cx, "welcome").await;
         let (w, h) = self.size(cx);
@@ -241,6 +270,7 @@ impl Tour {
         self.shot(cx, "welcome-customize").await;
     }
 
+    /// Size of the window in logical pixels.
     fn size(&self, cx: &mut Cx) -> (f32, f32) {
         self.win(cx, |window, _| {
             let s = window.viewport_size();

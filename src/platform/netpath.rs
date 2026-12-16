@@ -13,9 +13,23 @@
 
 use std::path::{Path, PathBuf};
 
-/// Drive letter of an allowed drive-absolute form, `None` for anything else.
+/// The drive letter if `s` is an absolute path on a drive (`C:\...`, `C:/...`
+/// or `\\?\C:\...`), `None` for anything else.
+///
+/// The `\\?\` prefix is only accepted in exactly this spelling. Windows takes
+/// such a path literally, but it normalizes every other spelling first. In
+/// `//?/C:/../UNC/server/share/id` the `..` then removes `C:`, and what is left
+/// is the share `\\server\share`, although the path seems to start on a local
+/// drive. A `..` or `/` behind the real prefix has no meaning in a literal
+/// path, so no honest path contains one, and it is refused as well.
 fn drive_absolute(s: &str) -> Option<u8> {
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.contains('/') || rest.split('\\').any(|c| c == "..") => return None,
+        Some(rest) => rest.to_string(),
+        // `/` becomes `\` only here, after the prefix was looked for: a
+        // prefix written with slashes must not turn into the real one.
+        None => s.replace('/', "\\"),
+    };
     let b = s.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then(|| b[0])
 }
@@ -23,8 +37,7 @@ fn drive_absolute(s: &str) -> Option<u8> {
 /// `path` needs the network, given `remote(letter)` for drive letters.
 /// Relative paths must be resolved by the caller first.
 fn classify(path: &Path, remote: impl Fn(u8) -> bool) -> bool {
-    let s = path.to_string_lossy().replace('/', "\\");
-    match drive_absolute(&s) {
+    match drive_absolute(&path.to_string_lossy()) {
         Some(letter) => remote(letter),
         None => true,
     }
@@ -105,6 +118,19 @@ mod tests {
             "/etc/id",
             "C:id",
             "C:",
+            // Only `\\?\` in exactly this spelling is taken literally by
+            // Windows. The others are normalized, and `..` removes the drive.
+            "//?/C:/../UNC/server/share/id",
+            "//?/C:/id",
+            r"\\?/C:/id",
+            r"\\?/C:\id",
+            r"//?\C:\id",
+            r"/\?\C:\id",
+            r"\/?\C:\id",
+            r"\\?\C:\..\UNC\server\share\id",
+            r"\\?\C:\a\..\id",
+            r"\\?\C:\a/../../UNC/server/share/id",
+            r"\\?\C:/id",
         ] {
             assert!(classify(Path::new(p), local), "{p}");
         }
@@ -113,6 +139,9 @@ mod tests {
             r"\\?\C:\long\id",
             r"z:\keys\id",
             "C:/Users/a/id",
+            r"C:\a\..\b",
+            "C:/a/../b",
+            r"\\?\C:\a..b\id..",
         ] {
             assert!(!classify(Path::new(p), local), "{p}");
         }
@@ -138,6 +167,30 @@ mod tests {
     fn system_drive_is_local() {
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         assert!(!is_network_path(&PathBuf::from(format!(r"{sys}\Windows"))));
+    }
+
+    /// Windows hands out the `\\?\` form itself, for example from
+    /// `canonicalize`. Such a path must not count as network.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_from_windows_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("id");
+        std::fs::write(&file, "x").unwrap();
+        let verbatim = std::fs::canonicalize(&file).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!reaches_network(&verbatim));
+        // As the target of a link. Needs developer mode or admin.
+        let link = dir.path().join("link");
+        if std::os::windows::fs::symlink_file(&verbatim, &link).is_ok() {
+            assert!(!reaches_network(&link));
+        }
+        // A target with `..` behind the prefix goes through the same rule.
+        let odd = dir.path().join("odd");
+        let target = r"\\?\C:\..\UNC\server\share\id";
+        if std::os::windows::fs::symlink_file(target, &odd).is_ok() {
+            assert!(reaches_network(&odd));
+        }
     }
 
     #[test]

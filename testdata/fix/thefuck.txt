@@ -1,0 +1,358 @@
+### bash
+$ apt uninstall vim
+? 100
+=> subcommand! apt remove vim
+E: Invalid operation uninstall
+### bash
+$ apt-get isntall vim
+? 100
+=> subcommand apt-get install vim
+E: Invalid operation isntall
+### bash
+$ apt-get search vim
+? 100
+=> subcommand apt search vim
+E: Invalid operation search
+### bash
+$ dnf isntall vim
+? 1
+=> subcommand dnf install vim
+No such command: isntall. Please use /usr/bin/dnf --help
+### bash
+$ yum uninstall vim
+? 1
+=> subcommand! yum remove vim
+Loaded plugins: extras_suggestions, langpacks, priorities, update-motd
+No such command: uninstall. Please use /usr/bin/yum --help
+### bash
+$ sudo systemctl nginx start
+? 1
+=> argument_order! sudo systemctl start nginx
+Unknown operation 'nginx'.
+### bash
+$ systemctl start wtf
+? 1
+Failed to start wtf.service: Unit wtf.service failed to load: No such file or directory.
+### bash
+$ composer udpate
+? 1
+=> subcommand composer update
+
+
+
+  [InvalidArgumentException]
+  Command "udpate" is not defined.
+  Did you mean this?
+      update
+
+### bash
+$ conda lst
+? 1
+=> subcommand conda list
+
+CommandNotFoundError: No command 'conda lst'.
+Did you mean 'conda list'?
+### bash
+$ gem isntall jekyll
+? 1
+=> subcommand gem install jekyll
+ERROR:  While executing gem ... (Gem::CommandLineError)
+    Unknown command isntall
+### bash
+% gulp serve
+$ gulp srve
+? 1
+=> task gulp serve
+[00:41:11] Using gulpfile gulpfile.js
+[00:41:11] Task 'srve' is not in your gulpfile
+[00:41:11] Please check the documentation for proper gulpfile formatting
+### bash
+$ grunt biuld
+? 3
+=> task grunt build
+Warning: Task "biuld" not found. Use --force to continue.
+Aborted due to warnings.
+### bash
+$ heroku log
+? 127
+=> subcommand heroku logs
+ ▸    log is not a heroku command.
+ ▸    Perhaps you meant logs?
+ ▸    Run heroku _ to run heroku logs.
+ ▸    Run heroku help for a list of available commands.
+### bash
+$ lein rpl --help
+? 1
+=> subcommand! lein repl --help
+'rpl' is not a task. See 'lein help'.
+
+Did you mean this?
+         repl
+         jar
+### bash
+$ hg branchch
+? 255
+=> subcommand! hg branch
+hg: unknown command 'branchch'
+(did you mean one of branch, branches?)
+### bash
+$ hg re
+? 255
+hg: command 're' is ambiguous:
+    rebase recover remove rename resolve revert
+### bash
+$ pyenv intall 3.8.0
+? 1
+=> subcommand pyenv install 3.8.0
+pyenv: no such command `intall'
+### bash
+$ pyenv list
+? 1
+=> subcommand pyenv versions
+pyenv: no such command `list'
+### bash
+$ tmux list
+? 1
+ambiguous command: list, could be: list-buffers, list-clients, list-commands, list-keys, list-panes, list-sessions, list-windows
+### bash
+$ terraform appyl
+? 1
+=> subcommand terraform apply
+Terraform has no command named "appyl". Did you mean "apply"?
+### bash
+$ terraform destory --some-other-option
+? 1
+=> subcommand! terraform destroy --some-other-option
+Terraform has no command named "destory". Did you mean "destroy"?
+### bash
+$ terraform plan
+? 1
+=> init terraform init && terraform plan
+Error: Initialization required. Please see the error message above.
+### bash
+$ terraform plan
+? 1
+No changes. Infrastructure is up-to-date.
+### bash
+$ tsuru app-l
+? 1
+=> subcommand! tsuru app-list
+=> subcommand! tsuru app-log
+tsuru: "app-l" is not a tsuru command. See "tsuru help".
+
+Did you mean?
+	app-list
+	app-log
+### bash
+$ tsuru app-list
+? 1
+=> login tsuru login && tsuru app-list
+you're not authenticated or your session has expired.
+### bash
+% workon thefuck
+$ workon tehfuck
+? 1
+=> name workon thefuck
+ERROR: Environment 'tehfuck' does not exist. Create it with 'mkvirtualenv tehfuck'.
+### bash
+$ workon zzzz
+? 1
+=> name mkvirtualenv zzzz
+ERROR: Environment 'zzzz' does not exist. Create it with 'mkvirtualenv zzzz'.
+### bash
+$ yarn etil
+? 1
+=> task! yarn etl
+error Command "etil" not found. Did you mean "etl"?
+### bash
+$ yarn require lodash
+? 1
+=> subcommand yarn add lodash
+error Command "require" not found.
+### bash
+$ yarn install redux
+? 1
+=> subcommand yarn add redux
+error `install` has been replaced with `add` to add new dependencies. Run "yarn add redux" instead.
+### bash
+$ gradle assemblle
+? 1
+=> task gradle assemble
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Task 'assemblle' not found in root project 'org.rerenderer_example.snake'.
+
+* Try:
+Run gradlew tasks to get a list of available tasks. Run with --stacktrace option to get the stack trace.
+### bash
+$ go bulid
+? 2
+=> subcommand go build
+go bulid: unknown command
+Run 'go help' for usage.
+### bash
+$ brew install giss
+? 1
+=> package! brew install gist
+Warning: No available formula with the name "giss". Did you mean gist?
+### bash
+$ brew install elasticserar
+? 1
+=> package brew install elasticsearch
+Warning: No available formula with the name "elasticserar". Did you mean elasticsearch or elasticsearch@6?
+### bash
+$ brew link coreutils
+? 1
+=> option brew link --overwrite --dry-run coreutils
+Error: Could not symlink bin/gcp
+Target /usr/local/bin/gcp
+already exists. You may want to remove it:
+  rm '/usr/local/bin/gcp'
+
+To force the link and overwrite all conflicting files:
+  brew link --overwrite coreutils
+
+To list all files that would be deleted:
+  brew link --overwrite --dry-run coreutils
+### bash
+$ brew instaa wget
+? 1
+=> subcommand brew install wget
+Error: Unknown command: instaa
+### bash
+$ brew update thefuck
+? 1
+=> subcommand brew upgrade thefuck
+Error: This command updates brew itself, and does not take formula names.
+Use `brew upgrade thefuck`.
+### bash
+$ vim
+? 127
+=> other_name vi
+=> install! nix-env -iA nixos.vim && vim
+The program 'vim' is currently not installed. You can install it by typing:
+  nix-env -iA nixos.vim
+vim: command not found
+### bash
+$ az providers
+? 2
+=> subcommand! az provider
+az: 'providers' is not in the 'az' command group. See 'az --help'.
+
+The most similar choice to 'providers' is:
+    provider
+### bash
+$ az provider lis
+? 2
+=> subcommand! az provider list
+az provider: 'lis' is not in the 'az provider' command group. See 'az provider --help'.
+
+The most similar choice to 'lis' is:
+    list
+### bash
+$ hdfs dfs ls /foo/bar
+? 255
+=> flag hdfs dfs -ls /foo/bar
+ls: Unknown command
+Did you mean -ls?  This command begins with a dash.
+### bash
+$ docker push artifactory:9090/foo/bar:fdb7c6d
+? 1
+=> login docker login && docker push artifactory:9090/foo/bar:fdb7c6d
+The push refers to repository [artifactory:9090/foo/bar]
+push access denied for foo/bar, repository does not exist or may require 'docker login'
+### bash
+$ git log README.md -p
+? 128
+=> argument_order git log -p README.md
+fatal: bad flag '-p' used after filename
+### bash
+$ git log README.md -p CONTRIBUTING.md
+? 128
+=> argument_order git log -p README.md CONTRIBUTING.md
+fatal: option '-p' must come before non-option arguments
+### bash
+$ pacman -s meat
+? 1
+=> option pacman -S meat
+error: invalid option '-s'
+### bash
+$ react-native satrt
+? 1
+=> subcommand! react-native start
+Unrecognized command 'satrt'. Run "react-native --help" to see a list of all available commands. Did you mean start?
+### bash
+$ php -s localhost:8000
+? 1
+=> option php -S localhost:8000
+Could not open input file: localhost:8000
+### bash
+$ prove t
+? 1
+=> recursive prove -r t
+Files=0, Tests=0,  0 wallclock secs ( 0.00 usr +  0.00 sys =  0.00 CPU)
+Result: NOTESTS
+### bash
+$ vagrant ssh
+? 1
+=> init vagrant up && vagrant ssh
+VM must be running to open SSH connection. Run `vagrant up`
+to start the virtual machine.
+### bash
+$ rake spec
+? 1
+=> init! bin/rails db:migrate && rake spec
+Migrations are pending. To resolve this issue, run:
+
+        rails db:migrate RAILS_ENV=development
+### bash
+$ ag \(
+? 2
+=> literal ag -Q \(
+ERR: Bad regex! pcre_compile() failed at position 1: missing )
+If you meant to search for a literal string, run ag with -Q
+### bash
+% ifconfig wlp2s0
+$ ifconfig wlp2s1
+? 1
+=> name ifconfig wlp2s0
+wlp2s1: error fetching interface information: Device not found
+### bash
+$ git merge lgi/feature
+? 1
+=> name! git merge lgtm/feature
+merge: lgi/feature - not something we can merge
+
+Did you mean this?
+	lgtm/feature
+### bash
+$ git rebase --continue
+? 1
+=> git_rebase git rebase --skip
+Applying: Test commit
+No changes - did you forget to use 'git add'?
+If there is nothing left to stage, chances are that something else
+already introduced the same changes; you might want to skip this patch.
+### bash
+$ man 2 crontab
+? 16
+=> option man crontab
+No manual entry for crontab in section 2
+### bash
+$ man rsync
+? 16
+=> help rsync --help
+No manual entry for rsync
+### bash
+$ go run main
+? 1
+=> file_type go run main.go
+package main is not in std (/usr/lib/go/src/main)
+### bash
+$ choco install logstitcher
+? 1
+Chocolatey v0.10.11
+Installing the following packages:
+logstitcher
+By installing you accept licenses for the packages.

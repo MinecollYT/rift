@@ -6,6 +6,8 @@
 //! a secret behind. `commit` also deletes the secrets the old login kept and
 //! the new one does not use (see [`credentials::stale_secrets`]).
 
+use std::path::PathBuf;
+
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, ParentElement,
     PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _,
@@ -36,6 +38,31 @@ enum Kind {
     Agent,
 }
 
+/// Reads the public half of the key file at `path` in the background and shows
+/// it, unless another key was chosen meanwhile. Failures stay silent: the login
+/// works without it, only "Copy public key" does not.
+fn derive_public(path: PathBuf, allow_network: bool, cx: &mut Context<AuthEditor>) {
+    cx.spawn(async move |this, cx| {
+        let read = path.clone();
+        let public = cx
+            .background_executor()
+            .spawn(async move { keys::public_from_file(&read, allow_network) })
+            .await;
+        if let Ok(public) = public {
+            this.update(cx, |this, cx| {
+                // Only if the key was not changed meanwhile.
+                let same = matches!(&this.source, Some(KeySource::File { path: p }) if *p == path);
+                if same && this.public_key.is_none() {
+                    this.public_key = Some(public);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }
+    })
+    .detach();
+}
+
 /// A login being edited and where its secrets go.
 pub struct AuthEditor {
     /// Secrets are written under this id.
@@ -60,15 +87,22 @@ pub struct AuthEditor {
     status: Option<(bool, String)>,
     /// Only the password method (FTP logins); the method buttons are hidden.
     password_only: bool,
+    /// Key files on network paths may be opened to read their public half
+    /// (`Settings::allow_network_key_paths`).
+    allow_network: bool,
 }
 
 impl AuthEditor {
     /// Editor for `login`, writing secrets under `owner`. `stored`: the id
     /// whose secrets belong to `login` today (`None` for a new login).
+    /// `allow_network`: `Settings::allow_network_key_paths`, `false` if the
+    /// caller does not know it. The editor opens the key file of `login` by
+    /// itself, and that path may come from an imported profile.
     pub fn new(
         owner: Uuid,
         login: &Login,
         stored: Option<Uuid>,
+        allow_network: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -127,27 +161,7 @@ impl AuthEditor {
         if let (Some(KeySource::File { path }), None, Auth::Key { .. }) =
             (&source, &login.public_key, &login.auth)
         {
-            let path = path.clone();
-            cx.spawn(async move |this, cx| {
-                let read = path.clone();
-                let public = cx
-                    .background_executor()
-                    .spawn(async move { keys::public_from_file(&read) })
-                    .await;
-                if let Ok(public) = public {
-                    this.update(cx, |this, cx| {
-                        // Only if the key was not changed meanwhile.
-                        let same =
-                            matches!(&this.source, Some(KeySource::File { path: p }) if *p == path);
-                        if same && this.public_key.is_none() {
-                            this.public_key = Some(public);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            derive_public(path.clone(), allow_network, cx);
         }
         Self {
             owner,
@@ -169,6 +183,7 @@ impl AuthEditor {
             passphrase,
             status: None,
             password_only: false,
+            allow_network,
         }
     }
 
@@ -326,6 +341,7 @@ impl AuthEditor {
     }
 
     fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let allow_network = self.allow_network;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -344,12 +360,14 @@ impl AuthEditor {
                 .background_executor()
                 .spawn({
                     let path = path.clone();
-                    async move { keys::public_from_file(&path) }
+                    async move { keys::public_from_file(&path, allow_network) }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 // An encrypted key without .pub still works; its public half
-                // is just not shown.
+                // is just not shown. The same goes for a key on a network
+                // path that is not allowed: it stays selected, and connecting
+                // reports the blocked path.
                 this.public_key = public.ok();
                 this.source = Some(KeySource::File { path });
                 this.pending_key = None;

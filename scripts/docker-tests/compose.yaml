@@ -20,6 +20,14 @@ services:
     hostname: target
     networks: [inner]
 
+  shells:
+    build: ./shells
+    image: rift-test-shells:local
+    init: true
+    ports:
+      - "127.0.0.1:22204:22"
+    networks: [outer]
+
   ftp:
     build: ../ftps-docker
     image: rift-test-ftp:local

@@ -135,9 +135,11 @@ pub enum LogFormat {
 #[serde(rename_all = "snake_case")]
 pub enum ShellIntegration {
     /// Nothing is sent; blocks still work where the shell sends marks.
-    #[default]
     Off,
     /// After login, a small fixed setup line is typed into bash, zsh or fish.
+    /// The default, also for settings files from before this option. A file
+    /// that says "off" stays off.
+    #[default]
     Automatic,
     /// Like Off; the setup lines for the shell's rc file are shown in a dialog.
     Manual,
@@ -476,6 +478,9 @@ pub struct Settings {
     /// Command text also in Windows notifications (Action Center); off:
     /// commands can hold secrets. In-app notifications always show it.
     pub command_in_system_notifications: bool,
+    /// Offer a corrected command at the prompt after one failed. Needs shell
+    /// integration, which says where commands end and how.
+    pub suggest_corrections: bool,
 }
 
 impl Default for Settings {
@@ -529,6 +534,7 @@ impl Default for Settings {
             shell_integration: ShellIntegration::default(),
             command_notify_secs: 10,
             command_in_system_notifications: false,
+            suggest_corrections: true,
         }
     }
 }
@@ -1604,9 +1610,35 @@ identity = "99999999-9999-9999-9999-999999999999"
         let text = toml::to_string_pretty(&old).unwrap();
         assert!(!text.contains("shell_integration"), "{text}");
         let s: Settings = toml::from_str("").unwrap();
-        assert_eq!(s.shell_integration, ShellIntegration::Off);
+        assert_eq!(s.shell_integration, ShellIntegration::Automatic);
+        // A stored choice wins over the default, in the settings and per
+        // connection.
+        for (text, mode) in [
+            ("off", ShellIntegration::Off),
+            ("manual", ShellIntegration::Manual),
+        ] {
+            let s: Settings = toml::from_str(&format!("shell_integration = \"{text}\"")).unwrap();
+            assert_eq!(s.shell_integration, mode);
+            let again: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+            assert_eq!(again.shell_integration, mode);
+        }
+        assert_eq!(
+            ShellIntegrationMode::Off.resolve(ShellIntegration::Automatic),
+            ShellIntegration::Off
+        );
         assert_eq!(s.command_notify_secs, 10);
         assert!(!s.command_in_system_notifications);
+    }
+
+    #[test]
+    fn corrections_default_for_old_files() {
+        // On in files from before the setting, and off stays off.
+        let old: Settings = toml::from_str("shell_integration = \"off\"").unwrap();
+        assert!(old.suggest_corrections);
+        let off: Settings = toml::from_str("suggest_corrections = false").unwrap();
+        assert!(!off.suggest_corrections);
+        let again: Settings = toml::from_str(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!again.suggest_corrections);
     }
 
     #[test]

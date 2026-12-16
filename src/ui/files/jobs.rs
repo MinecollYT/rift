@@ -1,5 +1,10 @@
-//! Transfer queue of the file panel: what a job is, its live progress, and
-//! running one job on the SSH runtime with the transfer connection.
+//! The transfer queue of the file panel: what a job is, its live progress, and
+//! how one job runs on the SSH runtime.
+//!
+//! Transfers use a connection of their own, so browsing stays responsive while
+//! a large file is on its way. The panel (`files/mod.rs`) keeps the list,
+//! starts one job at a time and shows the [`Outcome`], including the questions
+//! that follow from [`Outcome::Exists`] and [`Outcome::Conflict`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,24 +19,28 @@ use crate::transfer::{self, Cancel, EntryKind, FileTransfer as _, TransferError,
 /// What a job does.
 #[derive(Debug, Clone)]
 pub enum JobKind {
-    /// Remote file into a local folder (never overwrites).
+    /// Remote file into the local folder `dir`. Never overwrites.
     Download { remote: String, dir: PathBuf },
-    /// Local file to a remote path; asks first if it exists unless
-    /// `overwrite`.
+    /// Local file to the remote path `remote`. If that exists, the job ends
+    /// with [`Outcome::Exists`] unless `overwrite` is set.
     Upload {
         local: PathBuf,
         remote: String,
         overwrite: bool,
     },
-    /// Remote file into its edit copy (then the editor opens).
+    /// Remote file into its local edit copy; the editor opens afterwards.
     EditOpen { remote: String, local: PathBuf },
-    /// A saved edit copy back to the server. Unless `force`, stops with
-    /// [`Outcome::Conflict`] when the remote file is no longer `known`.
+    /// A saved edit copy back to the server. Ends with [`Outcome::Conflict`] if
+    /// the remote file is no longer as `known` describes it, unless `force` is
+    /// set.
     EditSave {
+        /// Id of the edit this belongs to.
         edit: u64,
         remote: String,
         local: PathBuf,
+        /// The remote file as it was after the last download or upload.
         known: RemoteStamp,
+        /// The local copy as it was when the job was created.
         local_stamp: transfer::edit::LocalStamp,
         force: bool,
     },
@@ -48,16 +57,19 @@ impl JobKind {
         }
     }
 
+    /// Whether data goes to the server (decides the arrow in the queue).
     pub fn is_upload(&self) -> bool {
         matches!(self, Self::Upload { .. } | Self::EditSave { .. })
     }
 }
 
+/// Where a job is in its life.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobState {
     Queued,
     Running,
     Done,
+    /// With the translated reason.
     Failed(String),
     Cancelled,
 }
@@ -68,7 +80,8 @@ impl JobState {
     }
 }
 
-/// Bytes done and total, written by the transfer, read by the UI.
+/// Progress in bytes. The transfer writes it on the tokio runtime and the UI
+/// reads it on a timer, without a lock and without waking the UI per block.
 #[derive(Debug, Default)]
 pub struct Meter {
     done: AtomicU64,
@@ -83,7 +96,7 @@ impl Meter {
             .store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
-    /// (done, total) with total `None` while unknown.
+    /// Bytes done and the total, which is `None` while unknown.
     pub fn get(&self) -> (u64, Option<u64>) {
         let total = self.total.load(Ordering::Relaxed);
         (
@@ -92,7 +105,8 @@ impl Meter {
         )
     }
 
-    /// 0.0 to 1.0, `None` while the total is unknown.
+    /// 0.0 to 1.0, or `None` while the total is unknown. An empty file counts
+    /// as complete.
     pub fn fraction(&self) -> Option<f32> {
         match self.get() {
             (_, Some(0)) => Some(1.0),
@@ -102,10 +116,12 @@ impl Meter {
     }
 }
 
+/// One row of the queue.
 pub struct Job {
     pub id: u64,
     pub kind: JobKind,
     pub state: JobState,
+    /// Set by the cancel button; the transfer checks it as it goes.
     pub cancel: Cancel,
     pub meter: Arc<Meter>,
 }
@@ -128,12 +144,12 @@ impl Job {
 /// How a job ended.
 #[derive(Debug)]
 pub enum Outcome {
-    /// Finished; the remote file's stamp afterwards where it matters
-    /// (edit jobs).
+    /// Finished. Edit jobs also report the remote file as it is afterwards, the
+    /// next conflict check compares with it.
     Done(Option<RemoteStamp>),
-    /// Upload target exists and `overwrite` was not set.
+    /// The upload target exists and `overwrite` was not set. Nothing was sent.
     Exists,
-    /// The edited file changed on the server (or is gone).
+    /// The edited file changed on the server or is gone. Nothing was sent.
     Conflict,
     Failed(TransferError),
 }
@@ -141,7 +157,8 @@ pub enum Outcome {
 /// The transfer connection, opened on first use and reopened after it broke.
 pub type Shared = Arc<Mutex<Option<Remote>>>;
 
-/// Whether `e` means the connection itself is unusable.
+/// Whether `e` means that the connection itself is unusable. Other errors
+/// concern a single file, and the next job can use the same connection.
 fn broken(e: &TransferError) -> bool {
     matches!(
         e,
@@ -149,8 +166,9 @@ fn broken(e: &TransferError) -> bool {
     )
 }
 
-/// Runs `kind` on the transfer connection (opening it with `opener` if
-/// needed). Call on the SSH runtime.
+/// Runs `kind` on the transfer connection `conn` and opens it with `opener` if
+/// there is none. Has to be called on the SSH runtime. A connection that turns
+/// out to be broken is dropped, so the next job opens a new one.
 pub async fn run(
     conn: Shared,
     opener: Opener,
@@ -177,6 +195,7 @@ pub async fn run(
     outcome
 }
 
+/// The job itself, on an open connection.
 async fn run_on(remote: &mut Remote, kind: JobKind, cancel: &Cancel, meter: &Meter) -> Outcome {
     let mut progress = |done, total| meter.set(done, total);
     let result = match kind {
@@ -191,6 +210,9 @@ async fn run_on(remote: &mut Remote, kind: JobKind, cancel: &Cancel, meter: &Met
             overwrite,
         } => {
             if !overwrite {
+                // Nothing is sent before the user has agreed to replace a file.
+                // A failed lookup counts as "does not exist"; if the reason was
+                // another one, the upload reports it.
                 match remote.stat(&to).await {
                     Ok(e) if e.kind == EntryKind::Dir => {
                         return Outcome::Failed(TransferError::NotAFile(to));
@@ -207,6 +229,7 @@ async fn run_on(remote: &mut Remote, kind: JobKind, cancel: &Cancel, meter: &Met
             remote: from,
             local,
         } => match transfer::download_to(remote, &from, &local, cancel, &mut progress).await {
+            // The next save compares with this stamp.
             Ok(_) => remote.stat(&from).await.map(|e| Some(RemoteStamp::of(&e))),
             Err(e) => Err(e),
         },
@@ -218,6 +241,9 @@ async fn run_on(remote: &mut Remote, kind: JobKind, cancel: &Cancel, meter: &Met
             ..
         } => {
             if !force {
+                // Somebody else may have saved or deleted the file since it was
+                // opened. "Remote" is the server's refusal, which here means
+                // the file is gone.
                 match remote.stat(&to).await {
                     Ok(e) if transfer::edit::remote_changed(&known, &RemoteStamp::of(&e)) => {
                         return Outcome::Conflict;
@@ -227,6 +253,7 @@ async fn run_on(remote: &mut Remote, kind: JobKind, cancel: &Cancel, meter: &Met
                     Err(e) => return Outcome::Failed(e),
                 }
             }
+            // The stamp after the upload is what the next save compares with.
             match transfer::upload_to(remote, &local, &to, cancel, &mut progress).await {
                 Ok(_) => remote.stat(&to).await.map(|e| Some(RemoteStamp::of(&e))),
                 Err(e) => Err(e),
