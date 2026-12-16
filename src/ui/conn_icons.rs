@@ -72,9 +72,13 @@ impl ConnIcon {
         }
     }
 
-    /// Whether every word of `query` (lowercase) appears in the id, the
-    /// English or German label or the keywords.
+    /// Whether every word of `query` (lowercase) appears in the id, the label
+    /// in English or the UI language, or the keywords.
     pub fn matches(&self, query: &str) -> bool {
+        self.matches_in(query, &rust_i18n::locale())
+    }
+
+    fn matches_in(&self, query: &str, locale: &str) -> bool {
         let mut hay = format!("{} {}", self.id, self.keywords);
         match self.brand {
             Some(name) => hay.push_str(&format!(" {name}")),
@@ -83,7 +87,7 @@ impl ConnIcon {
                 hay.push_str(&format!(
                     " {} {}",
                     t!(&key, locale = "en"),
-                    t!(&key, locale = "de")
+                    t!(&key, locale = locale)
                 ));
             }
         }
@@ -458,27 +462,27 @@ mod tests {
     }
 
     #[test]
-    fn lucide_labels_exist_in_both_locales() {
+    fn lucide_labels_exist_in_locales() {
         for i in CATALOG.iter().filter(|i| i.brand.is_none()) {
             let key = format!("conn_icon.{}", i.id);
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 let text = t!(&key, locale = locale);
                 assert_ne!(text, key, "{key} missing in {locale}");
             }
         }
         for g in Group::ALL {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 assert_ne!(t!(g.key(), locale = locale), g.key());
             }
         }
     }
 
     #[test]
-    fn search_matches_both_languages_and_brands() {
+    fn search_matches_labels_keywords_and_brands() {
         let hits = |q: &str| -> Vec<&str> {
             CATALOG
                 .iter()
-                .filter(|i| i.matches(q))
+                .filter(|i| i.matches_in(q, "de"))
                 .map(|i| i.id)
                 .collect()
         };

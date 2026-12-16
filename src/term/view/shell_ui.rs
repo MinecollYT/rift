@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::index::Line;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Styled as _, Task, Window, div, px,
@@ -493,6 +494,7 @@ impl TerminalView {
                 .child(
                     div()
                         .flex_none()
+                        .when_some(crate::i18n::ui_font(), |d, f| d.font_family(f))
                         .text_color(theme.muted_foreground)
                         .child(status_text(s)),
                 )

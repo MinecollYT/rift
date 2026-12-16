@@ -640,7 +640,7 @@ mod tests {
             "share.error.password_mismatch",
             "share.error.name_taken",
         ] {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 let text = rust_i18n::t!(key, locale = locale);
                 assert_ne!(text, key, "{key} missing in {locale}");
             }

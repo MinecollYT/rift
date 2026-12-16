@@ -1,20 +1,96 @@
 //! The UI language and the number formats that go with it.
 //!
-//! The texts live in `locales/en.yml` and `locales/de.yml` and are read with
-//! `rust_i18n::t!`. This file picks the language at startup and after a change
-//! in the settings ([`init`]), and it formats and parses numbers the way that
-//! language writes them. The tests below also keep the two locale files in step
-//! with each other and with the keys used in `src/`.
+//! The texts live in `locales/<code>.yml` and are read with `rust_i18n::t!`.
+//! [`LANGUAGES`] lists every language with its name, number format, date order
+//! and UI font; everything that offers or matches languages reads that table.
+//! This file also picks the language at startup and after a change in the
+//! settings ([`init`]), and it formats and parses numbers the way that language
+//! writes them. The tests below keep the locale files in step with each other
+//! and with the keys used in `src/`.
+//!
+//! To add a language: a [`Language`] variant, a row in [`LANGUAGES`] and a
+//! locale file.
 
-/// Maps a locale name such as "de-AT" or "de" to one of the languages Rift is
-/// translated into. Every language except German gets English.
+use crate::model::Language;
+
+/// One language Rift is translated into.
+pub struct Lang {
+    /// Name of the locale file, and what config.toml stores.
+    pub code: &'static str,
+    pub language: Language,
+    /// The language's own name. Never translated, so everybody finds theirs.
+    pub name: &'static str,
+    /// English name, for the search in the command palette.
+    pub english: &'static str,
+    decimal: &'static str,
+    group: &'static str,
+    /// Separator of day, month and year; `None` writes ISO dates, which are
+    /// unambiguous in English and usual in East Asia.
+    date: Option<char>,
+    /// UI font where the Windows one has no glyphs. These ship with Windows and
+    /// have the Latin letters of Segoe UI. Naming the family also settles the
+    /// regional shape of characters that Chinese and Japanese share.
+    font: Option<&'static str>,
+}
+
+/// Every UI language, in menu order. The first one is the fallback. Simplified
+/// Chinese stands before Traditional, see [`resolve`].
+#[rustfmt::skip]
+pub const LANGUAGES: &[Lang] = &[
+    Lang { code: "en", language: Language::En, name: "English", english: "English", decimal: ".", group: ",", date: None, font: None },
+    Lang { code: "de", language: Language::De, name: "Deutsch", english: "German", decimal: ",", group: ".", date: Some('.'), font: None },
+    Lang { code: "es", language: Language::Es, name: "Español", english: "Spanish", decimal: ",", group: ".", date: Some('/'), font: None },
+    Lang { code: "fr", language: Language::Fr, name: "Français", english: "French", decimal: ",", group: "\u{202f}", date: Some('/'), font: None },
+    Lang { code: "pt-BR", language: Language::PtBr, name: "Português (Brasil)", english: "Portuguese (Brazil)", decimal: ",", group: ".", date: Some('/'), font: None },
+    Lang { code: "ru", language: Language::Ru, name: "Русский", english: "Russian", decimal: ",", group: "\u{a0}", date: Some('.'), font: None },
+    Lang { code: "zh-CN", language: Language::ZhCn, name: "简体中文", english: "Chinese (Simplified)", decimal: ".", group: ",", date: None, font: Some("Microsoft YaHei UI") },
+    Lang { code: "zh-TW", language: Language::ZhTw, name: "繁體中文", english: "Chinese (Traditional)", decimal: ".", group: ",", date: None, font: Some("Microsoft JhengHei UI") },
+    Lang { code: "ja", language: Language::Ja, name: "日本語", english: "Japanese", decimal: ".", group: ",", date: None, font: Some("Yu Gothic UI") },
+    Lang { code: "ko", language: Language::Ko, name: "한국어", english: "Korean", decimal: ".", group: ",", date: None, font: Some("Malgun Gothic") },
+];
+
+/// The active language.
+pub fn current() -> &'static Lang {
+    let code = rust_i18n::locale();
+    LANGUAGES
+        .iter()
+        .find(|l| *l.code == *code)
+        .unwrap_or(&LANGUAGES[0])
+}
+
+/// The row of `language`, `None` for "System".
+pub fn find(language: Language) -> Option<&'static Lang> {
+    LANGUAGES.iter().find(|l| l.language == language)
+}
+
+/// The options of a language dropdown: "System" under the label given, then
+/// every language under its own name.
+pub fn choices(system: String) -> Vec<(Language, String)> {
+    std::iter::once((Language::System, system))
+        .chain(LANGUAGES.iter().map(|l| (l.language, l.name.to_string())))
+        .collect()
+}
+
+/// Maps a locale name such as "de-AT" or "zh-Hant-HK" to the code of one of
+/// [`LANGUAGES`]. Only the language counts, so every "pt" gets Brazilian
+/// Portuguese. Chinese goes by the script, or by the region if none is named.
+/// Unknown languages get English.
 pub fn resolve(locale_name: &str) -> &'static str {
-    let lang = locale_name.split(['-', '_']).next().unwrap_or("");
-    if lang.eq_ignore_ascii_case("de") {
-        "de"
-    } else {
-        "en"
+    let name = locale_name.to_ascii_lowercase();
+    let mut parts = name.split(['-', '_']);
+    let lang = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    if lang == "zh"
+        && !rest.contains(&"hans")
+        && rest.iter().any(|p| ["hant", "tw", "hk", "mo"].contains(p))
+    {
+        return "zh-TW";
     }
+    LANGUAGES
+        .iter()
+        .find(|l| l.code.split('-').next() == Some(lang))
+        .unwrap_or(&LANGUAGES[0])
+        .code
 }
 
 /// The Windows display language of the user, e.g. "de-DE" (the language
@@ -60,7 +136,7 @@ fn system_locale_name() -> String {
 }
 
 /// Sets the language of every following `t!` call. `override_code` is the
-/// user's choice in the settings ("de" or "en"), `None` means "System" and
+/// user's choice in the settings ("de", "pt-BR"), `None` means "System" and
 /// follows the Windows display language. Texts that are already on screen
 /// change with the next render.
 pub fn init(override_code: Option<&str>) {
@@ -71,37 +147,55 @@ pub fn init(override_code: Option<&str>) {
     rust_i18n::set_locale(code);
 }
 
+/// The font for UI text in the active language, `None` for the one Windows
+/// uses itself.
+pub fn ui_font() -> Option<&'static str> {
+    current().font
+}
+
 /// Decimal separator of the UI language ("," in German).
 pub fn decimal_sep() -> &'static str {
-    if rust_i18n::locale().starts_with("de") {
-        ","
-    } else {
-        "."
-    }
+    current().decimal
 }
 
 /// `v` with `places` decimals in the UI language ("4,0" in German).
 pub fn decimal(v: f64, places: usize) -> String {
-    let s = format!("{v:.places$}");
-    match decimal_sep() {
-        "." => s,
-        sep => s.replace('.', sep),
+    current().decimal(v, places)
+}
+
+/// `v` for a number field: `places` decimals in the UI language, whole
+/// numbers with thousands separators ("10.000" in German).
+pub fn number(v: f64, places: usize) -> String {
+    current().number(v, places)
+}
+
+/// A date in the UI language ("31.12.2026" in German, "2026-12-31" in English).
+pub fn date(y: i64, m: u32, d: u32) -> String {
+    current().date(y, m, d)
+}
+
+impl Lang {
+    fn decimal(&self, v: f64, places: usize) -> String {
+        format!("{v:.places$}").replace('.', self.decimal)
+    }
+
+    fn number(&self, v: f64, places: usize) -> String {
+        if places == 0 {
+            integer_with(v.round() as i64, self.group)
+        } else {
+            self.decimal(v, places)
+        }
+    }
+
+    fn date(&self, y: i64, m: u32, d: u32) -> String {
+        match self.date {
+            Some(sep) => format!("{d:02}{sep}{m:02}{sep}{y:04}"),
+            None => format!("{y:04}-{m:02}-{d:02}"),
+        }
     }
 }
 
-/// Thousands separator of the UI language ("." in German), always the opposite
-/// of [`decimal_sep`].
-pub fn group_sep() -> &'static str {
-    if decimal_sep() == "," { "." } else { "," }
-}
-
-/// Whole number with thousands separators ("10.000" in German).
-pub fn integer(v: i64) -> String {
-    integer_with(v, group_sep())
-}
-
-/// [`integer`] with the separator given, so the grouping can be tested without
-/// changing the global language.
+/// Whole number with `sep` between the thousands.
 fn integer_with(v: i64, sep: &str) -> String {
     let digits = v.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
@@ -117,19 +211,10 @@ fn integer_with(v: i64, sep: &str) -> String {
     out
 }
 
-/// `v` for a number field: `places` decimals in the UI language, whole
-/// numbers with thousands separators.
-pub fn number(v: f64, places: usize) -> String {
-    if places == 0 {
-        integer(v.round() as i64)
-    } else {
-        decimal(v, places)
-    }
-}
-
 /// Parses what the user typed into a number field. Both separators work in
 /// every language ("1,2" and "1.2"). With `places == 0` (a whole-number
-/// field) "." "," and spaces are thousands separators ("10.000").
+/// field) "." "," and spaces, also the no-break ones of French and Russian, are
+/// thousands separators ("10.000").
 pub fn parse_number(text: &str, places: usize) -> Option<f64> {
     let t: String = text
         .trim()
@@ -160,26 +245,84 @@ pub fn places_for_step(step: f64) -> usize {
 }
 
 /// Translates the language setting into the argument of [`init`].
-pub fn code_for(language: crate::model::Language) -> Option<&'static str> {
-    use crate::model::Language;
-    match language {
-        Language::System => None,
-        Language::En => Some("en"),
-        Language::De => Some("de"),
-    }
+pub fn code_for(language: Language) -> Option<&'static str> {
+    find(language).map(|l| l.code)
+}
+
+/// The codes of all languages, for tests that look at every translation.
+#[cfg(test)]
+pub fn codes() -> impl Iterator<Item = &'static str> {
+    LANGUAGES.iter().map(|l| l.code)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// config.toml stores the code, so the name of a variant and its row in the
+    /// table belong together.
+    #[test]
+    fn settings_store_the_code() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct S {
+            language: Language,
+        }
+        assert_eq!(code_for(Language::System), None);
+        for l in LANGUAGES {
+            assert_eq!(code_for(l.language), Some(l.code));
+            let text = format!("language = \"{}\"\n", l.code);
+            let s: S = toml::from_str(&text).unwrap();
+            assert_eq!(s.language, l.language);
+            assert_eq!(toml::to_string(&s).unwrap(), text);
+        }
+    }
 
     #[test]
-    fn language_maps_to_code() {
-        use crate::model::Language;
-        assert_eq!(code_for(Language::System), None);
-        assert_eq!(code_for(Language::En), Some("en"));
-        assert_eq!(code_for(Language::De), Some("de"));
+    fn languages_are_distinct() {
+        let count = |f: fn(&Lang) -> &str| LANGUAGES.iter().map(f).collect::<BTreeSet<_>>().len();
+        assert_eq!(count(|l| l.code), LANGUAGES.len());
+        assert_eq!(count(|l| l.name), LANGUAGES.len());
+        assert_eq!(count(|l| l.english), LANGUAGES.len());
+    }
+
+    /// GPUI rescans all fonts for a family it cannot find, so the names have to
+    /// be right.
+    #[cfg(windows)]
+    #[test]
+    fn ui_fonts_ship_with_windows() {
+        for font in LANGUAGES.iter().filter_map(|l| l.font) {
+            assert!(crate::platform::font_family_installed(font), "{font}");
+        }
+    }
+
+    #[test]
+    fn numbers_and_dates_per_language() {
+        let check = |code: &str, whole: &str, decimal: &str, date: &str| {
+            let l = LANGUAGES.iter().find(|l| l.code == code).unwrap();
+            assert_eq!(l.number(-1234567., 0), whole, "{code}");
+            assert_eq!(l.number(12.5, 1), decimal, "{code}");
+            assert_eq!(l.date(2026, 3, 9), date, "{code}");
+        };
+        for code in ["en", "zh-CN", "zh-TW", "ja", "ko"] {
+            check(code, "-1,234,567", "12.5", "2026-03-09");
+        }
+        check("de", "-1.234.567", "12,5", "09.03.2026");
+        check("es", "-1.234.567", "12,5", "09/03/2026");
+        check("pt-BR", "-1.234.567", "12,5", "09/03/2026");
+        check("fr", "-1\u{202f}234\u{202f}567", "12,5", "09/03/2026");
+        check("ru", "-1\u{a0}234\u{a0}567", "12,5", "09.03.2026");
+    }
+
+    /// What a number field shows is read back as the same number.
+    #[test]
+    fn numbers_round_trip_in_every_language() {
+        for l in LANGUAGES {
+            for (v, places) in [(0., 0), (-1234567., 0), (10000., 0), (0.5, 1), (1234.25, 2)] {
+                let text = l.number(v, places);
+                assert_eq!(parse_number(&text, places), Some(v), "{}: {text}", l.code);
+            }
+        }
     }
 
     #[test]
@@ -198,17 +341,36 @@ mod tests {
         assert_eq!(integer_with(999, "."), "999");
     }
 
-    /// The region after the language does not matter.
     #[test]
-    fn system_de_maps_to_de() {
-        assert_eq!(resolve("de-AT"), "de");
-        assert_eq!(resolve("de"), "de");
-    }
-
-    #[test]
-    fn unknown_maps_to_en() {
-        assert_eq!(resolve("fr-FR"), "en");
-        assert_eq!(resolve(""), "en");
+    fn locale_names_resolve() {
+        for (name, code) in [
+            ("de", "de"),
+            ("de-AT", "de"),
+            ("en-GB", "en"),
+            ("es-MX", "es"),
+            ("fr_CA", "fr"),
+            ("pt-BR", "pt-BR"),
+            ("pt-PT", "pt-BR"),
+            ("ru-RU", "ru"),
+            ("ja-JP", "ja"),
+            ("ko-KR", "ko"),
+            ("zh", "zh-CN"),
+            ("zh-CN", "zh-CN"),
+            ("zh-SG", "zh-CN"),
+            ("zh-Hans-HK", "zh-CN"),
+            ("zh-Hant", "zh-TW"),
+            ("zh-TW", "zh-TW"),
+            ("zh-HK", "zh-TW"),
+            ("ZH-mo", "zh-TW"),
+            ("it-IT", "en"),
+            ("", "en"),
+        ] {
+            assert_eq!(resolve(name), code, "{name}");
+        }
+        // `init` sends the codes themselves through it too.
+        for code in codes() {
+            assert_eq!(resolve(code), code);
+        }
     }
 
     #[test]
@@ -219,24 +381,71 @@ mod tests {
         assert_eq!(&*rust_i18n::locale(), "en");
     }
 
-    /// The top-level keys of a locale file. The files are flat, so every key
-    /// starts at the beginning of a line; indented lines continue a text.
-    fn keys(file: &str) -> BTreeSet<String> {
-        let text =
-            std::fs::read_to_string(format!("{}/locales/{file}", env!("CARGO_MANIFEST_DIR")))
-                .unwrap();
-        text.lines()
-            .filter(|l| !l.starts_with(['#', ' ']) && !l.trim().is_empty())
-            .filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_string()))
-            .filter(|k| k != "_version")
+    /// Keys and raw texts (with their quotes) of a locale file. The files are
+    /// flat, so every key starts at the beginning of a line; indented lines
+    /// continue a text.
+    fn texts(code: &str) -> Result<BTreeMap<String, String>, String> {
+        let path = format!("{}/locales/{code}.yml", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::read_to_string(&path).map_err(|e| format!("{code}.yml: {e}"))?;
+        let mut out = BTreeMap::new();
+        let mut last = String::new();
+        for line in file.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with(' ') {
+                if let Some(text) = out.get_mut(&last) {
+                    *text += line;
+                }
+            } else if let Some((key, text)) = line.split_once(':') {
+                last = key.trim().to_string();
+                out.insert(last.clone(), text.to_string());
+            }
+        }
+        out.remove("_version");
+        Ok(out)
+    }
+
+    /// The keys of en.yml.
+    fn keys() -> BTreeSet<String> {
+        texts("en").unwrap().into_keys().collect()
+    }
+
+    /// The `%{names}` in a text.
+    fn placeholders(text: &str) -> BTreeSet<&str> {
+        text.split("%{")
+            .skip(1)
+            .filter_map(|t| t.split_once('}').map(|(name, _)| name))
             .collect()
     }
 
     #[test]
-    fn locales_have_same_keys() {
-        let (en, de) = (keys("en.yml"), keys("de.yml"));
+    fn every_language_is_complete() {
+        let en = texts("en").unwrap();
         assert!(!en.is_empty());
-        assert_eq!(en, de);
+        let mut wrong = Vec::new();
+        for code in codes() {
+            let other = match texts(code) {
+                Ok(t) => t,
+                Err(e) => {
+                    wrong.push(e);
+                    continue;
+                }
+            };
+            for (key, text) in &en {
+                match other.get(key) {
+                    None => wrong.push(format!("{code}.yml: {key} is missing")),
+                    Some(t) if placeholders(t) != placeholders(text) => {
+                        wrong.push(format!("{code}.yml: {key} has other placeholders"))
+                    }
+                    Some(_) => {}
+                }
+            }
+            for key in other.keys().filter(|k| !en.contains_key(*k)) {
+                wrong.push(format!("{code}.yml: {key} is not in en.yml"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Text of every `.rs` file under `src/`.
@@ -279,7 +488,7 @@ mod tests {
 
     #[test]
     fn every_literal_key_exists() {
-        let en = keys("en.yml");
+        let en = keys();
         let missing: BTreeSet<String> = sources()
             .iter()
             .flat_map(|s| literal_keys(s))
@@ -306,7 +515,7 @@ mod tests {
             .iter()
             .map(|i| format!("conn_icon.{}", i.id))
             .collect();
-        let unused: Vec<String> = keys("en.yml")
+        let unused: Vec<String> = keys()
             .into_iter()
             .filter(|k| {
                 !all.contains(&format!("\"{k}\"")) && !actions.contains(k) && !icons.contains(k)

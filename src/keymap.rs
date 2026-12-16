@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use gpui::{App, Global, KeyBinding};
+use rust_i18n::t;
 
 use crate::model::{Action, KeymapPreset, Settings};
 
@@ -462,9 +463,15 @@ pub(crate) fn split_stroke(stroke: &str) -> (&str, &str) {
     }
 }
 
-/// Modifier spellings accepted when typing a shortcut, English and German
-/// (the key caps say "Strg" and "Umschalt"), mapped to Rift's names.
-/// `altgr` is Ctrl+Alt on Windows.
+/// Whether the menus call a key `word` (lower case) in the UI language. `label`
+/// is the locale key.
+fn is_label(word: &str, label: &str) -> bool {
+    t!(label).to_lowercase() == word
+}
+
+/// Modifier spellings accepted when typing a shortcut, mapped to Rift's names:
+/// English, German (the key caps say "Strg" and "Umschalt") and what the menus
+/// show. `altgr` is Ctrl+Alt on Windows.
 fn modifier_alias(word: &str) -> Option<&'static [&'static str]> {
     Some(match word.to_lowercase().as_str() {
         "ctrl" | "control" | "ctl" | "strg" => &["ctrl"],
@@ -473,12 +480,26 @@ fn modifier_alias(word: &str) -> Option<&'static [&'static str]> {
         "shift" | "umschalt" | "umsch" => &["shift"],
         "win" | "super" | "cmd" | "meta" | "windows" => &["win"],
         "fn" => &["fn"],
+        w if is_label(w, "menu.key_ctrl") => &["ctrl"],
+        w if is_label(w, "menu.key_alt") => &["alt"],
+        w if is_label(w, "menu.key_shift") => &["shift"],
         _ => return None,
     })
 }
 
 /// Key spellings accepted when typing a shortcut, mapped to GPUI's names.
 fn key_alias(word: &str) -> Option<&'static str> {
+    const LABELS: [(&str, &str); 9] = [
+        ("menu.key_space", "space"),
+        ("menu.key_enter", "enter"),
+        ("menu.key_delete", "delete"),
+        ("menu.key_backspace", "backspace"),
+        ("menu.key_insert", "insert"),
+        ("menu.key_home", "home"),
+        ("menu.key_end", "end"),
+        ("menu.key_pageup", "pageup"),
+        ("menu.key_pagedown", "pagedown"),
+    ];
     Some(match word.to_lowercase().as_str() {
         "esc" => "escape",
         "del" | "entf" => "delete",
@@ -490,7 +511,7 @@ fn key_alias(word: &str) -> Option<&'static str> {
         "pgdn" | "pgdown" | "bildab" => "pagedown",
         "leer" | "leertaste" => "space",
         "bksp" | "rücktaste" => "backspace",
-        _ => return None,
+        w => LABELS.iter().find(|(label, _)| is_label(w, label))?.1,
     })
 }
 

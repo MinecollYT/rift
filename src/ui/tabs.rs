@@ -90,6 +90,8 @@ impl Render for TabGhost {
             .border_1()
             .border_color(surf.layer_border)
             .bg(cx.theme().popover)
+            // Drawn outside the window's root, which sets the font.
+            .font_family(cx.theme().font_family.clone())
             .text_sm()
             .text_color(cx.theme().foreground)
             .truncate()

@@ -49,8 +49,8 @@ use super::shortcut_recorder::{Recorded, ShortcutField, ShortcutRecorder};
 use super::style;
 use crate::keymap;
 use crate::model::{
-    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Macro, PinMode,
-    PlainFtpWarning, Rgba, SearchDirection, Settings, Theme as ThemeSetting,
+    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Macro, PinMode, PlainFtpWarning,
+    Rgba, SearchDirection, Settings, Theme as ThemeSetting,
 };
 use crate::{i18n, platform, store, update};
 
@@ -91,7 +91,11 @@ fn accent_hsla(accent: Option<Rgba>) -> Hsla {
     }
 }
 
-/// Switches light/dark (System follows Windows) and applies the accent.
+/// The theme's default family: the font Windows uses for its own UI.
+const SYSTEM_FONT: &str = ".SystemUIFont";
+
+/// Switches light/dark (System follows Windows), applies the accent and sets
+/// the font for the UI language.
 /// The caller re-applies its own theme tweaks (Mica translucency) afterwards.
 pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
     match settings.theme {
@@ -102,6 +106,9 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
     let accent = accent_color(settings);
     Theme::update(cx, |theme| {
         let dark = theme.mode.is_dark();
+        // The same family as before costs nothing, so only the languages that
+        // name a font of their own pay for loading one.
+        theme.font_family = i18n::ui_font().unwrap_or(SYSTEM_FONT).into();
         set_accent(&mut theme.colors, accent);
         raise_contrast(&mut theme.colors, dark);
     });
@@ -1561,11 +1568,6 @@ fn render_control(
 
 // The options of the dropdowns: value and `t!()` key, in menu order.
 
-const LANGUAGES: &[(Language, &str)] = &[
-    (Language::System, "settings.language.system"),
-    (Language::En, "settings.language.en"),
-    (Language::De, "settings.language.de"),
-];
 const BACKDROPS: &[(Backdrop, &str)] = &[
     (Backdrop::Mica, "settings.backdrop.mica"),
     (Backdrop::Acrylic, "settings.backdrop.acrylic"),
@@ -1633,17 +1635,26 @@ fn choice<T: Copy + PartialEq + 'static>(
     get: Get<T>,
     set: Set<T>,
 ) -> Control {
+    let options = options.iter().map(|(v, key)| (*v, t!(*key).to_string()));
+    choice_of(options.collect(), get, set)
+}
+
+/// Dropdown over `options` (value, label).
+fn choice_of<T: Copy + PartialEq + 'static>(
+    options: Vec<(T, String)>,
+    get: Get<T>,
+    set: Set<T>,
+) -> Control {
+    let values: Rc<[T]> = options.iter().map(|(v, _)| *v).collect();
+    let shown = values.clone();
     Control::Choice {
-        labels: options
-            .iter()
-            .map(|(_, key)| t!(*key).to_string().into())
-            .collect(),
+        labels: options.into_iter().map(|(_, label)| label.into()).collect(),
         get: Rc::new(move |s| {
             let v = get(s);
-            options.iter().position(|(o, _)| *o == v).unwrap_or(0)
+            shown.iter().position(|o| *o == v).unwrap_or(0)
         }),
         set: Rc::new(move |s, ix| {
-            if let Some((v, _)) = options.get(ix) {
+            if let Some(v) = values.get(ix) {
                 set(s, *v)
             }
         }),
@@ -1887,7 +1898,11 @@ fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                     "language",
                     RiftIcon::Languages,
                     "settings.language.label",
-                    choice(LANGUAGES, |s| s.language, |s, v| s.language = v),
+                    choice_of(
+                        i18n::choices(t!("settings.language.system").to_string()),
+                        |s| s.language,
+                        |s, v| s.language = v,
+                    ),
                 )
                 .desc("settings.language.desc")
                 .field(field!(language)),
@@ -2993,7 +3008,7 @@ mod tests {
     fn every_action_has_a_label() {
         for action in keymap::preset(KeymapPreset::WindowsTerminal).keys() {
             let key = action_key(*action);
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 assert_ne!(t!(&key, locale = locale), key, "{key} missing in {locale}");
             }
         }

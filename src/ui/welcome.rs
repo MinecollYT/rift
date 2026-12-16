@@ -32,7 +32,7 @@ use super::number::FONT_SIZE;
 use super::style;
 use crate::import::Source;
 use crate::model::{
-    Auth, Bell, CopyMode, CursorStyle, Identity, KeySource, KeymapPreset, Language, Rgba, Settings,
+    Auth, Bell, CopyMode, CursorStyle, Identity, KeySource, KeymapPreset, Rgba, Settings,
     ShellIntegration, Theme,
 };
 use crate::onboarding::{Change, KeyPick, Origin, WelcomeState, discover_keys, pick_from_pub};
@@ -325,11 +325,7 @@ impl WelcomeView {
         let s = &self.state;
         let language = self.dropdown(
             "lang",
-            vec![
-                (Language::System, t!("welcome.value.system").to_string()),
-                (Language::En, "English".into()),
-                (Language::De, "Deutsch".into()),
-            ],
+            i18n::choices(t!("welcome.value.system").to_string()),
             s.language,
             |s, v| s.language = v,
             cx,
@@ -932,10 +928,9 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
         Change::Language(l) => described(
             RiftIcon::Languages,
             "welcome.change.language",
-            match l {
-                Language::System => t!("welcome.value.system").to_string(),
-                Language::En => "English".into(),
-                Language::De => "Deutsch".into(),
+            match i18n::find(*l) {
+                Some(l) => l.name.to_string(),
+                None => t!("welcome.value.system").to_string(),
             },
         ),
         Change::Theme(m) => described(

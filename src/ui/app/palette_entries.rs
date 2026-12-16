@@ -22,7 +22,7 @@ use crate::i18n;
 use crate::import::Source;
 use crate::keymap;
 use crate::macros;
-use crate::model::{Action, Language, Settings, Theme};
+use crate::model::{Action, Settings, Theme};
 use crate::palette::Recent;
 use crate::ui::conn_icons;
 use crate::ui::icons::RiftIcon;
@@ -504,7 +504,7 @@ impl RiftApp {
         }
     }
 
-    /// Light/dark theme and language toggles.
+    /// Light/dark theme toggle and the other languages.
     fn look_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
         let dark = cx.theme().mode.is_dark();
         let (label, theme) = if dark {
@@ -523,22 +523,22 @@ impl RiftApp {
             .detail(t!("palette.detail.look"))
             .icon(RiftIcon::SunMoon),
         );
-        let (label, language) = if &*rust_i18n::locale() == "de" {
-            (t!("palette.language_en"), Language::En)
-        } else {
-            (t!("palette.language_de"), Language::De)
-        };
-        cmds.add(
-            PaletteCommand::new(
-                "look:language",
-                label,
-                on_app(this, move |app, window, cx| {
-                    app.palette_edit_settings(|s| s.language = language, window, cx)
-                }),
-            )
-            .detail(t!("palette.detail.language"))
-            .icon(RiftIcon::Languages),
-        );
+        // The detail is English on purpose: "language" or "french" finds the
+        // entry even for somebody who cannot read the current language.
+        let current = i18n::current().language;
+        for l in i18n::LANGUAGES.iter().filter(|l| l.language != current) {
+            cmds.add(
+                PaletteCommand::new(
+                    format!("look:language:{}", l.code),
+                    t!("palette.switch_language", language = l.name),
+                    on_app(this, move |app, window, cx| {
+                        app.palette_edit_settings(|s| s.language = l.language, window, cx)
+                    }),
+                )
+                .detail(format!("Language: {}", l.english))
+                .icon(RiftIcon::Languages),
+            );
+        }
     }
 
     /// Changes a setting the way the settings page does: writes config.toml off

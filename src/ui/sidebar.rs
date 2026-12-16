@@ -400,6 +400,8 @@ impl Render for RowGhost {
                     .border_color(theme.border)
                     .bg(theme.popover)
                     .text_color(theme.popover_foreground)
+                    // Drawn outside the window's root, which sets the font.
+                    .font_family(theme.font_family.clone())
                     .text_sm()
                     .shadow_md()
                     .child(self.label.clone()),
@@ -3004,7 +3006,7 @@ mod tests {
             "jump.problem.too_long",
             "jump.problem.not_ssh",
         ] {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
             }
         }
@@ -3191,7 +3193,7 @@ mod tests {
             "sidebar.move_to_folder",
             "action.sidebar_move_up",
         ] {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
             }
         }

@@ -1238,7 +1238,7 @@ mod tests {
             "macros.confirm_run_hidden",
             "action.run_macro",
         ] {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 let text = t!(key, locale = locale);
                 assert_ne!(text, key, "{key} missing in {locale}");
             }

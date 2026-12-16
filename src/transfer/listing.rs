@@ -129,8 +129,8 @@ pub fn format_perms(kind: EntryKind, mode: u32) -> String {
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// `YYYY-MM-DD HH:MM` (`DD.MM.YYYY HH:MM` in German) in local time, or UTC
-/// where the local zone is unknown.
+/// `YYYY-MM-DD HH:MM`, the date as the UI language writes it (`DD.MM.YYYY` in
+/// German), in local time, or UTC where the local zone is unknown.
 pub fn format_time(t: SystemTime) -> String {
     let secs = match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
@@ -143,12 +143,7 @@ pub fn format_time(t: SystemTime) -> String {
     );
     let (y, m, d) = civil_from_days(days);
     let (h, min) = (rem / 3600, rem % 3600 / 60);
-    // German: 13.12.2026 22:29; otherwise ISO (unambiguous in English).
-    if crate::i18n::decimal_sep() == "," {
-        format!("{d:02}.{m:02}.{y:04} {h:02}:{min:02}")
-    } else {
-        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
-    }
+    format!("{} {h:02}:{min:02}", crate::i18n::date(y, m, d))
 }
 
 /// Date (year, month, day) of a day count since 1970-01-01, with Howard

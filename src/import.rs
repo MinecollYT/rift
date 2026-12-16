@@ -100,10 +100,9 @@ impl Source {
     /// switch reuses the existing folder instead of making a second one.
     fn folder_names(self) -> Vec<String> {
         let key = self.folder_key();
-        // ponytail: matches the two shipped locales; add here when a language is added
-        ["en", "de"]
-            .into_iter()
-            .map(|l: &str| t!(key, locale = l).to_string())
+        crate::i18n::LANGUAGES
+            .iter()
+            .map(|l| t!(key, locale = l.code).to_string())
             .collect()
     }
 }

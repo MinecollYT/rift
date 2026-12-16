@@ -1565,7 +1565,7 @@ mod tests {
     #[test]
     fn protocol_labels_exist_in_locales() {
         for p in PROTOCOLS {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 let key = protocol_key(p);
                 assert_ne!(t!(key, locale = locale), key, "{key} missing in {locale}");
             }
@@ -1590,7 +1590,7 @@ mod tests {
             "forward.error.host",
             "forward.error.port",
         ] {
-            for locale in ["en", "de"] {
+            for locale in crate::i18n::codes() {
                 let text = t!(key, locale = locale);
                 assert_ne!(text, key, "{key} missing in {locale}");
             }

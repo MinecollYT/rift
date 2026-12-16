@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::widgets::config::{CustomWidget, WidgetSettings};
 
-/// Language of the UI.
+/// Language of the UI. Stored as the code in `i18n::LANGUAGES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -30,6 +30,17 @@ pub enum Language {
     System,
     En,
     De,
+    Es,
+    Fr,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+    Ru,
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "zh-TW")]
+    ZhTw,
+    Ja,
+    Ko,
 }
 
 /// Light or dark; `System` follows Windows.
