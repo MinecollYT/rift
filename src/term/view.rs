@@ -1602,6 +1602,9 @@ impl TerminalView {
                     dirty.store(false, Ordering::Release);
                     if t.size() != size {
                         t.resize(size.0, size.1);
+                        // The gutter bars of this frame are from before the
+                        // resize.
+                        window.request_animation_frame();
                     }
                     let marks = highlight
                         .as_ref()

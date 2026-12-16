@@ -91,7 +91,8 @@ pub fn scroll_body(
             canvas(
                 move |_, window, _| {
                     if edges(&watch) != shown {
-                        window.refresh();
+                        // `refresh` does nothing while drawing.
+                        window.request_animation_frame();
                     }
                 },
                 |_, _, _, _| {},

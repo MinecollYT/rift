@@ -2102,7 +2102,6 @@ impl FilePanelView {
         let fit = tools_that_fit(f32::from(self.toolbar_w.get()), tools.len());
         let more: Vec<Tool> = tools[fit..].to_vec();
         let width = self.toolbar_w.clone();
-        let measured = cx.entity().downgrade();
         div()
             .relative()
             .h_flex()
@@ -2112,13 +2111,13 @@ impl FilePanelView {
             .child(
                 // Measures the toolbar: how many tools fit next frame.
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         if width.get() != bounds.size.width {
                             width.set(bounds.size.width);
-                            // Notify, not refresh: a cached view would keep
-                            // the header's stale columns while rows (laid
-                            // out later in this frame) already use the new ones.
-                            let _ = measured.update(cx, |_, cx| cx.notify());
+                            // The header of this frame has the old columns,
+                            // the rows (laid out later) the new ones. A notify
+                            // while drawing does not ask for another frame.
+                            window.request_animation_frame();
                         }
                     },
                     |_, _, _, _| {},
