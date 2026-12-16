@@ -1,8 +1,15 @@
-//! An RDP tab: login prompt, certificate trust, the remote desktop and its
-//! input. The session (`crate::rdp`) decodes into a shared frame; this view
-//! copies changed 256 px tiles out of it into GPUI images and draws them
-//! scaled to the pane. Keys come from a low-level hook (`rdp::keys::hook`)
-//! while the view has the focus; mouse and wheel from GPUI.
+//! An RDP tab: login, certificate check, the remote desktop and its input.
+//!
+//! The session (`crate::rdp`) runs on its own and decodes into a shared frame.
+//! This view copies changed tiles of 256 px out of it into GPUI images and
+//! draws them scaled to the pane. Keys come from a low-level hook
+//! (`rdp::keys::hook`) while the view has the focus, so that Alt+Tab or the
+//! Windows key reach the server; mouse and wheel come from GPUI.
+//!
+//! The usual way through [`State`]: `Loading` reads the saved password or leads
+//! to `Login`, `Ready` waits until the pane has a size, then `Connecting` and
+//! `Connected`. `Closed` and `Certificate` end the session; both lead back to
+//! the start with [`RdpView::reconnect`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -36,12 +43,15 @@ use crate::rdp::{self, CertProblem, Closed, Command, Event, Handle};
 use crate::secrets::{self, SecretKind};
 use crate::ui::notice::{self, Tone};
 
-/// Wait after the last pane size change before asking for a new desktop size.
+/// A new desktop size is only asked for when the pane has kept its size for
+/// this long, so dragging a divider or the window border asks only once.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 
-/// Unique per view: who holds the keyboard hook.
+/// Number for the next view. It tells the keyboard hook who holds it, so a view
+/// can only release its own claim.
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
+/// Where the tab is, see the module text.
 enum State {
     /// Reading the saved password.
     Loading,
@@ -53,10 +63,13 @@ enum State {
     },
     /// Credentials ready, waiting for the pane's size.
     Ready(Zeroizing<String>),
+    /// The session runs but has no picture yet.
     Connecting(Handle),
+    /// The desktop is shown.
     Connected(Handle),
     /// The certificate failed the check (unknown, or a pin mismatch).
     Certificate(CertProblem),
+    /// The session has ended, with the reason.
     Closed(Closed),
 }
 
@@ -68,8 +81,9 @@ struct Placement {
     desktop: (u16, u16),
 }
 
-/// Fits a `desktop` (device pixels) into `pane` (window pixels at `scale`):
-/// 1:1 when it fits, else shrunk keeping the aspect ratio; centered.
+/// Fits a `desktop` (device pixels) into `pane` (window pixels at `scale`),
+/// centered. It is shown 1:1 if it fits and otherwise made smaller with the
+/// same proportions, but never enlarged.
 fn place(pane: Bounds<Pixels>, scale: f32, desktop: (u16, u16)) -> Placement {
     let (dw, dh) = (f32::from(desktop.0.max(1)), f32::from(desktop.1.max(1)));
     let (pw, ph) = (pane.size.width.as_f32(), pane.size.height.as_f32());
@@ -86,7 +100,8 @@ fn place(pane: Bounds<Pixels>, scale: f32, desktop: (u16, u16)) -> Placement {
     }
 }
 
-/// The desktop pixel under window point `p`, clamped to the desktop.
+/// The desktop pixel under window point `p`. A point next to the desktop gives
+/// the nearest pixel at its edge.
 fn to_desktop(p: Point<Pixels>, at: Placement) -> MousePosition {
     let map = |v: Pixels, o: Pixels, len: Pixels, max: u16| {
         let len = len.as_f32().max(1.);
@@ -99,9 +114,13 @@ fn to_desktop(p: Point<Pixels>, at: Placement) -> MousePosition {
     }
 }
 
-/// Wheel rotation units (120 per notch) for a GPUI scroll. GPUI reports
-/// notches times the system's lines per notch (3 by default) and turns
-/// Shift+wheel into a horizontal scroll; the server gets Shift itself.
+/// Converts a GPUI scroll into wheel units, 120 per notch, or `None` if nothing
+/// is left to scroll.
+///
+/// GPUI reports lines: notches times the lines per notch set in Windows, 3 by
+/// default. 40 units per line therefore make 120 per notch. GPUI also turns
+/// Shift+wheel into a horizontal scroll. That is undone here, because the
+/// server gets the Shift key itself and would turn it a second time.
 fn wheel(delta: ScrollDelta, shift: bool) -> Option<WheelRotations> {
     let (x, y) = match delta {
         ScrollDelta::Lines(p) => (p.x * 40., p.y * 40.),
@@ -112,6 +131,7 @@ fn wheel(delta: ScrollDelta, shift: bool) -> Option<WheelRotations> {
     } else {
         (true, y)
     };
+    // The protocol has 9 bits with a sign for the rotation.
     let units = v.round().clamp(-255., 255.) as i16;
     (units != 0).then_some(WheelRotations {
         is_vertical,
@@ -119,6 +139,7 @@ fn wheel(delta: ScrollDelta, shift: bool) -> Option<WheelRotations> {
     })
 }
 
+/// The mouse button as RDP knows it, `None` for others.
 fn rdp_button(b: MouseButton) -> Option<ironrdp_input::MouseButton> {
     use ironrdp_input::MouseButton as R;
     Some(match b {
@@ -130,23 +151,30 @@ fn rdp_button(b: MouseButton) -> Option<ironrdp_input::MouseButton> {
     })
 }
 
-/// The GPUI images of the desktop, one per tile, row by row.
+/// The GPUI images of the desktop, one per tile, row by row. Only changed tiles
+/// are copied and uploaded to the GPU again.
 #[derive(Default)]
 struct Tiles {
+    /// The frame the images were made from. The session counts it up when the
+    /// desktop gets a new size.
     generation: u64,
+    /// Tiles per row.
     cols: u16,
     images: Vec<Option<Arc<RenderImage>>>,
 }
 
 impl Tiles {
-    /// Copies the changed tiles out of `frame` and returns the images they
-    /// replace (to drop from the atlas).
+    /// Copies the changed tiles out of `f` and empties its list of changes.
+    /// Returns the images that were replaced; the caller has to drop them, GPUI
+    /// keeps the textures otherwise.
     fn update(&mut self, f: &mut frame::Frame) -> Vec<Arc<RenderImage>> {
         let (w, h) = (f.width(), f.height());
         let cols = w.div_ceil(TILE);
         let rows = h.div_ceil(TILE);
         let mut todo = BTreeSet::new();
         let mut old = Vec::new();
+        // Another size: none of the old tiles fits, so start over with the
+        // whole frame.
         if f.generation != self.generation || self.cols != cols {
             old.extend(self.images.drain(..).flatten());
             self.images = vec![None; usize::from(cols) * usize::from(rows)];
@@ -175,45 +203,61 @@ impl Tiles {
         old
     }
 
+    /// Takes all images out. The generation no longer matches any frame after
+    /// this, so the next [`Self::update`] copies everything again.
     fn take_all(&mut self) -> Vec<Arc<RenderImage>> {
         self.generation = u64::MAX;
         self.images.drain(..).flatten().collect()
     }
 }
 
+/// View of one RDP tab.
 pub struct RdpView {
     conn: Connection,
+    /// User name and where the password is saved.
     login: Resolved,
     workspace: Entity<Workspace>,
+    /// `host:port` for the texts.
     title: String,
     focus: FocusHandle,
     state: State,
+    /// Keys and mouse buttons the server believes to be pressed.
     keyboard: Keyboard,
+    /// Our number for the keyboard hook.
     owner: u64,
     /// The window the view is drawn in (changes when the tab moves).
     host: Rc<Cell<AnyWindowHandle>>,
     /// Keys from the hook while captured.
     keys_tx: mpsc::UnboundedSender<RawKey>,
+    /// Whether we hold the keyboard hook.
     captured: bool,
     tiles: Rc<RefCell<Tiles>>,
     /// Last pane bounds and scale, from the canvas.
     pane: Rc<Cell<(Bounds<Pixels>, f32)>>,
+    /// Where the desktop was drawn last, to translate the mouse position.
     placement: Placement,
     /// Desktop size last asked for (fit mode), in device pixels.
     asked: (u32, u32),
+    /// False once the server has said that it cannot change the desktop size.
     resizable: bool,
+    /// Waits for [`RESIZE_DEBOUNCE`]; replacing it starts the wait again.
     resize_task: Option<Task<()>>,
     /// Text last exchanged with the server's clipboard (no echo).
     clip_seen: Option<String>,
+    /// The technical details of an error are shown.
     details_open: bool,
+    /// Passes the session's events on to [`Self::on_event`].
     _pump: Option<Task<()>>,
     /// Reads the saved password.
     _load: Option<Task<()>>,
+    /// Passes the keys of the hook on to [`Self::on_key`].
     _keys: Task<()>,
     _subs: Vec<Subscription>,
 }
 
 impl RdpView {
+    /// Creates the view and starts with the saved password or the login card.
+    /// The session itself starts after the first layout.
     pub fn new(
         conn: Connection,
         login: Resolved,
@@ -225,6 +269,8 @@ impl RdpView {
         let host = Rc::new(Cell::new(window.window_handle()));
         let (keys_tx, keys_rx) = mpsc::unbounded_channel();
         let subs = Self::focus_subscriptions(&focus, window, cx);
+        // The tab was closed: give the keyboard back, end the session and free
+        // the textures.
         cx.on_release(|v: &mut Self, cx| {
             keys_release(v.owner);
             if let Some(h) = v.handle() {
@@ -278,6 +324,7 @@ impl RdpView {
         )
     }
 
+    /// The running session, if there is one.
     fn handle(&self) -> Option<&Handle> {
         match &self.state {
             State::Connecting(h) | State::Connected(h) => Some(h),
@@ -285,7 +332,9 @@ impl RdpView {
         }
     }
 
-    /// The tab moved to another window: images and the key hook follow.
+    /// The tab moved to another window. Textures and the key hook belong to a
+    /// window, so both are given up here; the next frame and the next focus get
+    /// new ones.
     pub fn move_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_keys();
         self.host.set(window.window_handle());
@@ -349,6 +398,7 @@ impl RdpView {
         cx.notify();
     }
 
+    /// Shows the login card, with the known user name filled in.
     fn ask_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let username = self.login.login.username.clone();
         let user = cx.new(|cx| {
@@ -401,6 +451,8 @@ impl RdpView {
         }
     }
 
+    /// Cancel on the login card: clears the typed password and closes the
+    /// session.
     fn cancel_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let State::Login { pass, .. } = &self.state {
             pass.update(cx, |i, cx| i.set_value("", window, cx));
@@ -410,6 +462,7 @@ impl RdpView {
         cx.notify();
     }
 
+    /// Connect on the login card. Without a user name nothing happens.
     fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Login { user, pass, .. } = &self.state else {
             return;
@@ -427,7 +480,9 @@ impl RdpView {
         self.try_start(cx);
     }
 
-    /// Starts the session once the pane has a size.
+    /// Starts the session if the password is there and the pane has a size,
+    /// which the desktop size depends on. Otherwise it waits:
+    /// [`Self::layout_changed`] tries again.
     fn try_start(&mut self, cx: &mut Context<Self>) {
         let (pane, scale) = self.pane.get();
         if pane.size.width <= px(0.) {
@@ -460,6 +515,9 @@ impl RdpView {
         cx.notify();
     }
 
+    /// Passes everything that arrives in `items` to `handle`, on the UI thread
+    /// and in the window that shows the view at that moment. Ends with the
+    /// sender, the view or the window.
     fn pump<T: 'static>(
         mut items: mpsc::UnboundedReceiver<T>,
         host: Rc<Cell<AnyWindowHandle>>,
@@ -478,6 +536,7 @@ impl RdpView {
         })
     }
 
+    /// Something happened in the session.
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             Event::Redraw => {}
@@ -492,6 +551,7 @@ impl RdpView {
             }
             Event::Resized { width, height } => self.asked = (width.into(), height.into()),
             Event::ResizeUnsupported => self.resizable = false,
+            // Remembered, so that it is not sent back as something copied here.
             Event::RemoteText(text) => {
                 self.clip_seen = Some(text.clone());
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -508,6 +568,7 @@ impl RdpView {
         cx.notify();
     }
 
+    /// A key from the hook. Arrives for press and release.
     fn on_key(&mut self, k: RawKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(h) = self.handle().cloned() else {
             return;
@@ -524,7 +585,9 @@ impl RdpView {
         h.input(self.keyboard.key(key, k.is_up()));
     }
 
-    /// Takes the keyboard while focused in the active window, connected.
+    /// Takes the keyboard or gives it back. We want it while connected, with
+    /// the focus on the desktop and the window in front. Called whenever one of
+    /// these may have changed.
     fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = matches!(self.state, State::Connected(_))
             && self.focus.is_focused(window)
@@ -539,6 +602,8 @@ impl RdpView {
         let hwnd = crate::platform::window_handle(window);
         self.captured = keys_capture(self.owner, hwnd, self.keys_tx.clone());
         if let Some(h) = self.handle().cloned() {
+            // The lock keys may have changed while another program had the
+            // keyboard.
             let (caps, num, scroll) = keys::local_locks();
             h.input(vec![keys::sync_event(caps, num, scroll)]);
             // Text copied here since the last look goes to the server.
@@ -553,6 +618,8 @@ impl RdpView {
         cx.notify();
     }
 
+    /// Gives the keyboard back, if we have it, and releases every key on the
+    /// server. Without that a held Alt or Ctrl would stay pressed there.
     fn release_keys(&mut self) {
         if !self.captured {
             return;
@@ -564,7 +631,9 @@ impl RdpView {
         }
     }
 
-    /// The pane changed size (from the canvas).
+    /// The pane has a new size or scale: starts a waiting session, or asks the
+    /// server for a desktop that fits. A desktop with a fixed size is only
+    /// scaled.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
         match &self.state {
             State::Ready(_) => self.try_start(cx),
@@ -590,6 +659,7 @@ impl RdpView {
         }
     }
 
+    /// Starts over with the same connection.
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The old session's last events must not land on the new state.
         self._pump = None;
@@ -626,6 +696,7 @@ impl RdpView {
             cx.notify();
             r
         });
+        // Without a saved pin nothing connects; the question stays on screen.
         if let Err(e) = saved {
             window.push_notification(e.to_string(), cx);
             return;
@@ -634,6 +705,7 @@ impl RdpView {
         self.reconnect(window, cx);
     }
 
+    /// The Disconnect button.
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.release_keys();
         if let Some(h) = self.handle() {
@@ -643,12 +715,15 @@ impl RdpView {
         cx.notify();
     }
 
+    /// Sends mouse input while connected. The database leaves out what does not
+    /// change anything, such as a move to the same pixel.
     fn mouse(&mut self, ops: Vec<Operation>) {
         if let (Some(h), State::Connected(_)) = (self.handle().cloned(), &self.state) {
             h.input(self.keyboard.database().apply(ops).into_vec());
         }
     }
 
+    /// The mouse moved over the desktop.
     fn mouse_moved(&mut self, e: &MouseMoveEvent, window: &Window) {
         // The server cursor is drawn into the picture; hide ours.
         if matches!(self.state, State::Connected(_)) {
@@ -670,6 +745,8 @@ impl RdpView {
         self.mouse(ops);
     }
 
+    /// Draws the desktop. The first closure of the canvas runs during layout
+    /// and notices size changes, the second one paints.
     fn render_desktop(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.handle().map(|h| (h.frame().clone(), h.clone()));
         let tiles = self.tiles.clone();
@@ -680,6 +757,8 @@ impl RdpView {
                 let scale = window.scale_factor();
                 if pane.get() != (bounds, scale) {
                     pane.set((bounds, scale));
+                    // Deferred, because the view cannot be changed in the
+                    // middle of a frame.
                     cx.defer(move |cx| {
                         let _ = this.update(cx, |v, cx| v.layout_changed(cx));
                     });
@@ -689,16 +768,20 @@ impl RdpView {
                 let Some((shared, handle)) = frame else {
                     return;
                 };
+                // The session writes into the same frame, so the lock is only
+                // held for copying.
                 let (dropped, desktop) = {
                     let mut f = frame::lock(&shared);
                     let d = tiles.borrow_mut().update(&mut f);
                     (d, (f.width(), f.height()))
                 };
+                // From now on the session may announce new pixels again.
                 handle.redraw_done();
                 for img in dropped {
                     cx.drop_image(img, Some(window));
                 }
                 let at = place(bounds, window.scale_factor(), desktop);
+                // Window pixels per desktop pixel.
                 let k = at.size.width.as_f32() / f32::from(desktop.0.max(1));
                 let tiles = tiles.borrow();
                 for (ix, img) in tiles.images.iter().enumerate() {
@@ -719,6 +802,8 @@ impl RdpView {
         .size_full()
     }
 
+    /// What lies over the desktop in every state but `Connected`: progress,
+    /// login, certificate, or why the session ended.
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let card = match &self.state {
             State::Connected(_) => return None,
@@ -747,7 +832,7 @@ impl RdpView {
         )
     }
 
-    /// The terminal's login prompt with two labeled fields.
+    /// The login card with user name and password.
     fn render_login(
         &self,
         user: &Entity<InputState>,
@@ -910,10 +995,13 @@ impl RdpView {
             .into_any_element()
     }
 
+    /// Button that opens the connection editor.
     fn edit_button(&self) -> Button {
         notice::edit_button("rdp-edit", self.conn.id)
     }
 
+    /// The line above the desktop: who gets the keys, Ctrl+Alt+Del, disconnect.
+    /// Windows keeps the real Ctrl+Alt+Del to itself, so it needs a button.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let hint = if self.captured {
@@ -951,7 +1039,7 @@ impl RdpView {
     }
 }
 
-/// Hint under an RDP failure headline: what to check for that error.
+/// Locale key of the advice under an error headline, if there is any for it.
 fn rdp_hint(key: &str) -> Option<&'static str> {
     match key {
         "rdp.error.auth" => Some("rdp.hint.auth"),
@@ -969,6 +1057,7 @@ fn device_size(pane: Bounds<Pixels>, scale: f32) -> (u16, u16) {
     (d(pane.size.width), d(pane.size.height))
 }
 
+/// [`keys::hook::capture`]; there is only a hook on Windows.
 #[cfg(windows)]
 fn keys_capture(owner: u64, hwnd: isize, tx: mpsc::UnboundedSender<RawKey>) -> bool {
     keys::hook::capture(owner, hwnd, tx)
@@ -979,6 +1068,7 @@ fn keys_capture(_: u64, _: isize, _: mpsc::UnboundedSender<RawKey>) -> bool {
     false
 }
 
+/// [`keys::hook::release`].
 #[cfg(windows)]
 fn keys_release(owner: u64) {
     keys::hook::release(owner);
@@ -1004,6 +1094,8 @@ impl Render for RdpView {
             self.focus_login(window, cx);
         }
         let connected = matches!(self.state, State::Connected(_));
+        // The mouse handlers need the placement of the frame that is about to
+        // be drawn.
         if connected && let Some(h) = self.handle() {
             let desktop = {
                 let f = frame::lock(h.frame());

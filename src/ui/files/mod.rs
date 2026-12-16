@@ -1,12 +1,25 @@
-//! File panel: browse, transfer and edit remote files over SFTP (on the
-//! session of an SSH terminal, shown next to it, or on the files-only
-//! session of an SFTP connection) or FTP/FTPS (its own tab).
+//! The file panel: browse, transfer and edit remote files. The files come over
+//! SFTP, on the session of the SSH terminal next to it or on the files-only
+//! session of an SFTP connection, or over FTP/FTPS. See [`Source`].
 //!
-//! All network work runs on the SSH runtime; the view only keeps state.
-//! Browsing and transfers use separate connections (a second SFTP channel,
-//! or a second FTP login with the password already given), so the listing
-//! stays usable while a large file moves. Names from the server are
-//! untrusted: see `transfer::path` and `transfer::edit`.
+//! All network work runs on the SSH runtime, this view only keeps state.
+//! Browsing and transfers use separate connections (a second SFTP channel, or a
+//! second FTP login with the password already given), so the listing stays
+//! usable while a large file moves.
+//!
+//! How the parts work together:
+//!
+//! - [`FilePanelView::connect`] opens the browse connection, then `load` fills
+//!   `entries`. `rebuild` filters and sorts them into `rows`, which is what the
+//!   list shows and what `selected` and `cursor` count in.
+//! - Uploads, downloads and edits become [`Job`]s in a queue that runs one at a
+//!   time, see `jobs.rs`. Nothing on either side is replaced without a
+//!   question.
+//! - A file opened in an editor is a local copy that is looked at regularly.
+//!   When it was saved, an upload is queued.
+//!
+//! Names and paths from the server are untrusted: see `transfer::path` and
+//! `transfer::edit`.
 
 mod jobs;
 mod perms_dialog;
@@ -55,6 +68,7 @@ use crate::transfer::remote::{AttrChange, Opener, Remote};
 use crate::transfer::{Entry, EntryKind, FileTransfer as _, TransferError, path};
 use crate::ui::notice::{self, Tone};
 
+/// Height of the header and of each row.
 const ROW_H: f32 = 26.;
 /// Rows Page up and Page down move the cursor by.
 const PAGE_ROWS: isize = 10;
@@ -66,7 +80,7 @@ const PERMS_W: f32 = 84.;
 const OWNER_W: f32 = 80.;
 /// Gap between two columns (`gap_2`).
 const COL_GAP: f32 = 8.;
-/// How often the queue's progress is redrawn while a job runs.
+/// How often the progress is redrawn while a job runs.
 const TICK: Duration = Duration::from_millis(250);
 /// Password prompts before an FTP login gives up.
 const LOGIN_ATTEMPTS: usize = 3;
@@ -75,7 +89,8 @@ const TOOL_W: f32 = 30.;
 /// The path bar keeps at least this much of the toolbar.
 const PATH_MIN_W: f32 = 140.;
 
-/// Runs `fut` on the SSH runtime; the receiver can be awaited anywhere.
+/// Runs `fut` on the SSH runtime. The receiver can be awaited anywhere; it gets
+/// an error if the task ended without a result.
 fn on_runtime<T: Send + 'static>(
     fut: impl Future<Output = T> + Send + 'static,
 ) -> oneshot::Receiver<T> {
@@ -94,7 +109,7 @@ async fn open_home(opener: Opener) -> Result<(Remote, String), TransferError> {
     Ok((remote, home))
 }
 
-/// Where the panel's files come from.
+/// Where the files of a panel come from.
 pub enum Source {
     /// SFTP on this terminal's session.
     Ssh(WeakEntity<TerminalView>),
@@ -108,28 +123,36 @@ pub enum Source {
     },
 }
 
+/// State of the browse connection.
 #[derive(Clone, PartialEq)]
 enum Phase {
+    /// On the way, or waiting for a password.
     Connecting,
+    /// The listing can be used.
     Ready,
+    /// With the reason; "Retry" starts over.
     Failed(String),
     /// FTPS certificate changed since it was trusted: no retry.
     Blocked(String),
 }
 
-/// A file open in an editor.
+/// A remote file that is open in an editor as a local copy.
 struct EditFile {
     id: u64,
+    /// Full path on the server.
     remote: String,
+    /// The copy the editor works on.
     local: PathBuf,
     /// The server's version the local copy is based on.
     stamp: RemoteStamp,
+    /// Finds out when the copy was saved and the save is complete.
     watch: SaveWatch,
     /// A save of it is queued or running.
     busy: bool,
 }
 
-/// A question waiting for the user (one dialog at a time).
+/// A question waiting for the user. They are asked one after the other, each
+/// with the job that goes on if the answer is yes.
 enum Question {
     /// Upload target exists.
     Overwrite(JobKind),
@@ -137,49 +160,70 @@ enum Question {
     Conflict(JobKind),
 }
 
+/// The file panel, as a pane next to a terminal or as a tab of its own.
 pub struct FilePanelView {
     workspace: Entity<Workspace>,
     source: Source,
     /// Title for the FTP tab and the dialogs.
     name: String,
+    /// Opens further connections to the same place (for transfers). `None`
+    /// until the first one succeeded.
     opener: Option<Opener>,
+    /// The connection for listings and small changes.
     browse: Option<Arc<Mutex<Remote>>>,
+    /// The connection for transfers, opened by the first job.
     xfer: jobs::Shared,
     phase: Phase,
+    /// Folder the login starts in; `~` in the path field means this.
     home: String,
+    /// The folder that is shown.
     cwd: String,
     /// Listing of `cwd` as the server sent it.
     entries: Vec<Entry>,
     /// Filtered and sorted entries shown in the list.
     rows: Vec<Entry>,
+    /// Column and whether it is ascending.
     sort: (SortKey, bool),
     show_hidden: bool,
-    /// Selected rows (indices into `rows`) and the keyboard cursor.
+    /// Selected rows (indices into `rows`).
     selected: BTreeSet<usize>,
+    /// The row the keys act on, also an index into `rows`.
     cursor: Option<usize>,
+    /// Where a selection with Shift started.
     anchor: Option<usize>,
     loading: bool,
     /// Last error, shown above the list until the next action.
     error: Option<String>,
+    /// The path bar shows the text field instead of the folder buttons.
     editing_path: bool,
     path_input: Entity<InputState>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// The queue in the order it was filled, finished jobs included.
     jobs: Vec<Job>,
+    /// Id of the job that runs.
     running: Option<u64>,
+    /// Next id for a job or an edited file.
     next_id: u64,
+    /// Waiting questions, without the one on screen.
     questions: VecDeque<Question>,
+    /// A question is on screen.
     asking: bool,
+    /// Temporary folder for the edited files, created with the first one.
     edit_dir: Option<PathBuf>,
+    /// Files open in an editor.
     edits: Vec<EditFile>,
     /// Folder downloads go to (Downloads until another is chosen).
     download_dir: Option<PathBuf>,
     /// Bumped per listing request; older answers are dropped.
     load_gen: u64,
-    /// OSC 7 of the terminal: signal, the first host seen, the last folder.
+    /// The folder that the terminal's shell reports (OSC 7).
     cwd_signal: Option<CwdSignal>,
+    /// Host of the first report. Another one means a nested ssh.
     follow_host: Option<String>,
+    /// The last report that was looked at.
     followed: Option<Cwd>,
+    /// Timer for progress and edited files, see [`Self::ensure_ticker`].
     ticker: Option<Task<()>>,
     /// Follow the terminal's folder (side panels; from the setting at first).
     follow: bool,
@@ -319,6 +363,8 @@ impl FilePanelView {
         }
     }
 
+    /// The common part of the constructors. `subs` are the subscriptions that
+    /// the kind of source needs.
     fn build(
         source: Source,
         name: String,
@@ -410,7 +456,8 @@ impl FilePanelView {
         matches!(self.source, Source::Ssh(_))
     }
 
-    /// Drops both connections (running jobs keep theirs until they end).
+    /// Forgets both connections, because the session behind them has changed. A
+    /// running job keeps the one it uses until it ends.
     fn reset_connection(&mut self) {
         self.browse = None;
         self.opener = None;
@@ -418,6 +465,8 @@ impl FilePanelView {
         self.accounts = None;
     }
 
+    /// Opens the browse connection for the panel's source. Also used to start
+    /// over after an error.
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phase = Phase::Connecting;
         self.error = None;
@@ -503,6 +552,8 @@ impl FilePanelView {
         }
     }
 
+    /// Asks for the FTP password. `attempt` counts the ones already refused;
+    /// after [`LOGIN_ATTEMPTS`] the login fails.
     fn ask_password(
         &mut self,
         conn: Connection,
@@ -543,11 +594,14 @@ impl FilePanelView {
         );
     }
 
+    /// The user closed a login prompt.
     fn cancelled_login(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Failed(t!("files.login_cancelled").to_string());
         cx.notify();
     }
 
+    /// Logs in with `password` and shows the start folder. `saved`: it came
+    /// from Credential Manager and was not typed.
     #[allow(clippy::too_many_arguments)]
     fn ftp_connect(
         &mut self,
@@ -706,6 +760,8 @@ impl FilePanelView {
         .detach();
     }
 
+    /// The browse connection is open: shows the first folder and reads the
+    /// account names in the background.
     fn connected(&mut self, opener: Opener, remote: Remote, home: String, cx: &mut Context<Self>) {
         self.opener = Some(opener);
         self.browse = Some(Arc::new(Mutex::new(remote)));
@@ -726,6 +782,8 @@ impl FilePanelView {
             cx.spawn(async move |this, cx| {
                 let acc = rx.await.ok().map(Arc::new);
                 this.update(cx, |this, cx| {
+                    // The permissions dialog may have read newer ones
+                    // meanwhile.
                     if this.accounts.is_none() {
                         this.accounts = acc;
                         cx.notify();
@@ -790,7 +848,8 @@ impl FilePanelView {
             .any(|e| e.uid.is_some() || e.owner.is_some())
     }
 
-    /// Runs `f` with the browse connection on the runtime.
+    /// Runs `f` with the browse connection on the runtime. `None` if there is
+    /// no connection.
     fn browse<T, Fut>(
         &self,
         f: impl FnOnce(Arc<Mutex<Remote>>) -> Fut,
@@ -803,8 +862,9 @@ impl FilePanelView {
         Some(on_runtime(f(b)))
     }
 
-    /// Lists `dir`; on success it becomes the current folder and `select`
-    /// (a name) is selected, else the first row.
+    /// Lists `dir`. On success it becomes the current folder with the entry
+    /// named `select` selected, or the first one. If the listing fails, the old
+    /// folder stays and the error is shown above it.
     fn load(&mut self, dir: String, select: Option<String>, cx: &mut Context<Self>) {
         self.load_gen += 1;
         let generation = self.load_gen;
@@ -817,12 +877,16 @@ impl FilePanelView {
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
             this.update(cx, |this, cx| {
+                // The user went on to another folder while this one was
+                // loading.
                 if this.load_gen != generation {
                     return;
                 }
                 this.loading = false;
                 match result {
                     Ok(entries) => {
+                        // Reloading the same folder keeps the cursor where it
+                        // is.
                         let same = this.cwd == dir;
                         let keep = select.or_else(|| {
                             same.then(|| this.cursor_entry().map(|e| e.name.clone()))
@@ -842,12 +906,15 @@ impl FilePanelView {
         .detach();
     }
 
+    /// Lists the current folder again.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let cwd = self.cwd.clone();
         self.load(cwd, None, cx);
     }
 
-    /// Filter, sort, and put the cursor on `select` (or keep it in range).
+    /// Filters and sorts `entries` into `rows`. The selection starts over,
+    /// since its indices no longer fit: only `select` is selected, or the first
+    /// row.
     fn rebuild(&mut self, select: Option<&str>) {
         let mut rows: Vec<Entry> = self
             .entries
@@ -869,6 +936,7 @@ impl FilePanelView {
         }
     }
 
+    /// The entry under the cursor.
     fn cursor_entry(&self) -> Option<&Entry> {
         self.rows.get(self.cursor?)
     }
@@ -881,15 +949,19 @@ impl FilePanelView {
             .collect()
     }
 
+    /// Path of `name` in the current folder. `None` if it is not a valid name
+    /// for a single file.
     fn full_path(&self, name: &str) -> Option<String> {
         path::remote_join(&self.cwd, name)
     }
 
+    /// Shows `message` above the list.
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         self.error = Some(message);
         cx.notify();
     }
 
+    /// Sorts by `key`, or turns the order around if that is already the column.
     fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
         self.sort = if self.sort.0 == key {
             (key, !self.sort.1)
@@ -901,6 +973,7 @@ impl FilePanelView {
         cx.notify();
     }
 
+    /// Shows or hides entries such as dotfiles.
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.show_hidden = !self.show_hidden;
         let keep = self.cursor_entry().map(|e| e.name.clone());
@@ -908,6 +981,8 @@ impl FilePanelView {
         cx.notify();
     }
 
+    /// Moves the cursor by `delta` rows and stops at the ends. `extend`: the
+    /// selection grows with it (Shift).
     fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
@@ -938,6 +1013,8 @@ impl FilePanelView {
         cx.notify();
     }
 
+    /// Keys of the list. Those that mean nothing here go on to the next
+    /// handler.
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
@@ -1000,6 +1077,7 @@ impl FilePanelView {
         cx.stop_propagation();
     }
 
+    /// Shows the parent folder with the cursor on the one just left.
     fn go_up(&mut self, cx: &mut Context<Self>) {
         if let Some(parent) = path::remote_parent(&self.cwd) {
             let from = path::remote_file_name(&self.cwd).to_string();
@@ -1007,6 +1085,7 @@ impl FilePanelView {
         }
     }
 
+    /// Double-click or Enter: opens a folder, or a file in the editor.
     fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(full) = self.full_path(&e.name) else {
             return;
@@ -1034,12 +1113,14 @@ impl FilePanelView {
         }
     }
 
+    /// [`Self::open_entry`] for the entry under the cursor.
     fn open_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.cursor_entry().cloned() {
             self.open_entry(&e, window, cx);
         }
     }
 
+    /// Turns the path bar into a text field with the current path selected.
     fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_path = true;
         let cwd = self.cwd.clone();
@@ -1051,8 +1132,9 @@ impl FilePanelView {
         cx.notify();
     }
 
-    /// Runs a change on the browse connection, then reloads (selecting
-    /// `select`). Errors go to the error line.
+    /// Runs a change on the browse connection, then lists the folder again with
+    /// `select` selected. It reloads after an error as well, because part of
+    /// the change may have been made. The error is shown above the list.
     fn change<Fut>(
         &mut self,
         select: Option<String>,
@@ -1078,6 +1160,7 @@ impl FilePanelView {
         .detach();
     }
 
+    /// Asks for a name and creates a folder.
     fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
             return;
@@ -1112,6 +1195,7 @@ impl FilePanelView {
         );
     }
 
+    /// Asks for a new name for the entry under the cursor.
     fn rename_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(e) = self.cursor_entry().cloned() else {
             return;
@@ -1151,6 +1235,7 @@ impl FilePanelView {
         );
     }
 
+    /// Asks, then deletes the selection, folders with everything in them.
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sel = self.selection();
         if sel.is_empty() {
@@ -1191,6 +1276,7 @@ impl FilePanelView {
         );
     }
 
+    /// Whether permissions can be changed at the moment.
     fn can_chmod(&self) -> bool {
         self.phase == Phase::Ready && self.opener.is_some()
     }
@@ -1212,6 +1298,8 @@ impl FilePanelView {
             .iter()
             .filter_map(|e| Some((self.full_path(&e.name)?, e.clone())))
             .collect();
+        // The selection can change while the dialog is open, so it works on the
+        // paths collected here.
         let keep = self.cursor_entry().map(|e| e.name.clone());
         let panel = cx.entity().downgrade();
         let refresh = {
@@ -1239,6 +1327,7 @@ impl FilePanelView {
                     return false;
                 }
             };
+            // Nothing was changed: just close.
             if change == AttrChange::default() {
                 return true;
             }
@@ -1297,12 +1386,14 @@ impl FilePanelView {
         );
     }
 
+    /// Copies the full remote path of the entry under the cursor.
     fn copy_path(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.cursor_entry().and_then(|e| self.full_path(&e.name)) {
             cx.write_to_clipboard(ClipboardItem::new_string(p));
         }
     }
 
+    /// Opens the Windows file dialog and uploads the chosen files.
     fn pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
             return;
@@ -1363,6 +1454,9 @@ impl FilePanelView {
         self.ask_next(window, cx);
     }
 
+    /// Downloads the selected files, folders are left out. `choose`: ask for
+    /// the target folder, otherwise it is the one chosen last or the Downloads
+    /// folder.
     fn download_selected(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
         let files: Vec<String> = self
             .selection()
@@ -1404,6 +1498,7 @@ impl FilePanelView {
         }
     }
 
+    /// Queues one download into `dir` per remote path in `files`.
     fn enqueue_downloads(
         &mut self,
         files: Vec<String>,
@@ -1417,6 +1512,7 @@ impl FilePanelView {
         }
     }
 
+    /// Opens the file under the cursor in the editor.
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.cursor_entry().cloned()
             && e.kind != EntryKind::Dir
@@ -1425,6 +1521,9 @@ impl FilePanelView {
         }
     }
 
+    /// Downloads `e` into a temporary copy; the editor starts when that is done
+    /// (see [`Self::job_done`]). Files above the size limit from the settings
+    /// are refused.
     fn open_in_editor(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(remote) = self.full_path(&e.name) else {
             return;
@@ -1475,6 +1574,9 @@ impl FilePanelView {
         .detach();
     }
 
+    /// Opens `local` with the editor from the settings. Without one, harmless
+    /// text files open in their default program and everything else in Notepad,
+    /// see `edit::launch`.
     fn launch(&mut self, local: &Path, cx: &mut Context<Self>) {
         let editor = self.workspace.read(cx).config.settings.editor_path.clone();
         match edit::launch(local, &editor) {
@@ -1487,7 +1589,8 @@ impl FilePanelView {
         }
     }
 
-    /// Looks at every edited file; queues an upload for saves that settled.
+    /// Compares every edited file with its last known state and queues an
+    /// upload for saves that are complete. `stamps` was read off the UI thread.
     fn poll_edits(
         &mut self,
         stamps: Vec<(u64, LocalStamp)>,
@@ -1517,6 +1620,7 @@ impl FilePanelView {
         }
     }
 
+    /// Puts a job at the end of the queue.
     fn enqueue(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_id;
         self.next_id += 1;
@@ -1525,7 +1629,8 @@ impl FilePanelView {
         cx.notify();
     }
 
-    /// Starts the next queued job if none runs.
+    /// Starts the next queued job if none is running. Called whenever one was
+    /// added or has ended.
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
@@ -1559,6 +1664,8 @@ impl FilePanelView {
         .detach();
     }
 
+    /// Job `id` has ended: notes the result, asks if there is a question, and
+    /// lets the next one start.
     fn finished(
         &mut self,
         id: u64,
@@ -1603,8 +1710,8 @@ impl FilePanelView {
         cx.notify();
     }
 
-    /// An edit save ended without upload (error, cancel, skip): this save
-    /// is not offered again; the next save is.
+    /// An edit save ended without an upload (error, cancelled, skipped). The
+    /// same save is not tried again by itself, only the next one is.
     fn save_settled(&mut self, kind: &JobKind) {
         if let JobKind::EditSave {
             edit, local_stamp, ..
@@ -1616,6 +1723,7 @@ impl FilePanelView {
         }
     }
 
+    /// What follows a successful job, depending on its kind.
     fn job_done(&mut self, kind: &JobKind, stamp: Option<RemoteStamp>, cx: &mut Context<Self>) {
         match kind {
             JobKind::Upload { remote, .. } => {
@@ -1625,6 +1733,8 @@ impl FilePanelView {
                     self.load(cwd, Some(name), cx);
                 }
             }
+            // The copy came from another machine. With this mark Windows treats
+            // it like a downloaded file when the editor opens it.
             JobKind::EditOpen { remote, local } => {
                 edit::mark_of_the_web(local);
                 let Ok(local_stamp) = LocalStamp::read(local) else {
@@ -1662,6 +1772,8 @@ impl FilePanelView {
         }
     }
 
+    /// Cancels a job. A running one stops at its next chunk and then reports
+    /// back to [`Self::finished`].
     fn cancel_job(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
             match job.state {
@@ -1677,12 +1789,15 @@ impl FilePanelView {
         cx.notify();
     }
 
+    /// Removes the jobs from the list that have ended.
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.jobs.retain(|j| !j.state.finished());
         cx.notify();
     }
 
-    /// Redraws progress while a job runs and watches edited files.
+    /// Starts the timer that redraws the progress and looks at the edited
+    /// files. It runs until the panel is gone, since an editor can save at any
+    /// time.
     fn ensure_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ticker.is_some() {
             return;
@@ -1692,6 +1807,8 @@ impl FilePanelView {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let poll = last_poll.elapsed() >= edit::POLL;
+                // The stamps are read from disk off the UI thread, so the paths
+                // are copied out first.
                 let files = this.update(cx, |this, cx| {
                     if this.running.is_some() {
                         cx.notify();
@@ -1725,6 +1842,7 @@ impl FilePanelView {
         }));
     }
 
+    /// Shows the next waiting question, unless one is already on screen.
     fn ask_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asking {
             return;
@@ -1751,6 +1869,8 @@ impl FilePanelView {
         let answer = Rc::new(move |choice: Choice, window: &mut Window, cx: &mut App| {
             let kind = kind.clone();
             this.update(cx, |this, cx| {
+                // Every question that is still waiting gets the same answer
+                // with "for all".
                 this.asking = false;
                 match choice {
                     Choice::Yes => this.enqueue(forced(kind), window, cx),
@@ -1787,6 +1907,9 @@ impl FilePanelView {
         path::resolve_remote("/", &self.home, &cwd.path)
     }
 
+    /// Follows the shell to its folder if it has reported a new one. Runs on
+    /// every redraw of the terminal, so it has to be cheap when nothing
+    /// changed.
     fn check_follow(&mut self, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
             return;
@@ -1810,6 +1933,7 @@ impl FilePanelView {
         self.attached()
     }
 
+    /// Whether the panel follows the terminal's folder at the moment.
     pub fn is_following(&self) -> bool {
         self.follow
     }
@@ -1822,6 +1946,7 @@ impl FilePanelView {
         }
         self.follow = !self.follow;
         if self.follow {
+            // Forget the last report, so the current one counts as new.
             self.followed = None;
             self.check_follow(cx);
         }
@@ -1918,6 +2043,8 @@ impl FilePanelView {
         tools
     }
 
+    /// Up, refresh, the path bar and as many tools as fit; the others are in
+    /// the "more" menu.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.phase == Phase::Ready;
         let tool = |id: &'static str, icon: Icon, label: String| {
@@ -2000,6 +2127,7 @@ impl FilePanelView {
             })
     }
 
+    /// The path as a row of buttons, one per folder, or the text field.
     fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         if self.editing_path {
@@ -2065,6 +2193,8 @@ impl FilePanelView {
         columns_for(f32::from(self.toolbar_w.get()), self.has_owners())
     }
 
+    /// The column titles. A click sorts by that column, except for owner and
+    /// group.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let cols = self.columns();
@@ -2144,6 +2274,7 @@ impl FilePanelView {
             })
     }
 
+    /// One file or folder. The columns have to match [`Self::render_header`].
     fn render_row(&self, ix: usize, focused: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let e = &self.rows[ix];
         let surf = super::style::surfaces(cx);
@@ -2218,6 +2349,8 @@ impl FilePanelView {
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
+                    // A right click on a selected row keeps the selection, so
+                    // the menu acts on all of it.
                     if !this.selected.contains(&ix) {
                         this.select_to(ix, false, false, cx);
                     }
@@ -2283,6 +2416,7 @@ impl FilePanelView {
             .into_any_element()
     }
 
+    /// Context menu of the list, for the current selection.
     fn row_menu(&self, menu: Menu, this: WeakEntity<Self>) -> Menu {
         let sel = self.selection();
         let one = sel.len() == 1;
@@ -2365,6 +2499,7 @@ impl FilePanelView {
         )
     }
 
+    /// The rows. Files can be dropped here from the Explorer to upload them.
     fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
         let focused = self.focus.contains_focused(window, cx);
@@ -2417,6 +2552,7 @@ impl FilePanelView {
             .into_any_element()
     }
 
+    /// The transfers below the list; nothing while there are none.
     fn render_queue(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.jobs.is_empty() {
             return None;
@@ -2464,6 +2600,7 @@ impl FilePanelView {
         )
     }
 
+    /// The list, or what there is to say instead of it.
     fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
@@ -2637,7 +2774,9 @@ fn error_line(error: String, cx: &mut Context<FilePanelView>) -> impl IntoElemen
         )
 }
 
-/// "Waiting for the shell" line with a button to the setup help.
+/// The "waiting for the shell" line: the panel should follow the terminal, but
+/// the shell does not report its folder. The button explains how to set that
+/// up.
 fn follow_hint_line(cx: &App) -> impl IntoElement + use<> {
     div()
         .h_flex()
@@ -2692,6 +2831,7 @@ impl Render for FilePanelView {
 
 impl Drop for FilePanelView {
     fn drop(&mut self) {
+        // The panel was closed: transfers stop with it.
         for job in &self.jobs {
             job.cancel.cancel();
         }
@@ -2725,6 +2865,7 @@ struct Tool {
     pressed: Option<bool>,
     /// Keyboard shortcut: in the tooltip, and in the menu's shortcut column.
     key: Option<String>,
+    /// What a click does.
     run: fn(&mut FilePanelView, &mut Window, &mut Context<FilePanelView>),
 }
 
@@ -2769,9 +2910,11 @@ struct Columns {
     owners: bool,
 }
 
-/// Columns for a panel `width` wide (0 = not measured yet: all).
+/// The columns that fit a panel of `width` px. 0 means that it has not been
+/// measured yet, then all of them are shown.
 fn columns_for(width: f32, has_owners: bool) -> Columns {
-    // Row padding, scrollbar, name, size; each column adds its width + gap.
+    // Row padding, scrollbar, name and size come first. Each further column
+    // adds its width and one gap, and is only shown if those before it fit.
     let mut need = 16. + 12. + NAME_MIN_W + SIZE_W + COL_GAP;
     let fits = |need: f32| width <= 0. || need <= width;
     need += MODIFIED_W + COL_GAP;
@@ -2817,7 +2960,7 @@ enum Choice {
 
 type Answer = Rc<dyn Fn(Choice, &mut Window, &mut App)>;
 
-/// The job again, now allowed to replace the remote file.
+/// The same job, now allowed to replace the file on the server.
 fn forced(kind: JobKind) -> JobKind {
     match kind {
         JobKind::Upload { local, remote, .. } => JobKind::Upload {
@@ -2844,8 +2987,9 @@ fn forced(kind: JobKind) -> JobKind {
     }
 }
 
-/// Dialog with "Skip" and a danger `yes` button (plus "for all" when more
-/// questions wait). `answer` runs once; closing counts as "Skip".
+/// Asks with "Skip" and the red button `yes`, plus "for all" when `more`
+/// questions wait. `answer` runs exactly once. Closing the dialog counts as
+/// "Skip".
 fn three_way(
     window: &mut Window,
     cx: &mut App,
@@ -2856,6 +3000,8 @@ fn three_way(
     answer: Answer,
 ) {
     let done = Rc::new(std::cell::Cell::new(false));
+    // A button closes the dialog, which also calls `on_close`. Only the first
+    // answer counts.
     let once = {
         let done = done.clone();
         Rc::new(move |c: Choice, window: &mut Window, cx: &mut App| {
@@ -2926,6 +3072,7 @@ const SHELL_SNIPPETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Dialog with the snippets from [`SHELL_SNIPPETS`] and a copy button for each.
 fn shell_help(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let muted = cx.theme().muted_foreground;

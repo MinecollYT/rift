@@ -1,7 +1,11 @@
-//! The permissions dialog of the file panel: octal field and checkbox grid
-//! kept in sync both ways, the symbolic form, owner and group, and the
-//! recursive options. The rules live in `transfer::perms`; this only
-//! draws them and collects an [`AttrChange`].
+//! The permissions dialog of the file panel: an octal field and a grid of
+//! checkboxes that follow each other, the symbolic form, owner and group, and
+//! the options for folders.
+//!
+//! The rules are in `transfer::perms`. This file only draws them and collects
+//! an [`AttrChange`]; the panel (`files/mod.rs`) knows the selected files and
+//! applies the change. With several files selected, bits and owners that differ
+//! stay undecided until the user sets them, and undecided ones are not changed.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,22 +48,31 @@ pub struct PermsTarget {
 /// Asks the panel to read the account lists again.
 type Refresh = Box<dyn Fn(&mut Window, &mut App)>;
 
+/// The content of the dialog.
 pub struct PermsEditor {
     target: PermsTarget,
+    /// The bits as set at the moment; starts as `target.state`.
     state: PermState,
     octal: Entity<InputState>,
+    /// The octal field holds something that is not a valid mode.
     octal_bad: bool,
     /// Permissions are unknown and nothing was entered yet: the boxes show
     /// unticked, the first click or typed mode starts from `000`.
     unknown: bool,
-    /// Set while the octal field is filled from the checkboxes.
+    /// Set while the octal field is filled from the checkboxes. Its change
+    /// event must not be taken for typing then.
     syncing: bool,
+    /// Users and groups of the server. `None` while they are being read, or if
+    /// that was not possible.
     accounts: Option<Arc<Accounts>>,
     loading_accounts: bool,
+    /// Choice from the account list, with "keep" as the first entry.
     owner: ChoiceSelect<Option<u32>>,
     group: ChoiceSelect<Option<u32>>,
+    /// Typed number, used when the server has no readable account list.
     owner_num: Entity<InputState>,
     group_num: Entity<InputState>,
+    /// Also change what is inside the selected folders.
     recursive: bool,
     recurse: Recurse,
     /// Why Apply did not go through.
@@ -69,20 +82,26 @@ pub struct PermsEditor {
     _subs: Vec<Subscription>,
 }
 
-/// Row labels and the owner/group/others shift of the grid.
+/// Rows of the grid: label and how far their three bits are shifted to the
+/// left.
 const WHO: [(&str, u32); 3] = [
     ("files.perms.owner", 6),
     ("files.perms.group", 3),
     ("files.perms.others", 0),
 ];
+/// Columns of the grid: label and bit, before the shift of the row.
 const WHAT: [(&str, u32); 3] = [
     ("files.perms.read", 4),
     ("files.perms.write", 2),
     ("files.perms.execute", 1),
 ];
 
+/// Entries of an owner or group dropdown: the label and the numeric id, `None`
+/// for "keep".
 type AccountChoices = Vec<Choice<Option<u32>>>;
 
+/// "Keep" followed by every account. `keep` is the current owner or group,
+/// shown in that first entry.
 fn account_choices(list: Option<&[perms::Account]>, keep: &Option<String>) -> AccountChoices {
     let keep_label = match keep {
         Some(k) => t!("files.perms.keep", current = k),
@@ -99,7 +118,7 @@ fn account_choices(list: Option<&[perms::Account]>, keep: &Option<String>) -> Ac
     out
 }
 
-/// Dropdown entries for owner and group.
+/// Dropdown entries for the owner and for the group.
 fn owner_choices(
     accounts: Option<&Accounts>,
     target: &PermsTarget,
@@ -111,6 +130,8 @@ fn owner_choices(
 }
 
 impl PermsEditor {
+    /// Prepares the dialog for `target`. `on_refresh` is called by the Refresh
+    /// button.
     pub fn new(
         target: PermsTarget,
         accounts: Option<Arc<Accounts>>,
@@ -176,7 +197,8 @@ impl PermsEditor {
         }
     }
 
-    /// New account lists from the panel (first load or Refresh).
+    /// Takes over account lists that the panel has read, the first time or
+    /// after Refresh. Both dropdowns go back to "keep".
     pub fn set_accounts(
         &mut self,
         accounts: Option<Arc<Accounts>>,
@@ -197,7 +219,8 @@ impl PermsEditor {
         cx.notify();
     }
 
-    /// A checkbox changed: the octal field follows.
+    /// A checkbox was clicked: sets `bit` and writes the result into the octal
+    /// field.
     fn set_bit(&mut self, bit: u32, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.unknown) {
             // What the boxes showed (all off) is now the mode.
@@ -212,12 +235,15 @@ impl PermsEditor {
         cx.notify();
     }
 
-    /// The change to apply, or why not.
+    /// What Apply should change, or the text of the first mistake. Bits, owner
+    /// and group that were left alone are `None`. With "recursive" the bits are
+    /// always set, as the content of the folders may have others.
     pub fn collect(&self, cx: &App) -> Result<AttrChange, String> {
         if self.octal_bad {
             let text = self.octal.read(cx).value().to_string();
             return Err(t!("files.bad_mode", mode = text).to_string());
         }
+        // The dropdown if there is a list, otherwise the typed number.
         let id = |select: &ChoiceSelect<Option<u32>>,
                   num: &Entity<InputState>,
                   list_empty: bool|
@@ -251,6 +277,7 @@ impl PermsEditor {
         })
     }
 
+    /// Whether the list of users and the list of groups are empty.
     fn lists_empty(&self) -> (bool, bool) {
         match &self.accounts {
             Some(a) => (a.users.is_empty(), a.groups.is_empty()),
@@ -258,6 +285,8 @@ impl PermsEditor {
         }
     }
 
+    /// The checkbox for `bit`. It is shown as undecided if the selected files
+    /// differ there.
     fn checkbox(
         &self,
         id: impl Into<gpui::ElementId>,
