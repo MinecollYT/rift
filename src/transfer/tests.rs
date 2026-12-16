@@ -20,14 +20,15 @@ use super::sftp::SftpTransfer;
 use super::{Cancel, EntryKind, FileTransfer, PART_SUFFIX, TransferError, download, upload};
 use crate::model::PinMode;
 
-// ------------------------------------------------------------ SFTP server
-
 /// Minimal SFTP server over a local folder. With `evil`, every listing also
 /// carries names a hostile server could send.
 pub(crate) struct FsSftp {
     root: PathBuf,
+    /// Open files by handle.
     files: HashMap<String, std::fs::File>,
+    /// Open folders by handle, with the entries still to be sent.
     dirs: HashMap<String, Vec<SftpFile>>,
+    /// Number of the last handle given out.
     next: u32,
     evil: bool,
     /// Every SETSTAT and FSETSTAT (path, attributes), recorded instead of
@@ -61,6 +62,7 @@ fn swapped_attrs(link: bool) -> FileAttributes {
     a
 }
 
+/// Names that must never reach the local disk as they are.
 pub(crate) const EVIL_NAMES: [&str; 5] = ["../../evil.txt", "..", ".", "a\\..\\b.txt", "/abs.txt"];
 
 impl FsSftp {
@@ -118,12 +120,14 @@ impl FsSftp {
         self.setstats.lock().unwrap().push((path, attrs));
     }
 
+    /// A new, unused handle.
     fn handle(&mut self, prefix: &str) -> String {
         self.next += 1;
         format!("{prefix}{}", self.next)
     }
 }
 
+/// The reply "request `id` worked".
 fn ok(id: u32) -> Status {
     Status {
         id,
@@ -141,6 +145,7 @@ fn io_code(e: std::io::Error) -> StatusCode {
     }
 }
 
+/// A handle from the client as a key for the maps.
 fn key(h: &russh_sftp::protocol::SftpHandle) -> String {
     String::from_utf8_lossy(h.as_ref()).into_owned()
 }
@@ -411,11 +416,10 @@ pub(crate) async fn sftp_pair(root: &Path, evil: bool) -> SftpTransfer {
     SftpTransfer::over(client).await.unwrap()
 }
 
-// ------------------------------------------------------------ FTP server
-
 const FTP_USER: &str = "alice";
 const FTP_PASS: &str = "s3cret";
 
+/// Accepts only [`FTP_USER`] with [`FTP_PASS`].
 #[derive(Debug)]
 struct PwAuth;
 
@@ -446,6 +450,7 @@ struct TestPki {
     fingerprint: String,
 }
 
+/// Creates a CA and a server certificate signed by it.
 fn pki(dir: &Path) -> TestPki {
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -511,6 +516,7 @@ async fn ftp_server(root: &Path, tls: Option<&TestPki>) -> u16 {
     port
 }
 
+/// Login data for [`ftp_server`] on `port`, nothing pinned.
 fn target(port: u16, security: Security, roots: Arc<rustls::RootCertStore>) -> FtpTarget {
     FtpTarget {
         host: "127.0.0.1".into(),
@@ -533,8 +539,6 @@ fn no_roots() -> Arc<rustls::RootCertStore> {
     let dir = tempfile::tempdir().unwrap();
     pki(dir.path()).roots
 }
-
-// ------------------------------------------------------------ shared checks
 
 /// Upload, list, stat, rename, download, mkdir, delete on any backend.
 /// `remote_root` is the folder on the server, `local` a local scratch dir.
@@ -676,8 +680,7 @@ async fn cancel_cleans_up<T: FileTransfer>(t: &mut T, remote_root: &str, local: 
     t.remove_file(&remote).await.unwrap();
 }
 
-// ------------------------------------------------------------ SFTP tests
-
+/// The server's record, see [`FsSftp::setstats`].
 type SetStats = Arc<std::sync::Mutex<Vec<(String, FileAttributes)>>>;
 
 /// [`sftp_pair`] that also hands out the server's SETSTAT record.
@@ -912,8 +915,6 @@ async fn sftp_hostile_names_never_escape_the_download_folder() {
     assert!(!local.path().join("b.txt").exists());
 }
 
-// ------------------------------------------------------------ FTP tests
-
 #[tokio::test(flavor = "multi_thread")]
 async fn ftp_plain_list_upload_download_rename_delete() {
     let server = tempfile::tempdir().unwrap();
@@ -1103,8 +1104,6 @@ fn error_messages_exist_in_locales() {
     }
 }
 
-// ------------------------------------------------------------ real server
-
 /// Against vsftpd in Docker (`scripts/ftps-docker.ps1`, which builds and
 /// starts the container, runs these with `--ignored ftps_docker` and
 /// removes it). Port 21021: explicit FTPS and plain FTP, 21990: implicit
@@ -1221,8 +1220,6 @@ mod docker {
         tls_checks(IMPLICIT_PORT, Security::Implicit, "implicit").await;
     }
 }
-
-// ------------------------------------------------------------ file panel helpers
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remove_tree_deletes_nested_folders() {
