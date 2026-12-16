@@ -1240,8 +1240,11 @@ impl SidebarView {
                     if let Some(p) = parent {
                         this.collapsed.remove(&p);
                     }
-                    this.edit(window, cx, |p| p.folders.push(folder));
-                    this.select(id, cx);
+                    // If saving failed, the folder is gone again and the old
+                    // selection stays.
+                    if this.edit(window, cx, |p| p.folders.push(folder)) {
+                        this.select(id, cx);
+                    }
                 })
                 .ok();
             },
