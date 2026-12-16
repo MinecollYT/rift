@@ -1271,8 +1271,6 @@ impl SidebarView {
                 let macros = macros.read(cx).macros().to_vec();
                 this.update(cx, |this, cx| {
                     this.edit(window, cx, |p| {
-                        // The row is either a folder or a connection; only one
-                        // of these matches.
                         if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
                             f.name = name;
                             f.icon = icon;
@@ -1295,6 +1293,8 @@ impl SidebarView {
         icon_picker::open(window, cx, kind, current, move |icon, window, cx| {
             this.update(cx, |this, cx| {
                 this.edit(window, cx, |p| {
+                    // The row is either a folder or a connection; only one of
+                    // these matches.
                     if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
                         f.icon = icon.clone();
                     }

@@ -8,8 +8,10 @@
 //!
 //! The usual way through [`State`]: `Loading` reads the saved password or leads
 //! to `Login`, `Ready` waits until the pane has a size, then `Connecting` and
-//! `Connected`. `Closed` and `Certificate` end the session; both lead back to
-//! the start with [`RdpView::reconnect`].
+//! `Connected`. `Closed` and `Certificate` end the session. `Closed` and a
+//! certificate the user decides to trust go back to the start with
+//! [`RdpView::reconnect`]; a changed certificate only offers to edit the
+//! connection.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;

@@ -5,7 +5,8 @@
 //! `panes`), the status bar and the dialogs, and reacts to what they report.
 //! `tab_window` knows all open windows. A pane shows a terminal
 //! (`crate::term::view`), a file panel (`files`), a desktop (`rdp_view`), the
-//! tools, the settings or the welcome page.
+//! tools or the settings. On the first start, `welcome` takes the place of the
+//! sidebar and the tabs.
 //!
 //! Logic that does not need a window lives outside of this module, where it can
 //! be tested.

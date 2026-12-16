@@ -1909,13 +1909,13 @@ impl FilePanelView {
         let answer = Rc::new(move |choice: Choice, window: &mut Window, cx: &mut App| {
             let kind = kind.clone();
             this.update(cx, |this, cx| {
-                // Every question that is still waiting gets the same answer
-                // with "for all".
                 this.asking = false;
                 match choice {
                     Choice::Yes => this.enqueue(forced(kind), window, cx),
                     Choice::YesAll => {
                         this.enqueue(forced(kind), window, cx);
+                        // Every question that is still waiting gets the same
+                        // answer.
                         for q in std::mem::take(&mut this.questions) {
                             let (Question::Overwrite(k) | Question::Conflict(k)) = q;
                             this.enqueue(forced(k), window, cx);

@@ -6,6 +6,8 @@
 //! a secret behind. `commit` also deletes the secrets the old login kept and
 //! the new one does not use (see [`credentials::stale_secrets`]).
 
+use std::path::PathBuf;
+
 use gpui::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, ParentElement,
     PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _,
