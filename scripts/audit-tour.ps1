@@ -15,7 +15,8 @@
 # (2121). Everything temporary is removed at the end.
 param(
     [Parameter(Mandatory)] [string] $Out,
-    [ValidateSet('de', 'en')] [string] $Lang = 'en',
+    # A code from src/i18n.rs (en, de, pt-BR, zh-CN, ...), which is also the name of its locale file.
+    [ValidateScript({ Test-Path (Join-Path $PSScriptRoot "..\locales\$_.yml") })] [string] $Lang = 'en',
     [ValidateSet('dark', 'light')] [string] $Theme = 'dark',
     [string] $Only = '',
     [string] $TargetDir = $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot '..\target' }),
@@ -24,6 +25,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..')
+# The spelling of the file name: "pt-br" is no valid setting.
+$Lang = (Get-ChildItem "$repo\locales" -Filter "$Lang.yml").BaseName
 $env:CARGO_TARGET_DIR = $TargetDir
 if (-not $NoBuild) {
     cargo build --features audit-tour --manifest-path "$repo\Cargo.toml"
