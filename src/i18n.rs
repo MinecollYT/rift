@@ -260,6 +260,31 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
+    /// config.toml stays readable with a language this version does not know.
+    #[test]
+    fn stored_language_reads_back_and_unknown_is_system() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Config {
+            language: Language,
+        }
+        let read = |code: &str| {
+            toml::from_str::<Config>(&format!("language = \"{code}\""))
+                .unwrap()
+                .language
+        };
+        for l in LANGUAGES {
+            let stored = toml::to_string(&Config {
+                language: l.language,
+            })
+            .unwrap();
+            assert_eq!(stored.trim(), format!("language = \"{}\"", l.code));
+            assert_eq!(read(l.code), l.language);
+        }
+        assert_eq!(read("pt-br"), Language::PtBr);
+        assert_eq!(read("system"), Language::System);
+        assert_eq!(read("xx"), Language::System);
+    }
+
     /// config.toml stores the code, so the name of a variant and its row in the
     /// table belong together.
     #[test]

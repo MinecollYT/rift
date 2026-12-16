@@ -487,19 +487,21 @@ fn modifier_alias(word: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Locale keys of the key names in the menus, with GPUI's names.
+const KEY_LABELS: [(&str, &str); 9] = [
+    ("menu.key_space", "space"),
+    ("menu.key_enter", "enter"),
+    ("menu.key_delete", "delete"),
+    ("menu.key_backspace", "backspace"),
+    ("menu.key_insert", "insert"),
+    ("menu.key_home", "home"),
+    ("menu.key_end", "end"),
+    ("menu.key_pageup", "pageup"),
+    ("menu.key_pagedown", "pagedown"),
+];
+
 /// Key spellings accepted when typing a shortcut, mapped to GPUI's names.
 fn key_alias(word: &str) -> Option<&'static str> {
-    const LABELS: [(&str, &str); 9] = [
-        ("menu.key_space", "space"),
-        ("menu.key_enter", "enter"),
-        ("menu.key_delete", "delete"),
-        ("menu.key_backspace", "backspace"),
-        ("menu.key_insert", "insert"),
-        ("menu.key_home", "home"),
-        ("menu.key_end", "end"),
-        ("menu.key_pageup", "pageup"),
-        ("menu.key_pagedown", "pagedown"),
-    ];
     Some(match word.to_lowercase().as_str() {
         "esc" => "escape",
         "del" | "entf" => "delete",
@@ -511,7 +513,7 @@ fn key_alias(word: &str) -> Option<&'static str> {
         "pgdn" | "pgdown" | "bildab" => "pagedown",
         "leer" | "leertaste" => "space",
         "bksp" | "rücktaste" => "backspace",
-        w => LABELS.iter().find(|(label, _)| is_label(w, label))?.1,
+        w => KEY_LABELS.iter().find(|(label, _)| is_label(w, label))?.1,
     })
 }
 
@@ -521,10 +523,26 @@ fn key_alias(word: &str) -> Option<&'static str> {
 /// Strokes it does not understand are kept as typed, so the validator
 /// rejects them with the user's own text. Whitespace is collapsed.
 pub fn normalize_input(text: &str) -> String {
-    text.split_whitespace()
+    let labels = KEY_LABELS.map(|(label, name)| (t!(label).to_string(), name));
+    replace_spaced_labels(text, &labels)
+        .split_whitespace()
         .map(normalize_stroke)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Puts GPUI's name in place of key names with a space in them (French "Pg
+/// préc."), which would otherwise read as two keystrokes.
+fn replace_spaced_labels(text: &str, labels: &[(String, &str)]) -> String {
+    let mut text = text.to_string();
+    for (label, name) in labels {
+        let label = label.to_lowercase();
+        let lower = text.to_lowercase();
+        if label.contains(' ') && lower.contains(&label) {
+            text = lower.replace(&label, name);
+        }
+    }
+    text
 }
 
 /// One keystroke for [`normalize_input`]; kept as typed if it makes no sense.
@@ -944,6 +962,23 @@ mod tests {
     ];
 
     gpui::actions!(test_root, [RootTab, RootTabPrev]);
+
+    /// Every key name the menus show can be typed, in every language.
+    #[test]
+    fn spaced_key_labels_are_one_key() {
+        for lang in crate::i18n::LANGUAGES {
+            let labels =
+                KEY_LABELS.map(|(label, name)| (t!(label, locale = lang.code).to_string(), name));
+            for (label, name) in labels.iter().filter(|(l, _)| l.contains(' ')) {
+                let typed = replace_spaced_labels(&format!("Ctrl+{label}"), &labels);
+                assert_eq!(typed, format!("ctrl+{name}"), "{}", lang.code);
+            }
+        }
+        assert_eq!(
+            replace_spaced_labels("Ctrl-B C", &[("Enter".into(), "enter")]),
+            "Ctrl-B C"
+        );
+    }
 
     /// The terminal's Tab bindings out-rank gpui-component's `Root` focus
     /// traversal (same keys, `Root` context) whenever a terminal is in the

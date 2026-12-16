@@ -22,9 +22,11 @@ use uuid::Uuid;
 
 use crate::widgets::config::{CustomWidget, WidgetSettings};
 
-/// Language of the UI. Stored as the code in `i18n::LANGUAGES`.
+/// Language of the UI. Stored as the code in `i18n::LANGUAGES`. A code this
+/// version does not know reads as `System`: one unknown word must not make the
+/// whole config.toml unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum Language {
     #[default]
     System,
@@ -41,6 +43,15 @@ pub enum Language {
     ZhTw,
     Ja,
     Ko,
+}
+
+impl From<String> for Language {
+    fn from(code: String) -> Self {
+        crate::i18n::LANGUAGES
+            .iter()
+            .find(|l| l.code.eq_ignore_ascii_case(&code))
+            .map_or(Language::System, |l| l.language)
+    }
 }
 
 /// Light or dark; `System` follows Windows.
