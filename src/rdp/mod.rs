@@ -2,6 +2,11 @@
 //! desktop as a shared frame, input, resize and text clipboard. Runs on the
 //! shared tokio runtime (`ssh::runtime`), created on first use, never on
 //! the startup path. The view lives in `ui::rdp_view`.
+//!
+//! [`start`] spawns the session task (`session::run`) and returns a
+//! [`Handle`]. From then on the view sends [`Command`]s, the session answers
+//! with [`Event`]s, and the pixels travel outside of both channels: the
+//! session decodes into the [`SharedFrame`] and only posts "redraw".
 
 pub mod clipboard;
 pub mod frame;
@@ -41,11 +46,13 @@ pub struct Params {
 /// What the view sends to the session.
 #[derive(Debug)]
 pub enum Command {
+    /// Keys and mouse, already in RDP's form.
     Input(Vec<FastPathInputEvent>),
     /// New desktop size in device pixels (display control channel).
     Resize(u32, u32),
     /// The local clipboard holds this text: offer it to the server.
     CopyText(String),
+    /// End the session.
     Close,
 }
 
@@ -66,37 +73,37 @@ pub enum Event {
     /// The handshake refused the certificate; the session is over.
     Certificate(CertProblem),
     /// Logged in; the desktop has this size (device pixels).
-    Connected {
-        width: u16,
-        height: u16,
-    },
+    Connected { width: u16, height: u16 },
     /// The desktop changed size (resize, server side).
-    Resized {
-        width: u16,
-        height: u16,
-    },
-    /// New pixels in the shared frame (coalesced, see `Handle::redraw_pending`).
+    Resized { width: u16, height: u16 },
+    /// New pixels in the shared frame. Sent once, then not again until the
+    /// view has called [`Handle::redraw_done`], however many updates arrive.
     Redraw,
     /// The server's clipboard has this text.
     RemoteText(String),
     /// The server cannot change the desktop size on the fly.
     ResizeUnsupported,
+    /// The session is over; the last event, unless `Certificate` was.
     Closed(Closed),
 }
 
-/// The view's end of a running session.
+/// The view's end of a running session. Cheap to clone; when the last clone
+/// is dropped the session ends.
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::UnboundedSender<Command>,
     frame: SharedFrame,
+    /// An `Event::Redraw` is on its way that the view has not handled yet.
     redraw: Arc<AtomicBool>,
 }
 
 impl Handle {
+    /// Sends a command; does nothing when the session is over.
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
     }
 
+    /// Sends keys and mouse events; an empty list is not worth a message.
     pub fn input(&self, events: Vec<FastPathInputEvent>) {
         if !events.is_empty() {
             self.send(Command::Input(events));
@@ -111,7 +118,8 @@ impl Handle {
         &self.frame
     }
 
-    /// Lets the session post the next `Event::Redraw`.
+    /// Lets the session post the next `Event::Redraw`. Until this is called,
+    /// new pixels only mark the frame dirty and cause no event.
     pub fn redraw_done(&self) {
         self.redraw.store(false, Ordering::Release);
     }
@@ -132,8 +140,9 @@ pub fn start(params: Params) -> (Handle, mpsc::UnboundedReceiver<Event>) {
     (handle, ev_rx)
 }
 
-/// Splits `DOMAIN\user` and `user@domain` when no domain is set; an
-/// explicit domain wins and the user name stays as typed.
+/// User name and domain for the login. `DOMAIN\user` is split when no domain
+/// is set; an explicit domain wins and the user name stays as typed.
+/// `user@domain` is never split.
 pub fn split_user(username: &str, domain: &str) -> (String, Option<String>) {
     let user = username.trim();
     let domain = domain.trim();

@@ -16,7 +16,8 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_core::IntoOwned as _;
 use tokio::sync::mpsc;
 
-/// Largest clipboard text taken from the server (UTF-16 bytes).
+/// Largest clipboard text taken from the server (UTF-16 bytes). Anything
+/// bigger is ignored, so a server cannot fill the memory of this PC.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// What the session loop does for the channel.
@@ -32,6 +33,7 @@ pub enum Clip {
     Text(String),
 }
 
+/// What IronRDP calls when something happens on the clipboard channel.
 #[derive(Debug)]
 pub struct Backend {
     tx: mpsc::UnboundedSender<Clip>,
@@ -40,6 +42,7 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// A backend without local text. `tx` leads to the session loop.
     pub fn new(tx: mpsc::UnboundedSender<Clip>) -> Self {
         Self { tx, local: None }
     }
@@ -49,6 +52,7 @@ impl Backend {
         self.local = Some(text);
     }
 
+    /// Hands `clip` to the session loop, if that still runs.
     fn post(&self, clip: Clip) {
         let _ = self.tx.send(clip);
     }
@@ -66,8 +70,8 @@ pub fn has_text(formats: &[ClipboardFormat]) -> bool {
         .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
 }
 
-/// Clipboard text as Windows has it: CRLF line ends. The server's text
-/// keeps CRLF; Windows apps here expect it too.
+/// `text` with CRLF line ends, as Windows programs expect them on the
+/// clipboard. Line ends that are CRLF already stay as they are.
 pub fn to_windows_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_cr = false;
@@ -84,6 +88,7 @@ pub fn to_windows_text(text: &str) -> String {
 ironrdp_core::impl_as_any!(Backend);
 
 impl CliprdrBackend for Backend {
+    /// Only needed for copying files, which Rift does not offer.
     fn temporary_directory(&self) -> &str {
         ""
     }
@@ -94,6 +99,7 @@ impl CliprdrBackend for Backend {
 
     fn on_ready(&mut self) {}
 
+    /// The channel starts up and wants to know what this PC has to offer.
     fn on_request_format_list(&mut self) {
         if self.local.is_some() {
             self.post(Clip::Advertise);
@@ -102,6 +108,7 @@ impl CliprdrBackend for Backend {
 
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
 
+    /// Something was copied on the server.
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
         // The server owns the clipboard now; ours is no longer offered.
         self.local = None;
@@ -110,6 +117,8 @@ impl CliprdrBackend for Backend {
         }
     }
 
+    /// Somebody pastes on the server. It must always get an answer, also when
+    /// there is nothing to paste.
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let reply = match (&self.local, request.format) {
             (Some(text), ClipboardFormatId::CF_UNICODETEXT) => {
@@ -120,6 +129,7 @@ impl CliprdrBackend for Backend {
         self.post(Clip::Reply(reply.into_owned()));
     }
 
+    /// The text that `Clip::Fetch` asked for.
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
         if response.is_error() || response.data().len() > MAX_TEXT_BYTES {
             return;
