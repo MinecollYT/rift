@@ -6,6 +6,8 @@
 //! Everything here is untrusted output from the server: the payload is
 //! capped, the path must be absolute and free of CR, LF and NUL.
 
+use super::{BEL, CAN, ESC, SUB};
+
 /// Longest OSC payload looked at; longer ones are dropped.
 const MAX_PAYLOAD: usize = 4096;
 
@@ -21,10 +23,13 @@ pub struct Cwd {
     pub path: String,
 }
 
+/// Where the scanner is in the byte stream.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// Ordinary output, or a sequence of another kind.
     #[default]
     Ground,
+    /// ESC seen; `]` would begin an OSC.
     Esc,
     /// Inside an OSC; collecting the payload.
     Osc,
@@ -36,7 +41,9 @@ enum State {
 #[derive(Debug, Default)]
 pub struct Scanner {
     state: State,
+    /// Payload so far.
     buf: Vec<u8>,
+    /// The payload got too long and is dropped at its end.
     overflow: bool,
 }
 
@@ -46,22 +53,17 @@ impl Scanner {
         let mut found = None;
         for &b in bytes {
             self.state = match (self.state, b) {
-                (State::Ground, 0x1b) => State::Esc,
+                (State::Ground, ESC) => State::Esc,
                 (State::Ground, _) => State::Ground,
-                (State::Esc, b']') => {
-                    self.buf.clear();
-                    self.overflow = false;
-                    State::Osc
-                }
-                (State::Esc, 0x1b) => State::Esc,
+                (State::Esc, b']') => self.start(),
+                (State::Esc, ESC) => State::Esc,
                 (State::Esc, _) => State::Ground,
-                (State::Osc, 0x07) => {
+                (State::Osc, BEL) => {
                     found = self.finish().or(found);
                     State::Ground
                 }
-                (State::Osc, 0x1b) => State::OscEsc,
-                // CAN / SUB abort a control sequence.
-                (State::Osc, 0x18 | 0x1a) => State::Ground,
+                (State::Osc, ESC) => State::OscEsc,
+                (State::Osc, CAN | SUB) => State::Ground,
                 (State::Osc, _) => {
                     self.push(b);
                     State::Osc
@@ -72,18 +74,22 @@ impl Scanner {
                 }
                 // ESC followed by anything else ends the OSC unterminated;
                 // that ESC may start a new sequence.
-                (State::OscEsc, b']') => {
-                    self.buf.clear();
-                    self.overflow = false;
-                    State::Osc
-                }
-                (State::OscEsc, 0x1b) => State::Esc,
+                (State::OscEsc, b']') => self.start(),
+                (State::OscEsc, ESC) => State::Esc,
                 (State::OscEsc, _) => State::Ground,
             };
         }
         found
     }
 
+    /// An OSC begins.
+    fn start(&mut self) -> State {
+        self.buf.clear();
+        self.overflow = false;
+        State::Osc
+    }
+
+    /// Collects one payload byte.
     fn push(&mut self, b: u8) {
         if self.buf.len() < MAX_PAYLOAD {
             self.buf.push(b);
@@ -92,6 +98,7 @@ impl Scanner {
         }
     }
 
+    /// The OSC ended properly: the folder, if it was an OSC 7 with a good one.
     fn finish(&mut self) -> Option<Cwd> {
         let payload = std::mem::take(&mut self.buf);
         if std::mem::take(&mut self.overflow) {
@@ -125,6 +132,7 @@ pub fn parse_uri(uri: &str) -> Option<Cwd> {
     })
 }
 
+/// Decodes `%XX`. `None` for a broken escape or if the result is not UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

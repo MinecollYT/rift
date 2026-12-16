@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::core::TermCore;
+use super::input::{PASTE_END, PASTE_START};
 use crate::shell_integration::{self, Probe, Shell};
 
 /// How long the output must be quiet before the probe is typed.
@@ -84,9 +85,8 @@ const SECRET_WORDS: &[&str] = &[
 /// Short ones, which are also names of folders and hosts (`~/code$ `). They do
 /// not count in front of a character that only a shell prompt ends with.
 const SHORT_SECRET_WORDS: &[&str] = &["pin", "code", "otp", "token", "tan", "2fa", "totp"];
-/// Around pasted text when the shell asked for bracketed paste.
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
+/// How a question for yes or no begins its choices, in English and German.
+const YES_NO: &[&str] = &["[y/", "(y/", "[j/", "(j/", "(yes/", "(ja/"];
 /// What Ctrl+C sends.
 const CTRL_C: &[u8] = b"\x03";
 
@@ -96,6 +96,7 @@ pub type Write = Zeroizing<Vec<u8>>;
 /// Whether the cursor's line looks like a question: a secret, a menu, yes or no.
 fn asks_something(line: &str) -> bool {
     let line = line.trim().to_lowercase();
+    // `>` also ends the prompts of menus and other programs.
     let shell = line.ends_with(PROMPT_ENDS) && !line.ends_with('>');
     line.ends_with([':', '?'])
         || SECRET_WORDS.iter().any(|w| line.contains(w))
@@ -103,9 +104,7 @@ fn asks_something(line: &str) -> bool {
             && line
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|w| SHORT_SECRET_WORDS.contains(&w)))
-        || ["[y/", "(y/", "[j/", "(j/", "(yes/", "(ja/"]
-            .iter()
-            .any(|w| line.contains(w))
+        || YES_NO.iter().any(|w| line.contains(w))
 }
 
 /// Whether the cursor's line looks like a shell prompt. The default theme of
@@ -120,6 +119,7 @@ fn find_last(bytes: &[u8], part: &[u8]) -> Option<usize> {
     bytes.windows(part.len()).rposition(|w| w == part)
 }
 
+/// Nothing to write for now.
 fn nothing() -> Write {
     Write::default()
 }
@@ -294,85 +294,106 @@ impl Setup {
             self.generation = term.generation();
             self.changed = now;
         }
-        let quiet = now - self.changed;
-        let elapsed = now - self.since;
-        match &mut self.stage {
+        match &self.stage {
             Stage::Off => nothing(),
             Stage::Login { shell } => {
-                let waited = self.first_key.is_some_and(|t| now - t >= HOLD_LIMIT);
-                // A shell with marks of its own (starship, fish 4) needs no
-                // setup, and a full-screen program would get the probe as keys.
-                if term.integrated() || term.alt_screen() || waited || elapsed > SETUP_DEADLINE {
-                    return self.finish();
-                }
-                // Quiet after some output: something waits for input now.
-                if self.generation == self.before || quiet < QUIET {
-                    return nothing();
-                }
-                let line = term.before_cursor();
-                if asks_something(&line) {
-                    return self.finish();
-                }
-                if self.first_key.is_some() && !is_prompt(&line) {
-                    // An empty line is no prompt yet: the login is still busy,
-                    // and `HOLD_LIMIT` ends the wait.
-                    return if line.trim().is_empty() {
-                        nothing()
-                    } else {
-                        self.finish()
-                    };
-                }
-                match *shell {
-                    Some(shell) => {
-                        let probe = Probe::fresh();
-                        let line = probe.line(shell);
-                        // The terminal removes the echo of this line again.
-                        term.arm_erase(Some((
-                            line.trim_end().chars().count(),
-                            probe.token().to_string(),
-                        )));
-                        self.go(Stage::Probed(Some(probe)), now);
-                        Zeroizing::new(line.into_bytes())
-                    }
-                    None => nothing(),
-                }
+                let shell = *shell;
+                self.wait_for_prompt(shell, term, now)
             }
-            Stage::Probed(_) => {
-                let late = match self.first_key {
-                    // Whoever types later than the probe also waits that long
-                    // at most, but not longer than without typing.
-                    Some(t) => {
-                        (now - t.max(self.since) > READY_DEADLINE_HELD) || elapsed > READY_DEADLINE
-                    }
-                    None => elapsed > READY_DEADLINE,
-                };
-                if late || term.alt_screen() {
-                    // Whatever ran instead of the probe keeps its echo.
-                    term.arm_erase(None);
-                    return self.give_up(now);
-                }
-                nothing()
-            }
-            Stage::Answered => {
-                let back = term.open_prompt().is_some();
-                if back || term.alt_screen() || elapsed > PROMPT_DEADLINE {
-                    return self.finish();
-                }
-                nothing()
-            }
+            Stage::Probed(_) => self.wait_for_report(term, now),
+            Stage::Answered => self.wait_for_marks(term, now),
             Stage::Releasing { reported } => {
                 let reported = *reported;
-                term.arm_erase(None);
-                let answered = self.changed > self.since && quiet >= SETTLE;
-                if answered || elapsed >= SETTLE_MAX {
-                    return if reported {
-                        self.finish()
-                    } else {
-                        self.flush_checked(&term.before_cursor())
-                    };
-                }
-                nothing()
+                self.wait_for_shell(reported, term, now)
             }
+        }
+    }
+
+    /// [`Stage::Login`]: types the probe once the prompt of `shell` is there.
+    fn wait_for_prompt(
+        &mut self,
+        shell: Option<Shell>,
+        term: &mut TermCore,
+        now: Instant,
+    ) -> Write {
+        let held_long = self.first_key.is_some_and(|t| now - t >= HOLD_LIMIT);
+        let late = now - self.since > SETUP_DEADLINE;
+        // A shell with marks of its own (starship, fish 4) needs no setup, and a
+        // full-screen program would get the probe as keys.
+        if term.integrated() || term.alt_screen() || held_long || late {
+            return self.finish();
+        }
+        // Quiet after some output: something waits for input now.
+        if self.generation == self.before || now - self.changed < QUIET {
+            return nothing();
+        }
+        let line = term.before_cursor();
+        if asks_something(&line) {
+            return self.finish();
+        }
+        if self.first_key.is_some() && !is_prompt(&line) {
+            // An empty line is no prompt yet: the login is still busy, and
+            // `HOLD_LIMIT` ends the wait.
+            return if line.trim().is_empty() {
+                nothing()
+            } else {
+                self.finish()
+            };
+        }
+        // The server has not named the login shell yet.
+        let Some(shell) = shell else {
+            return nothing();
+        };
+        let probe = Probe::fresh();
+        let line = probe.line(shell);
+        // The terminal removes the echo of this line again.
+        term.arm_erase(Some((
+            line.trim_end().chars().count(),
+            probe.token().to_string(),
+        )));
+        self.go(Stage::Probed(Some(probe)), now);
+        Zeroizing::new(line.into_bytes())
+    }
+
+    /// [`Stage::Probed`]: gives up on a probe that does not report in time. The
+    /// report itself comes through [`Self::report`].
+    fn wait_for_report(&mut self, term: &mut TermCore, now: Instant) -> Write {
+        // Whoever types later than the probe also waits that long at most, but
+        // not longer than without typing.
+        let held_long = self
+            .first_key
+            .is_some_and(|t| now - t.max(self.since) > READY_DEADLINE_HELD);
+        let late = now - self.since > READY_DEADLINE;
+        if held_long || late || term.alt_screen() {
+            // Whatever ran instead of the probe keeps its echo.
+            term.arm_erase(None);
+            return self.give_up(now);
+        }
+        nothing()
+    }
+
+    /// [`Stage::Answered`]: done when the first prompt with marks is there. The
+    /// limit is for a snippet that had no effect.
+    fn wait_for_marks(&mut self, term: &mut TermCore, now: Instant) -> Write {
+        let back = term.open_prompt().is_some();
+        if back || term.alt_screen() || now - self.since > PROMPT_DEADLINE {
+            return self.finish();
+        }
+        nothing()
+    }
+
+    /// [`Stage::Releasing`]: done when the shell printed something and paused,
+    /// or after a moment without any output.
+    fn wait_for_shell(&mut self, reported: bool, term: &mut TermCore, now: Instant) -> Write {
+        term.arm_erase(None);
+        let answered = self.changed > self.since && now - self.changed >= SETTLE;
+        if !answered && now - self.since < SETTLE_MAX {
+            return nothing();
+        }
+        if reported {
+            self.finish()
+        } else {
+            self.flush_checked(&term.before_cursor())
         }
     }
 
@@ -390,10 +411,10 @@ impl Setup {
             held.truncate(at);
             // Cut inside a paste: without its end marker the reader would take
             // everything typed from now on as part of the paste.
-            if let Some(start) = find_last(&held, PASTE_START)
-                && find_last(&held[start..], PASTE_END).is_none()
+            if let Some(start) = find_last(&held, PASTE_START.as_bytes())
+                && find_last(&held[start..], PASTE_END.as_bytes()).is_none()
             {
-                held.extend_from_slice(PASTE_END);
+                held.extend_from_slice(PASTE_END.as_bytes());
             }
             // Ctrl+C was meant to end whatever is there, so it still goes out.
             if interrupt {
@@ -411,6 +432,7 @@ impl Setup {
         std::mem::take(&mut self.held)
     }
 
+    /// Enters `stage`, whose time limits count from `now`.
     fn go(&mut self, stage: Stage, now: Instant) {
         self.stage = stage;
         self.since = now;

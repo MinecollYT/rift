@@ -1,7 +1,14 @@
-//! Keyboard and clipboard mapping for the terminal.
+//! What keys and clipboard gestures mean to the terminal: the bytes of a key
+//! press as xterm sends them, and what copying, pasting and the right mouse
+//! button do in the two copy modes. Pure functions, the view acts on the result.
 
 use crate::model::CopyMode;
 use gpui::Keystroke;
+
+/// Bracketed paste: the shell turns it on (DEC mode 2004) to tell pasted text
+/// from typed keys, and gets pasted text between these two markers.
+pub(super) const PASTE_START: &str = "\x1b[200~";
+pub(super) const PASTE_END: &str = "\x1b[201~";
 
 /// What the view should do in response to a clipboard-related gesture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,13 +21,17 @@ pub enum ClipboardAction {
     None,
 }
 
+/// Shift+Tab (CBT, "back tab").
+pub(super) const BACK_TAB: &[u8] = b"\x1b[Z";
+
 /// xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl.
 fn modifier_param(key: &Keystroke) -> u8 {
     let m = &key.modifiers;
     1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control)
 }
 
-/// Control code for Ctrl+<key>, following xterm.
+/// Control code for Ctrl+<key>, following xterm. The digits are its stand-ins
+/// for signs that need Shift or AltGr on many keyboards.
 fn ctrl_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' => Some(c as u8 - b'a' + 1),
@@ -35,17 +46,13 @@ fn ctrl_byte(c: char) -> Option<u8> {
     }
 }
 
-/// Bytes the remote side expects for a key press, `None` when the key does
-/// not produce terminal input (Win key combos, bare modifiers, ...).
-pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
-    let m = &key.modifiers;
-    if m.platform || m.function {
-        return None;
-    }
+/// Bytes of the keys that send an escape sequence: arrows, Home, End, F keys and
+/// the block above the arrows. `None` for every other key.
+fn sequence(key: &Keystroke, app_cursor: bool) -> Option<String> {
+    // 1 means that no modifier is held.
     let param = modifier_param(key);
-    let esc = |s: &str| Some(s.as_bytes().to_vec());
-
-    // Cursor keys: SS3 in application mode, CSI otherwise, CSI 1;m with modifiers.
+    // Cursor keys: SS3 (`ESC O`) in application mode, CSI (`ESC [`) otherwise,
+    // `CSI 1;m` with modifiers.
     let cursor = match key.key.as_str() {
         "up" => Some('A'),
         "down" => Some('B'),
@@ -56,13 +63,13 @@ pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(c) = cursor {
-        return if param > 1 {
-            esc(&format!("\x1b[1;{param}{c}"))
+        return Some(if param > 1 {
+            format!("\x1b[1;{param}{c}")
         } else if app_cursor {
-            esc(&format!("\x1bO{c}"))
+            format!("\x1bO{c}")
         } else {
-            esc(&format!("\x1b[{c}"))
-        };
+            format!("\x1b[{c}")
+        });
     }
 
     // F1-F4 use SS3 P..S, CSI 1;m P..S when modified.
@@ -74,37 +81,50 @@ pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(c) = ss3 {
-        return if param > 1 {
-            esc(&format!("\x1b[1;{param}{c}"))
+        return Some(if param > 1 {
+            format!("\x1b[1;{param}{c}")
         } else {
-            esc(&format!("\x1bO{c}"))
-        };
+            format!("\x1bO{c}")
+        });
     }
 
-    // Keys of the form CSI n ~.
-    let tilde = match key.key.as_str() {
-        "insert" => Some(2),
-        "delete" => Some(3),
-        "pageup" => Some(5),
-        "pagedown" => Some(6),
-        "f5" => Some(15),
-        "f6" => Some(17),
-        "f7" => Some(18),
-        "f8" => Some(19),
-        "f9" => Some(20),
-        "f10" => Some(21),
-        "f11" => Some(23),
-        "f12" => Some(24),
-        _ => None,
+    // Keys of the form CSI n ~. The gaps in the numbers are historic.
+    let n = match key.key.as_str() {
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => return None,
     };
-    if let Some(n) = tilde {
-        return if param > 1 {
-            esc(&format!("\x1b[{n};{param}~"))
-        } else {
-            esc(&format!("\x1b[{n}~"))
-        };
+    Some(if param > 1 {
+        format!("\x1b[{n};{param}~")
+    } else {
+        format!("\x1b[{n}~")
+    })
+}
+
+/// Bytes the remote side expects for a key press, `None` when the key does
+/// not produce terminal input (Win key combos, bare modifiers, ...).
+/// `app_cursor`: the program asked for the other form of the arrow keys
+/// (DECCKM).
+pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
+    let m = &key.modifiers;
+    if m.platform || m.function {
+        return None;
+    }
+    if let Some(bytes) = sequence(key, app_cursor) {
+        return Some(bytes.into_bytes());
     }
 
+    // Alt sends the same bytes with ESC in front.
     let alt_prefix = |mut bytes: Vec<u8>| {
         if m.alt {
             bytes.insert(0, 0x1b);
@@ -114,8 +134,9 @@ pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     match key.key.as_str() {
         "enter" => return alt_prefix(vec![b'\r']),
         "escape" => return alt_prefix(vec![0x1b]),
-        "tab" if m.shift => return esc("\x1b[Z"),
+        "tab" if m.shift => return Some(BACK_TAB.to_vec()),
         "tab" => return alt_prefix(vec![b'\t']),
+        // Backspace is DEL; with Ctrl it is BS, which shells use for a whole word.
         "backspace" if m.control => return alt_prefix(vec![0x08]),
         "backspace" => return alt_prefix(vec![0x7f]),
         "space" if m.control => return alt_prefix(vec![0]),
@@ -159,6 +180,7 @@ pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     alt_prefix(text.into_bytes())
 }
 
+/// An empty selection is none.
 fn non_empty(selection: Option<String>) -> Option<String> {
     selection.filter(|s| !s.is_empty())
 }
@@ -197,13 +219,11 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return body.into_bytes();
     }
-    while body.contains("\x1b[201~") {
-        body = body.replace("\x1b[201~", "");
+    // Again until none is left: removing one can join the halves of another.
+    while body.contains(PASTE_END) {
+        body = body.replace(PASTE_END, "");
     }
-    let mut out = b"\x1b[200~".to_vec();
-    out.extend_from_slice(body.as_bytes());
-    out.extend_from_slice(b"\x1b[201~");
-    out
+    format!("{PASTE_START}{body}{PASTE_END}").into_bytes()
 }
 
 #[cfg(test)]
