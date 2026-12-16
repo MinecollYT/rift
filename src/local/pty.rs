@@ -215,7 +215,10 @@ mod imp {
                 }
                 let _ = poller.notify();
             }
-            // Every handle is gone: the view closed.
+            // Every handle is gone: the view closed. Drop the sender before
+            // the wake-up, or the thread could look too early, find the
+            // channel empty but still open and go back to sleep for good.
+            drop(tx);
             let _ = poller.notify();
         });
         rx
