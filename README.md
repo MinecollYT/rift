@@ -7,7 +7,6 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 
 <p align="center">
   <a href="https://github.com/MinecollYT/rift/releases"><img src="https://img.shields.io/github/v/release/MinecollYT/rift?label=release&color=7c3aed" alt="Latest release"></a>
-  <a href="https://github.com/MinecollYT/rift/actions/workflows/ci.yml"><img src="https://github.com/MinecollYT/rift/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-7c3aed" alt="Windows 11 x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="License: PolyForm Strict 1.0.0"></a>
 </p>

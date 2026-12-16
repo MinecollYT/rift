@@ -7,7 +7,6 @@ Auf der GPU gezeichnet, in Rust geschrieben. Eine kleine exe, kein Electron, kei
 
 <p align="center">
   <a href="https://github.com/MinecollYT/rift/releases"><img src="https://img.shields.io/github/v/release/MinecollYT/rift?label=release&color=7c3aed" alt="Neuestes Release"></a>
-  <a href="https://github.com/MinecollYT/rift/actions/workflows/ci.yml"><img src="https://github.com/MinecollYT/rift/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-7c3aed" alt="Windows 11 x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-7c3aed" alt="Lizenz: PolyForm Strict 1.0.0"></a>
 </p>
