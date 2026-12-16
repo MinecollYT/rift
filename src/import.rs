@@ -3,6 +3,12 @@
 //! and mapping live here; reading the registry and finding the apps' files
 //! is in `platform`. Nothing secret is read: no passwords, no private key
 //! content.
+//!
+//! Every source is turned into a [`Preview`]: the connections that would be
+//! created ([`Candidate`]) and what was left out ([`Skipped`]). [`prepare`]
+//! compares it with the open profile and links the jump hosts, the user looks
+//! at the result, and [`apply`] adds the connections. `~/.ssh/config` and
+//! PuTTY are handled in this file, the apps in the submodules.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -40,6 +46,7 @@ impl Source {
     /// show when [`crate::platform::import_apps_found`] finds data.
     pub const APPS: [Source; 3] = [Source::MobaXterm, Source::WinScp, Source::XPipe];
 
+    /// Locale key of the folder the connections land in.
     fn folder_key(self) -> &'static str {
         match self {
             Source::SshConfig => "import.folder_ssh_config",
@@ -147,6 +154,7 @@ pub struct Hop {
     /// Host part as written (alias or address); also matched against
     /// connection names.
     pub name: String,
+    /// The address, after looking up the alias.
     pub host: String,
     pub port: u16,
     /// `None`: any user.
@@ -204,6 +212,7 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The reason in the UI language, for the list in the preview.
     pub fn text(&self) -> String {
         match self {
             Reason::Pattern => t!("import.reason.pattern").to_string(),
@@ -226,6 +235,7 @@ impl Reason {
     }
 }
 
+/// Something that is not imported, or not completely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     /// Host alias, session name, pattern or file.
@@ -242,6 +252,7 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// An empty preview to fill.
     fn new(source: Source) -> Self {
         Self {
             source,
@@ -250,6 +261,7 @@ impl Preview {
         }
     }
 
+    /// Reports that `name` is left out, or imported without something.
     fn skip(&mut self, name: impl Into<String>, reason: Reason) {
         let s = Skipped {
             name: name.into(),
@@ -262,7 +274,28 @@ impl Preview {
     }
 }
 
-// ---------------------------------------------------------------- ssh config
+/// A port number from text: 1 to 65535.
+fn parse_port(s: &str) -> Option<u16> {
+    s.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+/// A port stored as a number: `None` means `default`, anything outside 1 to
+/// 65535 is reported for `name` and returns `None`.
+fn numeric_port(
+    p: &mut Preview,
+    name: &str,
+    raw: Option<impl Into<i64>>,
+    default: u16,
+) -> Option<u16> {
+    let Some(raw) = raw.map(Into::into) else {
+        return Some(default);
+    };
+    let port = u16::try_from(raw).ok().filter(|port| *port > 0);
+    if port.is_none() {
+        p.skip(name, Reason::BadPort(raw.to_string()));
+    }
+    port
+}
 
 /// OpenSSH's limit for nested `Include`s.
 const MAX_DEPTH: usize = 16;
@@ -278,23 +311,35 @@ enum Cond {
     Never,
 }
 
+/// One option line of the config, with the blocks it stands in.
 struct Line {
     /// Lowercase.
     keyword: String,
     args: Vec<String>,
+    /// All of them must hold for the line to count. More than one if the
+    /// line comes from a file that was included inside a block.
     conds: Vec<Cond>,
 }
 
+/// What [`collect`] gathers from a config and its includes.
 #[derive(Default)]
 struct Collected {
+    /// Option lines in the order OpenSSH reads them.
     lines: Vec<Line>,
+    /// Host names without wildcards, as written: the future connections.
     aliases: Vec<String>,
+    /// `aliases` in lowercase, to take each only once.
     seen: HashSet<String>,
 }
 
 /// Reads an OpenSSH client config (and its includes) for import. `home` is
 /// the user's home folder (`~`); relative includes are taken from
 /// `home/.ssh`. Errors only if `path` itself cannot be read.
+///
+/// A host's options can be spread over several blocks and files, and a block
+/// can apply to hosts named elsewhere. So all lines are collected first, then
+/// every alias is resolved against all of them, and only then are the jump
+/// hosts looked up, which may be aliases themselves.
 pub fn ssh_config(path: &Path, home: &Path) -> io::Result<Preview> {
     let text = std::fs::read_to_string(path)?;
     let mut p = Preview::new(Source::SshConfig);
@@ -316,67 +361,72 @@ pub fn ssh_config(path: &Path, home: &Path) -> io::Result<Preview> {
     Ok(p)
 }
 
-/// The hops of a `ProxyJump` value (`a,b`, each `[user@]host[:port]` or
-/// `ssh://[user@]host[:port]`); `None` if one cannot be parsed. A host
-/// that is a Host alias takes the alias's address, port and user.
+/// The hops of a `ProxyJump` value (`a,b`), outermost first; `None` if one
+/// cannot be parsed. `aliases` are the hosts of the config by lowercase name.
 fn parse_hops(spec: &str, aliases: &HashMap<String, Candidate>) -> Option<Vec<Hop>> {
     spec.split(',')
-        .map(|part| {
-            let part = part.trim();
-            let part = match part.get(..6) {
-                Some(s) if s.eq_ignore_ascii_case("ssh://") => &part[6..],
-                _ => part,
-            };
-            let part = part.trim_end_matches('/');
-            let (user, rest) = match part.rsplit_once('@') {
-                Some((u, r)) if !u.is_empty() => (Some(u), r),
-                Some(_) => return None,
-                None => (None, part),
-            };
-            let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
-                let (h, after) = inner.split_once(']')?;
-                match after {
-                    "" => (h, None),
-                    a => (h, Some(a.strip_prefix(':')?)),
-                }
-            } else {
-                match rest.split_once(':') {
-                    // More than one colon: a bare IPv6 address.
-                    Some((h, p)) if !p.contains(':') => (h, Some(p)),
-                    _ => (rest, None),
-                }
-            };
-            let port = match port {
-                None => None,
-                Some(p) => Some(p.parse::<u16>().ok().filter(|p| *p > 0)?),
-            };
-            if host.is_empty() || host.chars().any(char::is_whitespace) {
-                return None;
-            }
-            let explicit = user.is_some() || port.is_some();
-            let user = user.map(str::to_string);
-            Some(match aliases.get(&host.to_lowercase()) {
-                Some(a) => Hop {
-                    name: host.to_string(),
-                    host: a.host.clone(),
-                    port: port.unwrap_or(a.port),
-                    user: user.or_else(|| Some(a.user.clone())),
-                    explicit,
-                },
-                None => Hop {
-                    name: host.to_string(),
-                    host: host.to_string(),
-                    port: port.unwrap_or(22),
-                    user,
-                    explicit,
-                },
-            })
-        })
+        .map(|part| parse_hop(part.trim(), aliases))
         .collect()
 }
 
-/// Walks one file's lines into `c`. `outer` are the conditions the file was
-/// included under.
+/// One hop: `[user@]host[:port]` or `ssh://[user@]host[:port]`. A host that
+/// is a Host alias takes the alias's address, port and user, unless the hop
+/// names its own.
+fn parse_hop(part: &str, aliases: &HashMap<String, Candidate>) -> Option<Hop> {
+    const SCHEME: &str = "ssh://";
+    let part = match part.get(..SCHEME.len()) {
+        Some(s) if s.eq_ignore_ascii_case(SCHEME) => &part[SCHEME.len()..],
+        _ => part,
+    };
+    let part = part.trim_end_matches('/');
+    let (user, rest) = match part.rsplit_once('@') {
+        Some((u, r)) if !u.is_empty() => (Some(u), r),
+        Some(_) => return None,
+        None => (None, part),
+    };
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (h, after) = inner.split_once(']')?;
+        match after {
+            "" => (h, None),
+            a => (h, Some(a.strip_prefix(':')?)),
+        }
+    } else {
+        match rest.split_once(':') {
+            // More than one colon: a bare IPv6 address.
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            _ => (rest, None),
+        }
+    };
+    let port = match port {
+        None => None,
+        Some(p) => Some(parse_port(p)?),
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let explicit = user.is_some() || port.is_some();
+    let user = user.map(str::to_string);
+    Some(match aliases.get(&host.to_lowercase()) {
+        Some(a) => Hop {
+            name: host.to_string(),
+            host: a.host.clone(),
+            port: port.unwrap_or(a.port),
+            user: user.or_else(|| Some(a.user.clone())),
+            explicit,
+        },
+        None => Hop {
+            name: host.to_string(),
+            host: host.to_string(),
+            port: port.unwrap_or(22),
+            user,
+            explicit,
+        },
+    })
+}
+
+/// Walks one file's lines into `c` and reports what cannot be used to `p`.
+/// `outer` are the conditions the file was included under, `depth` counts the
+/// nested includes.
 fn collect(
     text: &str,
     outer: &[Cond],
@@ -391,57 +441,19 @@ fn collect(
             continue;
         };
         match keyword.as_str() {
+            // A new block ends the one before it, but not the block that the
+            // whole file was included in.
             "host" => {
                 conds = outer.to_vec();
-                conds.push(Cond::Host(args.clone()));
-                for pat in &args {
-                    if pat.starts_with('!') {
-                        continue;
-                    }
-                    if pat.contains(['*', '?']) {
-                        if pat != "*" {
-                            p.skip(pat.clone(), Reason::Pattern);
-                        }
-                    } else if c.seen.insert(pat.to_lowercase()) {
-                        c.aliases.push(pat.clone());
-                    }
-                }
+                collect_aliases(&args, c, p);
+                conds.push(Cond::Host(args));
             }
             "match" => {
                 conds = outer.to_vec();
                 conds.push(Cond::Never);
                 p.skip(format!("Match {}", args.join(" ")), Reason::MatchBlock);
             }
-            "include" => {
-                if depth + 1 >= MAX_DEPTH {
-                    p.skip(args.join(" "), Reason::Unreadable("Include depth".into()));
-                    continue;
-                }
-                for arg in &args {
-                    let path = include_path(arg, home);
-                    if include_refused(&path, home) {
-                        p.skip(path.display().to_string(), network_path());
-                        continue;
-                    }
-                    for file in include_files(&path) {
-                        // A link in a local folder can still lead to a share.
-                        if include_refused(&file, home) {
-                            p.skip(file.display().to_string(), network_path());
-                            continue;
-                        }
-                        if !file.is_file() {
-                            continue;
-                        }
-                        match std::fs::read_to_string(&file) {
-                            Ok(t) => collect(&t, &conds, depth + 1, home, c, p),
-                            Err(e) => p.skip(
-                                file.display().to_string(),
-                                Reason::Unreadable(e.to_string()),
-                            ),
-                        }
-                    }
-                }
-            }
+            "include" => include(&args, &conds, depth, home, c, p),
             _ => c.lines.push(Line {
                 keyword,
                 args,
@@ -451,8 +463,69 @@ fn collect(
     }
 }
 
+/// Takes the hosts a `Host` line names as future connections. `*` is the
+/// usual block for defaults and not worth a note; other patterns are reported,
+/// because the user may expect a connection from them.
+fn collect_aliases(patterns: &[String], c: &mut Collected, p: &mut Preview) {
+    for pat in patterns {
+        if pat.starts_with('!') {
+            continue;
+        }
+        if pat.contains(['*', '?']) {
+            if pat != "*" {
+                p.skip(pat.clone(), Reason::Pattern);
+            }
+        } else if c.seen.insert(pat.to_lowercase()) {
+            c.aliases.push(pat.clone());
+        }
+    }
+}
+
+/// Reads the files of one `Include` line with [`collect`], under the
+/// conditions the line stands in. The other parameters are those of
+/// [`collect`].
+fn include(
+    args: &[String],
+    conds: &[Cond],
+    depth: usize,
+    home: &Path,
+    c: &mut Collected,
+    p: &mut Preview,
+) {
+    // Also ends files that include each other.
+    if depth + 1 >= MAX_DEPTH {
+        p.skip(args.join(" "), Reason::Unreadable("Include depth".into()));
+        return;
+    }
+    for arg in args {
+        let path = include_path(arg, home);
+        if include_refused(&path, home) {
+            p.skip(path.display().to_string(), network_path());
+            continue;
+        }
+        for file in include_files(&path) {
+            // A link in a local folder can still lead to a share.
+            if include_refused(&file, home) {
+                p.skip(file.display().to_string(), network_path());
+                continue;
+            }
+            if !file.is_file() {
+                continue;
+            }
+            match std::fs::read_to_string(&file) {
+                Ok(t) => collect(&t, conds, depth + 1, home, c, p),
+                Err(e) => p.skip(
+                    file.display().to_string(),
+                    Reason::Unreadable(e.to_string()),
+                ),
+            }
+        }
+    }
+}
+
 /// Builds the candidate for one alias: first value of each keyword among
-/// the lines whose conditions match, like OpenSSH.
+/// the lines whose conditions match, like OpenSSH. A host with an invalid
+/// port is reported instead.
 fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
     let applies = |l: &&Line| {
         l.conds.iter().all(|c| match c {
@@ -475,9 +548,9 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
     let user = first("user").unwrap_or_default().to_string();
     let port = match first("port") {
         None => 22,
-        Some(s) => match s.parse::<u16>() {
-            Ok(n) if n > 0 => n,
-            _ => {
+        Some(s) => match parse_port(s) {
+            Some(n) => n,
+            None => {
                 p.skip(alias, Reason::BadPort(s.to_string()));
                 return;
             }
@@ -502,9 +575,24 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
     let proxy_jump = first("proxyjump")
         .filter(|v| !v.eq_ignore_ascii_case("none"))
         .map(str::to_string);
-    // Unlike other options every forward line counts, like OpenSSH.
+    let forwards = collect_forwards(alias, &matching, p);
+    p.items.push(Candidate {
+        name: alias.to_string(),
+        host,
+        port,
+        user,
+        key_file,
+        proxy_jump,
+        forwards,
+        ..Default::default()
+    });
+}
+
+/// The port forwards among the lines of one host. Unlike other options every
+/// line counts, not only the first, like in OpenSSH.
+fn collect_forwards(alias: &str, matching: &[&Line], p: &mut Preview) -> Vec<Forward> {
     let mut forwards = Vec::new();
-    for l in &matching {
+    for l in matching {
         let (kind, name) = match l.keyword.as_str() {
             "localforward" => (ForwardKind::Local, "LocalForward"),
             "remoteforward" => (ForwardKind::Remote, "RemoteForward"),
@@ -520,20 +608,12 @@ fn resolve(alias: &str, lines: &[Line], home: &Path, p: &mut Preview) {
             ),
         }
     }
-    p.items.push(Candidate {
-        name: alias.to_string(),
-        host,
-        port,
-        user,
-        key_file,
-        proxy_jump,
-        forwards,
-        ..Default::default()
-    });
+    forwards
 }
 
 /// `[address:]port` (`[v6]:port`, `*:port`); `None` for a Unix socket or
-/// anything else that is not a TCP listen spec.
+/// anything else that is not a TCP listen spec. Without an address the
+/// forward listens on loopback only, OpenSSH's default.
 fn parse_listen(s: &str) -> Option<(String, u16)> {
     let (addr, port) = if let Some(inner) = s.strip_prefix('[') {
         let (a, rest) = inner.split_once(']')?;
@@ -541,7 +621,7 @@ fn parse_listen(s: &str) -> Option<(String, u16)> {
     } else {
         s.rsplit_once(':').unwrap_or(("", s))
     };
-    let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let port = parse_port(port)?;
     let addr = match addr {
         "" | "localhost" => crate::model::LOOPBACK.to_string(),
         "*" => "0.0.0.0".to_string(),
@@ -559,7 +639,7 @@ fn parse_target(s: &str) -> Option<(String, u16)> {
     } else {
         s.rsplit_once(':')?
     };
-    let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let port = parse_port(port)?;
     (!host.is_empty() && !host.contains('/')).then(|| (host.to_string(), port))
 }
 
@@ -606,7 +686,8 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
 
 /// Splits arguments like OpenSSH's `argv_split`: whitespace separated,
 /// double or single quotes group, backslash escapes a quote or backslash,
-/// an unquoted `#` at the start of a word ends the line.
+/// an unquoted `#` at the start of a word ends the line. `None` if a quote
+/// is never closed.
 fn split_args(s: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut chars = s.chars().peekable();
@@ -664,10 +745,13 @@ fn host_matches(host: &str, patterns: &[String]) -> bool {
     any
 }
 
-/// `*` and `?` wildcard match.
+/// `*` and `?` wildcard match over the whole `text`. On a mismatch it goes
+/// back to the last `*` and lets that one swallow one character more; earlier
+/// stars never need another try, so this cannot take exponential time.
 fn glob(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti) = (0, 0);
+    // Position of the last `*` and how far it has matched so far.
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
@@ -707,6 +791,7 @@ fn include_refused(path: &Path, home: &Path) -> bool {
     reaches_network(path) && !(path.starts_with(home) && reaches_network(home))
 }
 
+/// Why files are left out that [`include_refused`] does not allow.
 fn network_path() -> Reason {
     Reason::Unreadable("network path".into())
 }
@@ -738,7 +823,7 @@ fn include_files(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// `~` or `~/...` -> home.
+/// Replaces a leading `~` or `~/` by the home folder. `~user` stays as it is.
 fn expand_tilde(s: &str, home: &Path) -> PathBuf {
     match s.strip_prefix('~') {
         Some("") => home.to_path_buf(),
@@ -771,8 +856,6 @@ fn percent_tokens(s: &str, map: &[(char, &str)]) -> String {
     out
 }
 
-// --------------------------------------------------------------------- PuTTY
-
 /// The values of one PuTTY session key that the import reads. Anything else
 /// in the key (e.g. `ProxyPassword`) is never read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -792,66 +875,65 @@ pub struct PuttySession {
 pub fn putty(sessions: Vec<PuttySession>) -> Preview {
     let mut p = Preview::new(Source::Putty);
     for s in sessions {
-        let name = url_decode(&s.key);
-        if name == "Default Settings" {
-            continue;
-        }
-        let protocol = s.protocol.as_deref().unwrap_or("ssh").trim();
-        if !protocol.eq_ignore_ascii_case("ssh") {
-            p.skip(name, Reason::Protocol(protocol.to_string()));
-            continue;
-        }
-        let mut host = s.host.unwrap_or_default().trim().to_string();
-        let mut user = s.user.unwrap_or_default().trim().to_string();
-        // PuTTY accepts "user@host" in the host field.
-        if let Some((u, h)) = host.rsplit_once('@') {
-            if user.is_empty() {
-                user = u.to_string();
-            }
-            host = h.to_string();
-        }
-        if host.is_empty() {
-            p.skip(name, Reason::NoHost);
-            continue;
-        }
-        let port = match s.port {
-            None => 22,
-            Some(n) => match u16::try_from(n) {
-                Ok(n) if n > 0 => n,
-                _ => {
-                    p.skip(name, Reason::BadPort(n.to_string()));
-                    continue;
-                }
-            },
-        };
-        let key_file = s
-            .key_file
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-        let key_file = match key_file {
-            Some(k) if k.to_ascii_lowercase().ends_with(".ppk") => {
-                let ppk = PathBuf::from(k);
-                let converted = converted_ppk(&ppk);
-                if converted.is_none() {
-                    p.skip(name.clone(), Reason::PpkKey(ppk));
-                }
-                converted
-            }
-            k => k.map(PathBuf::from),
-        };
-        if s.agent_fwd == Some(1) {
-            p.skip(name.clone(), Reason::AgentForwardOff);
-        }
-        p.items.push(Candidate {
-            name,
-            host,
-            port,
-            user,
-            key_file,
-            ..Default::default()
-        });
+        putty_session(&mut p, s);
     }
     p
+}
+
+/// Adds one session to the preview, or the reason why it is left out.
+fn putty_session(p: &mut Preview, s: PuttySession) {
+    let name = url_decode(&s.key);
+    // PuTTY's template for new sessions.
+    if name == "Default Settings" {
+        return;
+    }
+    let protocol = s.protocol.as_deref().unwrap_or("ssh").trim();
+    if !protocol.eq_ignore_ascii_case("ssh") {
+        p.skip(name, Reason::Protocol(protocol.to_string()));
+        return;
+    }
+    let mut host = s.host.unwrap_or_default().trim().to_string();
+    let mut user = s.user.unwrap_or_default().trim().to_string();
+    // PuTTY accepts "user@host" in the host field.
+    if let Some((u, h)) = host.rsplit_once('@') {
+        if user.is_empty() {
+            user = u.to_string();
+        }
+        host = h.to_string();
+    }
+    if host.is_empty() {
+        p.skip(name, Reason::NoHost);
+        return;
+    }
+    let Some(port) = numeric_port(p, &name, s.port, 22) else {
+        return;
+    };
+    let key_file = s
+        .key_file
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let key_file = match key_file {
+        Some(k) if k.to_ascii_lowercase().ends_with(".ppk") => {
+            let ppk = PathBuf::from(k);
+            let converted = converted_ppk(&ppk);
+            if converted.is_none() {
+                p.skip(name.clone(), Reason::PpkKey(ppk));
+            }
+            converted
+        }
+        k => k.map(PathBuf::from),
+    };
+    if s.agent_fwd == Some(1) {
+        p.skip(name.clone(), Reason::AgentForwardOff);
+    }
+    p.items.push(Candidate {
+        name,
+        host,
+        port,
+        user,
+        key_file,
+        ..Default::default()
+    });
 }
 
 /// The OpenSSH copy the key converter writes next to a `.ppk`
@@ -862,7 +944,8 @@ fn converted_ppk(ppk: &Path) -> Option<PathBuf> {
     (p.is_absolute() && !crate::platform::netpath::reaches_network(&p) && p.is_file()).then_some(p)
 }
 
-/// PuTTY stores session names with `%XX` escapes.
+/// Undoes the `%XX` escapes of PuTTY and WinSCP. A `%` without two hex digits
+/// behind it stays as it is.
 fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -884,8 +967,6 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// ------------------------------------------------------- shared by app imports
-
 /// The key file an app session names, as Rift will use it. `.ppk`: the
 /// converted copy next to it, else none and [`Reason::PpkKey`]. Anything
 /// else must be an absolute local path, else none and [`Reason::KeyPath`].
@@ -896,7 +977,8 @@ fn app_key(p: &mut Preview, name: &str, path: &str) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(path);
-    let local = is_local_absolute(&path) && !crate::platform::netpath::is_network_path(&path);
+    let local =
+        crate::share::is_local_path(&path) && !crate::platform::netpath::is_network_path(&path);
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ppk"))
@@ -913,13 +995,6 @@ fn app_key(p: &mut Preview, name: &str, path: &str) -> Option<PathBuf> {
         p.skip(name, Reason::KeyPath(path));
         None
     }
-}
-
-/// `C:\...` (or `C:/...`).
-fn is_local_absolute(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 /// A jump host as an app stores it (MobaXterm gateway, WinSCP tunnel,
@@ -993,23 +1068,22 @@ fn app_port(p: &mut Preview, name: &str, raw: Option<&str>, default: u16) -> Opt
     if raw.is_empty() {
         return Some(default);
     }
-    match raw.parse::<u16>() {
-        Ok(n) if n > 0 => Some(n),
-        _ => {
-            p.skip(name, Reason::BadPort(raw.to_string()));
-            None
-        }
+    let port = parse_port(raw);
+    if port.is_none() {
+        p.skip(name, Reason::BadPort(raw.to_string()));
     }
+    port
 }
 
-// -------------------------------------------------------------------- apply
-
+/// Whether both paths name the same file, as far as the text tells.
 fn same_path(a: &Path, b: &Path) -> bool {
     // Windows paths are case-insensitive; separators may differ.
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
     norm(a) == norm(b)
 }
 
+/// What makes two connections the same for an import. Host names ignore case,
+/// user names do not.
 fn conn_key(host: &str, port: u16, user: &str) -> (String, u16, String) {
     (host.to_lowercase(), port, user.to_string())
 }
@@ -1044,8 +1118,10 @@ fn drop_duplicates(p: &mut Preview, profile: &Profile) {
 }
 
 /// Adds the preview's candidates to `profile` in the source's folder
-/// (created at the top level if missing). Duplicates are checked again.
-/// Returns how many connections were added.
+/// (created at the top level if missing) and returns how many connections
+/// were added. Duplicates are checked again, because the profile may have
+/// changed since the preview was made.
+///
 /// `forwards`: the user opted in to the candidates' port forwards (they
 /// start with every connect); otherwise they are left out.
 pub fn apply(
@@ -1059,25 +1135,9 @@ pub fn apply(
     if p.items.is_empty() {
         return 0;
     }
-    let folder_name = p.source.folder_name();
-    let known = p.source.folder_names();
-    let folder = match profile
-        .folders
-        .iter()
-        .find(|f| f.parent.is_none() && known.contains(&f.name))
-    {
-        Some(f) => f.id,
-        None => {
-            let f = Folder {
-                name: folder_name,
-                ..Default::default()
-            };
-            let id = f.id;
-            profile.folders.push(f);
-            id
-        }
-    };
+    let folder = source_folder(profile, p.source);
     let n = p.items.len();
+    // The new ids first: a connection can name a jump host that comes later.
     let ids: HashMap<String, Uuid> = p
         .items
         .iter()
@@ -1112,6 +1172,29 @@ pub fn apply(
     n
 }
 
+/// Adds a folder and returns its id.
+fn add_folder(profile: &mut Profile, name: String, parent: Option<Uuid>) -> Uuid {
+    let f = Folder {
+        name,
+        parent,
+        ..Default::default()
+    };
+    let id = f.id;
+    profile.folders.push(f);
+    id
+}
+
+/// The top-level folder for imports from `source`, reused or created.
+fn source_folder(profile: &mut Profile, source: Source) -> Uuid {
+    let known = source.folder_names();
+    let existing = profile
+        .folders
+        .iter()
+        .find(|f| f.parent.is_none() && known.contains(&f.name))
+        .map(|f| f.id);
+    existing.unwrap_or_else(|| add_folder(profile, source.folder_name(), None))
+}
+
 /// The folder `path` below `parent`, each level reused by name or created.
 fn subfolder(profile: &mut Profile, parent: Uuid, path: &[String]) -> Uuid {
     let mut at = parent;
@@ -1120,56 +1203,46 @@ fn subfolder(profile: &mut Profile, parent: Uuid, path: &[String]) -> Uuid {
         if name.is_empty() {
             continue;
         }
-        at = match profile
+        let existing = profile
             .folders
             .iter()
             .find(|f| f.parent == Some(at) && f.name == name)
-        {
-            Some(f) => f.id,
-            None => {
-                let f = Folder {
-                    name: name.to_string(),
-                    parent: Some(at),
-                    ..Default::default()
-                };
-                let id = f.id;
-                profile.folders.push(f);
-                id
-            }
-        };
+            .map(|f| f.id);
+        at = existing.unwrap_or_else(|| add_folder(profile, name.to_string(), Some(at)));
     }
     at
 }
 
-/// Sets `jump` of every candidate with a `ProxyJump`. A hop matches, in
-/// this order: a candidate of this import by alias, a saved SSH connection
-/// by name, then either by host, port and user. In a chain `a,b` the hop
-/// `b` must itself jump through `a`: set for a candidate without its own
-/// `ProxyJump`, required of everything else. What cannot be mapped, or
-/// would form a loop, is reported and imported without jump host.
-fn resolve_jumps(p: &mut Preview, profile: &Profile) {
-    struct Known<'a> {
-        name: String,
-        host: String,
-        port: u16,
-        user: &'a str,
-        r: JumpRef,
-    }
-    let mut known: Vec<Known> = p
-        .items
-        .iter()
-        .filter(|c| c.protocol.is_ssh())
-        .map(|c| Known {
-            name: c.name.to_lowercase(),
-            host: c.host.to_lowercase(),
-            port: c.port,
-            user: &c.user,
-            r: JumpRef::Import(c.key().to_string()),
-        })
-        .collect();
-    let imported = known.len();
-    known.extend(
-        profile
+/// An SSH connection that a hop may mean: a candidate of this import or a
+/// saved connection. `name` and `host` are in lowercase.
+struct Known<'a> {
+    name: String,
+    host: String,
+    port: u16,
+    user: &'a str,
+    r: JumpRef,
+}
+
+/// Everything a hop is looked up in.
+struct JumpTargets<'a> {
+    imported: Vec<Known<'a>>,
+    saved: Vec<Known<'a>>,
+}
+
+impl<'a> JumpTargets<'a> {
+    fn new(items: &'a [Candidate], profile: &'a Profile) -> Self {
+        let imported = items
+            .iter()
+            .filter(|c| c.protocol.is_ssh())
+            .map(|c| Known {
+                name: c.name.to_lowercase(),
+                host: c.host.to_lowercase(),
+                port: c.port,
+                user: &c.user,
+                r: JumpRef::Import(c.key().to_string()),
+            })
+            .collect();
+        let saved = profile
             .connections
             .iter()
             .filter(|c| c.protocol.is_ssh())
@@ -1184,129 +1257,63 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
                 port: c.port,
                 user: crate::credentials::username(c, &profile.identities),
                 r: JumpRef::Existing(c.id),
-            }),
-    );
-    let find = |h: &Hop| -> Option<JumpRef> {
-        let name = h.name.to_lowercase();
-        let host = h.host.to_lowercase();
+            })
+            .collect();
+        Self { imported, saved }
+    }
+
+    /// What `hop` means, in this order: a candidate of this import by alias,
+    /// a saved connection by name (unless the hop names a user or port of its
+    /// own), then either by host, port and user.
+    fn find(&self, hop: &Hop) -> Option<JumpRef> {
+        let name = hop.name.to_lowercase();
+        let host = hop.host.to_lowercase();
         let fits = |k: &Known| {
-            k.host == host && k.port == h.port && h.user.as_deref().is_none_or(|u| u == k.user)
+            k.host == host && k.port == hop.port && hop.user.as_deref().is_none_or(|u| u == k.user)
         };
-        known[..imported]
+        self.imported
             .iter()
             .find(|k| k.name == name && fits(k))
-            .or_else(|| {
-                known[imported..]
-                    .iter()
-                    .find(|k| !h.explicit && k.name == name)
-            })
-            .or_else(|| known.iter().find(|k| fits(k)))
+            .or_else(|| self.saved.iter().find(|k| !hop.explicit && k.name == name))
+            .or_else(|| self.imported.iter().chain(&self.saved).find(|k| fits(k)))
             .map(|k| k.r.clone())
-    };
+    }
 
-    // Each candidate's own chain, outermost first; `None` = unresolved.
-    let chains: Vec<Option<Vec<JumpRef>>> = p
-        .items
-        .iter()
-        .map(|c| {
-            if c.proxy_jump.is_none() {
-                return Some(Vec::new());
-            }
-            let refs: Option<Vec<JumpRef>> = c.hops.iter().map(&find).collect();
-            refs.filter(|r| {
-                !r.is_empty()
-                    && c.protocol.can_jump()
-                    && !r.contains(&JumpRef::Import(c.key().to_string()))
-            })
-        })
-        .collect();
+    /// The whole route of `c`, outermost hop first. Empty without a
+    /// `ProxyJump`; `None` if a hop matches nothing, `c` cannot use a jump
+    /// host or the route goes through `c` itself.
+    fn chain(&self, c: &Candidate) -> Option<Vec<JumpRef>> {
+        if c.proxy_jump.is_none() {
+            return Some(Vec::new());
+        }
+        let refs: Vec<JumpRef> = c.hops.iter().map(|h| self.find(h)).collect::<Option<_>>()?;
+        let usable = !refs.is_empty()
+            && c.protocol.can_jump()
+            && !refs.contains(&JumpRef::Import(c.key().to_string()));
+        usable.then_some(refs)
+    }
+}
+
+/// Sets `jump` of every candidate with a `ProxyJump`. What cannot be mapped,
+/// or would form a loop, is reported and imported without jump host.
+///
+/// OpenSSH writes the whole route at the host (`ProxyJump a,b`), while in Rift
+/// each connection knows only its own jump host. The target therefore gets the
+/// last hop, and the hops before it have to be linked among themselves
+/// ([`link_chains`]).
+fn resolve_jumps(p: &mut Preview, profile: &Profile) {
+    let targets = JumpTargets::new(&p.items, profile);
+    let chains: Vec<_> = p.items.iter().map(|c| targets.chain(c)).collect();
     let index: HashMap<&str, usize> = p
         .items
         .iter()
         .enumerate()
         .map(|(i, c)| (c.key(), i))
         .collect();
-    let existing_jump = |id: Uuid| {
-        profile
-            .connections
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.jump_host)
-    };
-    let mut jumps: Vec<Option<JumpRef>> = chains
-        .iter()
-        .map(|c| c.as_ref().and_then(|c| c.last().cloned()))
-        .collect();
-    let mut failed: Vec<bool> = chains.iter().map(Option::is_none).collect();
-    for (i, chain) in chains.iter().enumerate() {
-        let Some(chain) = chain else { continue };
-        // Links this chain needs on hops without a ProxyJump of their own.
-        let mut forced: Vec<(usize, JumpRef)> = Vec::new();
-        let ok = chain.windows(2).all(|w| {
-            let (outer, hop) = (&w[0], &w[1]);
-            match hop {
-                JumpRef::Existing(id) => {
-                    matches!(outer, JumpRef::Existing(o) if existing_jump(*id) == Some(*o))
-                }
-                JumpRef::Import(name) => {
-                    let j = index[name.as_str()];
-                    if p.items[j].proxy_jump.is_some() {
-                        jumps[j].as_ref() == Some(outer)
-                    } else {
-                        match &jumps[j] {
-                            Some(set) => set == outer,
-                            None => {
-                                forced.push((j, outer.clone()));
-                                true
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        if ok {
-            for (j, r) in forced {
-                if jumps[j].as_ref().is_none_or(|set| *set == r) {
-                    jumps[j] = Some(r);
-                } else {
-                    failed[i] = true;
-                }
-            }
-        } else {
-            failed[i] = true;
-        }
-    }
-    for (i, f) in failed.iter().enumerate() {
-        if *f {
-            jumps[i] = None;
-        }
-    }
-
-    // Loops (`a` via `b`, `b` via `a`) or chains broken further up.
-    let ids: Vec<Uuid> = p.items.iter().map(|_| Uuid::new_v4()).collect();
-    let mut all: Vec<Connection> = profile.connections.clone();
-    all.extend(
-        p.items
-            .iter()
-            .zip(&jumps)
-            .zip(&ids)
-            .map(|((c, j), id)| Connection {
-                id: *id,
-                name: c.name.clone(),
-                host: c.host.clone(),
-                protocol: c.protocol,
-                jump_host: j.as_ref().map(|j| match j {
-                    JumpRef::Import(n) => ids[index[n.as_str()]],
-                    JumpRef::Existing(e) => *e,
-                }),
-                ..Default::default()
-            }),
-    );
-    let problems = crate::model::jump_problems(&all);
-    for (i, id) in ids.iter().enumerate() {
-        if problems.contains_key(id) {
-            failed[i] = true;
-        }
+    let (mut jumps, mut failed) = link_chains(&p.items, &chains, &index, profile);
+    let broken = broken_routes(&p.items, &jumps, &index, profile);
+    for (failed, broken) in failed.iter_mut().zip(broken) {
+        *failed |= broken;
     }
 
     let mut report = Vec::new();
@@ -1321,6 +1328,112 @@ fn resolve_jumps(p: &mut Preview, profile: &Profile) {
     for (name, spec) in report {
         p.skip(name, Reason::JumpUnresolved(spec));
     }
+}
+
+/// Jump host of each candidate, and whether its chain failed. `index` finds a
+/// candidate by its key.
+///
+/// In a chain `a,b` the hop `b` must itself jump through `a`. A candidate
+/// without its own `ProxyJump` is given that link; a candidate with one and a
+/// saved connection must have it already.
+fn link_chains(
+    items: &[Candidate],
+    chains: &[Option<Vec<JumpRef>>],
+    index: &HashMap<&str, usize>,
+    profile: &Profile,
+) -> (Vec<Option<JumpRef>>, Vec<bool>) {
+    let mut jumps: Vec<Option<JumpRef>> = chains
+        .iter()
+        .map(|c| c.as_ref().and_then(|c| c.last().cloned()))
+        .collect();
+    let mut failed: Vec<bool> = chains.iter().map(Option::is_none).collect();
+    for (i, chain) in chains.iter().enumerate() {
+        let Some(chain) = chain else { continue };
+        let Some(links) = missing_links(chain, items, &jumps, index, profile) else {
+            failed[i] = true;
+            continue;
+        };
+        for (j, r) in links {
+            // A chain can name the same hop twice, behind different hops.
+            if jumps[j].as_ref().is_none_or(|set| *set == r) {
+                jumps[j] = Some(r);
+            } else {
+                failed[i] = true;
+            }
+        }
+    }
+    for (jump, failed) in jumps.iter_mut().zip(&failed) {
+        if *failed {
+            *jump = None;
+        }
+    }
+    (jumps, failed)
+}
+
+/// The links between the hops of `chain` that still have to be made, as
+/// (index of the hop, its jump host). `None` if a hop already goes another way
+/// or is not ours to change.
+fn missing_links(
+    chain: &[JumpRef],
+    items: &[Candidate],
+    jumps: &[Option<JumpRef>],
+    index: &HashMap<&str, usize>,
+    profile: &Profile,
+) -> Option<Vec<(usize, JumpRef)>> {
+    let mut missing = Vec::new();
+    for pair in chain.windows(2) {
+        let (outer, hop) = (&pair[0], &pair[1]);
+        match hop {
+            JumpRef::Existing(id) => {
+                let saved = profile.connections.iter().find(|c| c.id == *id);
+                let via = saved.and_then(|c| c.jump_host).map(JumpRef::Existing);
+                if via.as_ref() != Some(outer) {
+                    return None;
+                }
+            }
+            JumpRef::Import(key) => {
+                let j = index[key.as_str()];
+                match &jumps[j] {
+                    Some(set) if set == outer => {}
+                    None if items[j].proxy_jump.is_none() => missing.push((j, outer.clone())),
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(missing)
+}
+
+/// For each candidate, whether its route cannot be used: a loop (`a` via `b`,
+/// `b` via `a`) or a chain broken further up. Runs the check of the model on
+/// the connections as they would be after the import.
+fn broken_routes(
+    items: &[Candidate],
+    jumps: &[Option<JumpRef>],
+    index: &HashMap<&str, usize>,
+    profile: &Profile,
+) -> Vec<bool> {
+    let ids: Vec<Uuid> = items.iter().map(|_| Uuid::new_v4()).collect();
+    let mut all: Vec<Connection> = profile.connections.clone();
+    all.extend(
+        items
+            .iter()
+            .zip(jumps)
+            .zip(&ids)
+            .map(|((c, j), id)| Connection {
+                id: *id,
+                name: c.name.clone(),
+                host: c.host.clone(),
+                protocol: c.protocol,
+                jump_host: j.as_ref().map(|j| match j {
+                    JumpRef::Import(n) => ids[index[n.as_str()]],
+                    JumpRef::Existing(e) => *e,
+                }),
+                ..Default::default()
+            }),
+    );
+    let problems = crate::model::jump_problems(&all);
+    ids.iter().map(|id| problems.contains_key(id)).collect()
 }
 
 /// An identity with the same key file and user if there is one, else own
