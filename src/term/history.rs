@@ -15,6 +15,8 @@ const MAX_PER_KEY: usize = 1000;
 pub struct Entry {
     pub command: String,
     pub session: u64,
+    /// It ended without an error. False as well if the shell did not say.
+    pub worked: bool,
 }
 
 // ponytail: one global lock and a linear filter over at most 1000 entries per key;
@@ -63,22 +65,24 @@ pub fn is_safe(command: &str) -> bool {
 
 /// Remembers `command` for connection `key` (newest last). Multi-line or
 /// otherwise odd commands are not kept (see [`is_safe`]).
-pub fn add(key: &str, session: u64, command: &str) {
+pub fn add(key: &str, session: u64, command: &str, worked: bool) {
     let command = command.trim();
     if command.is_empty() || !is_safe(command) {
         return;
     }
     let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
     let list = map.entry(key.to_string()).or_default();
-    if list
-        .back()
-        .is_some_and(|e| e.command == command && e.session == session)
+    if let Some(last) = list.back_mut()
+        && last.command == command
+        && last.session == session
     {
+        last.worked = worked;
         return;
     }
     list.push_back(Entry {
         command: command.to_string(),
         session,
+        worked,
     });
     while list.len() > MAX_PER_KEY {
         list.pop_front();
@@ -91,6 +95,18 @@ pub fn entries(key: &str) -> Vec<Entry> {
     map.get(key)
         .map(|l| l.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// The commands of `key` that worked, oldest first. Corrections of failed ones
+/// are partly taken from them.
+pub fn worked(key: &str) -> Vec<String> {
+    let map = store().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(key)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.worked)
+        .map(|e| e.command.clone())
+        .collect()
 }
 
 /// What the picker lists for `query`: each command once (its newest run),
@@ -127,6 +143,7 @@ mod tests {
         Entry {
             command: command.into(),
             session,
+            worked: true,
         }
     }
 
@@ -162,14 +179,14 @@ mod tests {
     #[test]
     fn store_keeps_connections_apart_and_skips_repeats() {
         let key = format!("test-{}", new_session());
-        add(&key, 7, "make");
-        add(&key, 7, "make");
-        add(&key, 7, "  ");
-        add(&key, 8, "make");
+        add(&key, 7, "make", true);
+        add(&key, 7, "make", true);
+        add(&key, 7, "  ", true);
+        add(&key, 8, "make", true);
         assert_eq!(entries(&key), vec![e("make", 7), e("make", 8)]);
         assert!(entries("test-other-key").is_empty());
         for i in 0..MAX_PER_KEY + 5 {
-            add(&key, 7, &format!("c{i}"));
+            add(&key, 7, &format!("c{i}"), true);
         }
         assert_eq!(entries(&key).len(), MAX_PER_KEY);
     }
@@ -188,7 +205,7 @@ mod tests {
             "x\u{E0041}",
         ] {
             assert!(!is_safe(bad), "{bad:?}");
-            add(&key, 1, bad);
+            add(&key, 1, bad, true);
         }
         assert!(entries(&key).is_empty());
         assert!(is_safe("grep -r 'äöü 日本' /srv | wc -l"));
@@ -201,5 +218,17 @@ mod tests {
         assert_ne!(connection_key(id), local_key(&id.to_string()));
         assert_ne!(local_key("conn:x"), connection_key(id));
         assert!(local_key("pwsh").starts_with("local:"));
+    }
+
+    #[test]
+    fn failed_commands_are_listed_but_do_not_count_as_worked() {
+        let key = local_key("worked-test");
+        add(&key, 1, "git status", true);
+        add(&key, 1, "gti status", false);
+        add(&key, 1, "make", false);
+        // The second try counts.
+        add(&key, 1, "make", true);
+        assert_eq!(worked(&key), ["git status", "make"]);
+        assert_eq!(entries(&key).len(), 3);
     }
 }

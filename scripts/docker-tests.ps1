@@ -10,7 +10,8 @@
     vsftpd tests in src/transfer/tests.rs) and always tears everything down:
     containers, networks, volumes and the built images (unless -KeepImages).
 
-    Ports: 22201 sshd, 22203 sshd key-only, 21021 FTP/explicit FTPS,
+    Ports: 22201 sshd, 22203 sshd key-only, 22204 sshd with
+    bash, zsh and fish users, 21021 FTP/explicit FTPS,
     21990 implicit FTPS, 21022 FTPS with another certificate, 21100-21129
     passive, 33389 RDP.
 
@@ -52,7 +53,7 @@ try {
     docker compose --progress quiet -f $compose up -d --build --quiet-pull 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'docker compose up failed' }
     $deadline = (Get-Date).AddSeconds(60)
-    foreach ($port in 22201, 22203, 21021, 21990, 21022, 33389) { Wait-Port $port $deadline }
+    foreach ($port in 22201, 22203, 22204, 21021, 21990, 21022, 33389) { Wait-Port $port $deadline }
 
     New-Item -ItemType Directory -Force $tmp | Out-Null
     $ca = Join-Path $tmp 'ca.pem'

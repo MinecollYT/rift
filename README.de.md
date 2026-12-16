@@ -95,7 +95,7 @@ Auf der GPU gezeichnet, in Rust geschrieben. Eine kleine exe, kein Electron, kei
 - **Terminal**: Tabs und Splits, Truecolor, Suche im Verlauf, Hervorhebungsregeln, Sitzungsprotokolle
   und lokale Shells (PowerShell, cmd, WSL).
 - **Shell-Integration**: Befehlsblöcke über OSC 133, Sprung zwischen Prompts, eine Benachrichtigung,
-  wenn ein langer Befehl fertig ist. Standardmäßig aus.
+  wenn ein langer Befehl fertig ist.
 - **Dateien**: SFTP-, FTP- und FTPS-Bereiche mit Übertragungswarteschlange, sicheren Uploads,
   Rechten, Bearbeiten im eigenen Editor und Folgen des Shell-Ordners.
 - **Remotedesktop**: RDP mit TLS und NLA, an den Tab angepasst, volle Tastatur, Text-Zwischenablage
@@ -199,13 +199,18 @@ und macht aus der Ausgabe Befehlsblöcke:
   kopierst du über das Kontextmenü, die Palette oder eine Taste.
 - Befehlsverlauf (Strg+Umschalt+R): Enter fügt ein, Umschalt+Enter führt aus. Liegt nur im
   Arbeitsspeicher.
+- Korrekturen für fehlgeschlagene Befehle: Nach `gti status` erscheint klein `git status` neben dem
+  Cursor. Tab oder ein Klick fügt es ein, Esc oder Weitertippen blendet es aus; von selbst läuft nie
+  etwas. Das passiert auf deinem PC mit eingebauten Regeln (angelehnt an
+  [thefuck](https://github.com/nvbn/thefuck)) und ist abschaltbar.
 - Eine Benachrichtigung, wenn ein langer Befehl (Standard 10 s) fertig wird, während sein Tab nicht
   sichtbar ist; ein Klick holt den Bereich in den Fokus.
-- Einrichtung pro Verbindung: Aus (Standard), Automatisch (Rift schickt nach dem Login für bash, zsh
-  und fish ein kleines einzeiliges Skript in die Sitzung; auf dem Server wird nichts gespeichert, es
-  schaltet auch das Ordner-Folgen ein) oder Manuell (Zeilen zum Kopieren in `.bashrc`, `.zshrc`,
-  `config.fish`). Shells, die die Markierungen schon senden (starship, VS-Code-Einrichtung), brauchen
-  nichts. Lokale PowerShell-Tabs können sie ebenfalls einschalten; cmd wird nicht unterstützt.
+- Einrichtung, global und pro Verbindung: Automatisch (Standard; Rift schickt nach dem Login für bash,
+  zsh und fish ein kleines einzeiliges Skript in die Sitzung; auf dem Server wird nichts gespeichert,
+  es schaltet auch das Ordner-Folgen ein), Aus oder Manuell (Zeilen zum Kopieren in `.bashrc`,
+  `.zshrc`, `config.fish`). Shells, die die Markierungen schon senden (starship,
+  VS-Code-Einrichtung), brauchen nichts. Lokale PowerShell-Tabs haben sie auch, mit eigenem Schalter;
+  cmd wird nicht unterstützt.
 
 </details>
 
@@ -409,8 +414,8 @@ und macht aus der Ausgabe Befehlsblöcke:
 - Sprache, Design, Akzentfarbe, Schrift und Größe mit Live-Vorschau anpassen, vorhandene Schlüssel
   aus `%USERPROFILE%\.ssh` und dem laufenden SSH-Agent anhaken, um daraus Identitäten zu machen, den
   Konfigordner wählen.
-- Fragt einmal, ob die Shell-Integration eingeschaltet werden soll (Aus ist vorausgewählt, mit einer
-  Erklärung, was sie tut und dass sie ein kleines Skript in die Sitzung schickt).
+- Fragt einmal nach der Shell-Integration (Automatisch ist vorausgewählt, mit einer Erklärung, was sie
+  tut und dass sie ein kleines Skript in die Sitzung schickt).
 - Alles ist vorausgewählt: Enter übernimmt, Esc überspringt. Unter Einstellungen > Über lässt sich
   die Seite wieder öffnen.
 
@@ -493,9 +498,15 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
 - **Die Shell-Integration tippt nur ein festes Skript.** Im Modus Automatisch schickt Rift eine feste
   Zeile aus dem Programm (ohne eingesetzte Benutzerdaten oder Serverausgaben) nur in
   SSH-Terminalsitzungen (nie SFTP, FTP oder RDP), nur nachdem sich die Login-Shell als bash, zsh oder
-  fish gemeldet hat, nur bevor du etwas getippt hast, nie wenn ein Startbefehl gesetzt ist und nie,
-  wenn die Shell schon OSC-133-Markierungen sendet. Auf dem Server wird nichts gespeichert. Aus ist
-  der Standard. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
+  fish gemeldet hat, nie wenn ein Startbefehl gesetzt ist und nie, wenn die Shell schon
+  OSC-133-Markierungen sendet. Was du in diesen ersten Momenten tippst, wartet im Arbeitsspeicher
+  (höchstens 64 KiB, nie protokolliert) und folgt unverändert, sobald die Shell bereit ist; so kann es
+  sich nicht mit dem Skript vermischen. Klappt die Einrichtung nicht, geht deine Eingabe nach wenigen
+  Sekunden ohne sie raus; Strg+C überspringt das Warten. Fragt der Login nach einem Passwort oder
+  etwas anderem, schickt Rift kein Skript. Ist nach einer gescheiterten Einrichtung kein Prompt zu
+  sehen, geht nur die erste Zeile deiner Eingabe raus, ohne Enter, und Rift sagt es dir. Auf dem Server wird nichts gespeichert. Automatisch
+  ist der Standard; abschalten kannst du das auf der Willkommensseite, in den Einstellungen und pro
+  Verbindung. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
   Arbeitsspeicher und werden nie protokolliert. Das Snippet trägt eine zufällige Nonce pro Sitzung;
   gemeldete Befehlszeilen und Verlaufseinträge brauchen sie, also können Serverausgaben oder eine
   verschachtelte Shell keine Befehle in den Verlauf schmuggeln. Verlaufseinträge sind einzeilig, ohne
@@ -590,7 +601,8 @@ Rift ist jung. Automatisch getestet sind: Umgang mit der Konfiguration, Host-Key
 SSH-Client gegen einen Server im selben Prozess, SFTP und FTP/FTPS gegen lokale Testserver,
 Terminal-Emulation und Befehlsblöcke, Importe, Teilen von Profilen und die Prüfung signierter
 Updates. Optionale Integrationstests prüfen SSH, SFTP, FTP/FTPS, RDP, Schlüssel und Importe
-gegen echte Server in Docker (OpenSSH, vsftpd, xrdp, puttygen). Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
+gegen echte Server in Docker (OpenSSH, vsftpd, xrdp, puttygen) und die Shell-Integration in echten
+bash-, zsh- und fish-Shells. Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
 dunkel).
 
 Grenzen:
@@ -605,9 +617,9 @@ Grenzen:
   Laufwerksumleitung, kein RD Gateway und kein Kerberos; nur Text in der Zwischenablage. Gegen
   xrdp (ohne NLA) landet ein falsches Passwort im Anmeldebildschirm von xrdp, Rift kann es daher
   nicht als Anmeldefehler zeigen (mit Windows und NLA schon).
-- Shell-Integration: die Snippets für zsh und fish sind nicht gegen echte Shells getestet (bash und
-  PowerShell liefen). Die Markierung eines Befehls geht verloren, wenn ein schmaler werdendes Fenster
-  die markierte Zelle abschneidet.
+- Shell-Integration: die Markierung eines Befehls geht verloren, wenn beim Verkleinern des Fensters die
+  markierte Zelle abgeschnitten wird. bash meldet die Befehlszeile nicht selbst, deshalb liest Rift sie
+  vom Bildschirm; bei falscher Locale auf dem Server kann eine umbrochene Zeile abgeschnitten ankommen.
 - Dateibereich: noch kein Upload oder Download ganzer Ordner.
 - Splits und Tabs zum selben Server öffnen jeweils eine eigene SSH-Verbindung.
 - Import aus Royal TS und mRemoteNG: noch nicht (die brauchen Exportdateien). Kein Cloud-Sync (mit

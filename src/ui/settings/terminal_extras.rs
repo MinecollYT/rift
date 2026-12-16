@@ -89,6 +89,16 @@ pub(super) fn shell_integration_section(m: &Entity<SettingsModel>) -> Section {
         )
         .row(
             Row::new(
+                "suggest-corrections",
+                IconName::Undo2,
+                "settings.suggest_corrections",
+                Control::Switch(|s| s.suggest_corrections, |s, v| s.suggest_corrections = v),
+            )
+            .desc("settings.suggest_corrections_desc")
+            .field(field!(suggest_corrections)),
+        )
+        .row(
+            Row::new(
                 "command-notify",
                 IconName::Bell,
                 "settings.command_notify_secs",
