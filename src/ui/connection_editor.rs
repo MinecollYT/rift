@@ -516,7 +516,9 @@ impl ConnectionEditor {
         let owner = conn.id;
         let ftp = conn.protocol.password_only();
         let auth = cx.new(|cx| {
-            let mut a = AuthEditor::new(owner, &own, stored, window, cx);
+            // The settings are not known here, so network paths stay closed: a
+            // key on a share works, only its public half is not shown.
+            let mut a = AuthEditor::new(owner, &own, stored, false, window, cx);
             a.set_password_only(ftp, cx);
             a
         });

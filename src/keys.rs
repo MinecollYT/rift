@@ -10,6 +10,8 @@ use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, decode_secret_key};
 use zeroize::Zeroizing;
 
+use crate::keymgr::inventory::path_ok;
+
 /// Result of importing a private key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedKey {
@@ -58,11 +60,27 @@ pub fn generate_ed25519(comment: &str) -> (Zeroizing<String>, String) {
     (private, public)
 }
 
-/// Public key for a private key file: the sibling `.pub` if present, else derived.
-pub fn public_from_file(path: &Path) -> Result<String> {
+/// Error of [`public_from_file`] for a path it must not open.
+const NETWORK_PATH: &str = "the key file is on a network path";
+
+/// The public key that belongs to the private key file `path`: from the `.pub`
+/// file next to it if there is one, otherwise derived from the private key.
+///
+/// `allow_network` is `Settings::allow_network_key_paths`. Without it, a path
+/// that leads to another computer is an error before any file is opened,
+/// because opening it would send the user's Windows login to that computer. The
+/// path may come from an imported profile. The check reads links on disk, so
+/// call this off the UI thread.
+pub fn public_from_file(path: &Path, allow_network: bool) -> Result<String> {
+    if !path_ok(path, allow_network) {
+        bail!(NETWORK_PATH);
+    }
     let mut pub_name = path.as_os_str().to_owned();
     pub_name.push(".pub");
-    if let Ok(text) = std::fs::read_to_string(&pub_name)
+    // The `.pub` file can be a link to a share even if the key itself is local.
+    // It is skipped then, like one that is missing.
+    if path_ok(Path::new(&pub_name), allow_network)
+        && let Ok(text) = std::fs::read_to_string(&pub_name)
         && let Ok(key) = PublicKey::from_openssh(text.trim())
     {
         return Ok(key.to_openssh()?);
@@ -130,10 +148,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("id");
         std::fs::write(&p, PLAIN).unwrap();
-        let derived = public_from_file(&p).unwrap();
+        let derived = public_from_file(&p, false).unwrap();
         assert!(derived.starts_with("ssh-ed25519 "));
         let (_, other_pub) = generate_ed25519("x");
         std::fs::write(dir.path().join("id.pub"), &other_pub).unwrap();
-        assert_eq!(public_from_file(&p).unwrap(), other_pub);
+        assert_eq!(public_from_file(&p, false).unwrap(), other_pub);
+    }
+
+    /// `\\.\C:\...` counts as a network path but leads to a local file, so the
+    /// test sees whether the file was read and contacts no other computer, not
+    /// even if the check is missing.
+    #[cfg(windows)]
+    #[test]
+    fn public_from_file_refuses_network_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("id");
+        std::fs::write(&p, PLAIN).unwrap();
+        let device = std::path::PathBuf::from(format!(r"\\.\{}", p.display()));
+        assert!(public_from_file(&device, true).is_ok(), "allowed");
+        let refused = |p: &Path| public_from_file(p, false).unwrap_err().to_string();
+        assert_eq!(refused(&device), NETWORK_PATH);
+        assert_eq!(refused(Path::new(r"\\localhost\rift\id")), NETWORK_PATH);
+    }
+
+    /// The `.pub` file is a link without a drive letter. That counts as a
+    /// network path too, and Windows finds the target on the local drive.
+    #[cfg(windows)]
+    #[test]
+    fn public_from_file_skips_a_blocked_pub_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("id");
+        std::fs::write(&p, PLAIN).unwrap();
+        let derived = public_from_file(&p, false).unwrap();
+        let (_, other_pub) = generate_ed25519("x");
+        let other = dir.path().join("other");
+        std::fs::write(&other, &other_pub).unwrap();
+        let target = other.display().to_string()[2..].to_string();
+        // Creating symlinks needs developer mode or admin on Windows.
+        if std::os::windows::fs::symlink_file(target, dir.path().join("id.pub")).is_err() {
+            eprintln!("skipped: no right to create symlinks");
+            return;
+        }
+        assert_eq!(public_from_file(&p, true).unwrap(), other_pub);
+        assert_eq!(public_from_file(&p, false).unwrap(), derived);
     }
 }

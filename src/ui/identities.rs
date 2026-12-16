@@ -142,7 +142,10 @@ impl IdentitiesView {
     ) {
         let workspace = self.workspace.clone();
         let this = cx.entity().downgrade();
-        IdentityEditor::open(window, cx, ident, is_new, move |ident, cx| {
+        let allow_network = workspace
+            .upgrade()
+            .is_some_and(|ws| ws.read(cx).config.settings.allow_network_key_paths);
+        let on_save = move |ident: Identity, cx: &mut App| {
             let name = ident.name.clone();
             Self::edit(&workspace, cx, |p| upsert_identity(p, ident, None))?;
             this.update(cx, |this, cx| {
@@ -150,7 +153,8 @@ impl IdentitiesView {
             })
             .ok();
             Ok(())
-        });
+        };
+        IdentityEditor::open(window, cx, ident, is_new, allow_network, on_save);
     }
 
     /// Opens the editor of the first identity (screenshot tour).
@@ -459,14 +463,17 @@ pub struct IdentityEditor {
 }
 
 impl IdentityEditor {
+    /// `allow_network`: `Settings::allow_network_key_paths`, see
+    /// [`AuthEditor::new`].
     pub fn open(
         window: &mut Window,
         cx: &mut App,
         ident: Identity,
         is_new: bool,
+        allow_network: bool,
         on_save: impl Fn(Identity, &mut App) -> anyhow::Result<()> + 'static,
     ) {
-        let editor = cx.new(|cx| Self::new(ident, is_new, window, cx));
+        let editor = cx.new(|cx| Self::new(ident, is_new, allow_network, window, cx));
         let on_save: OnSave = Rc::new(on_save);
         let title = if is_new {
             t!("identities.title_new")
@@ -521,14 +528,21 @@ impl IdentityEditor {
         });
     }
 
-    fn new(ident: Identity, is_new: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        ident: Identity,
+        is_new: bool,
+        allow_network: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(ident.name.clone())
                 .placeholder(t!("identities.name_placeholder").to_string())
         });
         let stored = (!is_new).then_some(ident.id);
-        let auth = cx.new(|cx| AuthEditor::new(ident.id, &ident.login, stored, window, cx));
+        let auth =
+            cx.new(|cx| AuthEditor::new(ident.id, &ident.login, stored, allow_network, window, cx));
         Self {
             original: ident,
             name,
