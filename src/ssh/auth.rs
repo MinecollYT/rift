@@ -546,20 +546,36 @@ async fn decode(
     .unwrap_or(Err(KeyError::CouldNotReadKey))
 }
 
+/// The only agent key the login may offer, `None` if it names none. A line that
+/// is not a public key ends the login: offering every key instead would show the
+/// server keys the user meant to keep from it.
+fn wanted_key(public_key: Option<&str>) -> Result<Option<PublicKey>, ConnectError> {
+    let Some(line) = public_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return Ok(None);
+    };
+    // The line itself stays out of the details: it may be a private key that
+    // was pasted into the wrong field.
+    PublicKey::from_openssh(line).map(Some).map_err(|e| {
+        ConnectError::new(ErrorKind::AuthFailed, t!("ssh.err.agent_key"))
+            .hint(t!("ssh.hint.agent_key"))
+            .detail(t!("ssh.detail.error"), e)
+    })
+}
+
 /// Offers the agent's keys to the server until one is accepted: all keys of
 /// every running agent, or only `public_key` (an OpenSSH public key line) when
 /// the login names one. `why` follows how far it got.
 ///
 /// `Ok(None)`: nothing was refused by the server, because no agent runs, none
 /// has a matching key or every signature was declined. `Ok(Some(_))`: success,
-/// or the server's last refusal.
+/// or the server's last refusal. `Err`: `public_key` is not a public key.
 async fn agent_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
     public_key: Option<&str>,
     why: &mut AuthFallback,
 ) -> Result<Option<AuthResult>, ConnectError> {
-    let wanted = public_key.and_then(|k| PublicKey::from_openssh(k.trim()).ok());
+    let wanted = wanted_key(public_key)?;
     let mut last = None;
     let mut rsa = RsaHash::default();
     let clients = agent::connect_all().await;

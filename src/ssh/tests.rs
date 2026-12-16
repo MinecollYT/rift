@@ -2163,6 +2163,32 @@ async fn agent_without_key_on_key_only_server_closes() {
     assert!(reason.details_text().contains("publickey"), "{reason:?}");
 }
 
+/// A stored agent key that is not a public key ends the login. No other key of
+/// the agent is offered and no password is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_agent_key_fails_closed() {
+    let srv = start(None, false).await;
+    let env = env(srv.port, Some(&srv.host_key));
+    let login = Resolved {
+        owner: uuid::Uuid::new_v4(),
+        login: Login {
+            username: USER.into(),
+            auth: LoginAuth::Agent,
+            public_key: Some("ssh-ed25519 AAAA-broken".into()),
+        },
+    };
+    let (_h, mut rx) = connect(conn(srv.port), login, (80, 24), opts(&env)).await;
+    let mut seen = Seen::default();
+    pump(&mut rx, &password_script(), &mut seen, |s| s.connected).await;
+    assert!(!seen.connected, "{seen:?}");
+    assert_eq!(seen.password_prompts, 0);
+    let reason = seen.closed.expect("closed");
+    assert_eq!(reason.kind, ErrorKind::AuthFailed, "{reason:?}");
+    assert!(reason.can_edit());
+    assert!(reason.hint.is_some(), "{reason:?}");
+    assert!(!reason.report().contains("AAAA-broken"), "{reason:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shell_timeout_names_the_request() {
     let srv = serve(
