@@ -5,6 +5,10 @@
 //! Enter = Get started, Esc = skip (defaults). Look changes (language, theme,
 //! accent, font) are reported through `on_look` as they are picked, everything
 //! else is only handed over with the final [`WelcomeOutcome`].
+//!
+//! What was picked lives in [`WelcomeState`] (`onboarding`, testable without a
+//! window), which also says what the picks change. This file draws it: logo and
+//! title, the options behind "Customize", the summary of changes, the buttons.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -43,7 +47,9 @@ pub enum WelcomeOutcome {
     Finished(Box<Finished>),
 }
 
+/// Everything "Get started" hands to the host.
 pub struct Finished {
+    /// The settings with all picks applied.
     pub settings: Settings,
     /// Identities to append to the active profile (File/Agent, no secrets).
     pub identities: Vec<Identity>,
@@ -53,7 +59,9 @@ pub struct Finished {
     pub import: Option<Source>,
 }
 
+/// Called once, with the result.
 type DoneFn = Box<dyn Fn(WelcomeOutcome, &mut Window, &mut App)>;
+/// Called with the settings so far whenever the look changes.
 type LookFn = Box<dyn Fn(&Settings, &mut Window, &mut App)>;
 
 /// Font families that ship with Windows 11.
@@ -68,15 +76,21 @@ const FONT_SIZE: (f32, f32) = (8., 32.);
 const PREVIEW_BG: u32 = 0x1e1e2e;
 const PREVIEW_TEXT: u32 = 0xcdd6f4;
 
+/// The page. Enter, Esc or "Get started" ends it.
 pub struct WelcomeView {
+    /// What was picked so far.
     state: WelcomeState,
+    /// The options are unfolded.
     customize: bool,
+    /// The result was handed over; a second Enter or Esc does nothing.
     done: bool,
+    /// The agents have answered (or there are none).
     agent_loaded: bool,
     /// Import sources with data on this PC (found in the background).
     found: Vec<Source>,
     /// The "import connections" box for the picked origin.
     import_checked: bool,
+    /// Focus of the page itself, where Enter means "Get started".
     focus: FocusHandle,
     /// Font size stepper.
     font_input: Entity<InputState>,
@@ -182,11 +196,13 @@ impl WelcomeView {
             .filter(|s| self.found.contains(s))
     }
 
+    /// Shows the picked look in the whole window, as a preview.
     fn look_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.on_look)(&self.state.settings(), window, cx);
         cx.notify();
     }
 
+    /// "Get started": hands over everything that was picked.
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.done, true) {
             return;
@@ -200,6 +216,7 @@ impl WelcomeView {
         (self.on_done)(WelcomeOutcome::Finished(Box::new(out)), window, cx);
     }
 
+    /// Esc: takes back the previewed look and ends without changes.
     fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.done, true) {
             return;
@@ -208,6 +225,7 @@ impl WelcomeView {
         (self.on_done)(WelcomeOutcome::Skipped, window, cx);
     }
 
+    /// Asks for the config folder. It is only moved by the host, at the end.
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -271,6 +289,7 @@ impl WelcomeView {
             .into_any_element()
     }
 
+    /// "Where do you come from?", with the offer to import from that app.
     fn origin_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let items = Origin::ALL
             .iter()
@@ -309,6 +328,7 @@ impl WelcomeView {
         )
     }
 
+    /// Language, theme, accent and font.
     fn look_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.state;
         let language = self.dropdown(
@@ -424,6 +444,8 @@ impl WelcomeView {
             .child("user@host:~$ _")
     }
 
+    /// One row with a checkbox per key. `select` finds the same list in the state
+    /// again when a box is clicked; `first`: these rows are at the top of the card.
     fn key_rows(
         &self,
         group: &'static str,
@@ -463,6 +485,7 @@ impl WelcomeView {
             .collect()
     }
 
+    /// Keys from `~/.ssh`, then those of the agents, or a note for each.
     fn keys_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = self.key_rows(
             "file-key",
@@ -504,6 +527,7 @@ impl WelcomeView {
         )
     }
 
+    /// Where the config folder goes. Fixed in portable mode.
     fn storage_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let portable = platform::portable_mode();
         let control = if portable {
@@ -733,6 +757,7 @@ fn ssh_folder_keys() -> Vec<KeyPick> {
         .collect()
 }
 
+/// A title above a card.
 fn section(title: String, body: impl IntoElement) -> AnyElement {
     div()
         .v_flex()
@@ -742,6 +767,7 @@ fn section(title: String, body: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// A title and a line of explanation above a card.
 fn section_with_desc(title: String, desc: String, body: impl IntoElement, cx: &App) -> AnyElement {
     div()
         .v_flex()
@@ -792,6 +818,7 @@ fn row(
         .into_any_element()
 }
 
+/// A row with nothing but a gray line of text.
 fn note_row(text: String, divider: bool, cx: &App) -> AnyElement {
     // Lines up with the titles of the icon rows above (px_4 + icon + gap_4).
     with_divider(div(), divider, cx)
@@ -804,6 +831,7 @@ fn note_row(text: String, divider: bool, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A key from an agent, ticked. Without a comment it goes by its fingerprint.
 fn agent_pick(entry: (PublicKey, String)) -> KeyPick {
     let (key, comment) = entry;
     let name = if comment.trim().is_empty() {
@@ -824,6 +852,7 @@ struct Described {
     icon: Icon,
     label: String,
     value: String,
+    /// Colored dot before the value.
     swatch: Option<Hsla>,
 }
 
@@ -863,6 +892,7 @@ fn summary_row(d: Described, cx: &App) -> Div {
         )
 }
 
+/// A summary row without a colored dot.
 fn described(icon: impl Into<Icon>, label_key: &str, value: String) -> Described {
     Described {
         icon: icon.into(),
@@ -872,6 +902,7 @@ fn described(icon: impl Into<Icon>, label_key: &str, value: String) -> Described
     }
 }
 
+/// How the summary puts a change into words.
 fn describe(c: &Change, accent: Option<Rgba>) -> Described {
     match c {
         Change::Keymap(k) => {
@@ -969,12 +1000,14 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
     }
 }
 
+/// Shell integration modes and their labels.
 const SHELL_CHOICES: [(ShellIntegration, &str); 3] = [
     (ShellIntegration::Off, "shell.mode.off"),
     (ShellIntegration::Automatic, "shell.mode.automatic"),
     (ShellIntegration::Manual, "shell.mode.manual"),
 ];
 
+/// A keymap preset goes by the name of the app it comes from.
 fn keymap_name(k: KeymapPreset) -> String {
     let origin = match k {
         KeymapPreset::WindowsTerminal => Origin::WindowsTerminal,
