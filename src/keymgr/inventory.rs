@@ -113,6 +113,10 @@ pub fn read_file(path: &Path, allow_network: bool) -> Option<(PublicKey, FileKin
         // Encrypted PEM: the public half needs the `.pub`.
         PrivateFormat::Pem => {
             let p = super::files::pub_path(path);
+            // Checked on its own: it can be a link to a share.
+            if !path_ok(&p, allow_network) {
+                return None;
+            }
             let pubtext = std::fs::read_to_string(p).ok()?;
             PublicKey::from_openssh(pubtext.trim()).ok()?
         }
