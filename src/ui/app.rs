@@ -560,7 +560,7 @@ impl Workspace {
         self.load_profile(name);
         self.config.active_profile = self.profile_name.clone();
         if self.config_writable() {
-            store::save(&self.dir.join("config.toml"), &self.config)?;
+            self.save_config()?;
         }
         Ok(())
     }
@@ -3271,6 +3271,19 @@ identity = "{shared}"
         assert_eq!(size(&path), 20.0);
         // Quit: nothing left to write is fine.
         ws.pending_config_write().run().unwrap();
+    }
+
+    #[test]
+    fn profile_switch_is_not_undone_by_an_older_queued_write() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        // Queued while "default" is active, written only after the switch.
+        let stale = ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        ws.switch_profile("other").unwrap();
+        stale.run().unwrap();
+        let saved = store::load::<Config>(&d.path().join("config.toml"));
+        assert_eq!(saved.value().active_profile, "other");
+        assert_eq!(saved.value().settings.font_size, 17.0);
     }
 
     #[test]
