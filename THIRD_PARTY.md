@@ -91,8 +91,33 @@ connections and implies no endorsement.
 
 ## Copied code
 
-None yet. Code taken from termy (MIT) or gpui-terminal (MIT/Apache-2.0) gets
-a header comment naming origin and license, and an entry here.
+Code taken from termy (MIT) or gpui-terminal (MIT/Apache-2.0) gets a header
+comment naming origin and license, and an entry here. None so far.
+
+`src/term/fix/` (corrections for failed commands): the rules and many of the
+message patterns follow thefuck (https://github.com/nvbn/thefuck), rewritten
+in Rust. `testdata/fix/thefuck.txt` holds program outputs from its tests.
+The MIT License (MIT):
+
+> Copyright (c) 2015-2022 Vladimir Iakovlev
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in
+> all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+> THE SOFTWARE.
 
 ## Test data
 

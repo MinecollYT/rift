@@ -1,0 +1,1281 @@
+### bash
+$ gti status
+? 127
+=> typo git status
+bash: line 1: gti: command not found
+### bash
+$ ls-la
+? 127
+=> space ls -la
+bash: line 1: ls-la: command not found
+### bash
+$ cd..
+? 127
+=> space cd ..
+bash: line 1: cd..: command not found
+### bash
+$ $ git status
+? 127
+=> prompt git status
+bash: line 1: $: command not found
+### dash
+$ gti status
+? 127
+=> typo git status
+dash: 1: gti: not found
+### bash
+$ echo a && gti status
+? 127
+=> typo echo a && git status
+a
+bash: line 1: gti: command not found
+### bash
+$ https://github.com/nvbn/thefuck.git
+? 127
+=> git_clone git clone https://github.com/nvbn/thefuck.git
+bash: line 1: https://github.com/nvbn/thefuck.git: No such file or directory
+### bash
+$ cat dir
+? 1
+=> directory ls dir
+cat: dir: Is a directory
+### bash
+$ cd dri
+? 1
+bash: line 1: cd: dri: No such file or directory
+### dash
+$ cd dri
+? 2
+dash: 1: cd: can't cd to dri
+### bash
+$ cat /ect/hosts
+? 1
+=> path cat /etc/hosts
+cat: /ect/hosts: No such file or directory
+### bash
+$ ls /vra/log
+? 2
+=> path ls /var/log
+ls: cannot access '/vra/log': No such file or directory
+### bash
+$ cp dir other
+? 1
+=> recursive cp -r dir other
+cp: -r not specified; omitting directory 'dir'
+### bash
+$ cp file.txt a/b/c.txt
+? 1
+=> mkdir mkdir -p a/b && cp file.txt a/b/c.txt
+cp: cannot create regular file 'a/b/c.txt': No such file or directory
+### bash
+$ cp file.txt a/b/
+? 1
+=> mkdir mkdir -p a/b && cp file.txt a/b/
+cp: cannot create regular file 'a/b/': No such file or directory
+### bash
+$ mv file.txt a/b/c.txt
+? 1
+=> mkdir mkdir -p a/b && mv file.txt a/b/c.txt
+mv: cannot move 'file.txt' to 'a/b/c.txt': No such file or directory
+### bash
+$ touch a/b/c
+? 1
+=> mkdir mkdir -p a/b && touch a/b/c
+touch: cannot touch 'a/b/c': No such file or directory
+### bash
+$ mkdir a/b/c
+? 1
+=> mkdir mkdir -p a/b/c
+mkdir: cannot create directory ‘a/b/c’: No such file or directory
+### bash
+$ rm dir
+? 1
+=> recursive! rm -r dir
+rm: cannot remove 'dir': Is a directory
+### bash
+$ grep hello dir
+? 2
+=> recursive grep -r hello dir
+grep: dir: Is a directory
+### bash
+$ grep file.txt hello
+? 2
+=> argument_order grep hello file.txt
+grep: hello: No such file or directory
+### bash
+$ grep "foo(" -E file.txt
+? 2
+grep: Unmatched ( or \(
+### bash
+$ sed s/a/b file.txt
+? 1
+=> file_type sed s/a/b/ file.txt
+sed: -e expression #1, char 5: unterminated `s' command
+### bash
+$ sed 's/a/b' file.txt
+? 1
+=> file_type sed 's/a/b/' file.txt
+sed: -e expression #1, char 5: unterminated `s' command
+### bash
+$ ln dir link
+? 1
+=> option ln -s dir link
+ln: dir: hard link not allowed for directory
+### bash
+$ echo x > a/b/c
+? 1
+=> mkdir mkdir -p a/b && echo x > a/b/c
+bash: line 1: a/b/c: No such file or directory
+### dash
+$ echo x > a/b/c
+? 2
+=> mkdir mkdir -p a/b && echo x > a/b/c
+dash: 1: cannot create a/b/c: Directory nonexistent
+### bash
+$ ls --al
+? 2
+ls: ambiguous option -- al
+Try 'ls --help' for more information.
+### bash
+$ ls ls
+? 2
+=> duplicate ls
+ls: cannot access 'ls': No such file or directory
+### bash
+$ tar xzf file.txt
+? 2
+
+gzip: stdin: not in gzip format
+tar: Child returned status 1
+tar: Error is not recoverable: exiting now
+### bash
+$ rmdir dir
+? 1
+rmdir: failed to remove 'dir': Directory not empty
+### bash
+$ grep nothing file.txt
+? 1
+
+### bash
+$ diff file.txt run.sh
+? 1
+1c1,2
+< hello
+---
+> #!/bin/sh
+> echo hi
+### bash
+$ cat nope.txt
+? 1
+cat: nope.txt: No such file or directory
+### bash
+$ ls –la
+? 2
+=> typographic ls -la
+ls: cannot access '–la': No such file or directory
+### bash
+$ ssh nosuchhost.invalid
+? 255
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+ssh: Could not resolve hostname nosuchhost.invalid: Name or service not known
+### bash
+$ unzip nope
+? 9
+unzip:  cannot find or open nope, nope.zip or nope.ZIP.
+### bash
+$ file.sh
+? 127
+=> script ./file.sh
+bash: line 1: file.sh: command not found
+### bash
+$ run.sh
+? 127
+=> script ./run.sh
+bash: line 1: run.sh: command not found
+### bash
+$ tar xzf x.tar.xz
+? 2
+=> file_type tar xf x.tar.xz
+
+gzip: stdin: not in gzip format
+tar: Child returned status 1
+tar: Error is not recoverable: exiting now
+### bash
+$ npm run biuld
+? 1
+=> task npm run build
+npm error Missing script: "biuld"
+npm error
+npm error To see a list of scripts, run:
+npm error   npm run
+npm error A complete log of this run can be found in: C:\Users\demo\AppData\Local\npm-cache\_logs\2026-12-15T23_35_03_938Z-debug-0.log
+### bash
+$ npm dev
+? 1
+=> npm_run npm run dev
+Unknown command: "dev"
+
+
+Did you mean this?
+  npm run dev # run the "dev" package script
+To see a list of supported npm commands, run:
+  npm help
+### bash
+$ npm buidl
+? 1
+=> npm_run npm run build
+Unknown command: "buidl"
+
+To see a list of supported npm commands, run:
+  npm help
+### bash
+$ npm foo
+? 1
+Unknown command: "foo"
+
+To see a list of supported npm commands, run:
+  npm help
+### bash
+$ node nope.js
+? 1
+node:internal/modules/cjs/loader:1503
+  throw err;
+  ^
+
+Error: Cannot find module 'C:\work\js\nope.js'
+    at Module._resolveFilename (node:internal/modules/cjs/loader:1500:15)
+    at wrapResolveFilename (node:internal/modules/cjs/loader:1071:27)
+    at defaultResolveImplForCJSLoading (node:internal/modules/cjs/loader:1095:10)
+    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1116:12)
+    at Module._load (node:internal/modules/cjs/loader:1285:25)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:255:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47 {
+  code: 'MODULE_NOT_FOUND',
+  requireStack: []
+}
+
+Node.js v24.17.0
+### bash
+$ cargo biuld
+? 101
+=> subcommand cargo build
+error: no such command: `biuld`
+
+help: a command with a similar name exists: `build`
+
+help: view all installed commands with `cargo --list`
+help: find a package to install `biuld` with `cargo search cargo-biuld`
+### bash
+$ cargo build --relase
+? 1
+=> flag cargo build --release
+error: unexpected argument '--relase' found
+
+  tip: a similar argument exists: '--release'
+
+Usage: cargo.exe build --release
+
+For more information, try '--help'.
+### bash
+$ cargo foo
+? 101
+error: no such command: `foo`
+
+help: a command with a similar name exists: `doc`
+
+help: view all installed commands with `cargo --list`
+help: find a package to install `foo` with `cargo search cargo-foo`
+### bash
+$ javac Main
+? 1
+=> file_type javac Main.java
+Fehler: Klassennamen "Main" werden nur akzeptiert, wenn die Annotationsverarbeitung explizit angefordert wird
+1 Fehler
+### bash
+$ java Foo.java
+? 1
+=> file_type java Foo
+Fehler: Hauptklasse Foo.java konnte nicht gefunden oder geladen werden
+Ursache: java.lang.ClassNotFoundException: Foo.java
+### bash
+$ java Main.class
+? 1
+=> file_type java Main
+Fehler: Hauptklasse Main.class konnte nicht gefunden oder geladen werden
+Ursache: java.lang.ClassNotFoundException: Main.class
+### bash
+$ docker pss
+? 1
+=> subcommand docker ps
+docker: unknown command: docker pss
+
+Run 'docker --help' for more information
+### bash
+$ docker rnu x
+? 1
+=> subcommand docker run x
+docker: unknown command: docker rnu
+
+Run 'docker --help' for more information
+### bash
+$ docker compose pu
+? 1
+=> subcommand docker compose up
+Usage:  docker compose [OPTIONS] COMMAND
+
+Define and run multi-container applications with Docker
+
+Options:
+      --all-resources              Include all resources, even those not
+                                   used by services
+      --ansi string                Control when to print ANSI control
+                                   characters ("never"|"always"|"auto")
+                                   (default "auto")
+      --compatibility              Run compose in backward compatibility mode
+      --dry-run                    Execute command in dry run mode
+      --env-file stringArray       Specify an alternate environment file
+  -f, --file stringArray           Compose configuration files
+      --parallel int               Control max parallelism, -1 for
+                                   unlimited (default -1)
+      --profile stringArray        Specify a profile to enable
+      --progress string            Set type of progress output (auto,
+                                   tty, plain, json, quiet)
+      --project-directory string   Specify an alternate working directory
+                                   (default: the path of the, first
+                                   specified, Compose file)
+  -p, --project-name string        Project name
+
+Management Commands:
+  bridge                  Convert compose files into another model
+### bash
+$ docker compose up --detahc
+? 1
+=> flag docker compose up --detach
+unknown flag: --detahc
+### bash
+$ docker container lss
+? 1
+=> subcommand docker container ls
+docker: unknown command: docker container lss
+
+Usage:  docker container
+
+Run 'docker container --help' for more information
+### bash
+$ docker remove x
+? 1
+=> subcommand! docker rm x
+docker: unknown command: docker remove
+
+Run 'docker --help' for more information
+### bash
+$ docker ps --al
+? 125
+=> flag docker ps --all
+unknown flag: --al
+
+Usage:  docker ps [OPTIONS]
+
+Run 'docker ps --help' for more information
+### bash
+$ docker ps
+? 1
+failed to connect to the docker API at npipe:////./pipe/docker_engine; check if the path is correct and if the daemon is running: open //./pipe/docker_engine: The system cannot find the file specified.
+### bash
+$ kubectl gte pods
+? 1
+=> subcommand kubectl get pods
+error: unknown command "gte" for "kubectl"
+
+Did you mean this?
+	get
+### bash
+$ kubectl get pods --al
+? 1
+error: unknown flag: --al
+See 'kubectl get --help' for usage.
+### bash
+$ gh rpo list
+? 1
+=> subcommand gh repo list
+unknown command "rpo" for "gh"
+
+Did you mean this?
+	api
+	co
+	pr
+	repo
+	run
+
+Work seamlessly with GitHub from the command line.
+
+USAGE
+  gh <command> <subcommand> [flags]
+
+CORE COMMANDS
+  auth:          Authenticate gh and git with GitHub
+  browse:        Open repositories, issues, pull requests, and more in the browser
+  codespace:     Connect to and manage codespaces
+  discussion:    Work with GitHub Discussions (preview)
+  gist:          Manage gists
+  issue:         Manage issues
+  org:           Manage organizations
+  pr:            Manage pull requests
+  project:       Work with GitHub Projects.
+  release:       Manage releases
+  repo:          Manage repositories
+  skill:         Install and manage agent skills (preview)
+
+GITHUB ACTIONS COMMANDS
+  cache:         Manage GitHub Actions caches
+  run:           View details about workflow runs
+  workflow:      View details about GitHub Actions workflows
+
+ALIAS COMMANDS
+  co:            Alias for "pr checkout"
+
+ADDITIONAL COMMANDS
+  agent-task:    Work with agent tasks (preview)
+  alias:         Create command shortcuts
+  api:           Make an authenticated GitHub API request
+  attestation:   Work with artifact attestations
+  completion:    Generate shell completion scripts
+  config:        Manage configuration for gh
+  copilot:       Run the GitHub Copilot CLI (preview)
+  extension:     Manage gh extensions
+  gpg-key:       Manage GPG keys
+  label:         Manage labels
+  licenses:      View third-party license information
+  preview:       Execute previews for gh features
+  ruleset:       View info about repo rulesets
+  search:        Search for repositories, issues, and pull requests
+  secret:        Manage GitHub secrets
+  ssh-key:       Manage SSH keys
+  status:        Print information about relevant issues, pull requests, and notifications across repositories
+  variable:      Manage GitHub Actions variables
+
+HELP TOPICS
+  accessibility: Learn about GitHub CLI's accessibility experiences
+  actions:       Learn about working with GitHub Actions
+  environment:   Environment variables that can be used with gh
+  exit-codes:    Exit codes used by gh
+  formatting:    Formatting options for JSON data exported from gh
+  mintty:        Information about using gh with MinTTY
+  reference:     A comprehensive reference of all gh commands
+  telemetry:     Information about telemetry in gh
+
+FLAGS
+  --help      Show help for command
+  --version   Show gh version
+
+EXAMPLES
+  $ gh issue create
+  $ gh repo clone cli/cli
+  $ gh pr checkout 321
+
+LEARN MORE
+  Use `gh <command> <subcommand> --help` for more information about a command.
+  Read the manual at https://cli.github.com/manual
+  Learn about exit codes using `gh help exit-codes`
+  Learn about accessibility experiences using `gh help accessibility`
+### bash
+$ gh repo lst
+? 1
+=> subcommand gh repo list
+unknown command "lst" for "gh repo"
+
+Did you mean this?
+	list
+
+Usage:  gh repo <command> [flags]
+
+Available commands:
+  archive
+  autolink
+  clone
+  create
+  delete
+  deploy-key
+  edit
+  fork
+  gitignore
+  license
+  list
+  read-dir
+  read-file
+  rename
+  set-default
+  sync
+  unarchive
+  view
+### bash
+$ aws s4 ls
+? 252
+
+aws: [ERROR]: An error occurred (ParamValidation): argument command: Found invalid choice 's4'
+
+
+usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]
+To see help text, you can run:
+
+  aws help
+  aws <command> help
+  aws <command> <subcommand> help
+### bash
+$ aws ec2 describe-instance
+? 252
+=> subcommand aws ec2 describe-instances
+
+aws: [ERROR]: An error occurred (ParamValidation): argument operation: Found invalid choice 'describe-instance'
+
+Maybe you meant:
+
+  * describe-instances
+  * describe-instance-types
+  * describe-instance-status
+
+usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]
+To see help text, you can run:
+
+  aws help
+  aws <command> help
+  aws <command> <subcommand> help
+### bash
+$ aws s3 sl
+? 252
+=> subcommand aws s3 ls
+
+aws: [ERROR]: An error occurred (ParamValidation): argument subcommand: Found invalid choice 'sl'
+
+
+usage: aws [options] <command> <subcommand> [<subcommand> ...] [parameters]
+To see help text, you can run:
+
+  aws help
+  aws <command> help
+  aws <command> <subcommand> help
+### bash
+$ dotnet biuld
+? 145
+=> subcommand dotnet build
+The command could not be loaded, possibly because:
+  * You intended to execute a .NET application:
+      The application 'biuld' does not exist.
+  * You intended to execute a .NET SDK command:
+      No .NET SDKs were found.
+
+Download a .NET SDK:
+https://aka.ms/dotnet/download
+
+Learn about SDK resolution:
+https://aka.ms/dotnet/sdk-not-found
+### bash
+$ winget instal x
+? 2
+=> subcommand winget install x
+Windows-Paket-Manager v1.30.320
+© 2026 Microsoft. Alle Rechte vorbehalten.
+
+Nicht erkannter Befehl: „instal“
+
+Das “winget”-Befehlszeilenprogramm ermöglicht das Installieren von Anwendungen und anderen Paketen mithilfe der Befehlszeile.
+
+Verwendung: winget  [<Befehl>] [<Optionen>]
+
+Folgende Befehle sind verfügbar:
+  install    Installiert das angegebene Paket
+  show       Zeigt Informationen zu einem Paket an
+  source     Verwalten von Paketquellen
+  search     Suchen und Anzeigen grundlegender Informationen zu Paketen
+  list       Installierte Pakete anzeigen
+  upgrade    Zeigt verfügbare Upgrades an und führt sie aus.
+  uninstall  Deinstalliert das angegebene Paket
+  hash       Hilfsprogramm zum Hashen von Installationsdateien
+  validate   Überprüft eine Manifestdatei
+  settings   Einstellungen öffnen oder Administratoreinstellungen festlegen
+  features   Zeigt den Status von experimentellen Features an
+  export     Exportiert eine Liste der installierten Pakete
+  import     Installiert alle Pakete in einer Datei
+  pin        Paketpins verwalten
+  configure  Konfiguriert das System in einem gewünschten Zustand
+  download   Lädt das Installationsprogramm aus einem bestimmten Paket herunter.
+### bash
+$ choco instal x
+? 1
+=> subcommand choco install x
+Chocolatey v1.4.0
+Could not find a command registered that meets 'instal'.
+ Try choco -? for command reference/help.
+### bash
+$ uv pip instal x
+? 2
+=> subcommand uv pip install x
+error: unrecognized subcommand 'instal'
+
+  tip: some similar subcommands exist: 'list', 'uninstall', 'install'
+
+Usage: uv.exe pip [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+### bash
+$ uv snyc
+? 2
+=> subcommand uv sync
+error: unrecognized subcommand 'snyc'
+
+  tip: a similar subcommand exists: 'sync'
+
+Usage: uv.exe [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+### bash
+$ uv sync --frozn
+? 2
+=> flag uv sync --frozen
+error: unexpected argument '--frozn' found
+
+  tip: a similar argument exists: '--frozen'
+
+Usage: uv.exe sync --frozen
+
+For more information, try '--help'.
+### bash
+$ deno rnu x
+? 1
+error: Module not found "file:////srv/work/rnu".
+### bash
+$ bun foo
+? 1
+error: Script not found "foo"
+### bash
+$ rg "foo(" .
+? 2
+=> literal rg -F "foo(" .
+rg: regex parse error:
+    (?:foo()
+    ^
+error: unclosed group
+### bash
+$ pip instal x
+? 1
+=> subcommand pip install x
+ERROR: unknown command "instal" - maybe you meant "install"
+### bash
+$ pip foo
+? 1
+ERROR: unknown command "foo"
+### bash
+$ python nope
+? 2
+=> file_type python nope.py
+C:\Users\demo\AppData\Local\Python\pythoncore-3.14-64\python.exe: can't open file 'C:\\work\\nope': [Errno 2] No such file or directory
+### bash
+$ python -m http.sever
+? 1
+C:\Users\demo\AppData\Local\Python\pythoncore-3.14-64\python.exe: No module named http.sever
+### bash
+$ vim --foo -c q
+? 1
+VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Aug 12 2025 07:17:24)
+Unknown option argument: "--foo"
+More info with: "vim -h"
+### bash
+$ openssl vesion
+? 1
+=> subcommand openssl version
+Invalid command 'vesion'; type "help" for a list.
+### bash
+$ git lfs pul
+? 127
+=> subcommand git lfs pull
+Error: unknown command "pul" for "git-lfs"
+
+Did you mean this?
+	pull
+	push
+
+Run 'git-lfs --help' for usage.
+### bash
+$ git push
+? 1
+error: src refspec refs/heads/main does not match any
+error: failed to push some refs to '/srv/work/remote.git'
+### bash
+$ git push origin master
+? 1
+=> name git push origin main
+error: src refspec master does not match any
+error: failed to push some refs to '/srv/work/remote.git'
+### bash
+$ git push origin main
+? 1
+=> name git push origin master
+error: src refspec main does not match any
+error: failed to push some refs to '/srv/work/remote.git'
+### bash
+$ git stats
+? 1
+=> subcommand git status
+git: 'stats' is not a git command. See 'git --help'.
+
+The most similar command is
+	status
+### bash
+$ git comit -m x
+? 1
+=> subcommand git commit -m x
+git: 'comit' is not a git command. See 'git --help'.
+
+The most similar command is
+	commit
+### bash
+$ git git status
+? 1
+=> duplicate git status
+git: 'git' is not a git command. See 'git --help'.
+
+The most similar command is
+	init
+### bash
+$ git checkout master
+? 1
+=> name git checkout main
+error: pathspec 'master' did not match any file(s) known to git
+### bash
+$ git checkout feature-x
+? 1
+=> git_branch_new git checkout -b feature-x
+error: pathspec 'feature-x' did not match any file(s) known to git
+### bash
+$ git switch feature-x
+? 128
+=> git_branch_new git switch -c feature-x
+fatal: invalid reference: feature-x
+### bash
+$ git switch master
+? 128
+=> name git switch main
+fatal: invalid reference: master
+### bash
+$ git checkout -b main
+? 128
+=> git_branch_exists git checkout main
+fatal: a branch named 'main' already exists
+### bash
+$ git switch -c main
+? 128
+=> git_branch_exists git switch main
+fatal: a branch named 'main' already exists
+### bash
+$ git branch main
+? 128
+fatal: a branch named 'main' already exists
+### bash
+$ git commit -m fix the bug
+? 1
+=> git_message git commit -m "fix the bug"
+error: pathspec 'the' did not match any file(s) known to git
+error: pathspec 'bug' did not match any file(s) known to git
+### bash
+$ git commit -amend
+? 129
+=> flag git commit --amend
+error: did you mean `--amend` (with two dashes)?
+### bash
+$ git remote delete origin
+? 129
+=> subcommand! git remote remove origin
+error: unknown subcommand: `delete'
+usage: git remote [-v | --verbose]
+   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>
+   or: git remote rename [--[no-]progress] <old> <new>
+   or: git remote remove <name>
+   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)
+   or: git remote [-v | --verbose] show [-n] <name>
+   or: git remote prune [-n | --dry-run] <name>
+   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]
+   or: git remote set-branches [--add] <name> <branch>...
+   or: git remote get-url [--push] [--all] <name>
+   or: git remote set-url [--push] <name> <newurl> [<oldurl>]
+   or: git remote set-url --add <name> <newurl>
+   or: git remote set-url --delete <name> <url>
+
+    -v, --[no-]verbose    be verbose; must be placed before a subcommand
+### bash
+$ git remote ad x y
+? 129
+=> subcommand git remote add x y
+error: unknown subcommand: `ad'
+usage: git remote [-v | --verbose]
+   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>
+   or: git remote rename [--[no-]progress] <old> <new>
+   or: git remote remove <name>
+   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)
+   or: git remote [-v | --verbose] show [-n] <name>
+   or: git remote prune [-n | --dry-run] <name>
+   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]
+   or: git remote set-branches [--add] <name> <branch>...
+   or: git remote get-url [--push] [--all] <name>
+   or: git remote set-url [--push] <name> <newurl> [<oldurl>]
+   or: git remote set-url --add <name> <newurl>
+   or: git remote set-url --delete <name> <url>
+
+    -v, --[no-]verbose    be verbose; must be placed before a subcommand
+### bash
+$ git remote set-url upstream http://example.com/x.git
+? 2
+=> git_remote_add git remote add upstream http://example.com/x.git
+error: No such remote 'upstream'
+### bash
+$ git stash pp
+? 128
+fatal: subcommand wasn't specified; 'push' can't be assumed due to unexpected token 'pp'
+### bash
+$ git stash lisst
+? 128
+=> subcommand git stash list
+fatal: subcommand wasn't specified; 'push' can't be assumed due to unexpected token 'lisst'
+### bash
+$ git bisect strat
+? 1
+You need to start by "git bisect start"
+### bash
+$ git merge featur
+? 1
+merge: featur - not something we can merge
+### bash
+$ git log a -p --oneline -- --stat
+? 128
+fatal: bad revision 'a'
+### bash
+$ git rm nosuch
+? 128
+fatal: pathspec 'nosuch' did not match any files
+### bash
+$ git commit -m x
+? 1
+On branch main
+Your branch is up to date with 'origin/main'.
+
+nothing to commit, working tree clean
+### bash
+$ git tag v1 && git tag v1
+? 128
+fatal: tag 'v1' already exists
+### bash
+$ git rebase --continue
+? 128
+fatal: no rebase in progress
+### bash
+$ git log --onelin
+? 128
+=> flag git log --oneline
+fatal: unrecognized argument: --onelin
+### bash
+$ git diff --stagd
+? 129
+=> flag git diff --staged
+error: invalid option: --stagd
+usage: git diff [<options>] [<commit>] [--] [<path>...]
+   or: git diff [<options>] --cached [--merge-base] [<commit>] [--] [<path>...]
+   or: git diff [<options>] [--merge-base] <commit> [<commit>...] <commit> [--] [<path>...]
+   or: git diff [<options>] <commit>...<commit> [--] [<path>...]
+   or: git diff [<options>] <blob> <blob>
+   or: git diff [<options>] --no-index [--] <path> <path> [<pathspec>...]
+
+common diff options:
+  -z            output diff-raw with lines terminated with NUL.
+  -p            output patch format.
+  -u            synonym for -p.
+  --patch-with-raw
+                output both a patch and the diff-raw format.
+  --stat        show diffstat instead of patch.
+  --numstat     show numeric diffstat instead of patch.
+  --patch-with-stat
+                output a patch and prepend its diffstat.
+  --name-only   show only names of changed files.
+  --name-status show names and status of changed files.
+  --full-index  show full object name on index lines.
+  --abbrev=<n>  abbreviate object names in diff-tree header and diff-raw.
+  -R            swap input file pairs.
+  -B            detect complete rewrites.
+  -M            detect renames.
+  -C            detect copies.
+### bash
+$ git pull origin master
+? 1
+=> name git pull origin main
+fatal: couldn't find remote ref master
+### bash
+$ git worktree ad
+? 129
+=> subcommand git worktree add
+error: unknown subcommand: `ad'
+usage: git worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]
+                        [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]
+   or: git worktree list [-v | --porcelain [-z]]
+   or: git worktree lock [--reason <string>] <worktree>
+   or: git worktree move <worktree> <new-path>
+   or: git worktree prune [-n] [-v] [--expire <expire>]
+   or: git worktree remove [-f] <worktree>
+   or: git worktree repair [<path>...]
+   or: git worktree unlock <worktree>
+### bash
+$ git submodule udpate
+? 1
+=> subcommand git submodule update
+usage: git submodule [--quiet] [--cached]
+   or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
+   or: git submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]
+   or: git submodule [--quiet] init [--] [<path>...]
+   or: git submodule [--quiet] deinit [-f|--force] (--all| [--] <path>...)
+   or: git submodule [--quiet] update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]
+   or: git submodule [--quiet] set-branch (--default|--branch <branch>) [--] <path>
+   or: git submodule [--quiet] set-url [--] <path> <newurl>
+   or: git submodule [--quiet] summary [--cached|--files] [--summary-limit <n>] [commit] [--] [<path>...]
+   or: git submodule [--quiet] foreach [--recursive] <command>
+   or: git submodule [--quiet] sync [--recursive] [--] [<path>...]
+   or: git submodule [--quiet] absorbgitdirs [--] [<path>...]
+### bash
+$ git clone git clone http://example.com/x.git
+? 129
+=> duplicate git clone http://example.com/x.git
+fatal: Too many arguments.
+
+usage: git clone [<options>] [--] <repo> [<dir>]
+
+    -v, --[no-]verbose    be more verbose
+    -q, --[no-]quiet      be more quiet
+    --[no-]progress       force progress reporting
+    --[no-]reject-shallow don't clone shallow repository
+    -n, --no-checkout     don't create a checkout
+    --checkout            opposite of --no-checkout
+    --[no-]bare           create a bare repository
+    --[no-]mirror         create a mirror repository (implies --bare)
+    -l, --[no-]local      to clone from a local repository
+    --no-hardlinks        don't use local hardlinks, always copy
+    --hardlinks           opposite of --no-hardlinks
+    -s, --[no-]shared     setup as shared repository
+    --[no-]recurse-submodules[=<pathspec>]
+                          initialize submodules in the clone
+    --[no-]recursive ...  alias of --recurse-submodules
+    -j, --[no-]jobs <n>   number of submodules cloned in parallel
+    --[no-]template <template-directory>
+                          directory from which templates will be used
+    --[no-]reference <repo>
+                          reference repository
+    --[no-]reference-if-able <repo>
+                          reference repository
+### bash
+$ git pull
+? 1
+=> git_upstream git branch --set-upstream-to=origin/feature feature && git pull
+There is no tracking information for the current branch.
+Please specify which branch you want to merge with.
+See git-pull(1) for details.
+
+    git pull <remote> <branch>
+
+If you wish to set tracking information for this branch you can do so with:
+
+    git branch --set-upstream-to=origin/<branch> feature
+### bash
+$ git push
+? 128
+=> git_upstream git push --set-upstream origin feature
+fatal: The current branch feature has no upstream branch.
+To push the current branch and set the remote as upstream, use
+
+    git push --set-upstream origin feature
+
+To have this happen automatically for branches without a tracking
+upstream, see 'push.autoSetupRemote' in 'git help config'.
+### bash
+$ git push
+? 128
+=> git_push_name git push origin HEAD
+fatal: The upstream branch of your current branch does not match
+the name of your current branch.  To push to the upstream branch
+on the remote, use
+
+    git push origin HEAD:main
+
+To push to the branch of the same name on the remote, use
+
+    git push origin HEAD
+
+To choose either option permanently, see push.default in 'git help config'.
+
+To avoid automatically configuring an upstream branch when its name
+won't match the local branch, see option 'simple' of branch.autoSetupMerge
+in 'git help config'.
+### bash
+$ git checkout feature
+? 1
+=> git_stash git stash && git checkout feature
+error: Your local changes to the following files would be overwritten by checkout:
+	a
+Please commit your changes or stash them before you switch branches.
+Aborting
+### bash
+$ git commit -m x
+? 1
+=> git_option git commit -a -m x
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   a
+
+no changes added to commit (use "git add" and/or "git commit -a")
+### bash
+$ git rm a
+? 1
+=> git_option! git rm --cached a
+error: the following file has local modifications:
+    a
+(use --cached to keep the file, or -f to force removal)
+### bash
+$ git rm a
+? 1
+=> git_option! git rm --cached a
+error: the following file has changes staged in the index:
+    a
+(use --cached to keep the file, or -f to force removal)
+### bash
+$ git push
+? 1
+=> git_pull_first git pull && git push
+To /srv/work/remote.git
+ ! [rejected]        main -> main (fetch first)
+error: failed to push some refs to '/srv/work/remote.git'
+hint: Updates were rejected because the remote contains work that you do not
+hint: have locally. This is usually caused by another repository pushing to
+hint: the same ref. If you want to integrate the remote changes, use
+hint: 'git pull' before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+### bash
+$ git push origin main
+? 1
+=> git_pull_first git pull origin main && git push origin main
+To /srv/work/remote.git
+ ! [rejected]        main -> main (fetch first)
+error: failed to push some refs to '/srv/work/remote.git'
+hint: Updates were rejected because the remote contains work that you do not
+hint: have locally. This is usually caused by another repository pushing to
+hint: the same ref. If you want to integrate the remote changes, use
+hint: 'git pull' before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+### bash
+$ git push
+? 1
+=> git_pull_first git pull && git push
+To /srv/work/remote.git
+ ! [rejected]        main -> main (non-fast-forward)
+error: failed to push some refs to '/srv/work/remote.git'
+hint: Updates were rejected because the tip of your current branch is behind
+hint: its remote counterpart. If you want to integrate the remote changes,
+hint: use 'git pull' before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+### bash
+$ git pull
+? 128
+=> git_option git pull --rebase
+=> git_option git pull --no-rebase
+hint: You have divergent branches and need to specify how to reconcile them.
+hint: You can do so by running one of the following commands sometime before
+hint: your next pull:
+hint:
+hint:   git config pull.rebase false  # merge
+hint:   git config pull.rebase true   # rebase
+hint:   git config pull.ff only       # fast-forward only
+hint:
+hint: You can replace "git config" with "git config --global" to set a default
+hint: preference for all repositories. You can also pass --rebase, --no-rebase,
+hint: or --ff-only on the command line to override the configured default per
+hint: invocation.
+fatal: Need to specify how to reconcile divergent branches.
+### bash
+$ git pull
+? 128
+=> git_stash git stash && git pull && git stash pop
+error: cannot pull with rebase: You have unstaged changes.
+error: Please commit or stash them.
+### bash
+$ git rebase feature
+? 1
+Auto-merging a
+CONFLICT (content): Merge conflict in a
+Rebasing (1/1)
+error: could not apply 4d63e83... three
+hint: Resolve all conflicts manually, mark them as resolved with
+hint: "git add/rm <conflicted_files>", then run "git rebase --continue".
+hint: You can instead skip this commit: run "git rebase --skip".
+hint: To abort and get back to the state before "git rebase", run "git rebase --abort".
+hint: Disable this message with "git config set advice.mergeConflict false"
+Could not apply 4d63e83... # three
+### bash
+$ git rebase feature
+? 128
+=> git_rebase git rebase --continue
+=> git_rebase! git rebase --abort
+fatal: It seems that there is already a rebase-merge directory, and
+I wonder if you are in the middle of another rebase.  If that is the
+case, please try
+	git rebase (--continue | --abort | --skip)
+If that is not the case, please
+	rm -fr ".git/rebase-merge"
+and run me again.  I am stopping in case you still have something
+valuable there.
+### bash
+$ git rebase --continue
+? 1
+a: needs merge
+You must edit all merge conflicts and then
+mark them as resolved using git add
+### bash
+$ git rm d
+? 128
+=> recursive! git rm -r d
+fatal: not removing 'd' recursively without -r
+### bash
+$ git add ign
+? 1
+=> git_option! git add -f ign
+The following paths are ignored by one of your .gitignore files:
+ign
+hint: Use -f if you really want to add them.
+hint: Disable this message with "git config set advice.addIgnoredFile false"
+### bash
+$ git add nosuch
+? 128
+fatal: pathspec 'nosuch' did not match any files
+### bash
+$ git merge unrel
+? 128
+=> git_option! git merge --allow-unrelated-histories unrel
+fatal: refusing to merge unrelated histories
+### bash
+$ git pull http://example.com/x.git
+? 128
+=> git_clone git clone http://example.com/x.git
+fatal: not a git repository (or any of the parent directories): .git
+### bash
+$ git status
+? 128
+fatal: not a git repository (or any of the parent directories): .git
+### bash
+$ mvn -o pakcage
+? 1
+=> task mvn -o package
+[INFO] Scanning for projects...
+[INFO] 
+[INFO] --------------------------------< g:a >---------------------------------
+[INFO] Building a 1
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  0.109 s
+[INFO] Finished at: 2026-12-16T00:36:09+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] Unknown lifecycle phase "pakcage". You must specify a valid lifecycle phase or a goal in the format <plugin-prefix>:<goal> or <plugin-group-id>:<plugin-artifact-id>[:<plugin-version>]:<goal>. Available lifecycle phases are: pre-clean, clean, post-clean, validate, initialize, generate-sources, process-sources, generate-resources, process-resources, compile, process-classes, generate-test-sources, process-test-sources, generate-test-resources, process-test-resources, test-compile, process-test-classes, test, prepare-package, package, pre-integration-test, integration-test, post-integration-test, verify, install, deploy, pre-site, site, post-site, site-deploy. -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/LifecyclePhaseNotFoundException
+### bash
+$ mvn -o
+? 1
+=> task mvn -o clean package
+=> task mvn -o clean install
+[INFO] Scanning for projects...
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  0.107 s
+[INFO] Finished at: 2026-12-16T00:36:11+01:00
+[INFO] ------------------------------------------------------------------------
+[ERROR] No goals have been specified for this build. You must specify a valid lifecycle phase or a goal in the format <plugin-prefix>:<goal> or <plugin-group-id>:<plugin-artifact-id>[:<plugin-version>]:<goal>. Available lifecycle phases are: pre-clean, clean, post-clean, validate, initialize, generate-sources, process-sources, generate-resources, process-resources, compile, process-classes, generate-test-sources, process-test-sources, generate-test-resources, process-test-resources, test-compile, process-test-classes, test, prepare-package, package, pre-integration-test, integration-test, post-integration-test, verify, install, deploy, pre-site, site, post-site, site-deploy. -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/NoGoalSpecifiedException
+### pwsh
+$ gti status
+? 1
+=> typo git status
+gti: Der Begriff „gti“ wird nicht als Name eines Cmdlets, einer Funktion, einer Skriptdatei oder eines ausführbaren Programms erkannt.
+Prüfen Sie die Schreibweise des Namens bzw. stellen Sie sicher, dass der Pfad korrekt angegeben wurde, und versuchen Sie es erneut.
+### pwsh
+$ Get-ChildItm
+? none
+=> typo Get-ChildItem
+Get-ChildItm: Der Begriff „Get-ChildItm“ wird nicht als Name eines Cmdlets, einer Funktion, einer Skriptdatei oder eines ausführbaren Programms erkannt.
+Prüfen Sie die Schreibweise des Namens bzw. stellen Sie sicher, dass der Pfad korrekt angegeben wurde, und versuchen Sie es erneut.
+### pwsh
+$ deploy.ps1
+? 1
+=> script .\deploy.ps1
+deploy.ps1: Der Begriff „deploy.ps1“ wird nicht als Name eines Cmdlets, einer Funktion, einer Skriptdatei oder eines ausführbaren Programms erkannt.
+### pwsh
+$ cd nosuch
+? 1
+Set-Location: Der Pfad "C:\srv\work\nosuch" wurde nicht gefunden, da er nicht vorhanden ist.
+### pwsh
+% cd projekte
+$ cd projekt
+? 1
+=> path cd projekte
+Set-Location: Der Pfad "C:\srv\work\projekt" wurde nicht gefunden, da er nicht vorhanden ist.
+### pwsh
+$ ls -la
+? 1
+=> option ls -Force
+Get-ChildItem: Es wurde kein Parameter gefunden, der dem Parameternamen „la“ entspricht.
+### pwsh
+$ rm -rf x
+? 1
+=> option! rm -Recurse -Force x
+Remove-Item: Es wurde kein Parameter gefunden, der dem Parameternamen „rf“ entspricht.
+### pwsh
+$ ls | gti
+? 1
+=> typo ls | git
+gti: Der Begriff „gti“ wird nicht als Name eines Cmdlets, einer Funktion, einer Skriptdatei oder eines ausführbaren Programms erkannt.
+### powershell
+$ gti status
+? 1
+=> typo git status
+gti : Die Benennung "gti" wurde nicht als Name eines Cmdlet, einer Funktion, einer Skriptdatei oder eines ausführbaren 
+Programms erkannt. Überprüfen Sie die Schreibweise des Namens, oder ob der Pfad korrekt ist (sofern enthalten), und 
+wiederholen Sie den Vorgang.
+In Zeile:1 Zeichen:1
++ gti status
++ ~~~
+    + CategoryInfo          : ObjectNotFound: (gti:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CommandNotFoundException
+### powershell
+$ ls -la
+? 1
+=> option ls -Force
+Get-ChildItem : Es wurde kein Parameter gefunden, der dem Parameternamen "la" entspricht.
+In Zeile:1 Zeichen:4
++ ls -la
++    ~~~
+    + CategoryInfo          : InvalidArgument: (:) [Get-ChildItem], ParameterBindingException
+    + FullyQualifiedErrorId : NamedParameterNotFound,Microsoft.PowerShell.Commands.GetChildItemCommand
+### cmd
+$ gti status
+? 1
+=> typo git status
+Der Befehl "gti" ist entweder falsch geschrieben oder
+konnte nicht gefunden werden.

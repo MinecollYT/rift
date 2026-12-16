@@ -3,6 +3,8 @@
 
 pub mod blocks;
 pub mod core;
+#[allow(dead_code, reason = "wired to the terminal view in a later commit")]
+pub mod fix;
 pub mod highlight;
 pub mod history;
 pub mod input;
