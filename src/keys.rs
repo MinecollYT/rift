@@ -169,6 +169,9 @@ mod tests {
         let refused = |p: &Path| public_from_file(p, false).unwrap_err().to_string();
         assert_eq!(refused(&device), NETWORK_PATH);
         assert_eq!(refused(Path::new(r"\\localhost\rift\id")), NETWORK_PATH);
+        // Looks like a path on drive C, but Windows resolves it to a share.
+        let hidden = Path::new("//?/C:/../UNC/localhost/rift/id");
+        assert_eq!(refused(hidden), NETWORK_PATH);
     }
 
     /// The `.pub` file is a link without a drive letter. That counts as a
