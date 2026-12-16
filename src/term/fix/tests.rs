@@ -536,10 +536,7 @@ fn names_from_output_need_a_real_typo() {
     ];
     for (command, problem, offer) in cases {
         let got = hint(command, problem, offer);
-        assert!(
-            got.iter().all(|f| !f.contains(offer)),
-            "{command}: {got:?}"
-        );
+        assert!(got.iter().all(|f| !f.contains(offer)), "{command}: {got:?}");
     }
     // An ordinary typo works, and is marked because the name is the server's.
     assert_eq!(

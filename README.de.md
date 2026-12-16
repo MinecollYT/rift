@@ -493,8 +493,11 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
 - **Die Shell-Integration tippt nur ein festes Skript.** Im Modus Automatisch schickt Rift eine feste
   Zeile aus dem Programm (ohne eingesetzte Benutzerdaten oder Serverausgaben) nur in
   SSH-Terminalsitzungen (nie SFTP, FTP oder RDP), nur nachdem sich die Login-Shell als bash, zsh oder
-  fish gemeldet hat, nur bevor du etwas getippt hast, nie wenn ein Startbefehl gesetzt ist und nie,
-  wenn die Shell schon OSC-133-Markierungen sendet. Auf dem Server wird nichts gespeichert. Aus ist
+  fish gemeldet hat, nie wenn ein Startbefehl gesetzt ist und nie, wenn die Shell schon
+  OSC-133-Markierungen sendet. Was du in diesen ersten Momenten tippst, wartet im Arbeitsspeicher
+  (höchstens 64 KiB, nie protokolliert) und folgt unverändert, sobald die Shell bereit ist; so kann es
+  sich nicht mit dem Skript vermischen. Klappt die Einrichtung nicht, geht deine Eingabe nach wenigen
+  Sekunden ohne sie raus; Strg+C überspringt das Warten. Auf dem Server wird nichts gespeichert. Aus ist
   der Standard. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
   Arbeitsspeicher und werden nie protokolliert. Das Snippet trägt eine zufällige Nonce pro Sitzung;
   gemeldete Befehlszeilen und Verlaufseinträge brauchen sie, also können Serverausgaben oder eine
@@ -590,7 +593,8 @@ Rift ist jung. Automatisch getestet sind: Umgang mit der Konfiguration, Host-Key
 SSH-Client gegen einen Server im selben Prozess, SFTP und FTP/FTPS gegen lokale Testserver,
 Terminal-Emulation und Befehlsblöcke, Importe, Teilen von Profilen und die Prüfung signierter
 Updates. Optionale Integrationstests prüfen SSH, SFTP, FTP/FTPS, RDP, Schlüssel und Importe
-gegen echte Server in Docker (OpenSSH, vsftpd, xrdp, puttygen). Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
+gegen echte Server in Docker (OpenSSH, vsftpd, xrdp, puttygen) und die Shell-Integration in echten
+bash-, zsh- und fish-Shells. Jede Ansicht wurde in drei Screenshot-Durchläufen geprüft (Englisch und Deutsch, hell und
 dunkel).
 
 Grenzen:
@@ -605,9 +609,9 @@ Grenzen:
   Laufwerksumleitung, kein RD Gateway und kein Kerberos; nur Text in der Zwischenablage. Gegen
   xrdp (ohne NLA) landet ein falsches Passwort im Anmeldebildschirm von xrdp, Rift kann es daher
   nicht als Anmeldefehler zeigen (mit Windows und NLA schon).
-- Shell-Integration: die Snippets für zsh und fish sind nicht gegen echte Shells getestet (bash und
-  PowerShell liefen). Die Markierung eines Befehls geht verloren, wenn ein schmaler werdendes Fenster
-  die markierte Zelle abschneidet.
+- Shell-Integration: die Markierung eines Befehls geht verloren, wenn beim Verkleinern des Fensters die
+  markierte Zelle abgeschnitten wird. bash meldet die Befehlszeile nicht selbst, deshalb liest Rift sie
+  vom Bildschirm; bei falscher Locale auf dem Server kann eine umbrochene Zeile abgeschnitten ankommen.
 - Dateibereich: noch kein Upload oder Download ganzer Ordner.
 - Splits und Tabs zum selben Server öffnen jeweils eine eigene SSH-Verbindung.
 - Import aus Royal TS und mRemoteNG: noch nicht (die brauchen Exportdateien). Kein Cloud-Sync (mit

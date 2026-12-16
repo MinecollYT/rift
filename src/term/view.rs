@@ -928,6 +928,7 @@ impl TerminalView {
                 self.prompt = None;
                 self.selecting = false;
                 self.details_open = false;
+                self.stop_shell_setup();
                 self.phase = Phase::Closed { reason };
                 cx.emit(SessionChanged);
             }
@@ -1029,11 +1030,15 @@ impl TerminalView {
             return;
         }
         self.session.close();
+        self.stop_shell_setup();
         // Stop the old pump under the lock: late output of the closed session
         // must not reach the reused screen, nor its replies the old session.
         let size = {
-            let t = self.term.ui();
+            let mut t = self.term.ui();
             self.pump_stop.store(true, Ordering::Release);
+            // Marks of the old shell say nothing about the new one.
+            t.new_session();
+            self.shell.generation = t.generation();
             t.size()
         };
         let (session, events) = match (&self.target, &self.local) {
@@ -1093,14 +1098,24 @@ impl TerminalView {
         matches!(self.phase, Phase::Connected)
     }
 
+    /// Writes user input to the session. All of it has to come through here:
+    /// while shell integration is being set up the input is held, and what is
+    /// written past the hold could end up in the setup line. Replies of the
+    /// terminal itself are no user input and go out directly.
+    fn write_input(&mut self, bytes: Vec<u8>) {
+        let mut now = self.shell.setup.input(bytes, Instant::now());
+        if !now.is_empty() {
+            self.session.write(std::mem::take(&mut *now));
+        }
+    }
+
     /// Sends input to the shell and jumps back to the live screen.
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if !self.connected() || bytes.is_empty() {
             return;
         }
         // Send before taking the terminal lock, which can wait for the pump.
-        self.session.write(bytes);
-        self.shell.typed = true;
+        self.write_input(bytes);
         {
             let mut t = self.term.ui();
             t.scroll_to_bottom();
@@ -1275,8 +1290,7 @@ impl TerminalView {
             };
             drop(t);
             if self.connected() {
-                self.session
-                    .write(seq.repeat(lines.unsigned_abs() as usize));
+                self.write_input(seq.repeat(lines.unsigned_abs() as usize));
             }
         } else {
             t.scroll(lines);
@@ -2056,6 +2070,7 @@ impl Render for TerminalView {
         let grid = self.grid(focused, bars, cx);
         let sticky = self.render_sticky(cx);
         let badge = self.render_hover_badge(cx);
+        let setup_hint = self.render_setup_hint(cx);
         let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
         let log_error = self.render_log_error(cx);
@@ -2131,6 +2146,7 @@ impl Render for TerminalView {
             .child(grid)
             .children(sticky)
             .children(badge)
+            .children(setup_hint)
             .children(search)
             .children(overlay)
             .children(log_error);

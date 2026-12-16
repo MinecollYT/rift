@@ -449,8 +449,11 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   "Restart now" or "Install and restart", never with admin rights.
 - **Shell integration types only a fixed script.** In Automatic mode Rift sends one fixed line from
   the binary (no user data or server output interpolated) into SSH terminal sessions only (never SFTP,
-  FTP or RDP), only after the login shell reported itself as bash, zsh or fish, only before you typed
-  anything, never when a startup command is set and never when the shell already sends OSC 133 marks.
+  FTP or RDP), only after the login shell reported itself as bash, zsh or fish, never when a startup
+  command is set and never when the shell already sends OSC 133 marks. What you type during those
+  first moments is held in memory (at most 64 KiB, never logged) and follows unchanged once the shell
+  is ready, so it cannot mix with the script. If that does not work out, your input goes out after a
+  few seconds without a setup; Ctrl+C skips the wait.
   Nothing is written on the server. Off is the default. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;
   reported command lines and history entries need it, so server output or a nested shell cannot
@@ -542,7 +545,8 @@ separate written agreement with the author.
 Rift is young. Covered by automated tests: config handling, host key logic, the SSH client against an
 in-process server, SFTP and FTP/FTPS against local test servers, terminal emulation and command
 blocks, imports, profile sharing, signed update verification. Opt-in integration tests run SSH,
-SFTP, FTP/FTPS, RDP, key and import paths against real OpenSSH, vsftpd, xrdp and puttygen in Docker. Every view was checked in three
+SFTP, FTP/FTPS, RDP, key and import paths against real OpenSSH, vsftpd, xrdp and puttygen in Docker,
+and the shell integration in real bash, zsh and fish. Every view was checked in three
 screenshot audit rounds (English and German, light and dark).
 
 Limits:
@@ -555,8 +559,9 @@ Limits:
 - RDP: not yet tested by hand against a Windows host with NLA. No audio, drive redirection, RD
   Gateway or Kerberos; text clipboard only. Against xrdp (no NLA) a wrong password ends on xrdp's
   own login screen, so Rift cannot show it as an auth error (with Windows and NLA it does).
-- Shell integration: zsh and fish snippets are untested against real shells (bash and PowerShell were
-  run). A command's mark is dropped when narrowing the window cuts off the marked cell.
+- Shell integration: a command's mark is dropped when narrowing the window cuts off the marked cell.
+  bash does not report the command line itself, so Rift reads it from the screen; with a wrong locale
+  on the server a wrapped line can come out cut off.
 - File panel: no folder upload or download yet.
 - Splits and tabs to the same server open their own SSH connection each.
 - Import from Royal TS and mRemoteNG: not yet (they need export files). No cloud sync (by design).

@@ -12,5 +12,6 @@ pub mod log;
 pub mod osc133;
 pub mod osc7;
 pub mod search;
+pub mod setup;
 pub mod snapshot;
 pub mod view;

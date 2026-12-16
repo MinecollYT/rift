@@ -11,7 +11,9 @@
 //! - Automatic mode types only into an SSH terminal whose login shell
 //!   (`$SHELL`, read on a separate exec channel) is bash, zsh or fish, and
 //!   only when the connection has no startup command and the shell did not
-//!   send marks of its own (starship, VS Code, fish 4).
+//!   send marks of its own (starship, VS Code, fish 4). What the user types
+//!   meanwhile waits, so neither side gets into the other's line; timing and
+//!   waiting are in `crate::term::setup`.
 //! - Handshake: a short first line (leading space: kept out of the history
 //!   where `HISTCONTROL`/`HIST_IGNORE_SPACE` allow) turns echo off, reports
 //!   the running shell through `OSC 633;P;RiftReady=<token>,<bash>,<zsh>,<fish>`

@@ -19,19 +19,15 @@ use rust_i18n::t;
 
 use super::TerminalView;
 use crate::model::{Settings, ShellIntegration};
-use crate::shell_integration::{self, Probe, READY, Shell};
+use crate::shell_integration::READY;
 use crate::term::blocks::{Finished, Phase, Span};
 use crate::term::history;
 use crate::term::input as keys;
+use crate::term::setup::Setup;
 
-/// How long the output must be quiet before the setup line is typed.
-const QUIET: Duration = Duration::from_millis(400);
-/// Give up on the automatic setup after this long.
-const SETUP_DEADLINE: Duration = Duration::from_secs(20);
-/// Wait this long for the probe's report, then send one empty line (so the
-/// probe never hangs) and set up nothing.
-const READY_DEADLINE: Duration = Duration::from_secs(8);
-const POLL: Duration = Duration::from_millis(120);
+/// How often a running setup is moved on (see `crate::term::setup`). Short,
+/// because held input waits for it.
+const POLL: Duration = Duration::from_millis(50);
 
 /// Shell integration state of one terminal view.
 pub(super) struct ShellUi {
@@ -42,10 +38,8 @@ pub(super) struct ShellUi {
     pub(super) command_in_system: bool,
     /// This tab in the command history.
     pub(super) session: u64,
-    /// The user typed into the current session (no automatic setup then).
-    pub(super) typed: bool,
-    /// The probe line typed; its report is due.
-    probe: Option<Probe>,
+    /// Automatic setup of the current session; holds input while it runs.
+    pub(super) setup: Setup,
     /// Block under the mouse (hover badge).
     hovered: Option<u64>,
     /// Block under the last right click (context menu target).
@@ -53,7 +47,10 @@ pub(super) struct ShellUi {
     /// Blocks and view of the last frame.
     spans: Vec<Span>,
     view_top: Line,
-    setup: Option<Task<()>>,
+    /// Output generation when the current session began.
+    pub(super) generation: u64,
+    /// Moves `setup` on while it is active.
+    setup_task: Option<Task<()>>,
 }
 
 impl ShellUi {
@@ -63,13 +60,13 @@ impl ShellUi {
             notify_secs: settings.command_notify_secs,
             command_in_system: settings.command_in_system_notifications,
             session: history::new_session(),
-            typed: false,
-            probe: None,
+            setup: Setup::off(),
             hovered: None,
             menu_block: None,
             spans: Vec::new(),
             view_top: Line(0),
-            setup: None,
+            generation: 0,
+            setup_task: None,
         }
     }
 }
@@ -355,14 +352,17 @@ impl TerminalView {
             if key != READY {
                 continue;
             }
-            let nonce = shell_integration::new_nonce();
-            if let Some(reply) =
-                shell_integration::reply_to_ready(&mut self.shell.probe, &value, &nonce)
-            {
-                self.term.ui().set_shell_nonce(nonce);
-                self.session.write(reply.into_bytes());
+            let mut reply = self
+                .shell
+                .setup
+                .report(&value, &mut self.term.ui(), Instant::now());
+            if !reply.is_empty() {
+                self.session.write(std::mem::take(&mut *reply));
             }
         }
+        // The prompt may be back already: do not make held input wait for the
+        // next poll.
+        self.setup_tick();
     }
 
     /// Notification for a long command that finished out of sight.
@@ -523,14 +523,12 @@ impl TerminalView {
         )
     }
 
-    /// After login: automatic setup for bash, zsh and fish (see
-    /// `crate::shell_integration`). SSH terminals only, never with a startup
-    /// command, never after the user typed, never when the shell sends marks
-    /// of its own.
+    /// After login: starts the automatic setup for bash, zsh and fish (see
+    /// `crate::shell_integration` and `crate::term::setup`). Only for SSH
+    /// terminals without a startup command, and never when the mode is not
+    /// Automatic. In every other case input is not held for a moment.
     pub(super) fn start_shell_setup(&mut self, cx: &mut Context<Self>) {
-        self.shell.setup = None;
-        self.shell.typed = false;
-        self.shell.probe = None;
+        self.stop_shell_setup();
         if self.shell.mode != ShellIntegration::Automatic || self.local.is_some() {
             return;
         }
@@ -540,75 +538,83 @@ impl TerminalView {
         if !target.conn.protocol.is_ssh() || !target.conn.startup_command.trim().is_empty() {
             return;
         }
-        // The login shell, on its own exec channel; nothing is typed yet.
-        let mut rx = self.session.exec("echo $SHELL".to_string());
-        self.shell.setup = Some(cx.spawn(async move |this, cx| {
-            let started = Instant::now();
-            let shell = loop {
-                cx.background_executor().timer(POLL).await;
-                match rx.try_recv() {
-                    Ok(Ok(out)) => break Shell::from_login(out.lines().next().unwrap_or("")),
-                    Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        return;
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        if started.elapsed() > SETUP_DEADLINE {
-                            return;
-                        }
-                    }
-                }
-            };
-            let Some(shell) = shell else {
-                return;
-            };
-            // Wait for the prompt: output quiet for a moment.
-            let mut last = None;
-            let mut quiet_since = Instant::now();
+        // The login shell, on its own exec channel; nothing is typed for it.
+        let mut asked = Some(self.session.exec("echo $SHELL".to_string()));
+        self.shell.setup = Setup::start(Instant::now(), self.shell.generation);
+        self.shell.setup_task = Some(cx.spawn(async move |this, cx| {
+            use tokio::sync::oneshot::error::TryRecvError;
             loop {
                 cx.background_executor().timer(POLL).await;
-                let Ok((generation, skip)) = this.update(cx, |v, _| {
-                    let t = v.term.ui();
-                    let skip = t.integrated() || t.alt_screen() || v.shell.typed || !v.connected();
-                    (t.generation(), skip)
-                }) else {
-                    return;
+                // `Some(answer)` once the server answered or cannot.
+                let answer = match asked.as_mut().map(|rx| rx.try_recv()) {
+                    None | Some(Err(TryRecvError::Empty)) => None,
+                    Some(Ok(Ok(out))) => Some(out.lines().next().map(str::to_string)),
+                    Some(Ok(Err(_)) | Err(TryRecvError::Closed)) => Some(None),
                 };
-                if skip || started.elapsed() > SETUP_DEADLINE {
+                let running = this.update(cx, |v, cx| {
+                    if let Some(shell) = &answer {
+                        let mut out = v.shell.setup.login_shell(shell.as_deref());
+                        v.session.write(std::mem::take(&mut *out));
+                    }
+                    let hint = v.shell.setup.shows_hint(Instant::now());
+                    v.setup_tick();
+                    // Draw the hint, and remove it at the end.
+                    if hint {
+                        cx.notify();
+                    }
+                    v.shell.setup.active()
+                });
+                if answer.is_some() {
+                    asked = None;
+                }
+                if !matches!(running, Ok(true)) {
                     return;
                 }
-                if last != Some(generation) {
-                    last = Some(generation);
-                    quiet_since = Instant::now();
-                } else if generation > 0 && quiet_since.elapsed() >= QUIET {
-                    break;
-                }
             }
-            let sent = this.update(cx, |v, _| {
-                let probe = Probe::fresh();
-                let line = probe.line(shell);
-                v.term.ui().arm_erase(Some((
-                    line.trim_end().chars().count(),
-                    probe.token().to_string(),
-                )));
-                v.shell.probe = Some(probe);
-                // Raw keys, never a bracketed paste.
-                v.session.write(line.as_bytes().to_vec());
-            });
-            if sent.is_err() {
-                return;
-            }
-            cx.background_executor().timer(READY_DEADLINE).await;
-            // No report in time: release the probe's `head` once, forget the
-            // probe (a later report gets nothing) and keep the echo of
-            // whatever ran.
-            this.update(cx, |v, _| {
-                if let Some(line) = shell_integration::reply_to_timeout(&mut v.shell.probe) {
-                    v.session.write(line.as_bytes().to_vec());
-                }
-                v.term.ui().arm_erase(None);
-            })
-            .ok();
         }));
+    }
+
+    /// Moves the setup on and writes what it wants written.
+    fn setup_tick(&mut self) {
+        if !self.shell.setup.active() {
+            return;
+        }
+        let mut out = self.shell.setup.tick(&mut self.term.ui(), Instant::now());
+        if !out.is_empty() {
+            self.session.write(std::mem::take(&mut *out));
+        }
+    }
+
+    /// Ends the setup without writing anything. Input held for a session that
+    /// is gone must not reach the next one.
+    pub(super) fn stop_shell_setup(&mut self) {
+        self.shell.setup_task = None;
+        self.shell.setup.cancel();
+    }
+
+    /// Says that typed input is waiting for the setup, so a slow login does
+    /// not look like a frozen terminal.
+    pub(super) fn render_setup_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.connected() || !self.shell.setup.shows_hint(Instant::now()) {
+            return None;
+        }
+        let theme = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .right(px(10.))
+                .px_2()
+                .py_0p5()
+                .rounded(px(3.))
+                .bg(theme.popover.alpha(1.))
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.popover_foreground)
+                .child(t!("shell.setup_hint").to_string())
+                .into_any_element(),
+        )
     }
 }
 

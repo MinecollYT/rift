@@ -105,6 +105,18 @@ struct Block {
     nested: bool,
     /// Where `A` was seen and the history size then.
     prompt_start: Option<(Point, usize)>,
+    /// Where the cursor stood at `B`, i.e. where input begins: rows below the
+    /// P marker and the column. Relative, so scrolling does not change it.
+    input_at: Option<(i32, Column)>,
+}
+
+/// The prompt the shell is showing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPrompt {
+    /// Id of its block. The command before it has the id below that.
+    pub id: u64,
+    /// The cursor is where the input begins and nothing was entered yet.
+    pub untouched: bool,
 }
 
 /// A command that just finished (for notifications and the history).
@@ -244,6 +256,20 @@ impl Blocks {
         self.seen
     }
 
+    /// A new session uses this terminal: its shell has not sent marks yet, and
+    /// the nonce of the old one counts no more. A command the old session left
+    /// running will never report its end. The blocks on screen stay.
+    fn new_session(&mut self) {
+        self.seen = false;
+        self.nonce = None;
+        self.pending_trust = false;
+        self.nested = false;
+        if let Some(b) = self.list.back_mut().filter(|b| b.phase == Phase::Running) {
+            b.phase = Phase::Done;
+            b.ended = Some(Instant::now());
+        }
+    }
+
     /// Commands that finished since the last call.
     pub fn take_finished(&mut self) -> Vec<Finished> {
         std::mem::take(&mut self.finished)
@@ -328,6 +354,7 @@ impl Blocks {
                 trusted,
                 nested: self.nested,
                 prompt_start: None,
+                input_at: None,
             });
             if self.list.len() > MAX_BLOCKS
                 && let Some(old) = self.list.pop_front()
@@ -346,6 +373,8 @@ impl Blocks {
             return;
         };
         self.mark(term, id, Kind::Prompt, p);
+        let cursor = cursor_point(term);
+        self.prompt_block().input_at = Some(((cursor.line - p.line).0, cursor.column));
         let hist = term.grid().history_size();
         let lines = match self.prompt_block().prompt_start {
             // Valid while nothing scrolled between A and B.
@@ -434,6 +463,23 @@ impl Blocks {
             duration: b.started.map(|s| s.elapsed()),
             record,
         });
+    }
+
+    /// The prompt that waits for input, `None` while a command runs, on the
+    /// alternate screen, or when the prompt's place on screen is not known.
+    fn open_prompt<T>(&mut self, term: &Term<T>) -> Option<OpenPrompt> {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        self.sync(term);
+        let b = self.list.back().filter(|b| b.phase == Phase::Prompt)?;
+        let (rows, column) = b.input_at?;
+        let marker = self.find(b.id, Kind::Prompt)?;
+        let start = Point::new(marker.line + rows, column);
+        Some(OpenPrompt {
+            id: b.id,
+            untouched: cursor_point(term) == start,
+        })
     }
 
     fn mark<T>(&mut self, term: &mut Term<T>, id: u64, kind: Kind, p: Point) {
@@ -676,9 +722,20 @@ impl TermCore {
         self.blocks.spans(&self.term)
     }
 
+    /// The terminal goes on with a new session (reconnect), screen and
+    /// scrollback stay.
+    pub fn new_session(&mut self) {
+        self.blocks.new_session();
+    }
+
     /// Whether the shell sends integration marks.
     pub fn integrated(&self) -> bool {
         self.blocks.seen()
+    }
+
+    /// The prompt that waits for input, if there is one (see [`OpenPrompt`]).
+    pub fn open_prompt(&mut self) -> Option<OpenPrompt> {
+        self.blocks.open_prompt(&self.term)
     }
 
     /// Nonce of the snippet Rift just sent into this session.
