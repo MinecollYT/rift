@@ -146,6 +146,11 @@ fn raise_contrast(c: &mut ThemeColor, dark: bool) {
     } else {
         gpui::hsla(0., 0., 0., 0.46)
     };
+    // Selected row of the command palette, the command history and dropdowns:
+    // gpui-component's #F5F5F5 cannot be told from the light popover.
+    if !dark {
+        c.accent = rgb(0xe5e5e5).into();
+    }
     // Off switch track: same rule, the thumb (white) stays readable on it.
     c.switch = rgb(if dark { 0x808080 } else { 0x8a8a8a }).into();
 }

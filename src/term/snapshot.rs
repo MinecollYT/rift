@@ -81,6 +81,36 @@ impl Palette {
         u32::from(self.bg.r) + u32::from(self.bg.g) + u32::from(self.bg.b) < 3 * 128
     }
 
+    /// The colors of text on the default background. Campbell is made for a
+    /// dark one: on the light theme bright yellow or white text (PowerShell
+    /// colors commands that way) would all but vanish, so every ANSI color
+    /// there has a shade with at least 4.5:1. A program that sets the
+    /// background as well gets the original colors.
+    fn for_text(&self) -> Self {
+        let mut pal = self.clone();
+        if !self.is_dark() {
+            pal.ansi = [
+                rgb(0x0c0c0c),
+                rgb(0xc50f1f),
+                rgb(0x0e7a0b),
+                rgb(0x7d6500),
+                rgb(0x0037da),
+                rgb(0x881798),
+                rgb(0x1b6a9c),
+                rgb(0x5c5c5c),
+                rgb(0x6b6b6b),
+                rgb(0xc42b3a),
+                rgb(0x0d7a05),
+                rgb(0x806000),
+                rgb(0x2b62dc),
+                rgb(0xb4009e),
+                rgb(0x0f7070),
+                rgb(0x3b3b3b),
+            ];
+        }
+        pal
+    }
+
     /// xterm 256-color palette: 16 ANSI colors, 6x6x6 cube, 24 grays.
     pub fn indexed(&self, i: u8) -> Rgb {
         match i {
@@ -395,6 +425,7 @@ impl TermCore {
         let colors = content.colors;
         let selection = content.selection;
         let cursor = self.view_cursor(&content, lines);
+        let text_pal = pal.for_text();
 
         let mut rows: Vec<RowBuilder> = (0..lines).map(|_| RowBuilder::default()).collect();
         // One buffer for all cells.
@@ -415,8 +446,10 @@ impl TermCore {
             let flags = cell.flags;
 
             // Later steps win: inverse and dim, rule colors, selection, cursor.
-            let mut fg = resolve(cell.fg, colors, pal).unwrap_or(pal.fg);
             let mut bg = resolve(cell.bg, colors, pal);
+            let plain = bg.is_none() && !flags.contains(Flags::INVERSE);
+            let fg_pal = if plain { &text_pal } else { pal };
+            let mut fg = resolve(cell.fg, colors, fg_pal).unwrap_or(pal.fg);
             if flags.contains(Flags::INVERSE) {
                 (fg, bg) = (bg.unwrap_or(pal.bg), Some(fg));
             }
@@ -496,6 +529,29 @@ mod tests {
         let pal = Palette::campbell(true);
         assert_eq!(s.rows[0].runs[1].fg, pal.ansi[1]);
         assert_eq!(s.rows[0].runs[0].fg, pal.fg);
+    }
+
+    #[test]
+    fn ansi_text_is_readable_on_the_light_background() {
+        use crate::ui::style::contrast;
+        let hsla = |c: Rgb| gpui::Hsla::from(gpui::rgb(u32::from_be_bytes([0, c.r, c.g, c.b])));
+        let light = Palette::campbell(false);
+        for (i, c) in light.for_text().ansi.into_iter().enumerate() {
+            let ratio = contrast(hsla(c), gpui::rgb(0xf9f9f9).into());
+            assert!(ratio >= 4.5, "ANSI color {i}: {ratio}");
+        }
+        let mut t = TermCore::new(40, 5, 100);
+        t.feed(b"\x1b[93mA\x1b[44mB\x1b[0;7;93mC");
+        let runs = &t.snapshot(&light, false).rows[0].runs;
+        assert_eq!(runs[0].fg, light.for_text().ansi[11]);
+        // On a background of its own the color stays as it is.
+        assert_eq!(runs[1].fg, light.ansi[11]);
+        assert_eq!(
+            t.snapshot(&light, false).rows[0].bgs[1].color,
+            light.ansi[11]
+        );
+        let dark = Palette::campbell(true);
+        assert_eq!(dark.for_text(), dark);
     }
 
     #[test]
