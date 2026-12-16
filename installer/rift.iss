@@ -41,10 +41,24 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+; Rift also speaks Simplified and Traditional Chinese, but Inno Setup ships no
+; Chinese messages, so Setup is in English there.
 
 [CustomMessages]
 english.RemoveSettings=Also remove Rift settings, saved connections, passwords and keys (%1)?
 german.RemoveSettings=Auch Rift-Einstellungen, gespeicherte Verbindungen, Passwörter und Schlüssel entfernen (%1)?
+spanish.RemoveSettings=¿Eliminar también los ajustes, las conexiones guardadas, las contraseñas y las claves de Rift (%1)?
+french.RemoveSettings=Supprimer aussi les paramètres, les connexions enregistrées, les mots de passe et les clés de Rift (%1) ?
+brazilianportuguese.RemoveSettings=Remover também as configurações, as conexões salvas, as senhas e as chaves do Rift (%1)?
+russian.RemoveSettings=Удалить также настройки Rift, сохранённые подключения, пароли и ключи (%1)?
+japanese.RemoveSettings=Rift の設定、保存した接続、パスワード、キーも削除しますか (%1)?
+korean.RemoveSettings=Rift 설정, 저장된 연결, 암호, 키도 제거하시겠습니까(%1)?
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; DestName: "rift.exe"; Flags: ignoreversion
