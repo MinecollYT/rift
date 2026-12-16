@@ -199,8 +199,11 @@ pub fn typo(typed: &str, right: &str) -> Option<usize> {
     Some(d * 10 + kind + if first && !swap { 4 } else { 0 })
 }
 
-/// Like [`typo`], but for words the program itself offered: wider, still
-/// close enough that output cannot put an unrelated word there.
+/// Like [`typo`], but for subcommands the program itself offered. Those may be
+/// a little further away, and an abbreviation counts (`heroku log` for `logs`).
+/// Only a few letters may be added that way, so output cannot lead from a short
+/// word to one of its own choice. Never use this for names of hosts, images,
+/// packages or branches: there the longer name is somebody else's.
 pub fn offered(typed: &str, right: &str) -> Option<usize> {
     if typed == right {
         return None;
@@ -209,12 +212,46 @@ pub fn offered(typed: &str, right: &str) -> Option<usize> {
         return Some(score);
     }
     let n = typed.chars().count();
-    // An abbreviation (`git remote sh`) is fine, but any typo is closer.
-    if n >= 2 && right.starts_with(typed) {
+    // Any real typo is closer than an abbreviation.
+    if n >= 2
+        && let Some(rest) = right.strip_prefix(typed)
+        && rest.len() <= 4
+        && rest.bytes().all(|c| c.is_ascii_alphabetic())
+    {
         return Some(20);
     }
     let d = distance(typed, right);
     (n >= 3 && d <= 1 + n / 4).then(|| d * 10 + 5)
+}
+
+/// Whether `word` from the output can stand in for `typed` without getting
+/// another meaning. A sign that programs interpret has to be in the typed word
+/// already: `:main` and `+main` are refspecs, `nginx-` removes a package for
+/// apt, and `host:path`, `a=b` or `user@host` are more than a name.
+pub fn same_shape(typed: &str, word: &str) -> bool {
+    let first = |w: &str| w.chars().next().filter(|c| !c.is_ascii_alphanumeric());
+    clean_flag(word)
+        && first(word) == first(typed)
+        && word.ends_with('-') == typed.ends_with('-')
+        && word.contains("..") == typed.contains("..")
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c) || typed.contains(c))
+}
+
+/// A plain name for a git remote: never an address or a path.
+pub fn is_remote(word: &str) -> bool {
+    same_shape("a", word)
+}
+
+/// A plain branch name: no refspec (`a:b`, `+a`), no revision (`a..b`, `a@{1}`).
+pub fn is_branch(word: &str) -> bool {
+    same_shape("a/b", word) && !word.ends_with('/') && !word.contains("//")
+}
+
+/// A plain package name, without version, architecture or address.
+pub fn is_package(word: &str) -> bool {
+    same_shape("a+", word)
 }
 
 /// The closest of `candidates` (score, word): one, or two that are equally

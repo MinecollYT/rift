@@ -454,7 +454,7 @@ Der ähnlichste Befehl ist
 ### git de
 $ git push
 ? 128
-=> git_upstream git push --set-upstream origin feature
+=> git_upstream! git push --set-upstream origin feature
 fatal: Der aktuelle Branch feature hat keinen Upstream-Branch.
 Um den aktuellen Branch zu versenden und den Remote-Branch
 als Upstream-Branch zu setzen, benutzen Sie
@@ -477,7 +477,7 @@ error: Meinten Sie `--amend` (mit zwei Strichen)?
 ### git, push with an argument
 $ git push -v origin
 ? 128
-=> git_upstream git push --set-upstream origin feature -v
+=> git_upstream! git push --set-upstream origin feature -v
 fatal: The current branch feature has no upstream branch.
 To push the current branch and set the remote as upstream, use
 
@@ -552,7 +552,7 @@ Try 'ls --help' for more information.
 ### argparse
 $ ansible-galaxy collection isntall x
 ? 2
-=> subcommand ansible-galaxy collection install x
+=> subcommand! ansible-galaxy collection install x
 ansible-galaxy collection: error: argument COLLECTION_ACTION: invalid choice: 'isntall' (choose from 'download', 'init', 'build', 'publish', 'install', 'list', 'verify')
 ### click
 $ flask rnu

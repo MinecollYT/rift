@@ -269,7 +269,7 @@ help: find a package to install `biuld` with `cargo search cargo-biuld`
 ### bash
 $ cargo build --relase
 ? 1
-=> flag cargo build --release
+=> flag! cargo build --release
 error: unexpected argument '--relase' found
 
   tip: a similar argument exists: '--release'
@@ -482,7 +482,7 @@ LEARN MORE
 ### bash
 $ gh repo lst
 ? 1
-=> subcommand gh repo list
+=> subcommand! gh repo list
 unknown command "lst" for "gh repo"
 
 Did you mean this?
@@ -525,7 +525,7 @@ To see help text, you can run:
 ### bash
 $ aws ec2 describe-instance
 ? 252
-=> subcommand aws ec2 describe-instances
+=> subcommand! aws ec2 describe-instances
 
 aws: [ERROR]: An error occurred (ParamValidation): argument operation: Found invalid choice 'describe-instance'
 
@@ -610,7 +610,7 @@ Could not find a command registered that meets 'instal'.
 ### bash
 $ uv pip instal x
 ? 2
-=> subcommand uv pip install x
+=> subcommand! uv pip install x
 error: unrecognized subcommand 'instal'
 
   tip: some similar subcommands exist: 'list', 'uninstall', 'install'
@@ -621,7 +621,7 @@ For more information, try '--help'.
 ### bash
 $ uv snyc
 ? 2
-=> subcommand uv sync
+=> subcommand! uv sync
 error: unrecognized subcommand 'snyc'
 
   tip: a similar subcommand exists: 'sync'
@@ -632,7 +632,7 @@ For more information, try '--help'.
 ### bash
 $ uv sync --frozn
 ? 2
-=> flag uv sync --frozen
+=> flag! uv sync --frozen
 error: unexpected argument '--frozn' found
 
   tip: a similar argument exists: '--frozen'
@@ -688,7 +688,7 @@ Invalid command 'vesion'; type "help" for a list.
 ### bash
 $ git lfs pul
 ? 127
-=> subcommand git lfs pull
+=> subcommand! git lfs pull
 Error: unknown command "pul" for "git-lfs"
 
 Did you mean this?
@@ -970,7 +970,7 @@ usage: git clone [<options>] [--] <repo> [<dir>]
 ### bash
 $ git pull
 ? 1
-=> git_upstream git branch --set-upstream-to=origin/feature feature && git pull
+=> git_upstream! git branch --set-upstream-to=origin/feature feature && git pull
 There is no tracking information for the current branch.
 Please specify which branch you want to merge with.
 See git-pull(1) for details.
@@ -983,7 +983,7 @@ If you wish to set tracking information for this branch you can do so with:
 ### bash
 $ git push
 ? 128
-=> git_upstream git push --set-upstream origin feature
+=> git_upstream! git push --set-upstream origin feature
 fatal: The current branch feature has no upstream branch.
 To push the current branch and set the remote as upstream, use
 
@@ -994,7 +994,7 @@ upstream, see 'push.autoSetupRemote' in 'git help config'.
 ### bash
 $ git push
 ? 128
-=> git_push_name git push origin HEAD
+=> git_push_name! git push origin HEAD
 fatal: The upstream branch of your current branch does not match
 the name of your current branch.  To push to the upstream branch
 on the remote, use
@@ -1170,7 +1170,7 @@ fatal: not a git repository (or any of the parent directories): .git
 ### bash
 $ mvn -o pakcage
 ? 1
-=> task mvn -o package
+=> task! mvn -o package
 [INFO] Scanning for projects...
 [INFO] 
 [INFO] --------------------------------< g:a >---------------------------------

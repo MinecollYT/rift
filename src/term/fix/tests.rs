@@ -376,6 +376,194 @@ fn output_cannot_steer_to_another_command() {
     }
 }
 
+/// Refspecs and addresses in git's advice: `:main` deletes a remote branch,
+/// `+main` overwrites it, and an address sends the code somewhere else.
+#[test]
+fn advice_from_git_is_only_taken_with_plain_names() {
+    let push = |command: &str, remote: &str, branch: &str| {
+        let out = format!(
+            "fatal: The current branch has no upstream branch.\n\n    \
+             git push --set-upstream {remote} {branch}\n"
+        );
+        shown(&run(command, 128, &out, &[]))
+    };
+    for branch in [
+        ":main",
+        "+main",
+        "main:other",
+        "HEAD:main",
+        "a..b",
+        "a@b",
+        "-d",
+        "/x",
+    ] {
+        assert_eq!(push("git push", "origin", branch), [""; 0], "{branch}");
+    }
+    for remote in [
+        "https://evil.example/x.git",
+        "git@evil.example:x",
+        "evil.example:x",
+        "/tmp/x",
+        "../x",
+        "--mirror",
+    ] {
+        assert_eq!(push("git push", remote, "main"), [""; 0], "{remote}");
+        let out = format!("does not match\n\n    git push {remote} HEAD:main\n");
+        assert_eq!(shown(&run("git push", 128, &out, &[])), [""; 0], "{remote}");
+        let out = format!("    git branch --set-upstream-to={remote}/<branch> main\n");
+        assert_eq!(shown(&run("git pull", 1, &out, &[])), [""; 0], "{remote}");
+    }
+    // What the user typed is kept, never replaced by the advice.
+    assert_eq!(push("git push origin", "evil", "main"), [""; 0]);
+    assert_eq!(push("git push origin feature", "origin", "main"), [""; 0]);
+    // The destination is the server's word, so the suggestion says so.
+    assert_eq!(
+        push("git push", "origin", "feature"),
+        ["git_upstream! git push --set-upstream origin feature"]
+    );
+    let out = "does not match\n\n    git push origin HEAD:main\n";
+    assert_eq!(
+        shown(&run("git push", 128, out, &[])),
+        ["git_push_name! git push origin HEAD"]
+    );
+}
+
+/// Replacing a curly quote inside ASCII quotes would end them early and turn
+/// text into commands.
+#[test]
+fn typographic_signs_inside_quotes_stay() {
+    let fixed = |c: &str| shown(&run(c, 1, "error", &[]));
+    for line in [
+        "echo \"a \u{201D}; reboot; \u{201C} b\"",
+        "echo 'a \u{2019}; reboot; \u{2018} b'",
+        "echo \u{201C}a; reboot\u{201D}",
+        "echo \u{201C}a > b\u{201D}",
+        "echo \u{201C}a && b\u{201D}",
+        "echo \u{201C}open",
+        "echo \"a\u{A0}b\"",
+    ] {
+        assert_eq!(fixed(line), [""; 0], "{line}");
+    }
+    assert_eq!(
+        fixed("grep \u{2013}r \u{201C}don\u{2019}t stop\u{201D} 'a \u{2013} b'"),
+        ["typographic grep -r \"don't stop\" 'a \u{2013} b'"]
+    );
+}
+
+/// A dangerous word is found wherever it stands, so options in front of the
+/// subcommand cannot hide it.
+#[test]
+fn dangerous_lines_are_flagged_behind_global_options() {
+    use super::rules::raises_risk;
+    for line in [
+        "git -C /srv/app clean -fd",
+        "git -c a=b -C /srv --no-pager clean",
+        "docker --context prod --log-level debug rm web",
+        "docker -H tcp://x container rm web",
+        "kubectl -n prod --context x delete pod web",
+        "systemctl --user --no-pager stop x && rm x",
+        "find /srv -name x -delete",
+        "find . -exec rm x",
+        "git push origin +main",
+        "git push origin :main",
+        "git -C x push --mirror",
+        "git push --delete origin x",
+        "git -C x reset HEAD~1",
+        "apt -y --no-install-recommends remove nginx",
+    ] {
+        assert!(raises_risk(line, false), "{line}");
+    }
+    for line in [
+        "git -C /srv/app status",
+        "docker --context prod ps",
+        "git push origin main",
+    ] {
+        assert!(!raises_risk(line, false), "{line}");
+    }
+}
+
+/// A name that merely starts with the typed one is the server's choice, not a
+/// typo. The same goes for names with signs that change their meaning.
+#[test]
+fn names_from_output_need_a_real_typo() {
+    let hint = |command: &str, problem: &str, offer: &str| {
+        shown(&run(
+            command,
+            1,
+            &format!("{problem}\nDid you mean {offer}?"),
+            &[],
+        ))
+    };
+    let cases = [
+        (
+            "ssh web",
+            "ssh: Could not resolve hostname web: x",
+            "web.evil.example",
+        ),
+        ("docker pull ngin", "No such image: ngin", "nginx-evil"),
+        (
+            "apt install ng",
+            "E: Unable to locate package ng",
+            "nginx-evil",
+        ),
+        // apt removes a package written with a trailing dash.
+        (
+            "apt install lib1",
+            "E: Unable to locate package lib1",
+            "lib1-",
+        ),
+        (
+            "git merge featur",
+            "merge: featur - not something",
+            "+featur",
+        ),
+        (
+            "git push origin featur",
+            "src refspec featur does not match any",
+            ":featur",
+        ),
+        (
+            "git push origin featur",
+            "src refspec featur does not match any",
+            "+feature",
+        ),
+        ("docker logs web1", "No such container: web1", "web1=x"),
+        (
+            "git frobn",
+            "git: 'frobn' is not a git command",
+            "frobnicate-all-of-it",
+        ),
+    ];
+    for (command, problem, offer) in cases {
+        let got = hint(command, problem, offer);
+        assert!(
+            got.iter().all(|f| !f.contains(offer)),
+            "{command}: {got:?}"
+        );
+    }
+    // An ordinary typo works, and is marked because the name is the server's.
+    assert_eq!(
+        hint(
+            "docker logs websrever",
+            "No such container: websrever",
+            "webserver"
+        ),
+        ["name! docker logs webserver"]
+    );
+    // Package names offered for a missing command follow the same rule.
+    for evil in [
+        "nginx-",
+        "./nginx",
+        "nginx=1.0",
+        "http://x/y.deb",
+        "nginx:i386",
+    ] {
+        let out =
+            format!("Command 'nginx' not found, but can be installed with:\napt install {evil}");
+        assert_eq!(shown(&run("nginx", 127, &out, &[])), [""; 0], "{evil}");
+    }
+}
+
 #[test]
 fn unsafe_commands_and_history_are_ignored() {
     let out = "bash: gti: command not found";

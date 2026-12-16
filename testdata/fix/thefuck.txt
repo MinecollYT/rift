@@ -83,7 +83,7 @@ $ heroku log
 ### bash
 $ lein rpl --help
 ? 1
-=> subcommand lein repl --help
+=> subcommand! lein repl --help
 'rpl' is not a task. See 'lein help'.
 
 Did you mean this?
@@ -92,7 +92,7 @@ Did you mean this?
 ### bash
 $ hg branchch
 ? 255
-=> subcommand hg branch
+=> subcommand! hg branch
 hg: unknown command 'branchch'
 (did you mean one of branch, branches?)
 ### bash
@@ -136,8 +136,8 @@ No changes. Infrastructure is up-to-date.
 ### bash
 $ tsuru app-l
 ? 1
-=> subcommand tsuru app-list
-=> subcommand tsuru app-log
+=> subcommand! tsuru app-list
+=> subcommand! tsuru app-log
 tsuru: "app-l" is not a tsuru command. See "tsuru help".
 
 Did you mean?
@@ -162,7 +162,7 @@ ERROR: Environment 'zzzz' does not exist. Create it with 'mkvirtualenv zzzz'.
 ### bash
 $ yarn etil
 ? 1
-=> task yarn etl
+=> task! yarn etl
 error Command "etil" not found. Did you mean "etl"?
 ### bash
 $ yarn require lodash
@@ -194,7 +194,7 @@ Run 'go help' for usage.
 ### bash
 $ brew install giss
 ? 1
-=> package brew install gist
+=> package! brew install gist
 Warning: No available formula with the name "giss". Did you mean gist?
 ### bash
 $ brew install elasticserar
@@ -237,7 +237,7 @@ vim: command not found
 ### bash
 $ az providers
 ? 2
-=> subcommand az provider
+=> subcommand! az provider
 az: 'providers' is not in the 'az' command group. See 'az --help'.
 
 The most similar choice to 'providers' is:
@@ -245,7 +245,7 @@ The most similar choice to 'providers' is:
 ### bash
 $ az provider lis
 ? 2
-=> subcommand az provider list
+=> subcommand! az provider list
 az provider: 'lis' is not in the 'az provider' command group. See 'az provider --help'.
 
 The most similar choice to 'lis' is:
@@ -280,7 +280,7 @@ error: invalid option '-s'
 ### bash
 $ react-native satrt
 ? 1
-=> subcommand react-native start
+=> subcommand! react-native start
 Unrecognized command 'satrt'. Run "react-native --help" to see a list of all available commands. Did you mean start?
 ### bash
 $ php -s localhost:8000
@@ -321,7 +321,7 @@ wlp2s1: error fetching interface information: Device not found
 ### bash
 $ git merge lgi/feature
 ? 1
-=> name git merge lgtm/feature
+=> name! git merge lgtm/feature
 merge: lgi/feature - not something we can merge
 
 Did you mean this?

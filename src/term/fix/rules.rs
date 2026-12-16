@@ -18,8 +18,11 @@
 use std::ops::Range;
 
 use super::data::*;
-use super::parse::parse;
-use super::words::{best, clean, clean_flag, grab, hinted, offered, tail, typo};
+use super::parse::{Word, parse};
+use super::words::{
+    best, clean, clean_flag, grab, hinted, is_branch, is_package, is_remote, offered, same_shape,
+    tail, typo,
+};
 use super::{Cx, Fix};
 
 /// Every rule id there is. The tests use it to check that each rule has a
@@ -197,10 +200,18 @@ impl Cx<'_> {
 
 /// The closest word to `typed`. Words the program offered itself win over
 /// `known`, because the program knows its subcommands better than our lists.
-fn closest(typed: &str, offers: &[&str], known: &[&str]) -> Vec<String> {
+/// `distance` says how far an offered word may be away: [`offered`] for
+/// subcommands, the strict [`typo`] for everything else.
+fn closest(
+    typed: &str,
+    offers: &[&str],
+    known: &[&str],
+    distance: fn(&str, &str) -> Option<usize>,
+) -> Vec<String> {
     let offers: Vec<(usize, &str)> = offers
         .iter()
-        .filter_map(|w| Some((offered(typed, w)?, *w)))
+        .filter(|w| same_shape(typed, w))
+        .filter_map(|w| Some((distance(typed, w)?, *w)))
         .collect();
     if !offers.is_empty() {
         return best(offers);
@@ -265,8 +276,16 @@ pub fn windows_message(out: &str) -> bool {
     .any(|t| out.contains(t))
 }
 
-/// Words that make a line worth a warning, in the position of a command or
-/// its subcommand.
+/// A correction that puts `word` into the line. Marked as risky if only the
+/// output knows the word: then it is the server's choice, not the user's.
+fn put_word(rule: &'static str, command: String, word: &str, known: &[&str]) -> Fix {
+    Fix {
+        risky: !known.contains(&word),
+        ..fix(rule, command)
+    }
+}
+
+/// Words that make a line worth a warning, wherever they stand.
 const DANGER: &str = "sudo doas rm rmdir del dd shred fdisk parted reboot shutdown poweroff halt \
     kill killall pkill userdel deluser remove uninstall purge autoremove prune delete destroy \
     drop reset clear rmi Remove-Item Stop-Service Set-ExecutionPolicy swapoff umount";
@@ -281,16 +300,27 @@ pub fn raises_risk(line: &str, windows: bool) -> bool {
     parts.iter().any(|p| {
         p.sudo.is_some()
             || p.name().starts_with("mkfs")
-            || (p.name() == "git" && p.sub_text() == "clean")
-            // The command itself, its subcommand and one level below that
-            // (`docker container rm`).
-            || (p.cmd..p.words.len().min(p.cmd + 3)).any(|i| {
-                let w = &p.words[i].text;
-                has(DANGER, w.rsplit('/').next().unwrap_or(w)) && p.name() != "man"
-            })
+            // Every word counts, not only the second one: in
+            // `docker --context x rm` nothing tells that `x` is a value. A file
+            // called `delete` gets a needless warning, which does no harm.
+            || (p.name() != "man"
+                && p.words[p.cmd..].iter().any(|w| {
+                    let w = w.text.trim_start_matches('-');
+                    has(DANGER, w.rsplit('/').next().unwrap_or(w))
+                }))
             || p.words.iter().any(|w| {
                 w.text.starts_with("--force") || matches!(w.text.as_str(), "--hard" | "-rf" | "-fr")
             })
+            || (p.name() == "git"
+                && (p.arg("clean").is_some()
+                    || p.arg("push").is_some_and(|i| pushes_over(&p.words[i + 1..]))))
+    })
+}
+
+/// Whether arguments of `git push` overwrite or delete something on the remote.
+fn pushes_over(args: &[Word]) -> bool {
+    args.iter().any(|w| {
+        w.text.starts_with(['+', ':']) || matches!(w.text.as_str(), "-f" | "-d" | "--mirror")
     })
 }
 
@@ -427,7 +457,7 @@ fn not_found(cx: &Cx, i: usize) -> Found {
             found.push(fix("script", cx.put(i, &format!("{dot}{word}"))));
         } else if lower != word && known(&lower) {
             found.push(fix("case", cx.put(i, &lower)));
-        } else if let Some(latin) = other_layout(cx.line) {
+        } else if let Some(latin) = other_layout(cx.line).filter(|l| same_structure(cx, l)) {
             found.push(fix("layout", latin));
         } else {
             // What ran here before is the better guess.
@@ -479,14 +509,14 @@ fn packages(out: &str) -> Vec<(&'static str, String)> {
         let package = grab(out, pattern)
             .into_iter()
             .filter_map(|hit| hit.split_whitespace().next())
-            .find(|p| clean(p) && !p.contains('/'));
+            .find(|p| is_package(p));
         if let Some(package) = package {
             return vec![(tool, package.to_string())];
         }
     }
     // Arch: "extra/htop 3.3.0-1".
     if out.contains("may be found in the following packages")
-        && let Some(hit) = grab(out, "extra/{} ").into_iter().find(|p| clean(p))
+        && let Some(hit) = grab(out, "extra/{} ").into_iter().find(|p| is_package(p))
     {
         return vec![("sudo pacman -S", hit.to_string())];
     }
@@ -862,9 +892,9 @@ fn unknown(cx: &Cx) -> Found {
             if row.rule == "package" {
                 known.extend(SERVICES.split_whitespace());
             }
-            let found: Found = closest(typed, offers(), &known)
+            let found: Found = closest(typed, offers(), &known, typo)
                 .iter()
-                .map(|w| fix(row.rule, put(w)))
+                .map(|w| put_word(row.rule, put(w), w, &known))
                 .collect();
             if !found.is_empty() {
                 return found;
@@ -918,7 +948,7 @@ fn subcommand(cx: &Cx, i: usize, offers: &[&str]) -> Found {
         .and_then(|k| list(&k))
         .map(|l| l.split_whitespace().collect())
         .unwrap_or_default();
-    let mut words = closest(typed, offers, &known);
+    let mut words = closest(typed, offers, &known, offered);
     // `git remote ad`: the start of exactly one.
     let mut starts = known.iter().filter(|w| w.starts_with(typed));
     if words.is_empty()
@@ -931,14 +961,14 @@ fn subcommand(cx: &Cx, i: usize, offers: &[&str]) -> Found {
     // `npm buidl`: scripts need `run`.
     if words.is_empty() && matches!(cx.name(), "npm" | "pnpm") {
         let tasks: Vec<&str> = TASKS.split_whitespace().collect();
-        return closest(typed, &[], &tasks)
+        return closest(typed, &[], &tasks, typo)
             .iter()
             .map(|w| fix("npm_run", cx.put(i, &format!("run {w}"))))
             .collect();
     }
     words
         .iter()
-        .map(|w| fix("subcommand", cx.put(i, w)))
+        .map(|w| put_word("subcommand", cx.put(i, w), w, &known))
         .collect()
 }
 
@@ -1006,11 +1036,11 @@ fn flag(cx: &Cx, offers: &[&str]) -> Found {
             .filter(|w| w.starts_with('-'))
             .collect();
         let start = cx.part.words[i].start;
-        return closest(name, &offers, &known)
+        return closest(name, &offers, &known, typo)
             .iter()
             .map(|w| {
                 let range = start..start + name.len();
-                fix("flag", cx.edit(vec![(range, w.clone())]))
+                put_word("flag", cx.edit(vec![(range, w.clone())]), w, &known)
             })
             .collect();
     }
@@ -1406,17 +1436,61 @@ fn rows(cx: &Cx) -> Found {
 
 // ------------------------------------------------------------------- others
 
+/// Whether two lines have the same commands, operators and redirections. A
+/// rewrite of quotes or of the whole line must not turn text into operators or
+/// the other way round.
+fn same_structure(cx: &Cx, line: &str) -> bool {
+    parse(line, cx.windows).is_some_and(|parts| {
+        parts.len() == cx.parts.len()
+            && parts.iter().zip(cx.parts).all(|(a, b)| {
+                (a.piped, a.after_or, a.redirects) == (b.piped, b.after_or, b.redirects)
+            })
+    })
+}
+
 /// Characters a web page or word processor put into a copied command: long
-/// dashes, curly quotes and no-break spaces.
+/// dashes, curly quotes and no-break spaces. Inside quotes they are text and
+/// stay, otherwise a curly quote could end an ASCII one early.
 fn typographic(cx: &Cx) -> Found {
     let mut fixed = String::with_capacity(cx.line.len());
-    let rest = cx.line.char_indices();
+    let mut rest = cx.line.char_indices();
     let mut start = true;
-    for (at, c) in rest {
+    // The quote that is open in the new line.
+    let mut quote: Option<char> = None;
+    // It was a curly one, so a curly one ends it.
+    let mut curly = false;
+    while let Some((at, c)) = rest.next() {
+        // A pair of curly quotes becomes a pair of ASCII quotes.
+        let plain = match c {
+            '\u{201C}'..='\u{201E}' => '"',
+            '\u{2018}'..='\u{201A}' => '\'',
+            c => c,
+        };
+        if let Some(open) = quote {
+            // An apostrophe in a double-quoted text can be a straight one.
+            let shown = if plain == '"' { c } else { plain };
+            let ends = if curly { plain == open } else { c == open };
+            if ends {
+                quote = None;
+                fixed.push(open);
+            } else {
+                fixed.push(if curly { shown } else { c });
+            }
+            start = false;
+            continue;
+        }
         match c {
+            // An escaped character means itself.
+            '\\' if !cx.windows => {
+                fixed.push(c);
+                fixed.extend(rest.next().map(|(_, c)| c));
+            }
             '\u{A0}' | '\u{202F}' => fixed.push(' '),
-            '\u{201C}'..='\u{201E}' => fixed.push('"'),
-            '\u{2018}'..='\u{201A}' => fixed.push('\''),
+            _ if matches!(plain, '"' | '\'') => {
+                quote = Some(plain);
+                curly = c != plain;
+                fixed.push(plain);
+            }
             // A dash at the start of a word was `-` or `--`. One letter group
             // such as `–la` had one dash, a longer word two.
             '\u{2013}' | '\u{2014}' if start => {
@@ -1431,7 +1505,7 @@ fn typographic(cx: &Cx) -> Found {
         }
         start = c.is_whitespace();
     }
-    if fixed == cx.line || cx.out.trim().is_empty() {
+    if fixed == cx.line || cx.out.trim().is_empty() || !same_structure(cx, &fixed) {
         return Vec::new();
     }
     vec![fix("typographic", fixed)]
@@ -1478,8 +1552,11 @@ fn git(cx: &Cx) -> Found {
         "push" => {
             let advice = grab(cx.out, "git push --set-upstream {}");
             if let Some((remote, branch)) = advice.first().and_then(|a| a.split_once(' '))
-                && clean(remote)
-                && clean(branch)
+                && is_remote(remote)
+                && is_branch(branch)
+                // What the user typed stays: the advice may only add to it.
+                && operands.iter().zip([remote, branch]).all(|(&i, w)| cx.text(i) == w)
+                && operands.len() <= 2
             {
                 // Replace remote and branch, keep the other options.
                 let mut edits: Vec<_> = operands
@@ -1491,13 +1568,14 @@ fn git(cx: &Cx) -> Found {
                     .collect();
                 let end = part.words[sub].end;
                 edits.push((end..end, format!(" --set-upstream {remote} {branch}")));
-                return one(fix("git_upstream", edit_after(cx, edits)));
+                // Where the code goes is what the output says, so show that.
+                return one(risky("git_upstream", edit_after(cx, edits)));
             }
             if let Some(remote) = grab(cx.out, "git push {} HEAD:").first()
-                && clean(remote)
+                && is_remote(remote)
                 && operands.is_empty()
             {
-                return one(fix(
+                return one(risky(
                     "git_push_name",
                     cx.after(sub, &format!("{remote} HEAD")),
                 ));
@@ -1538,13 +1616,13 @@ fn git(cx: &Cx) -> Found {
                 .iter()
                 .find_map(|p| grab(cx.out, p).first().copied());
             if let (Some(remote), Some(branch)) = (advice, branch)
-                && clean(remote)
-                && clean(branch)
+                && is_remote(remote)
+                && is_branch(branch)
             {
                 let track = format!("git branch --set-upstream-to={remote}/{branch} {branch}");
                 return cx
                     .before(&track)
-                    .map(|c| fix("git_upstream", c))
+                    .map(|c| risky("git_upstream", c))
                     .into_iter()
                     .collect();
             }
@@ -1581,7 +1659,8 @@ fn git(cx: &Cx) -> Found {
                     // git complained about a later word of the message.
                     .any(|p| words.iter().skip(1).any(|w| w.text == p));
                 let bare = words.iter().all(|w| w.plain && !w.text.starts_with('-'));
-                if lost && bare {
+                // A redirection in between would end up inside the quotes.
+                if lost && bare && part.redirects == 0 {
                     let (from, to) = (words[0].start, words[words.len() - 1].end);
                     let edits = vec![(from..from, "\"".to_string()), (to..to, "\"".to_string())];
                     return one(fix("git_message", cx.edit(edits)));
@@ -1643,7 +1722,7 @@ fn git(cx: &Cx) -> Found {
     }
     if let Some(path) = grab(cx.out, "safe.directory {}").first() {
         let path = path.trim_matches('\'');
-        if path.starts_with('/') && clean(path) {
+        if path.starts_with('/') && same_shape("/", path) {
             let allow = format!("git config --global --add safe.directory {path}");
             return cx
                 .before(&allow)
@@ -2089,7 +2168,7 @@ fn paths(cx: &Cx) -> Found {
         }
         // A name used with the same command before.
         let used = cx.used_with(cx.name());
-        let found: Found = closest(typed, &[], &used)
+        let found: Found = closest(typed, &[], &used, typo)
             .iter()
             .map(|w| fix("path", cx.put(i, w)))
             .collect();
