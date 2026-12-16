@@ -426,13 +426,14 @@ impl PreviewForm {
 fn render_details(v: &Preview, cx: &App) -> Div {
     let theme = cx.theme();
     let (muted, warning) = (theme.muted_foreground, theme.warning);
+    let mono = theme.mono_font_family.clone();
     let line = |text: String| div().text_xs().text_color(warning).child(text);
     let item = |text: String| {
         div()
             .pl_2()
             .text_xs()
             .text_color(muted)
-            .font_family("monospace")
+            .font_family(mono.clone())
             .child(text)
     };
     let counts = t!(
