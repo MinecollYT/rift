@@ -48,6 +48,9 @@ const SHORTCUT_GAP: f32 = 32.;
 const MIN_W: f32 = 180.;
 /// Side button square.
 const SIDE: f32 = 24.;
+/// Side buttons a row can have at most, so that row and button index together
+/// make a unique element id.
+const MAX_SIDE: usize = 8;
 const TEXT: f32 = 14.;
 const TEXT_SMALL: f32 = 12.;
 
@@ -857,15 +860,124 @@ fn key_down(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+/// Colors of the rows of an open menu.
+#[derive(Clone, Copy)]
+struct RowColors {
+    fg: gpui::Hsla,
+    /// Icons, shortcuts and headings.
+    muted: gpui::Hsla,
+    /// Label and icon of a disabled row.
+    disabled: gpui::Hsla,
+    /// Fill of the selected row and of a hovered side button.
+    hover: gpui::Hsla,
+}
+
+impl RowColors {
+    fn new(cx: &App) -> Self {
+        let theme = cx.theme();
+        Self {
+            fg: theme.popover_foreground,
+            muted: theme.muted_foreground,
+            disabled: theme.muted_foreground.opacity(0.7),
+            hover: if dark(cx) {
+                hsla(0., 0., 1., 0.07)
+            } else {
+                hsla(0., 0., 0., 0.05)
+            },
+        }
+    }
+}
+
+/// One clickable row, entry `ix` of the open menu `o`.
+fn render_item(o: &Open, ix: usize, r: &Row, c: RowColors) -> AnyElement {
+    let selected = o.selected == Some(ix);
+    div()
+        .id(("rift-menu-item", ix))
+        .h(px(ITEM_H))
+        .flex_none()
+        .px(px(ITEM_PX))
+        .flex()
+        .items_center()
+        .gap(px(ICON_GAP))
+        .rounded(px(4.))
+        .text_size(px(TEXT))
+        .text_color(if r.disabled { c.disabled } else { c.fg })
+        .when(selected, |d| d.bg(c.hover))
+        .when(!r.disabled, |d| {
+            d.on_hover(move |hovered, window, cx| {
+                if *hovered {
+                    select(Some(ix), window, cx)
+                }
+            })
+            .on_click(move |_: &ClickEvent, window, cx| activate(ix, window, cx))
+        })
+        .when(o.has_icons, |d| d.child(icon_column(r, c)))
+        .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+        .children(r.shortcut.clone().map(|s| {
+            div()
+                .flex_none()
+                .pl(px(SHORTCUT_GAP - ICON_GAP))
+                .text_size(px(TEXT_SMALL))
+                .text_color(c.muted)
+                .child(s)
+        }))
+        .children(r.side.iter().enumerate().map(|(si, s)| {
+            let picked = selected && o.side_sel == Some(si);
+            side_button(ix * MAX_SIDE + si, s, picked, c)
+        }))
+        .into_any_element()
+}
+
+/// The check mark or icon in front of a row's label. Empty when the row has
+/// neither, so all labels of the menu start at the same place.
+fn icon_column(r: &Row, c: RowColors) -> Div {
+    let icon = if r.checked {
+        Some(Icon::new(IconName::Check))
+    } else {
+        r.icon.clone()
+    };
+    let color = match (r.disabled, r.checked) {
+        (true, _) => c.disabled,
+        (false, true) => c.fg,
+        (false, false) => c.muted,
+    };
+    div()
+        .flex_none()
+        .size(px(ICON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(icon.map(|i| i.size(px(ICON)).text_color(color)))
+}
+
+/// A small button at the right end of a row. `picked`: chosen with Left/Right,
+/// shown with a frame because the row itself already has the hover fill.
+fn side_button(id: usize, side: &Side, picked: bool, c: RowColors) -> impl IntoElement {
+    let run = side.run.clone();
+    div()
+        .id(("rift-menu-side", id))
+        .flex_none()
+        .size(px(SIDE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_color(c.muted)
+        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        .when(picked, |d| d.border_1().border_color(c.fg).text_color(c.fg))
+        .tooltip(tip(side.tooltip.clone()))
+        .on_click(move |_: &ClickEvent, window, cx| {
+            // Without this the click would also run the row's own command.
+            cx.stop_propagation();
+            close(window, cx);
+            run(window, cx);
+        })
+        .child(side.icon.clone().size(px(ICON)))
+}
+
 fn render_open(o: &Open, viewport: Size<Pixels>, cx: &App) -> AnyElement {
     let id = o.id;
-    let theme = cx.theme();
-    let (fg, muted) = (theme.popover_foreground, theme.muted_foreground);
-    let hover = if dark(cx) {
-        hsla(0., 0., 1., 0.07)
-    } else {
-        hsla(0., 0., 0., 0.05)
-    };
+    let colors = RowColors::new(cx);
     let divider = border(cx);
     let content_h = o.size.height - px(2. * BORDER);
     let rows = o.entries.iter().enumerate().map(|(ix, e)| match e {
@@ -883,91 +995,10 @@ fn render_open(o: &Open, viewport: Size<Pixels>, cx: &App) -> AnyElement {
             .items_end()
             .pb(px(4.))
             .text_size(px(TEXT_SMALL))
-            .text_color(muted)
+            .text_color(colors.muted)
             .child(l.clone())
             .into_any_element(),
-        Resolved::Item(r) => {
-            let selected = o.selected == Some(ix);
-            div()
-                .id(("rift-menu-item", ix))
-                .h(px(ITEM_H))
-                .flex_none()
-                .px(px(ITEM_PX))
-                .flex()
-                .items_center()
-                .gap(px(ICON_GAP))
-                .rounded(px(4.))
-                .text_size(px(TEXT))
-                .text_color(if r.disabled { muted.opacity(0.7) } else { fg })
-                .when(selected, |d| d.bg(hover))
-                .when(!r.disabled, |d| {
-                    d.on_hover(move |hovered, window, cx| {
-                        if *hovered {
-                            select(Some(ix), window, cx)
-                        }
-                    })
-                    .on_click(move |_: &ClickEvent, window, cx| activate(ix, window, cx))
-                })
-                .when(o.has_icons, |d| {
-                    let icon = if r.checked {
-                        Some(Icon::new(IconName::Check))
-                    } else {
-                        r.icon.clone()
-                    };
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(ICON))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .children(icon.map(|i| {
-                                i.size(px(ICON)).text_color(if r.disabled || !r.checked {
-                                    if r.disabled {
-                                        muted.opacity(0.7)
-                                    } else {
-                                        muted
-                                    }
-                                } else {
-                                    fg
-                                })
-                            })),
-                    )
-                })
-                .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
-                .children(r.shortcut.clone().map(|s| {
-                    div()
-                        .flex_none()
-                        .pl(px(SHORTCUT_GAP - ICON_GAP))
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(muted)
-                        .child(s)
-                }))
-                .children(r.side.iter().enumerate().map(|(si, s)| {
-                    let run = s.run.clone();
-                    let tip = s.tooltip.clone();
-                    let picked = selected && o.side_sel == Some(si);
-                    div()
-                        .id(("rift-menu-side", ix * 8 + si))
-                        .flex_none()
-                        .size(px(SIDE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .text_color(muted)
-                        .hover(move |d| d.bg(hover).text_color(fg))
-                        .when(picked, |d| d.border_1().border_color(fg).text_color(fg))
-                        .tooltip(move |window, cx| self::tip(tip.clone())(window, cx))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            close(window, cx);
-                            run(window, cx);
-                        })
-                        .child(s.icon.clone().size(px(ICON)))
-                }))
-                .into_any_element()
-        }
+        Resolved::Item(r) => render_item(o, ix, r, colors),
     });
     let surface = flyout(cx)
         .id("rift-menu")

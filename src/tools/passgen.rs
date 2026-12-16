@@ -1,21 +1,33 @@
-//! Password generator. Uses the OS random generator (`SysRng`); every
-//! chosen character class appears at least once (rejection sampling, so the
-//! result stays uniform over all passwords that qualify).
+//! Password generator: random characters, or a passphrase of random words.
+//!
+//! All randomness comes from the operating system (`SysRng`). A password holds
+//! at least one character of every chosen class. To get there, the generator
+//! draws whole passwords until one qualifies, instead of putting the missing
+//! characters in afterwards. That way every password that qualifies is equally
+//! likely. Results are wiped from memory when they are dropped (`Zeroizing`).
 
 use rand::RngExt as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use zeroize::Zeroizing;
 
+/// Shortest and longest password. Four is also the number of classes, so each
+/// always has room.
 pub const MIN_LEN: usize = 4;
 pub const MAX_LEN: usize = 128;
+/// Smallest and largest number of words in a passphrase.
 pub const MIN_WORDS: usize = 4;
 pub const MAX_WORDS: usize = 12;
+/// How many passwords [`generate_with`] draws at most until one holds every
+/// class. Only a guard against an endless loop: even in the worst case, four
+/// characters from four classes, about one in 16 qualifies.
+const MAX_TRIES: usize = 10_000;
 
 /// EFF short wordlist 1 (1296 words, 4 dice; CC BY 3.0, see THIRD_PARTY.md).
 /// Lines are `1111<TAB>word`.
 static WORDLIST: &str = include_str!("../../assets/wordlists/eff_short_wordlist_1.txt");
 
+/// The words of [`WORDLIST`], split up on first use.
 fn words() -> &'static [&'static str] {
     static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
@@ -31,24 +43,30 @@ fn words() -> &'static [&'static str] {
 const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGITS: &str = "0123456789";
-/// No quotes, backslash, backtick or space: those break when pasted into
-/// shells or config files.
+/// The symbols a password can hold. Quotes, backslash, backtick and space are
+/// left out, because they cause trouble when a password is pasted into a shell
+/// or a config file.
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
-/// Easy to mix up when read or typed.
+/// Characters that are easy to mix up when someone reads or types the password.
 const SIMILAR: &str = "il1Lo0OI|";
 
+/// What to generate, as set in the Tools tab. `length` and `words` are brought
+/// into the allowed range when they are used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
+    /// Number of characters. Not used for a passphrase.
     pub length: usize,
     pub lower: bool,
     pub upper: bool,
     pub digits: bool,
     pub symbols: bool,
+    /// Leaves out the characters in [`SIMILAR`].
     pub exclude_similar: bool,
-    /// Words from the EFF list instead of characters. `upper` then
-    /// capitalizes each word, `digits` adds one digit to one word; the
-    /// other classes do not apply.
+    /// Use words from the EFF list instead of characters. `upper` then starts
+    /// each word with a capital letter and `digits` adds one digit to one of
+    /// the words. The other classes have no effect.
     pub passphrase: bool,
+    /// Number of words in a passphrase.
     pub words: usize,
 }
 
@@ -68,7 +86,8 @@ impl Default for Options {
 }
 
 impl Options {
-    /// The chosen classes, each without the similar characters if wanted.
+    /// The characters of each chosen class, without the similar ones if those
+    /// are excluded.
     fn classes(&self) -> Vec<Vec<char>> {
         [
             (self.lower, LOWER),
@@ -86,17 +105,25 @@ impl Options {
         .collect()
     }
 
+    /// The length within the allowed range.
     fn length(&self) -> usize {
         self.length.clamp(MIN_LEN, MAX_LEN)
     }
 
-    /// Entropy in bits: length * log2(pool size). Requiring every class once
-    /// lowers it slightly; the difference is far below one bit for sane
-    /// lengths. 0 without any class.
+    /// The number of words within the allowed range.
+    fn word_count(&self) -> usize {
+        self.words.clamp(MIN_WORDS, MAX_WORDS)
+    }
+
+    /// How hard the password is to guess, in bits: length times log2 of the
+    /// number of possible characters (or words). That every class has to appear
+    /// rules out some passwords; this is not subtracted, because it makes
+    /// little difference at common lengths. 0 if no class is chosen.
     pub fn entropy_bits(&self) -> f64 {
         if self.passphrase {
-            let n = self.words.clamp(MIN_WORDS, MAX_WORDS) as f64;
+            let n = self.word_count() as f64;
             let digit = if self.digits {
+                // Which digit, and at which word it is.
                 10f64.log2() + n.log2()
             } else {
                 0.0
@@ -111,15 +138,16 @@ impl Options {
     }
 }
 
-/// No character class chosen.
+/// Error of [`generate`]: no character class is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoClasses;
 
-/// Generates a password with the OS random generator.
+/// Generates a password with the random generator of the operating system.
 pub fn generate(opts: &Options) -> Result<Zeroizing<String>, NoClasses> {
     generate_with(opts, &mut UnwrapErr(SysRng))
 }
 
+/// [`generate`] with the random generator given, so tests can use a fixed seed.
 pub fn generate_with<R: rand::Rng + ?Sized>(
     opts: &Options,
     rng: &mut R,
@@ -133,10 +161,12 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
     }
     let pool: Vec<char> = classes.iter().flatten().copied().collect();
     let len = opts.length();
+    // Enough room from the start: a string that grows would leave copies of the
+    // password behind in memory.
     let mut out = Zeroizing::new(String::with_capacity(len * 4));
     // With at least 4 characters and at most 4 classes this ends quickly;
     // the bound only guards against a logic error.
-    for _ in 0..10_000 {
+    for _ in 0..MAX_TRIES {
         out.clear();
         for _ in 0..len {
             out.push(pool[rng.random_range(0..pool.len())]);
@@ -151,10 +181,10 @@ pub fn generate_with<R: rand::Rng + ?Sized>(
     Ok(out)
 }
 
-/// Words joined by `-`; capitalized and with one digit if chosen.
+/// Random words joined with `-`, with capital letters and a digit if chosen.
 fn passphrase<R: rand::Rng + ?Sized>(opts: &Options, rng: &mut R) -> Zeroizing<String> {
     let list = words();
-    let n = opts.words.clamp(MIN_WORDS, MAX_WORDS);
+    let n = opts.word_count();
     let digit_at = opts.digits.then(|| rng.random_range(0..n));
     let mut out = Zeroizing::new(String::with_capacity(n * 8));
     for i in 0..n {

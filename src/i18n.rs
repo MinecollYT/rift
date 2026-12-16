@@ -1,6 +1,13 @@
-//! UI language selection on top of rust-i18n. Strings live in `locales/*.yml`.
+//! The UI language and the number formats that go with it.
+//!
+//! The texts live in `locales/en.yml` and `locales/de.yml` and are read with
+//! `rust_i18n::t!`. This file picks the language at startup and after a change
+//! in the settings ([`init`]), and it formats and parses numbers the way that
+//! language writes them. The tests below also keep the two locale files in step
+//! with each other and with the keys used in `src/`.
 
-/// Maps a Windows locale name (e.g. "de-AT") to a supported UI language code.
+/// Maps a locale name such as "de-AT" or "de" to one of the languages Rift is
+/// translated into. Every language except German gets English.
 pub fn resolve(locale_name: &str) -> &'static str {
     let lang = locale_name.split(['-', '_']).next().unwrap_or("");
     if lang.eq_ignore_ascii_case("de") {
@@ -18,6 +25,8 @@ fn system_locale_name() -> String {
     use windows_sys::Win32::Globalization::{
         GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME,
     };
+    // The call fills in a list of languages, the preferred one first. Only that
+    // one counts, so the buffer does not need room for a long list.
     let mut buf = [0u16; 256];
     let (mut count, mut len) = (0u32, buf.len() as u32);
     // SAFETY: buf is valid for `len` u16 writes; the call writes a
@@ -31,9 +40,11 @@ fn system_locale_name() -> String {
             return String::from_utf16_lossy(&first);
         }
     }
+    // No usable answer: take the user's regional format instead.
     let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
     // SAFETY: buf is valid for 85 u16 writes, matching the length passed.
     let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    // `n` counts the closing NUL, so 1 would be an empty name.
     if n > 1 {
         String::from_utf16_lossy(&buf[..n as usize - 1])
     } else {
@@ -41,13 +52,17 @@ fn system_locale_name() -> String {
     }
 }
 
+/// Rift only runs on Windows. Other targets have no language to ask for, which
+/// gives English.
 #[cfg(not(windows))]
 fn system_locale_name() -> String {
     String::new()
 }
 
-/// Sets the global UI language. `override_code` is the explicit user choice
-/// ("de" or "en"); `None` means "System" (follow the Windows user locale).
+/// Sets the language of every following `t!` call. `override_code` is the
+/// user's choice in the settings ("de" or "en"), `None` means "System" and
+/// follows the Windows display language. Texts that are already on screen
+/// change with the next render.
 pub fn init(override_code: Option<&str>) {
     let code = match override_code {
         Some(c) => resolve(c),
@@ -74,7 +89,8 @@ pub fn decimal(v: f64, places: usize) -> String {
     }
 }
 
-/// Thousands separator of the UI language ("." in German).
+/// Thousands separator of the UI language ("." in German), always the opposite
+/// of [`decimal_sep`].
 pub fn group_sep() -> &'static str {
     if decimal_sep() == "," { "." } else { "," }
 }
@@ -84,6 +100,8 @@ pub fn integer(v: i64) -> String {
     integer_with(v, group_sep())
 }
 
+/// [`integer`] with the separator given, so the grouping can be tested without
+/// changing the global language.
 fn integer_with(v: i64, sep: &str) -> String {
     let digits = v.unsigned_abs().to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
@@ -127,19 +145,21 @@ pub fn parse_number(text: &str, places: usize) -> Option<f64> {
         // The last separator is the decimal one, earlier ones group.
         match t.rfind(['.', ',']) {
             Some(i) => format!("{}.{}", t[..i].replace(['.', ','], ""), &t[i + 1..]),
+            // No separator at all, so this is a whole number already.
             None => t,
         }
     };
     t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Decimals to show for a number field stepping by `step` (0.1 -> 1).
+/// How many decimals a number field shows when its buttons step by `step`: as
+/// many as the step itself has (0.1 gives 1, 1000 gives 0).
 pub fn places_for_step(step: f64) -> usize {
     let s = step.to_string();
     s.split('.').nth(1).map_or(0, str::len)
 }
 
-/// Maps the configured language to the `init` argument (`System` -> `None`).
+/// Translates the language setting into the argument of [`init`].
 pub fn code_for(language: crate::model::Language) -> Option<&'static str> {
     use crate::model::Language;
     match language {
@@ -178,6 +198,7 @@ mod tests {
         assert_eq!(integer_with(999, "."), "999");
     }
 
+    /// The region after the language does not matter.
     #[test]
     fn system_de_maps_to_de() {
         assert_eq!(resolve("de-AT"), "de");
@@ -198,6 +219,8 @@ mod tests {
         assert_eq!(&*rust_i18n::locale(), "en");
     }
 
+    /// The top-level keys of a locale file. The files are flat, so every key
+    /// starts at the beginning of a line; indented lines continue a text.
     fn keys(file: &str) -> BTreeSet<String> {
         let text =
             std::fs::read_to_string(format!("{}/locales/{file}", env!("CARGO_MANIFEST_DIR")))

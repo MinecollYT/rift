@@ -1,23 +1,26 @@
-//! Ping: TCP connect time (works without admin) and ICMP echo through the
-//! Windows `IcmpSendEcho` API (IPv4; also without admin), plus statistics.
+//! Ping in two ways, and the statistics of a series. [`tcp`] measures how long
+//! a TCP connect takes, [`icmp`] sends a real echo request through the Windows
+//! function `IcmpSendEcho` (IPv4 only). Neither needs administrator rights.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::{Probe, tcp_probe};
 
-/// Running statistics of a ping series.
+/// Statistics of a ping series, updated with every answer.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PingStats {
     pub sent: u32,
     pub received: u32,
+    /// Shortest and longest answer time, `None` until there was an answer.
     pub min: Option<Duration>,
     pub max: Option<Duration>,
+    /// Sum of all answer times, for the average.
     total: Duration,
 }
 
 impl PingStats {
-    /// Adds one sample: `Some(rtt)` answered, `None` lost.
+    /// Counts one ping. `rtt` is the answer time, or `None` if it was lost.
     pub fn add(&mut self, rtt: Option<Duration>) {
         self.sent += 1;
         if let Some(rtt) = rtt {
@@ -28,11 +31,12 @@ impl PingStats {
         }
     }
 
+    /// Average answer time, `None` if nothing was answered.
     pub fn avg(&self) -> Option<Duration> {
         (self.received > 0).then(|| self.total / self.received)
     }
 
-    /// Lost share in percent (0 with nothing sent).
+    /// Share of lost pings in percent, 0 if none was sent.
     pub fn loss_percent(&self) -> f64 {
         if self.sent == 0 {
             return 0.0;
@@ -41,24 +45,29 @@ impl PingStats {
     }
 }
 
-/// One ping result.
+/// Result of one ping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// Answered after this long.
     Ok(Duration),
-    /// Timeout, refused (TCP) or an ICMP error status.
+    /// No usable answer.
     Lost(LostReason),
 }
 
+/// Why a ping counts as lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LostReason {
+    /// Nothing came back in time.
     Timeout,
-    /// TCP: the port refused (the host is up, the port is closed).
+    /// TCP only: the host answered that the port is closed, so it is up.
     Refused,
-    /// ICMP: destination unreachable or other error status.
+    /// ICMP only: a router or the host reported an error, such as "destination
+    /// unreachable".
     Unreachable,
 }
 
 impl Reply {
+    /// The answer time, `None` if the ping was lost.
     pub fn rtt(&self) -> Option<Duration> {
         match self {
             Reply::Ok(d) => Some(*d),
@@ -67,7 +76,8 @@ impl Reply {
     }
 }
 
-/// TCP ping: time to connect to `addr`.
+/// TCP ping: how long it takes to connect to `addr`. Works where a firewall
+/// blocks ICMP, but needs an open port.
 pub async fn tcp(addr: SocketAddr, timeout: Duration) -> Reply {
     match tcp_probe(addr, timeout).await {
         Probe::Open(d) => Reply::Ok(d),
@@ -76,12 +86,12 @@ pub async fn tcp(addr: SocketAddr, timeout: Duration) -> Reply {
     }
 }
 
-/// ICMP is not available for this address (IPv6 or not Windows).
+/// Error of [`icmp`]: ICMP cannot be used for this address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IcmpUnsupported;
 
-/// ICMP echo to an IPv4 address. Blocking; run it off the UI thread
-/// (`spawn_blocking`).
+/// Sends one ICMP echo request to an IPv4 address and waits for the answer.
+/// IPv6 is not supported. Blocks, so run it with `spawn_blocking`.
 pub fn icmp(ip: IpAddr, timeout: Duration) -> Result<Reply, IcmpUnsupported> {
     match ip {
         IpAddr::V4(v4) => imp::echo(v4, timeout),
@@ -105,7 +115,9 @@ mod imp {
     const IP_SUCCESS: u32 = 0;
     const IP_REQ_TIMED_OUT: u32 = 11010;
 
+    /// The Windows side of [`super::icmp`].
     pub fn echo(ip: Ipv4Addr, timeout: Duration) -> Result<Reply, IcmpUnsupported> {
+        // The same 32 bytes that `ping.exe` sends.
         const PAYLOAD: &[u8; 32] = b"abcdefghijklmnopqrstuvwabcdefghi";
         // Reply struct + payload + 8 bytes for an ICMP error, as documented.
         let mut buf = [0u8; size_of::<ICMP_ECHO_REPLY>() + 32 + 8 + 16];
@@ -128,6 +140,7 @@ mod imp {
                 timeout.as_millis().clamp(1, u32::MAX as u128) as u32,
             );
             IcmpCloseHandle(handle);
+            // No reply at all. Whatever the reason, it counts as a timeout.
             if n == 0 {
                 return Ok(Reply::Lost(LostReason::Timeout));
             }

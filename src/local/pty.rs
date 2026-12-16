@@ -1,23 +1,30 @@
-//! Runs a local shell on a ConPTY (`alacritty_terminal::tty`) and speaks
-//! the session protocol of the terminal view: `Connected`, `Output`, one
-//! `Closed` at the end. One thread per shell drives the PTY through
-//! `polling`, like alacritty's own event loop.
+//! Runs a local shell on a Windows pseudo console (ConPTY), with the help of
+//! `alacritty_terminal::tty`.
+//!
+//! [`start`] gives the terminal view the same pair as an SSH session does: a
+//! handle for input, resizes and closing, and a channel that delivers
+//! `Connected`, any number of `Output` and one `Closed` at the end. Each shell
+//! has a thread of its own that waits in `polling` for output, for the end of
+//! the process and for commands, like the event loop of Alacritty.
 
 use tokio::sync::mpsc;
 
 use super::Launch;
 use crate::ssh::{SessionEvent, SessionHandle};
 
-/// Starts `launch` with a console of `size` (columns, rows). Returns at once;
-/// a start failure arrives as `Closed`.
+/// Starts `launch` in a console of `size` (columns, rows) and returns at once.
+/// If the shell cannot be started, that arrives as a `Closed` event.
 pub fn start(launch: &Launch, size: (u16, u16)) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
     let (handle, commands) = crate::ssh::session::custom_handle();
+    // The limit slows a shell down that prints faster than the view can draw.
+    // Otherwise the output would pile up in memory.
     let (events, rx) = mpsc::channel(256);
     imp::spawn(launch.clone(), size, commands, events);
     (handle, rx)
 }
 
-/// Exit code as Windows tools show it: NTSTATUS-like codes in hex.
+/// An exit code the way Windows tools show it. Negative codes are NTSTATUS
+/// values such as 0xC000013A (ended with Ctrl+C) and are written in hex.
 pub fn exit_code_text(code: i32) -> String {
     if code < 0 {
         format!("0x{:08X}", code as u32)
@@ -47,32 +54,44 @@ mod imp {
     use crate::ssh::session::Command;
     use crate::ssh::{ExecError, SessionEvent};
 
+    /// Size of the buffer for output, and so the most one `Output` event holds.
     const READ_CHUNK: usize = 64 * 1024;
+    /// After the exit of a shell its output counts as complete once nothing
+    /// came for this long. See [`drain`].
     const DRAIN_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+    /// Longest time to wait for the rest of the output after the exit.
     const DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
-    /// ConPTY rejects a zero size (alacritty asserts on the result).
+    /// The console size for alacritty, limited to what ConPTY accepts. ConPTY
+    /// returns an error for a size of zero or one that does not fit into an
+    /// `i16`, and alacritty panics on that.
     fn window_size((cols, rows): (u16, u16)) -> WindowSize {
         WindowSize {
             num_cols: cols.clamp(2, i16::MAX as u16),
             num_lines: rows.clamp(1, i16::MAX as u16),
+            // Size of a character cell in pixels, which ConPTY does not use.
             cell_width: 1,
             cell_height: 1,
         }
     }
 
+    /// Translates a [`Launch`] into the options of alacritty.
     fn options(launch: &Launch) -> Options {
         let (args, escape_args) = match &launch.args {
             Args::Escaped(a) => (a.clone(), true),
             Args::Raw(a) if a.is_empty() => (Vec::new(), false),
             Args::Raw(a) => (vec![a.clone()], false),
         };
-        // Built-ins: the program is a full path; quote it like an argument.
+        // alacritty only escapes the arguments. The program of a built-in shell
+        // is a full path that can contain spaces, so it gets its quotes here. A
+        // profile brings its own, see `LocalProfile::command_line`.
         let program = if escape_args && launch.program.contains(' ') {
             format!("\"{}\"", launch.program)
         } else {
             launch.program.clone()
         };
+        // A start folder that does not exist would make the start fail. Without
+        // one the shell starts in Rift's own current folder.
         let cwd = launch
             .cwd
             .clone()
@@ -91,6 +110,8 @@ mod imp {
         }
     }
 
+    /// Starts the thread of one shell. Whatever happens, the view gets a
+    /// `Closed` event at the end, also if the thread itself cannot be started.
     pub(super) fn spawn(
         launch: Launch,
         size: (u16, u16),
@@ -111,6 +132,8 @@ mod imp {
         }
     }
 
+    /// The message for a shell that could not be started, with the program so
+    /// that a typo in a profile is easy to spot.
     fn start_failed(launch: &Launch, e: &std::io::Error) -> ConnectError {
         ConnectError::new(ErrorKind::ShellRefused, t!("local.start_failed"))
             .hint(t!("local.start_failed_hint"))
@@ -119,11 +142,12 @@ mod imp {
             .detail(t!("ssh.detail.error"), e)
     }
 
-    /// Runs the shell until it exits or the view closes it; the reason.
+    /// Runs the shell until it ends by itself or the view closes it, and
+    /// returns the reason to show. This is the body of the thread.
     fn run(
         launch: &Launch,
         size: (u16, u16),
-        mut commands: mpsc::UnboundedReceiver<Command>,
+        commands: mpsc::UnboundedReceiver<Command>,
         events: &mpsc::Sender<SessionEvent>,
     ) -> ConnectError {
         let mut pty = match tty::new(&options(launch), window_size(size), 0) {
@@ -144,47 +168,22 @@ mod imp {
             return ConnectError::by_user();
         }
 
-        // Commands arrive on a tokio channel; a small task moves them to
-        // this thread and wakes the poller.
-        let (cmd_tx, cmd_rx) = std_mpsc::channel();
-        let waker = poller.clone();
-        crate::ssh::runtime::get().spawn(async move {
-            while let Some(c) = commands.recv().await {
-                if cmd_tx.send(c).is_err() {
-                    break;
-                }
-                let _ = waker.notify();
-            }
-            // Every handle is gone: the view closed.
-            let _ = waker.notify();
-        });
-
+        let cmd_rx = forward_commands(commands, poller.clone());
         let mut buf = vec![0u8; READ_CHUNK];
+        // Input that the shell has not taken yet.
         let mut pending: Vec<u8> = Vec::new();
         let mut list = Events::with_capacity(NonZeroUsize::new(64).expect("non-zero"));
+        // Each turn sleeps until there is output, room for more input, the end
+        // of the process, or a command (see `forward_commands`).
         let reason = 'run: loop {
             list.clear();
             if let Err(e) = poller.wait(&mut list, None)
                 && e.kind() != std::io::ErrorKind::Interrupted
             {
-                break 'run ConnectError::new(ErrorKind::ConnectionLost, t!("local.io_error"))
-                    .detail(t!("ssh.detail.error"), e);
+                break 'run io_failed(e);
             }
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Command::Write(bytes)) => pending.extend_from_slice(&bytes),
-                    Ok(Command::Resize(c, r)) => pty.on_resize(window_size((c, r))),
-                    Ok(Command::Exec(_, reply)) | Ok(Command::ExecInput(_, _, reply)) => {
-                        let _ = reply.send(Err(ExecError::NotConnected));
-                    }
-                    Ok(Command::Sftp(reply)) => {
-                        let _ = reply.send(Err(ExecError::NotConnected));
-                    }
-                    Ok(Command::Close) | Err(std_mpsc::TryRecvError::Disconnected) => {
-                        break 'run ConnectError::by_user();
-                    }
-                    Err(std_mpsc::TryRecvError::Empty) => break,
-                }
+            if !take_commands(&cmd_rx, &mut pty, &mut pending) {
+                break 'run ConnectError::by_user();
             }
             for ev in list.iter() {
                 match ev.key {
@@ -206,21 +205,8 @@ mod imp {
                 }
             }
             // Input: as much as the pipe takes now, the rest when writable.
-            while !pending.is_empty() {
-                match pty.writer().write(&pending) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        pending.drain(..n);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        break 'run ConnectError::new(
-                            ErrorKind::ConnectionLost,
-                            t!("local.io_error"),
-                        )
-                        .detail(t!("ssh.detail.error"), e);
-                    }
-                }
+            if let Err(e) = write_pending(&mut pty, &mut pending) {
+                break 'run io_failed(e);
             }
             let want_write = !pending.is_empty();
             if want_write != interest.writable {
@@ -232,6 +218,78 @@ mod imp {
         // Closing the pseudo console ends the shell (and what runs in it).
         drop(pty);
         reason
+    }
+
+    /// The reason when reading, writing or waiting on the PTY itself failed.
+    fn io_failed(e: std::io::Error) -> ConnectError {
+        ConnectError::new(ErrorKind::ConnectionLost, t!("local.io_error"))
+            .detail(t!("ssh.detail.error"), e)
+    }
+
+    /// Commands arrive on a tokio channel, but the PTY thread sleeps in
+    /// `poller`. A small task moves each command to a channel that thread can
+    /// read without blocking and wakes it up. When every handle to the session
+    /// is gone (the view closed), the returned channel disconnects.
+    fn forward_commands(
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        poller: Arc<Poller>,
+    ) -> std_mpsc::Receiver<Command> {
+        let (tx, rx) = std_mpsc::channel();
+        crate::ssh::runtime::get().spawn(async move {
+            while let Some(c) = commands.recv().await {
+                if tx.send(c).is_err() {
+                    break;
+                }
+                let _ = poller.notify();
+            }
+            // Every handle is gone: the view closed. Drop the sender before
+            // the wake-up, or the thread could look too early, find the
+            // channel empty but still open and go back to sleep for good.
+            drop(tx);
+            let _ = poller.notify();
+        });
+        rx
+    }
+
+    /// Handles every command waiting in `commands`: input is appended to
+    /// `pending`, a resize goes to the console at once. `false` when the view
+    /// closed the session or is gone.
+    fn take_commands(
+        commands: &std_mpsc::Receiver<Command>,
+        pty: &mut tty::Pty,
+        pending: &mut Vec<u8>,
+    ) -> bool {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Write(bytes)) => pending.extend_from_slice(&bytes),
+                Ok(Command::Resize(c, r)) => pty.on_resize(window_size((c, r))),
+                // A local shell has no server to run extra commands or SFTP on.
+                Ok(Command::Exec(_, reply)) | Ok(Command::ExecInput(_, _, reply)) => {
+                    let _ = reply.send(Err(ExecError::NotConnected));
+                }
+                Ok(Command::Sftp(reply)) => {
+                    let _ = reply.send(Err(ExecError::NotConnected));
+                }
+                Ok(Command::Close) | Err(std_mpsc::TryRecvError::Disconnected) => return false,
+                Err(std_mpsc::TryRecvError::Empty) => return true,
+            }
+        }
+    }
+
+    /// Writes as much of `pending` as the pipe takes right now and removes it
+    /// from the buffer. What is left goes out once the pipe is writable again.
+    fn write_pending(pty: &mut tty::Pty, pending: &mut Vec<u8>) -> std::io::Result<()> {
+        while !pending.is_empty() {
+            match pty.writer().write(pending) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending.drain(..n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Reads what the shell wrote so far and sends it on. `false` when the
@@ -279,6 +337,8 @@ mod imp {
         }
     }
 
+    /// The normal end of a shell, with its exit code. Not a failure: the user
+    /// usually typed `exit`.
     fn exited(code: Option<i32>) -> ConnectError {
         let headline = match code {
             Some(c) => t!("local.exited", code = super::exit_code_text(c)),

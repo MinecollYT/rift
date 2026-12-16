@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, IntoElement, ParentElement,
     PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use super::app::Workspace;
 use super::dialogs;
-use crate::share::{self, AutoRun, FileKind, Prepared, ShareError};
+use crate::share::{self, AutoRun, FileKind, Prepared, Preview, ShareError};
 use crate::{secrets, store};
 
 /// Folder the save and open dialogs start in.
@@ -37,8 +37,6 @@ fn start_dir() -> PathBuf {
 fn notify(window: &mut Window, cx: &mut App, text: String) {
     window.push_notification(text, cx);
 }
-
-// ---------------------------------------------------------------- export
 
 struct ExportForm {
     encrypt: bool,
@@ -171,28 +169,18 @@ pub fn export(ws: Entity<Workspace>, name: String, window: &mut Window, cx: &mut
             .w(px(440.))
             .bg(cx.theme().popover)
             .child(form.clone())
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("export-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("export-ok")
-                            .primary()
-                            .label(t!("share.export_ok").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                if let Some(choice) = form.update(cx, |f, cx| f.choice(cx)) {
-                                    window.close_dialog(cx);
-                                    start(choice, window, cx);
-                                }
-                            }),
-                    ),
-            )
+            .footer(dialogs::footer(
+                "export-cancel",
+                Button::new("export-ok")
+                    .primary()
+                    .label(t!("share.export_ok").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        if let Some(choice) = form.update(cx, |f, cx| f.choice(cx)) {
+                            window.close_dialog(cx);
+                            start(choice, window, cx);
+                        }
+                    }),
+            ))
     });
 }
 
@@ -249,8 +237,6 @@ fn save_export(
         })
         .detach();
 }
-
-// ---------------------------------------------------------------- import
 
 /// "Import...": file dialog, password if the file is encrypted, preview.
 pub fn import(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
@@ -434,38 +420,42 @@ impl PreviewForm {
     }
 }
 
-impl Render for PreviewForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, warning, danger) = (theme.muted_foreground, theme.warning, theme.danger);
-        let label = t!("share.preview_name").to_string();
-        let outer = div().v_flex().gap_3().child(
-            field()
-                .label(label.clone())
-                .child(Input::new(&self.name).aria_label(label)),
-        );
-        let Some(prepared) = &self.prepared else {
-            return outer;
-        };
-        let v = &prepared.preview;
-        // Everything the profile holds scrolls as one list; name field and
-        // the opt-in box stay in view.
-        let mut body = div().v_flex().gap_3();
-        body = body.child(
-            div().text_sm().child(
-                t!(
-                    "share.preview_counts",
-                    connections = v.connections,
-                    folders = v.folders,
-                    identities = v.identities,
-                    macros = v.macros
-                )
-                .to_string(),
-            ),
-        );
-        if !v.first.is_empty() {
-            let more = v.connections.saturating_sub(v.first.len());
-            body = body.child(
+/// Everything the user should know about a profile before importing it, as one
+/// list: what it holds, the first connections, what was left out or cannot
+/// work here, and what it would run by itself.
+fn render_details(v: &Preview, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (muted, warning) = (theme.muted_foreground, theme.warning);
+    let mono = theme.mono_font_family.clone();
+    let line = |text: String| div().text_xs().text_color(warning).child(text);
+    let item = |text: String| {
+        div()
+            .pl_2()
+            .text_xs()
+            .text_color(muted)
+            .font_family(mono.clone())
+            .child(text)
+    };
+    let counts = t!(
+        "share.preview_counts",
+        connections = v.connections,
+        folders = v.folders,
+        identities = v.identities,
+        macros = v.macros
+    );
+    let more = v.connections.saturating_sub(v.first.len());
+    let warnings = [
+        (v.keys_missing, "share.warn_keys_missing"),
+        (v.key_paths_cleared, "share.warn_key_paths_cleared"),
+        (v.shortcuts_dropped, "share.warn_shortcuts_dropped"),
+        (v.secrets, "share.warn_secrets"),
+    ];
+    div()
+        .v_flex()
+        .gap_3()
+        .child(div().text_sm().child(counts.to_string()))
+        .when(!v.first.is_empty(), |d| {
+            d.child(
                 div()
                     .v_flex()
                     .gap_0p5()
@@ -476,76 +466,74 @@ impl Render for PreviewForm {
                     .when(more > 0, |d| {
                         d.child(t!("share.preview_more", count = more).to_string())
                     }),
-            );
-        }
-        let warnings = [
-            (v.keys_missing, "share.warn_keys_missing"),
-            (v.key_paths_cleared, "share.warn_key_paths_cleared"),
-            (v.shortcuts_dropped, "share.warn_shortcuts_dropped"),
-            (v.secrets, "share.warn_secrets"),
-        ];
-        let line = |text: String| div().text_xs().text_color(warning).child(text);
-        let item = |text: String| {
-            div()
-                .pl_2()
-                .text_xs()
-                .text_color(muted)
-                .font_family("monospace")
-                .child(text)
-        };
-        body = body.children(
+            )
+        })
+        .children(
             warnings
                 .into_iter()
                 .filter(|(n, _)| *n > 0)
                 .map(|(n, key)| line(t!(key, count = n).to_string())),
+        )
+        .when(!v.key_files.is_empty(), |d| {
+            d.child(line(t!("share.warn_key_files").to_string()))
+                .children(v.key_files.iter().map(|p| item(p.clone())))
+        })
+        .when(!v.auto_run.is_empty(), |d| {
+            let rows = v.auto_run.iter().map(|a| item(auto_run_text(a)));
+            d.child(line(t!("share.warn_auto_run").to_string()))
+                .child(div().v_flex().gap_0p5().children(rows))
+        })
+}
+
+/// One thing the imported profile would do without being asked, with the
+/// command it would run.
+fn auto_run_text(a: &AutoRun) -> String {
+    match a {
+        AutoRun::Startup {
+            connection,
+            command,
+        } => t!("share.auto_startup", name = connection, command = command),
+        AutoRun::Widget { title, command } => {
+            t!("share.auto_widget", name = title, command = command)
+        }
+        AutoRun::Shortcut { name, keys, text } => t!(
+            "share.auto_shortcut",
+            name = name,
+            keys = keys,
+            command = text
+        ),
+        AutoRun::Forward { connection, spec } => {
+            t!("share.auto_forward", name = connection, command = spec)
+        }
+        AutoRun::Jump { connection, via } => {
+            let via = via
+                .clone()
+                .unwrap_or_else(|| t!("share.missing_jump").to_string());
+            t!("share.auto_jump", name = connection, via = via)
+        }
+        AutoRun::AgentForward { connection } => t!("share.auto_agent_forward", name = connection),
+    }
+    .to_string()
+}
+
+impl Render for PreviewForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let label = t!("share.preview_name").to_string();
+        let outer = div().v_flex().gap_3().child(
+            field()
+                .label(label.clone())
+                .child(Input::new(&self.name).aria_label(label)),
         );
-        if !v.key_files.is_empty() {
-            body = body
-                .child(line(t!("share.warn_key_files").to_string()))
-                .children(v.key_files.iter().map(|p| item(p.clone())));
-        }
-        if !v.auto_run.is_empty() {
-            let rows = v.auto_run.iter().map(|a| {
-                let text = match a {
-                    AutoRun::Startup {
-                        connection,
-                        command,
-                    } => t!("share.auto_startup", name = connection, command = command),
-                    AutoRun::Widget { title, command } => {
-                        t!("share.auto_widget", name = title, command = command)
-                    }
-                    AutoRun::Shortcut { name, keys, text } => {
-                        t!(
-                            "share.auto_shortcut",
-                            name = name,
-                            keys = keys,
-                            command = text
-                        )
-                    }
-                    AutoRun::Forward { connection, spec } => {
-                        t!("share.auto_forward", name = connection, command = spec)
-                    }
-                    AutoRun::Jump { connection, via } => {
-                        let via = via
-                            .clone()
-                            .unwrap_or_else(|| t!("share.missing_jump").to_string());
-                        t!("share.auto_jump", name = connection, via = via)
-                    }
-                    AutoRun::AgentForward { connection } => {
-                        t!("share.auto_agent_forward", name = connection)
-                    }
-                };
-                item(text.to_string())
-            });
-            body = body
-                .child(line(t!("share.warn_auto_run").to_string()))
-                .child(div().v_flex().gap_0p5().children(rows));
-        }
+        let Some(prepared) = &self.prepared else {
+            return outer;
+        };
         // Title, name field, opt-in and buttons stay on screen.
         let max_h = (window.viewport_size().height - px(360.)).clamp(px(120.), px(420.));
-        let has_auto_run = !v.auto_run.is_empty();
+        let has_auto_run = !prepared.preview.auto_run.is_empty();
+        let body = render_details(&prepared.preview, cx);
         outer
-            .child(super::dialogs::scroll_body(
+            .child(dialogs::scroll_body(
                 "import-details",
                 &self.scroll,
                 max_h,
@@ -591,27 +579,17 @@ fn preview(ws: Entity<Workspace>, prepared: Prepared, window: &mut Window, cx: &
             .w(px(460.))
             .bg(cx.theme().popover)
             .child(form.clone())
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("import-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("import-ok")
-                            .primary()
-                            .label(t!("share.import_ok").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                if ok.update(cx, |f, cx| f.import(window, cx)) {
-                                    window.close_dialog(cx);
-                                }
-                            }),
-                    ),
-            )
+            .footer(dialogs::footer(
+                "import-cancel",
+                Button::new("import-ok")
+                    .primary()
+                    .label(t!("share.import_ok").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        if ok.update(cx, |f, cx| f.import(window, cx)) {
+                            window.close_dialog(cx);
+                        }
+                    }),
+            ))
     });
 }
 

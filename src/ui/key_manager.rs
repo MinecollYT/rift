@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, InteractiveElement as _,
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, InteractiveElement as _,
     IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
@@ -104,10 +104,14 @@ fn load_error_text(e: &LoadError) -> String {
     }
 }
 
-// ------------------------------------------------------------ unlocking
-
 /// Gets the decrypted key and the passphrase it had (`None`: unencrypted).
 type Unlocked = Rc<dyn Fn(PrivateKey, Option<Zeroizing<String>>, &mut Window, &mut App)>;
+
+/// The passphrase as the key functions take it; the buffer stays the zeroizing
+/// one.
+fn pass_str(pass: &Option<Zeroizing<String>>) -> Option<&str> {
+    pass.as_deref().map(String::as_str)
+}
 
 /// Reads the private key at `path`, asks for its passphrase if it has one
 /// (again after a wrong one), then calls `then`.
@@ -175,7 +179,7 @@ fn try_unlock(
             let t = text.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { keymgr::load_private(&t, pw.as_deref().map(String::as_str)) })
+                .spawn(async move { keymgr::load_private(&t, pass_str(&pw)) })
                 .await;
             cx.update(|window, cx| match result {
                 Ok(key) => then(key, pass, window, cx),
@@ -189,8 +193,6 @@ fn try_unlock(
         })
         .detach();
 }
-
-// ------------------------------------------------------------ conversion
 
 /// Writes `key` as `format` to `out` (private ACL), plus an OpenSSH `.pub`
 /// next to an OpenSSH output if none is there. Keeps `pass`.
@@ -261,9 +263,7 @@ pub fn convert_with_dialog(
                 let shown = out.display().to_string();
                 let result = cx
                     .background_executor()
-                    .spawn(async move {
-                        write_converted(&key, format, pass.as_deref().map(String::as_str), &out)
-                    })
+                    .spawn(async move { write_converted(&key, format, pass_str(&pass), &out) })
                     .await;
                 cx.update(|window, cx| {
                     let text = match result {
@@ -376,17 +376,12 @@ fn convert_next(
         window
             .spawn(cx, async move |cx| {
                 let o = out.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        write_converted(
-                            &key,
-                            OutFormat::OpenSsh,
-                            pass.as_deref().map(String::as_str),
-                            &o,
-                        )
-                    })
-                    .await;
+                let result =
+                    cx.background_executor()
+                        .spawn(async move {
+                            write_converted(&key, OutFormat::OpenSsh, pass_str(&pass), &o)
+                        })
+                        .await;
                 cx.update(|window, cx| {
                     let n = match result {
                         Ok(()) => converted + 1,
@@ -404,8 +399,6 @@ fn convert_next(
     });
     unlock(src, allow_network, window, cx, then);
 }
-
-// ------------------------------------------------------------ the list
 
 pub struct KeyManagerView {
     workspace: WeakEntity<Workspace>,
@@ -640,11 +633,7 @@ impl KeyManagerView {
             &ws.read(cx).config.settings.default_user,
         );
         let name = ident.name.clone();
-        let result = ws.update(cx, |ws, cx| {
-            let r = ws.edit_profile(|p| super::identities::upsert_identity(p, ident, None));
-            cx.notify();
-            r
-        });
+        let result = save_identity(&ws, ident, cx);
         let text = match result {
             Ok(()) => t!("identities.saved", name = name),
             Err(e) => t!("identities.error_save", error = e.to_string()),
@@ -659,6 +648,15 @@ fn fingerprint(e: &KeyEntry) -> String {
     e.public
         .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
         .to_string()
+}
+
+/// Adds `ident` to the profile and saves it.
+fn save_identity(ws: &Entity<Workspace>, ident: Identity, cx: &mut App) -> std::io::Result<()> {
+    ws.update(cx, |ws, cx| {
+        let r = ws.edit_profile(|p| super::identities::upsert_identity(p, ident, None));
+        cx.notify();
+        r
+    })
 }
 
 /// A key file identity for `path`.
@@ -701,8 +699,7 @@ fn rewrite(
                     } else {
                         OutFormat::OpenSsh
                     };
-                    let out =
-                        keymgr::encode_private(&key, format, pass.as_deref().map(String::as_str))?;
+                    let out = keymgr::encode_private(&key, format, pass_str(&pass))?;
                     files::write_private(&path, out.as_bytes(), true)?;
                     let pub_path = files::pub_path(&path);
                     if pub_path.exists() {
@@ -826,41 +823,64 @@ fn passphrase_dialog(
             .w(px(440.))
             .bg(cx.theme().popover)
             .child(form.clone())
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("pass-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("pass-save")
-                            .primary()
-                            .label(t!("common.save").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let Some(pass) = form2.update(cx, |f, cx| f.value(cx)) else {
-                                    return;
-                                };
-                                window.close_dialog(cx);
-                                let pass = (!pass.is_empty()).then_some(pass);
-                                rewrite(
-                                    path.clone(),
-                                    (*key).clone(),
-                                    pass,
-                                    window,
-                                    cx,
-                                    done.clone(),
-                                );
-                            }),
-                    ),
-            )
+            .footer(dialogs::footer(
+                "pass-cancel",
+                Button::new("pass-save")
+                    .primary()
+                    .label(t!("common.save").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let Some(pass) = form2.update(cx, |f, cx| f.value(cx)) else {
+                            return;
+                        };
+                        window.close_dialog(cx);
+                        let pass = (!pass.is_empty()).then_some(pass);
+                        rewrite(path.clone(), (*key).clone(), pass, window, cx, done.clone());
+                    }),
+            ))
     });
 }
 
-// ------------------------------------------------------------ generate
+/// What the generate dialog was filled in with.
+struct KeyOrder {
+    kind: KeyKind,
+    comment: String,
+    /// The private key file; the public key goes next to it as `.pub`.
+    path: PathBuf,
+    /// `None`: the key is stored without a passphrase.
+    pass: Option<Zeroizing<String>>,
+    /// Also write a PuTTY file (`.ppk`).
+    save_ppk: bool,
+    /// Also add the key to the SSH agent.
+    add_agent: bool,
+}
+
+/// The new public key, and how adding it to the agent went (`None`: not asked).
+type Generated = (PublicKey, Option<Result<(), String>>);
+
+impl KeyOrder {
+    /// Generates the key and writes its files. Slow, and it waits for the
+    /// agent, so never on the UI thread. An agent error does not fail the whole
+    /// thing: the key files are fine then.
+    fn run(self) -> anyhow::Result<Generated> {
+        let pass = pass_str(&self.pass);
+        let key = keymgr::generate(self.kind, &self.comment)?;
+        let text = keymgr::encode_private(&key, OutFormat::OpenSsh, pass)?;
+        files::write_private(&self.path, text.as_bytes(), false)?;
+        let public = key.public_key().to_openssh()? + "\n";
+        files::write_public(&files::pub_path(&self.path), &public, true)?;
+        if self.save_ppk {
+            let ppk = keymgr::encode_private(&key, OutFormat::PpkV3, pass)?;
+            let out = converted_path(&self.path, OutFormat::PpkV3);
+            files::write_private(&out, ppk.as_bytes(), false)?;
+        }
+        let agent = self.add_agent.then(|| {
+            crate::ssh::runtime::get()
+                .block_on(inventory::add_to_agent(&key))
+                .map_err(|e| format!("{e:#}"))
+        });
+        Ok((key.public_key().clone(), agent))
+    }
+}
 
 struct GenerateForm {
     kind: ChoiceSelect<KeyKind>,
@@ -970,42 +990,18 @@ impl GenerateForm {
             cx.notify();
             return false;
         }
-        let kind = self.kind(cx);
-        let comment = self.comment.read(cx).value().to_string();
-        let (save_ppk, add_agent, create_identity) =
-            (self.save_ppk, self.add_agent, self.create_identity);
+        let order = KeyOrder {
+            kind: self.kind(cx),
+            comment: self.comment.read(cx).value().to_string(),
+            path: path.clone(),
+            pass: (!pass.is_empty()).then_some(pass),
+            save_ppk: self.save_ppk,
+            add_agent: self.add_agent,
+        };
+        let create_identity = self.create_identity;
         self.busy = true;
         cx.notify();
-        let task = cx.background_spawn({
-            let path = path.clone();
-            async move {
-                let pass = (!pass.is_empty()).then_some(pass);
-                let p = pass.as_deref().map(String::as_str);
-                let key = keymgr::generate(kind, &comment)?;
-                let text = keymgr::encode_private(&key, OutFormat::OpenSsh, p)?;
-                files::write_private(&path, text.as_bytes(), false)?;
-                let public = key.public_key().to_openssh()?;
-                files::write_public(&files::pub_path(&path), &(public.clone() + "\n"), true)?;
-                if save_ppk {
-                    let ppk = keymgr::encode_private(&key, OutFormat::PpkV3, p)?;
-                    files::write_private(
-                        &converted_path(&path, OutFormat::PpkV3),
-                        ppk.as_bytes(),
-                        false,
-                    )?;
-                }
-                let agent = if add_agent {
-                    Some(
-                        crate::ssh::runtime::get()
-                            .block_on(inventory::add_to_agent(&key))
-                            .map_err(|e| format!("{e:#}")),
-                    )
-                } else {
-                    None
-                };
-                anyhow::Ok((key.public_key().clone(), agent))
-            }
-        });
+        let task = cx.background_spawn(async move { order.run() });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -1027,14 +1023,7 @@ impl GenerateForm {
                             let name = file_name(&path);
                             let user = ws.read(cx).config.settings.default_user.clone();
                             let ident = identity_for(&name, &path, &public, &user);
-                            let saved = ws.update(cx, |ws, cx| {
-                                let r = ws.edit_profile(|p| {
-                                    super::identities::upsert_identity(p, ident, None)
-                                });
-                                cx.notify();
-                                r
-                            });
-                            if let Err(e) = saved {
+                            if let Err(e) = save_identity(&ws, ident, cx) {
                                 msg.push(' ');
                                 msg.push_str(&t!("identities.error_save", error = e.to_string()));
                             }
@@ -1162,32 +1151,55 @@ pub(crate) fn generate_dialog(
                     .pr_2()
                     .child(form.clone()),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("gen-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("gen-ok")
-                            .primary()
-                            .label(t!("keys.generate").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                // The dialog closes when the key is written.
-                                f.update(cx, |f, cx| {
-                                    f.start(view.clone(), workspace.clone(), window, cx)
-                                });
-                            }),
-                    ),
-            )
+            .footer(dialogs::footer(
+                "gen-cancel",
+                Button::new("gen-ok")
+                    .primary()
+                    .label(t!("keys.generate").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        // The dialog closes when the key is written.
+                        f.update(cx, |f, cx| {
+                            f.start(view.clone(), workspace.clone(), window, cx)
+                        });
+                    }),
+            ))
     });
 }
 
-// ------------------------------------------------------------ copy to server
+/// Adds `key` to `authorized_keys` on the server of `handle` and reports the
+/// result; `label` names the server in the message.
+fn install_on(
+    label: String,
+    handle: SessionHandle,
+    key: PublicKey,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::ssh::runtime::get().block_on(keymgr::copy_id::install(&handle, &key))
+                })
+                .await;
+            cx.update(|window, cx| {
+                use keymgr::copy_id::Installed;
+                let text = match result {
+                    Ok(Installed::Added) => {
+                        t!("keys.copy_id_added", server = label)
+                    }
+                    Ok(Installed::AlreadyThere) => {
+                        t!("keys.copy_id_present", server = label)
+                    }
+                    Err(e) => t!("keys.copy_id_failed", server = label, error = e.to_string()),
+                };
+                notify(window, cx, text.to_string());
+            })
+            .ok();
+        })
+        .detach();
+}
 
 fn copy_to_server_dialog(public: PublicKey, window: &mut Window, cx: &mut App) {
     let sessions = live_sessions(cx);
@@ -1227,64 +1239,22 @@ fn copy_to_server_dialog(public: PublicKey, window: &mut Window, cx: &mut App) {
                             .child(Select::new(&select)),
                     ),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("copyid-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("copyid-ok")
-                            .primary()
-                            .label(t!("keys.copy_id").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let ix = select2.read(cx).selected_value().copied().unwrap_or(0);
-                                let Some((label, handle)) = sessions.get(ix).cloned() else {
-                                    return;
-                                };
-                                window.close_dialog(cx);
-                                let key = public.clone();
-                                window
-                                    .spawn(cx, async move |cx| {
-                                        let result = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                crate::ssh::runtime::get().block_on(
-                                                    keymgr::copy_id::install(&handle, &key),
-                                                )
-                                            })
-                                            .await;
-                                        cx.update(|window, cx| {
-                                            use keymgr::copy_id::Installed;
-                                            let text = match result {
-                                                Ok(Installed::Added) => {
-                                                    t!("keys.copy_id_added", server = label)
-                                                }
-                                                Ok(Installed::AlreadyThere) => {
-                                                    t!("keys.copy_id_present", server = label)
-                                                }
-                                                Err(e) => t!(
-                                                    "keys.copy_id_failed",
-                                                    server = label,
-                                                    error = e.to_string()
-                                                ),
-                                            };
-                                            notify(window, cx, text.to_string());
-                                        })
-                                        .ok();
-                                    })
-                                    .detach();
-                            }),
-                    ),
-            )
+            .footer(dialogs::footer(
+                "copyid-cancel",
+                Button::new("copyid-ok")
+                    .primary()
+                    .label(t!("keys.copy_id").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let ix = select2.read(cx).selected_value().copied().unwrap_or(0);
+                        let Some((label, handle)) = sessions.get(ix).cloned() else {
+                            return;
+                        };
+                        window.close_dialog(cx);
+                        install_on(label, handle, public.clone(), window, cx);
+                    }),
+            ))
     });
 }
-
-// ------------------------------------------------------------ render
 
 fn format_label(kind: &FileKind) -> String {
     match kind {
@@ -1300,19 +1270,11 @@ fn format_label(kind: &FileKind) -> String {
 }
 
 impl KeyManagerView {
-    fn details(&self, e: &KeyEntry, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let mono = theme.mono_font_family.clone();
-        let info = keymgr::info(&e.public);
-        let line = |label: String, value: String| {
-            div()
-                .h_flex()
-                .gap_2()
-                .text_xs()
-                .child(div().w(px(120.)).flex_none().text_color(muted).child(label))
-                .child(div().flex_1().min_w_0().child(value))
-        };
+    /// The buttons under the details of `e`. What they offer depends on the
+    /// files: a key known only by its public half can be exported and copied,
+    /// everything else needs the private key file. `comment`: the key's comment
+    /// now, offered for editing.
+    fn action_buttons(&self, e: &KeyEntry, comment: String, cx: &mut Context<Self>) -> Div {
         let fp = fingerprint(e);
         let private = e.private_file().map(|f| (f.path.clone(), f.kind.clone()));
         let mut actions = div().h_flex().flex_wrap().gap_2().pt_1();
@@ -1321,14 +1283,12 @@ impl KeyManagerView {
                 .small()
                 .label(label)
         };
-        {
-            let text = keymgr::to_rfc4716(&e.public);
-            actions = actions.child(button("rfc", t!("keys.copy_rfc4716").to_string()).on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.copy_text(text.clone(), window, cx)
-                }),
-            ));
-        }
+        let text = keymgr::to_rfc4716(&e.public);
+        actions = actions.child(button("rfc", t!("keys.copy_rfc4716").to_string()).on_click(
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.copy_text(text.clone(), window, cx)
+            }),
+        ));
         for (id, rfc, label) in [
             ("savepub", false, t!("keys.save_public")),
             ("saverfc", true, t!("keys.save_rfc4716")),
@@ -1342,7 +1302,7 @@ impl KeyManagerView {
                 },
             )));
         }
-        if let Some((path, kind)) = private.clone() {
+        if let Some((path, kind)) = private {
             let is_ppk = matches!(kind, FileKind::Private { format, .. } if format.is_ppk());
             let is_pem = matches!(
                 kind,
@@ -1378,7 +1338,7 @@ impl KeyManagerView {
                         },
                     )),
                 );
-                let (p, c) = (path.clone(), info.comment.clone());
+                let (p, c) = (path.clone(), comment);
                 actions = actions.child(
                     button("comment", t!("keys.change_comment").to_string()).on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
@@ -1409,17 +1369,27 @@ impl KeyManagerView {
                 );
             }
         }
-        {
-            let public = e.public.clone();
-            actions = actions.child(
-                button("copyid", t!("keys.copy_id_button").to_string()).on_click(
-                    move |_: &ClickEvent, window, cx| {
-                        copy_to_server_dialog(public.clone(), window, cx)
-                    },
-                ),
-            );
-        }
+        let public = e.public.clone();
+        actions.child(
+            button("copyid", t!("keys.copy_id_button").to_string()).on_click(
+                move |_: &ClickEvent, window, cx| copy_to_server_dialog(public.clone(), window, cx),
+            ),
+        )
+    }
 
+    fn details(&self, e: &KeyEntry, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let info = keymgr::info(&e.public);
+        let line = |label: String, value: String| {
+            div()
+                .h_flex()
+                .gap_2()
+                .text_xs()
+                .child(div().w(px(120.)).flex_none().text_color(muted).child(label))
+                .child(div().flex_1().min_w_0().child(value))
+        };
         let bits = if info.bits > 0 {
             format!("{} {}", info.kind, info.bits)
         } else {
@@ -1494,8 +1464,112 @@ impl KeyManagerView {
                             .child(info.openssh.clone()),
                     ),
             )
-            .child(actions)
+            .child(self.action_buttons(e, info.comment, cx))
             .into_any_element()
+    }
+
+    /// Key `ix` of the list: name, type and fingerprint, where it is used, the
+    /// copy and the details button, and the details while they are open.
+    fn render_row(
+        &self,
+        ix: usize,
+        e: &KeyEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let surf = super::style::surfaces(cx);
+        let muted = cx.theme().muted_foreground;
+        let fp = fingerprint(e);
+        let info = keymgr::info(&e.public);
+        let open = self.expanded.as_deref() == Some(fp.as_str());
+        let mut tags: Vec<String> = e.files.iter().take(2).map(|f| file_name(&f.path)).collect();
+        if e.in_agent {
+            tags.push(t!("keys.in_agent").to_string());
+        }
+        if !e.used_by.is_empty() {
+            tags.push(match e.used_by.len() {
+                1 => t!("keys.used_by_one").to_string(),
+                n => t!("keys.used_by_count", count = n).to_string(),
+            });
+        }
+        let summary = format!("{} {} · {}", info.kind, info.bits, info.sha256);
+        let toggle_fp = fp.clone();
+        let line = info.openssh.clone();
+        let label = if open {
+            t!("keys.hide_details")
+        } else {
+            t!("keys.show_details")
+        }
+        .to_string();
+        div()
+            .v_flex()
+            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+            .child(
+                div()
+                    .id(("key-row", ix))
+                    .h_flex()
+                    .min_h(px(56.))
+                    .gap_4()
+                    .px_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(20.))
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(RiftIcon::KeyRound).text_color(muted)),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_medium().truncate().child(e.title()))
+                            .child(div().text_xs().text_color(muted).truncate().child(summary))
+                            .when(!tags.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(tags.join(" · ")),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(("key-copy", ix))
+                            .small()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .tooltip(t!("identities.copy_public").to_string())
+                            .accessibility_label(t!("identities.copy_public").to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.copy_text(line.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("key-more", ix))
+                            .small()
+                            .ghost()
+                            .icon(if open {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .tooltip(label.clone())
+                            .accessibility_label(label)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.expanded =
+                                    if this.expanded.as_deref() == Some(toggle_fp.as_str()) {
+                                        None
+                                    } else {
+                                        Some(toggle_fp.clone())
+                                    };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(open, |d| d.child(self.details(e, cx)))
     }
 }
 
@@ -1508,111 +1582,11 @@ impl Render for KeyManagerView {
         let surf = super::style::surfaces(cx);
         let muted = cx.theme().muted_foreground;
         let entries = self.entries.clone().unwrap_or_default();
-        let mut rows = Vec::new();
-        for (ix, e) in entries.iter().enumerate() {
-            let fp = fingerprint(e);
-            let info = keymgr::info(&e.public);
-            let open = self.expanded.as_deref() == Some(fp.as_str());
-            let mut tags: Vec<String> =
-                e.files.iter().take(2).map(|f| file_name(&f.path)).collect();
-            if e.in_agent {
-                tags.push(t!("keys.in_agent").to_string());
-            }
-            if !e.used_by.is_empty() {
-                tags.push(match e.used_by.len() {
-                    1 => t!("keys.used_by_one").to_string(),
-                    n => t!("keys.used_by_count", count = n).to_string(),
-                });
-            }
-            let summary = format!("{} {} · {}", info.kind, info.bits, info.sha256);
-            let toggle_fp = fp.clone();
-            let line = info.openssh.clone();
-            let label = if open {
-                t!("keys.hide_details")
-            } else {
-                t!("keys.show_details")
-            }
-            .to_string();
-            rows.push(
-                div()
-                    .v_flex()
-                    .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                    .child(
-                        div()
-                            .id(("key-row", ix))
-                            .h_flex()
-                            .min_h(px(56.))
-                            .gap_4()
-                            .px_4()
-                            .py_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(20.))
-                                    .flex()
-                                    .justify_center()
-                                    .child(Icon::new(RiftIcon::KeyRound).text_color(muted)),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div().text_sm().font_medium().truncate().child(e.title()),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(muted).truncate().child(summary),
-                                    )
-                                    .when(!tags.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(tags.join(" · ")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Button::new(("key-copy", ix))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Copy)
-                                    .tooltip(t!("identities.copy_public").to_string())
-                                    .accessibility_label(t!("identities.copy_public").to_string())
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.copy_text(line.clone(), window, cx)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                Button::new(("key-more", ix))
-                                    .small()
-                                    .ghost()
-                                    .icon(if open {
-                                        IconName::ChevronUp
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .tooltip(label.clone())
-                                    .accessibility_label(label)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.expanded = if this.expanded.as_deref()
-                                            == Some(toggle_fp.as_str())
-                                        {
-                                            None
-                                        } else {
-                                            Some(toggle_fp.clone())
-                                        };
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(open, |d| d.child(self.details(e, cx))),
-            );
-        }
+        let rows: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, e)| self.render_row(ix, e, cx))
+            .collect();
 
         let view = cx.entity().downgrade();
         let workspace = self.workspace.clone();

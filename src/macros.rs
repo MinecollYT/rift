@@ -1,11 +1,17 @@
-//! Macros: saved text snippets typed into a terminal. Pure logic here
-//! (which macros a session sees, placeholder expansion, the bytes sent,
-//! shortcut clashes); the dialogs live in `ui::macros`.
+//! Macros: saved pieces of text that Rift types into a terminal. This file has
+//! the logic without any UI: which macros a session offers, how placeholders
+//! are filled in, which bytes are sent and which shortcuts collide. The editor
+//! and the dialogs before a run are in `ui::macros`; `ui::app` runs them.
 //!
-//! Placeholders: `{host}`, `{port}`, `{user}`, `{name}` (connection name),
-//! `{input:Label}` (asked once before sending, one dialog for all inputs).
-//! `{{` and `}}` are literal braces. Anything else in braces stays as typed
-//! (the editor warns about it).
+//! Placeholders are `{host}`, `{port}`, `{user}`, `{name}` (the name of the
+//! connection) and `{input:Label}`, which asks for a value before the macro
+//! runs (one dialog for all inputs). `{{` and `}}` stand for the braces
+//! themselves. Anything else in braces is sent as typed, because shell and awk
+//! code is full of braces; the editor only warns about it.
+//!
+//! A run goes [`inputs`], [`sent_bytes`], [`needs_confirm`], and if that is
+//! true [`preview`] and [`sent_lines`] for the dialog. The dialog shows the
+//! final bytes and not the macro text, so nothing is sent that was not shown.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -14,19 +20,21 @@ use uuid::Uuid;
 use crate::keymap;
 use crate::model::{Action, Macro, Profile};
 
-/// Where a macro is stored.
+/// Where a macro is stored, which also decides who sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
+    /// Only sessions of this connection.
     Connection(Uuid),
+    /// All connections in this folder and its subfolders.
     Folder(Uuid),
+    /// Every session of the profile.
     Global,
 }
 
-/// The macros a session of connection `conn` offers, in list order: the
-/// connection's own, then its folder's (nearest folder first, up the tree),
-/// then the global ones. `None` (no connection, e.g. no terminal focused)
-/// gives the global ones only. A folder cycle (hand-edited file) stops the
-/// walk.
+/// The macros a session of connection `conn` offers, in the order of the list:
+/// the connection's own, those of its folder and the folders above it (nearest
+/// first), then the global ones. `None` means there is no connection, for
+/// example in a local shell, and gives only the global ones.
 pub fn for_connection(p: &Profile, conn: Option<Uuid>) -> Vec<(Scope, &Macro)> {
     let mut out: Vec<(Scope, &Macro)> = Vec::new();
     if let Some(c) = conn.and_then(|id| p.connections.iter().find(|c| c.id == id)) {
@@ -34,6 +42,7 @@ pub fn for_connection(p: &Profile, conn: Option<Uuid>) -> Vec<(Scope, &Macro)> {
         let mut seen = HashSet::new();
         let mut cur = c.folder;
         while let Some(id) = cur {
+            // A cycle of folders, possible in a file edited by hand.
             if !seen.insert(id) {
                 break;
             }
@@ -48,7 +57,7 @@ pub fn for_connection(p: &Profile, conn: Option<Uuid>) -> Vec<(Scope, &Macro)> {
     out
 }
 
-/// Values for the fixed placeholders.
+/// The values of the session that the fixed placeholders stand for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Vars {
     pub host: String,
@@ -57,25 +66,31 @@ pub struct Vars {
     pub name: String,
 }
 
-/// One part of a macro text.
+/// One piece of a parsed macro text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
+    /// Sent as it is.
     Text(String),
+    /// A fixed placeholder, one of [`VARS`].
     Var(&'static str),
+    /// `{input:Label}` with its label.
     Input(String),
 }
 
+/// Names of the fixed placeholders. [`expand`] has a case for each.
 const VARS: [&str; 4] = ["host", "port", "user", "name"];
 
-/// Splits `text` into literal text, placeholders and inputs. Unknown
-/// placeholders (and a `{` without a closing `}`) stay literal text and
-/// are listed in the second value.
+/// Splits `text` into literal text, fixed placeholders and inputs. The second
+/// value lists what looked like a placeholder but is none, including a `{` that
+/// is never closed. Those parts stay in the literal text.
 fn parse(text: &str) -> (Vec<Part>, Vec<String>) {
     let mut parts = Vec::new();
     let mut unknown = Vec::new();
     let mut lit = String::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
+        // Escaped braces come first, otherwise `{{` would look like the start
+        // of a placeholder.
         if rest.starts_with("{{") {
             lit.push('{');
             rest = &rest[2..];
@@ -87,17 +102,7 @@ fn parse(text: &str) -> (Vec<Part>, Vec<String>) {
             let end = rest[1..].find(['}', '{', '\n']).map(|i| i + 1);
             match end.filter(|&i| rest.as_bytes()[i] == b'}') {
                 Some(end) => {
-                    let inner = &rest[1..end];
-                    let part = if let Some(v) = VARS.iter().find(|v| **v == inner) {
-                        Some(Part::Var(v))
-                    } else {
-                        inner
-                            .strip_prefix("input:")
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .map(|l| Part::Input(l.to_string()))
-                    };
-                    match part {
+                    match placeholder(&rest[1..end]) {
                         Some(part) => {
                             if !lit.is_empty() {
                                 parts.push(Part::Text(std::mem::take(&mut lit)));
@@ -129,8 +134,21 @@ fn parse(text: &str) -> (Vec<Part>, Vec<String>) {
     (parts, unknown)
 }
 
-/// Placeholders in `text` that are not known (shown as a warning in the
-/// editor; they are sent as typed).
+/// The placeholder whose text between the braces is `inner`, `None` if there is
+/// no such placeholder. Names are case-sensitive.
+fn placeholder(inner: &str) -> Option<Part> {
+    if let Some(v) = VARS.iter().find(|v| **v == inner) {
+        return Some(Part::Var(v));
+    }
+    inner
+        .strip_prefix("input:")
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| Part::Input(l.to_string()))
+}
+
+/// The unknown placeholders in `text`, each once, for the warning in the
+/// editor.
 pub fn unknown_placeholders(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     parse(text)
@@ -140,7 +158,8 @@ pub fn unknown_placeholders(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Labels of the `{input:...}` fields, each once, in order of appearance.
+/// Labels of the `{input:...}` placeholders, each once and in order of
+/// appearance. Two inputs with the same label share one field and value.
 pub fn inputs(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     parse(text)
@@ -153,8 +172,8 @@ pub fn inputs(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// `text` with the placeholders filled in. An input without a value
-/// becomes empty.
+/// `text` with every placeholder filled in. `inputs` maps a label to the value
+/// the user entered; a missing value counts as empty.
 pub fn expand(text: &str, vars: &Vars, inputs: &HashMap<String, String>) -> String {
     let mut out = String::new();
     for part in parse(text).0 {
@@ -170,25 +189,29 @@ pub fn expand(text: &str, vars: &Vars, inputs: &HashMap<String, String>) -> Stri
     out
 }
 
-/// True if running `mac` first shows the final bytes and waits for "Run":
-/// the macro asks for it, or its text or any of the bytes about to be
-/// `sent` hold hidden characters (see [`is_hidden`]), which could make a
-/// macro (from an imported profile, say) do something else than it shows.
-/// Asked after the `{input:...}` values, so what is shown is what is sent.
+/// Whether Rift must show the final bytes and wait for "Run" before it sends
+/// them. That is the case if the macro asks for it, and always if its text or
+/// the bytes in `sent` hold hidden characters (see [`is_hidden`]): they could
+/// make a macro, for example one from an imported profile, do something else
+/// than its text seems to say.
+///
+/// `sent` has one entry per target terminal and must be built after the inputs
+/// were filled in, because they can bring in hidden characters too.
 pub fn needs_confirm(mac: &Macro, sent: &[Vec<u8>]) -> bool {
     // Tab and line breaks are ordinary macro text.
     let hidden = |t: &str| t.chars().any(|c| !matches!(c, '\t' | '\n') && is_hidden(c));
     mac.confirm || hidden(&mac.text) || sent.iter().any(|b| hidden(&String::from_utf8_lossy(b)))
 }
 
-/// The bytes `mac` types into a session with `vars`: [`expand`], then
-/// [`to_bytes`]. The send path and the confirmation both use this.
+/// The bytes `mac` types into the session described by `vars`. Sending and the
+/// confirmation both use this function, so they cannot differ.
 pub fn sent_bytes(mac: &Macro, vars: &Vars, inputs: &HashMap<String, String>) -> Vec<u8> {
     to_bytes(&expand(&mac.text, vars, inputs), mac.enter)
 }
 
-/// What the run confirmation shows: the bytes per target (name, bytes),
-/// targets that get the same bytes grouped, in order of first appearance.
+/// Groups the targets of a run for the confirmation. `targets` are the names of
+/// the terminals with the bytes for each; terminals that get the same bytes
+/// share one entry, in order of first appearance.
 pub fn preview(targets: &[(String, Vec<u8>)]) -> Vec<(Vec<String>, Vec<u8>)> {
     let mut out: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
     for (name, b) in targets {
@@ -200,14 +223,16 @@ pub fn preview(targets: &[(String, Vec<u8>)]) -> Vec<(Vec<String>, Vec<u8>)> {
     out
 }
 
-/// A character the terminal acts on or that does not show as itself:
-/// control characters (C0 except CR, DEL, C1; CR is Enter and splits the
-/// preview lines) and invisible or direction-changing Unicode. Tab counts
-/// for display but alone does not force the confirmation.
+/// Whether the terminal acts on `c` or a reader cannot see it: control
+/// characters and Unicode characters that are invisible or change the direction
+/// of text. CR is left out, because it is the Enter that ends a preview line.
+/// Tab counts, so that the preview shows it, but [`needs_confirm`] ignores it.
 pub fn is_hidden(c: char) -> bool {
     (c.is_control() && c != '\r')
         || matches!(
             c,
+            // Soft hyphen, joiners, fillers, direction marks and overrides,
+            // variation selectors, the byte order mark and tag characters.
             '\u{00ad}'
                 | '\u{034f}'
                 | '\u{061c}'
@@ -228,8 +253,8 @@ pub fn is_hidden(c: char) -> bool {
         )
 }
 
-/// The visible stand-in for a hidden character: `\x1b` for C0 and DEL,
-/// `\t` for Tab, `<U+202E>` for the rest.
+/// What the preview shows for a hidden character: `\t` for Tab, `\x1b` style
+/// for the other ASCII control characters, `<U+202E>` style for the rest.
 fn escape_char(c: char) -> String {
     match c {
         '\t' => "\\t".to_string(),
@@ -238,70 +263,88 @@ fn escape_char(c: char) -> String {
     }
 }
 
-/// One run of a preview line: `raw` is exactly what is sent, `shown` what
-/// the dialog prints. `special` runs (hidden characters, trailing spaces)
-/// are highlighted.
+/// A run of characters in a line of the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seg {
+    /// The characters as they are sent.
     pub raw: String,
+    /// What the dialog prints for them.
     pub shown: String,
+    /// `shown` differs from `raw`, so the dialog highlights it. This covers
+    /// hidden characters and the spaces at the end of a line.
     pub special: bool,
 }
 
-/// A preview line; `enter` = an Enter (CR) is typed after it.
+/// A line of the preview.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub segs: Vec<Seg>,
+    /// Enter is pressed after this line, so the shell runs it.
     pub enter: bool,
 }
 
-/// Splits sent bytes into the lines the shell sees: every CR is an Enter.
-/// Hidden characters become visible escapes, trailing spaces show as `·`.
-/// Joining every `raw` (plus CR after `enter` lines) gives `bytes` back.
+/// Splits the bytes of a run into lines the way the shell sees them, where
+/// every CR is an Enter. Joining all `raw` texts, with a CR after each line
+/// that has `enter` set, gives the sent text again, so the preview leaves
+/// nothing out.
 pub fn sent_lines(bytes: &[u8]) -> Vec<Line> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = Vec::new();
     let mut parts = text.split('\r').peekable();
     while let Some(part) = parts.next() {
         let enter = parts.peek().is_some();
+        // The text ended with Enter; what follows it is not another line.
         if !enter && part.is_empty() {
             break;
         }
-        let body = part.trim_end_matches(' ');
-        let mut segs: Vec<Seg> = Vec::new();
-        for c in body.chars() {
-            let special = is_hidden(c);
-            let shown = if special {
-                escape_char(c)
-            } else {
-                c.to_string()
-            };
-            match segs.last_mut() {
-                Some(s) if s.special == special && !special => {
-                    s.raw.push(c);
-                    s.shown.push_str(&shown);
-                }
-                _ => segs.push(Seg {
-                    raw: c.to_string(),
-                    shown,
-                    special,
-                }),
-            }
-        }
-        let trailing = part.len() - body.len();
-        if trailing > 0 {
-            segs.push(Seg {
-                raw: " ".repeat(trailing),
-                shown: "\u{00b7}".repeat(trailing),
-                special: true,
-            });
-        }
-        lines.push(Line { segs, enter });
+        lines.push(Line {
+            segs: line_segs(part),
+            enter,
+        });
     }
     lines
 }
 
-/// True if a preview holds hidden characters (the dialog warns).
+/// The runs of one preview line (`line` holds no CR). Ordinary characters are
+/// collected into one run; every hidden character gets a run of its own, and
+/// all trailing spaces share one.
+fn line_segs(line: &str) -> Vec<Seg> {
+    let body = line.trim_end_matches(' ');
+    let mut segs: Vec<Seg> = Vec::new();
+    for c in body.chars() {
+        if is_hidden(c) {
+            segs.push(Seg {
+                raw: c.to_string(),
+                shown: escape_char(c),
+                special: true,
+            });
+            continue;
+        }
+        match segs.last_mut() {
+            Some(s) if !s.special => {
+                s.raw.push(c);
+                s.shown.push(c);
+            }
+            _ => segs.push(Seg {
+                raw: c.to_string(),
+                shown: c.to_string(),
+                special: false,
+            }),
+        }
+    }
+    let trailing = line.len() - body.len();
+    if trailing > 0 {
+        segs.push(Seg {
+            raw: " ".repeat(trailing),
+            shown: "\u{00b7}".repeat(trailing),
+            special: true,
+        });
+    }
+    segs
+}
+
+/// Whether the preview holds hidden characters, which gets a warning in the
+/// dialog. Spaces at the end of a line are highlighted but do not count.
 pub fn has_hidden(lines: &[Line]) -> bool {
     lines
         .iter()
@@ -309,9 +352,9 @@ pub fn has_hidden(lines: &[Line]) -> bool {
         .any(|s| s.special && s.raw.chars().any(is_hidden))
 }
 
-/// The bytes sent for an expanded macro text: typed line by line, each
-/// line break as Enter (CR), like typing it, not as a bracketed paste.
-/// `enter` adds a final Enter.
+/// Turns the expanded text into the bytes of someone typing it: every line
+/// break becomes Enter (CR), and `enter` adds one at the end. This is not a
+/// bracketed paste, so the shell runs each line as it arrives.
 pub fn to_bytes(text: &str, enter: bool) -> Vec<u8> {
     let mut out = text.replace("\r\n", "\n").replace('\n', "\r");
     if enter {
@@ -320,21 +363,22 @@ pub fn to_bytes(text: &str, enter: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Lower-cased strokes of a binding, whitespace collapsed.
+/// The single key strokes of a binding such as `ctrl-k ctrl-m`, in lower case.
 fn strokes(keys: &str) -> Vec<String> {
     keys.split_whitespace().map(str::to_lowercase).collect()
 }
 
-/// True if two bindings are the same or one starts the other (GPUI then
-/// waits for more keys and one of them never fires as expected).
+/// Whether two bindings get in each other's way: they are equal, or one is the
+/// beginning of the other. In the second case GPUI waits for the rest of the
+/// longer one after the shorter was pressed.
 pub fn bindings_clash(a: &str, b: &str) -> bool {
     let (a, b) = (strokes(a), strokes(b));
     !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
 }
 
-/// What a macro shortcut collides with: Rift actions of the effective
-/// keymap, and names of `others` (macros shown in the same list) that use
-/// the same or a prefix-clashing shortcut.
+/// What the shortcut `keys` collides with: the Rift actions of the current
+/// `keymap`, and the names of those macros in `others` that use it or a binding
+/// that clashes with it.
 pub fn shortcut_clashes(
     keys: &str,
     keymap: &BTreeMap<Action, Option<String>>,
@@ -357,8 +401,10 @@ pub fn shortcut_clashes(
     (actions, macros)
 }
 
-/// Every distinct macro shortcut in the profile, normalized, sorted. These
-/// are bound as keys; which macro runs is decided when the key is pressed.
+/// Every macro shortcut in the profile once, in lower case and sorted. The app
+/// binds these keys; which macro one of them runs is only decided when it is
+/// pressed, with [`by_shortcut`] and the macros of the focused terminal.
+/// Shortcuts GPUI cannot parse are left out.
 pub fn shortcuts(p: &Profile) -> Vec<String> {
     let all = p
         .macros
@@ -375,7 +421,9 @@ pub fn shortcuts(p: &Profile) -> Vec<String> {
     keys
 }
 
-/// The first macro of `list` bound to `keys` (normalized compare).
+/// The first macro in `list` (from [`for_connection`]) that is bound to `keys`.
+/// Because of the order of that list, a connection's own macro wins over one of
+/// its folder, and that over a global one.
 pub fn by_shortcut<'a>(list: &[(Scope, &'a Macro)], keys: &str) -> Option<&'a Macro> {
     let want = strokes(keys);
     list.iter()

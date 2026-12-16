@@ -293,6 +293,108 @@ impl IdentitiesView {
         .detach();
         cx.notify();
     }
+
+    /// Row of identity `ix` in `profile`: icon, name, how it logs in and who
+    /// uses it, then the action buttons.
+    fn render_row(
+        profile: &Profile,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let surf = super::style::surfaces(cx);
+        let muted = cx.theme().muted_foreground;
+        let ident = &profile.identities[ix];
+        let button = |id: &'static str, icon: Icon, key: &str| {
+            let text = t!(key).to_string();
+            Button::new((id, ix))
+                .small()
+                .ghost()
+                .icon(icon)
+                .tooltip(text.clone())
+                .accessibility_label(text)
+        };
+        let id = ident.id;
+        let login = &ident.login;
+        let icon = match login.auth {
+            Auth::Password { .. } => Icon::new(RiftIcon::Lock),
+            Auth::Key { .. } => Icon::new(RiftIcon::KeyRound),
+            Auth::Agent => Icon::new(IconName::Bot),
+        };
+        let user = if login.username.is_empty() {
+            t!("identities.user_asked").to_string()
+        } else {
+            login.username.clone()
+        };
+        let users = profile.users_of(id).count();
+        let detail = format!(
+            "{user} · {} · {}",
+            auth_label(&login.auth),
+            t!("identities.used_by", count = users)
+        );
+        let summary: Option<SharedString> = login
+            .public_key
+            .as_deref()
+            .and_then(public_key_summary)
+            .map(Into::into);
+        div()
+            .id(("identity", ix))
+            .h_flex()
+            .min_h(px(64.))
+            .gap_4()
+            .px_4()
+            .py_2p5()
+            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(20.))
+                    .flex()
+                    .justify_center()
+                    .child(icon.text_color(muted)),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_medium().child(ident.name.clone()))
+                    .child(div().text_xs().text_color(muted).truncate().child(detail))
+                    .children(
+                        summary.map(|s| div().text_xs().text_color(muted).truncate().child(s)),
+                    ),
+            )
+            // Password identities have no public key to copy.
+            .children(login.public_key.is_some().then(|| {
+                button(
+                    "copy-pub",
+                    Icon::new(IconName::Copy),
+                    "identities.copy_public",
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.copy_public(id, cx)))
+            }))
+            .child(
+                button("edit", Icon::new(RiftIcon::Pencil), "identities.edit").on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.edit_identity(id, window, cx)
+                    }),
+                ),
+            )
+            .child(
+                button(
+                    "duplicate",
+                    Icon::new(RiftIcon::CopyPlus),
+                    "identities.duplicate",
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.duplicate(id, cx))),
+            )
+            .child(
+                button("delete", Icon::new(IconName::Delete), "common.delete").on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.ask_delete(id, window, cx)
+                    }),
+                ),
+            )
+    }
 }
 
 impl Render for IdentitiesView {
@@ -301,106 +403,9 @@ impl Render for IdentitiesView {
         let surf = super::style::surfaces(cx);
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let profile = self.profile(cx).cloned().unwrap_or_default();
-
-        let rows = profile.identities.iter().enumerate().map(|(ix, ident)| {
-            let id = ident.id;
-            let login = &ident.login;
-            let icon = match login.auth {
-                Auth::Password { .. } => Icon::new(RiftIcon::Lock),
-                Auth::Key { .. } => Icon::new(RiftIcon::KeyRound),
-                Auth::Agent => Icon::new(IconName::Bot),
-            };
-            let user = if login.username.is_empty() {
-                t!("identities.user_asked").to_string()
-            } else {
-                login.username.clone()
-            };
-            let users = profile.users_of(id).count();
-            let detail = format!(
-                "{user} · {} · {}",
-                auth_label(&login.auth),
-                t!("identities.used_by", count = users)
-            );
-            let summary: Option<SharedString> = login
-                .public_key
-                .as_deref()
-                .and_then(public_key_summary)
-                .map(Into::into);
-            div()
-                .id(("identity", ix))
-                .h_flex()
-                .min_h(px(64.))
-                .gap_4()
-                .px_4()
-                .py_2p5()
-                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(20.))
-                        .flex()
-                        .justify_center()
-                        .child(icon.text_color(muted)),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().font_medium().child(ident.name.clone()))
-                        .child(div().text_xs().text_color(muted).truncate().child(detail))
-                        .children(
-                            summary.map(|s| div().text_xs().text_color(muted).truncate().child(s)),
-                        ),
-                )
-                // Password identities have no public key to copy.
-                .children(login.public_key.is_some().then(|| {
-                    Button::new(("copy-pub", ix))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Copy)
-                        .tooltip(t!("identities.copy_public").to_string())
-                        .accessibility_label(t!("identities.copy_public").to_string())
-                        .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_public(id, cx)
-                            }),
-                        )
-                }))
-                .child(
-                    Button::new(("edit", ix))
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(RiftIcon::Pencil))
-                        .tooltip(t!("identities.edit").to_string())
-                        .accessibility_label(t!("identities.edit").to_string())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.edit_identity(id, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new(("duplicate", ix))
-                        .small()
-                        .ghost()
-                        .icon(Icon::new(RiftIcon::CopyPlus))
-                        .tooltip(t!("identities.duplicate").to_string())
-                        .accessibility_label(t!("identities.duplicate").to_string())
-                        .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.duplicate(id, cx)),
-                        ),
-                )
-                .child(
-                    Button::new(("delete", ix))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Delete)
-                        .tooltip(t!("common.delete").to_string())
-                        .accessibility_label(t!("common.delete").to_string())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.ask_delete(id, window, cx)
-                        })),
-                )
-        });
+        let rows: Vec<_> = (0..profile.identities.len())
+            .map(|ix| Self::render_row(&profile, ix, cx))
+            .collect();
 
         // Embedded in the settings page, which provides title and scrolling.
         div()
@@ -502,29 +507,18 @@ impl IdentityEditor {
                         .pr_2()
                         .child(editor.clone()),
                 )
-                .footer(
-                    div()
-                        .h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("identity-cancel")
-                                .label(t!("common.cancel").to_string())
-                                .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("identity-save")
-                                .primary()
-                                .label(t!("common.save").to_string())
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    let done = save_editor
-                                        .update(cx, |e, cx| e.save(&on_save, window, cx));
-                                    if done {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                )
+                .footer(dialogs::footer(
+                    "identity-cancel",
+                    Button::new("identity-save")
+                        .primary()
+                        .label(t!("common.save").to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            let done = save_editor.update(cx, |e, cx| e.save(&on_save, window, cx));
+                            if done {
+                                window.close_dialog(cx);
+                            }
+                        }),
+                ))
         });
     }
 

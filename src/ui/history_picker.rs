@@ -14,6 +14,7 @@ use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 
+use super::palette::{key_hint, list_max_h};
 use crate::term::history::{self, Entry};
 
 /// What happens with the picked command; `run` = Shift+Enter.
@@ -66,7 +67,6 @@ impl Render for HistoryPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let on_confirm = this.clone();
-        let max_h = (window.viewport_size().height - px(240.)).clamp(px(160.), px(420.));
         let session = self.session;
         Command::new(&self.state)
             .filterable(false)
@@ -74,7 +74,7 @@ impl Render for HistoryPicker {
             .large()
             .placeholder(t!("history.placeholder").to_string())
             .aria_label(t!("history.title").to_string())
-            .max_h(max_h)
+            .max_h(list_max_h(window))
             .items(self.shown.iter().map(|e| item(e, e.session == session)))
             .on_query(move |query, _, cx| {
                 this.update(cx, |p, cx| p.set_query(query, cx)).ok();
@@ -94,16 +94,7 @@ impl Render for HistoryPicker {
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("history.empty").to_string())
             })
-            .footer(|_, _, cx| {
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("history.hint").to_string())
-            })
+            .footer(|_, _, cx| key_hint(t!("history.hint").to_string(), cx))
     }
 }
 

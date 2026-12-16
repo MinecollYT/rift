@@ -15,26 +15,18 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 #[cfg(windows)]
-pub use windows::animations_enabled;
-#[cfg(windows)]
-pub use windows::apply_backdrop;
-#[cfg(windows)]
-pub use windows::beep;
-#[cfg(windows)]
-pub use windows::font_family_installed;
-#[cfg(windows)]
-pub use windows::local_time;
-#[cfg(windows)]
-pub use windows::process_age;
-#[cfg(windows)]
-pub use windows::set_dark_backdrop;
-#[cfg(windows)]
 pub use windows::{
-    hello_available, hello_verify, hide_cursor, input_idle_time, session_locked, window_handle,
+    animations_enabled, apply_backdrop, beep, font_family_installed, hello_available, hello_verify,
+    hide_cursor, input_idle_time, local_time, process_age, session_locked, set_dark_backdrop,
+    window_handle,
 };
 
 /// A file with this name next to `rift.exe` switches on portable mode.
 pub const PORTABLE_MARKER: &str = "rift.portable";
+
+/// Registry key under which PuTTY and WinSCP store their default settings. It
+/// sits next to the saved sessions but is not a session itself.
+const DEFAULT_SETTINGS_KEY: &str = "Default%20Settings";
 
 /// Folder that holds `config.toml` and `profiles\`.
 ///
@@ -115,7 +107,7 @@ pub fn mobaxterm_ini() -> Option<PathBuf> {
 /// `WinSCP.exe`.
 pub fn winscp_sessions() -> io::Result<Vec<crate::import::WinscpSession>> {
     let reg = sys::read_winscp_sessions(sys::WINSCP_SESSIONS_KEY)?;
-    if reg.iter().any(|s| s.key != "Default%20Settings") {
+    if reg.iter().any(|s| s.key != DEFAULT_SETTINGS_KEY) {
         return Ok(reg);
     }
     match winscp_ini() {
@@ -171,13 +163,13 @@ pub fn import_sources_found() -> Vec<crate::import::Source> {
     if ssh_config_path().is_file() {
         out.push(Source::SshConfig);
     }
-    if putty_sessions().is_ok_and(|s| s.iter().any(|s| s.key != "Default%20Settings")) {
+    if putty_sessions().is_ok_and(|s| s.iter().any(|s| s.key != DEFAULT_SETTINGS_KEY)) {
         out.push(Source::Putty);
     }
     if mobaxterm_ini().is_some() {
         out.push(Source::MobaXterm);
     }
-    if winscp_sessions().is_ok_and(|s| s.iter().any(|s| s.key != "Default%20Settings")) {
+    if winscp_sessions().is_ok_and(|s| s.iter().any(|s| s.key != DEFAULT_SETTINGS_KEY)) {
         out.push(Source::WinScp);
     }
     if xpipe_storage().is_some() {

@@ -30,7 +30,8 @@ fn piece(kind: WidgetKind) -> &'static str {
         }
         WidgetKind::Disks => {
             "echo @@rift:mounts; cat /proc/mounts; \
-             echo @@rift:df; timeout 5 df -P 2>/dev/null || df -P 2>/dev/null; "
+             echo @@rift:df; timeout 5 df -P 2>/dev/null || \
+             case $? in 124|143) ;; *) df -P 2>/dev/null ;; esac; "
         }
     }
 }
@@ -382,26 +383,10 @@ pub struct Tracker {
 impl Tracker {
     /// Takes a sample that read `fetched`; values of other kinds stay.
     pub fn push(&mut self, sample: Sample, fetched: &[WidgetKind], at: Instant) -> Stats {
-        let s = &mut self.stats;
         for kind in fetched {
+            let s = &mut self.stats;
             match kind {
-                WidgetKind::Cpu => {
-                    let Some(b) = sample.cpu else { continue };
-                    if let Some(a) = self.last_cpu.replace(b)
-                        && b.total > a.total
-                        && b.idle >= a.idle
-                    {
-                        // The share stays when the counters went back.
-                        let busy = (b.total - a.total).saturating_sub(b.idle - a.idle);
-                        let c = (busy as f64 * 100.0 / (b.total - a.total) as f64) as f32;
-                        if self.history.len() == HISTORY {
-                            self.history.pop_front();
-                        }
-                        self.history.push_back(c);
-                        s.cpu = Some(c);
-                        s.cpu_history = self.history.iter().copied().collect();
-                    }
-                }
+                WidgetKind::Cpu => self.push_cpu(sample.cpu),
                 WidgetKind::Memory => s.mem = sample.mem,
                 WidgetKind::Load => s.load = sample.load,
                 WidgetKind::Disks => s.disks.clone_from(&sample.disks),
@@ -411,40 +396,64 @@ impl Tracker {
                     s.kernel.clone_from(&sample.kernel);
                 }
                 WidgetKind::Network => {
-                    let prev = self.last_net.take();
-                    let secs = prev
-                        .as_ref()
-                        .map(|(t, _)| at.saturating_duration_since(*t).as_secs_f64())
-                        .filter(|s| *s > 0.0);
-                    s.net = sample
-                        .net
-                        .iter()
-                        .filter(|n| {
-                            n.name != "lo" && !n.name.starts_with("veth") && n.rx + n.tx > 0
-                        })
-                        .map(|n| {
-                            let before = prev
-                                .as_ref()
-                                .and_then(|(_, p)| p.iter().find(|o| o.name == n.name));
-                            let rate = match (before, secs) {
-                                // A counter that went back (reset, wrap) has no rate.
-                                (Some(o), Some(s)) if n.rx >= o.rx && n.tx >= o.tx => {
-                                    Some(((n.rx - o.rx) as f64 / s, (n.tx - o.tx) as f64 / s))
-                                }
-                                _ => None,
-                            };
-                            NetRate {
-                                name: n.name.clone(),
-                                rate,
-                            }
-                        })
-                        .collect();
+                    s.net = net_rates(&sample.net, self.last_net.as_ref(), at);
                     self.last_net = Some((at, sample.net.clone()));
                 }
             }
         }
         self.stats.clone()
     }
+
+    /// Turns the CPU counters into the busy share since the last read and adds
+    /// it to the sparkline. The shown share stays as it is when there is
+    /// nothing to compare with, or when the counters went back or stood still.
+    fn push_cpu(&mut self, read: Option<CpuTimes>) {
+        let Some(b) = read else { return };
+        let Some(a) = self.last_cpu.replace(b) else {
+            return;
+        };
+        if b.total <= a.total || b.idle < a.idle {
+            return;
+        }
+        let busy = (b.total - a.total).saturating_sub(b.idle - a.idle);
+        let share = (busy as f64 * 100.0 / (b.total - a.total) as f64) as f32;
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(share);
+        self.stats.cpu = Some(share);
+        self.stats.cpu_history = self.history.iter().copied().collect();
+    }
+}
+
+/// Rates of the interfaces worth showing, from the counters `now` read at `at`
+/// and the read before. Left out are the loopback, the `veth` ends of container
+/// networks and interfaces that never carried a byte.
+fn net_rates(
+    now: &[NetCounters],
+    before: Option<&(Instant, Vec<NetCounters>)>,
+    at: Instant,
+) -> Vec<NetRate> {
+    let secs = before
+        .map(|(t, _)| at.saturating_duration_since(*t).as_secs_f64())
+        .filter(|s| *s > 0.0);
+    now.iter()
+        .filter(|n| n.name != "lo" && !n.name.starts_with("veth") && n.rx + n.tx > 0)
+        .map(|n| {
+            let old = before.and_then(|(_, list)| list.iter().find(|o| o.name == n.name));
+            let rate = match (old, secs) {
+                // A counter that went back (reset, wrap) has no rate.
+                (Some(o), Some(s)) if n.rx >= o.rx && n.tx >= o.tx => {
+                    Some(((n.rx - o.rx) as f64 / s, (n.tx - o.tx) as f64 / s))
+                }
+                _ => None,
+            };
+            NetRate {
+                name: n.name.clone(),
+                rate,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -494,6 +503,18 @@ mod tests {
         // The /proc check and the end marker are always there.
         assert!(s.contains("@@rift:unsupported") && s.contains("@@rift:end"));
         assert!(snippet(&[]).contains("@@rift:end"));
+    }
+
+    /// A `df` that hangs on a dead network mount must not be started a second
+    /// time without the limit. 124 is the exit code of GNU `timeout`, 143 that
+    /// of BusyBox versions that pass on the SIGTERM.
+    #[test]
+    fn hung_df_is_not_run_again() {
+        let s = snippet(&[WidgetKind::Disks]);
+        let (limited, fallback) = s.split_once("timeout 5 df -P").unwrap();
+        assert!(!limited.contains("df -P"));
+        let (guard, _) = fallback.split_once("df -P").unwrap();
+        assert!(guard.contains("case $? in 124|143) ;; *)"), "{s}");
     }
 
     #[test]

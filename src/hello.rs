@@ -1,14 +1,20 @@
-//! Windows Hello lock for saved secrets (`Settings::hello_required`).
+//! Windows Hello lock for saved secrets (the setting `hello_required`).
 //!
-//! [`check`] is the one gate: `secrets::get` and `key_cache::get` call it
-//! before they hand out a saved secret or an unlocked key. Locked, it shows
-//! one Windows Hello prompt and blocks until the user answers, so it must
-//! never run on the UI thread. Verified, Rift stays unlocked until the PC was
-//! idle for `hello_idle_minutes`, Windows was locked or the PC slept.
+//! [`check`] is the gate. `secrets::get` and `key_cache::get` call it before
+//! they hand out a saved secret or an unlocked key. If Rift is locked, the gate
+//! shows one Windows Hello prompt and blocks until the user has answered, so it
+//! must never run on the UI thread. After a successful check Rift stays
+//! unlocked until the PC was idle for `hello_idle_minutes`, Windows was locked
+//! or the PC went to sleep. A small thread, the watcher, looks for these three
+//! while Rift is unlocked.
 //!
-//! This guards against someone using Rift at the unlocked PC. It does not
-//! guard against a program running as the user: the secrets themselves stay
-//! readable in Credential Manager without Hello.
+//! The lock is meant for someone who sits down at the unlocked PC. It does not
+//! stop a program that runs as the same user, because such a program can read
+//! the secrets from Credential Manager without Rift.
+//!
+//! [`LockState`] holds the rules, [`Gate`] adds the prompt and the threads, and
+//! the functions at the end of the file work on the one gate of the app. The
+//! split lets the tests run with a fake prompt and a fake clock.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -22,22 +28,31 @@ use crate::model::Settings;
 
 /// How often the watcher looks at idle time, session lock and sleep.
 const POLL: Duration = Duration::from_secs(5);
-/// A wall clock jump this much longer than [`POLL`] means the PC slept.
+/// If the clock moved this much further than [`POLL`] between two looks, the PC
+/// was asleep. Less than that can be a busy system.
 const SLEEP_SLACK: Duration = Duration::from_secs(30);
+/// How long the prompt of `hello_on_start` waits, so that the main window,
+/// which owns the dialog, is on screen before it.
+const START_PROMPT_DELAY: Duration = Duration::from_millis(300);
 
+/// The Hello settings in the form the gate needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
+    /// The gate only asks if this is set, otherwise it lets everyone pass.
     pub required: bool,
-    /// Locked again after this long without activity.
+    /// Rift locks itself after this long without activity.
     pub idle: Duration,
 }
 
 impl Policy {
+    /// Hello switched off. The gate starts like this until [`apply`] ran.
     pub const OFF: Self = Self {
         required: false,
         idle: Duration::from_secs(15 * 60),
     };
 
+    /// Reads the policy from the settings. The minutes are limited to the range
+    /// the settings page allows, because `config.toml` can hold any number.
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             required: s.hello_required,
@@ -46,17 +61,20 @@ impl Policy {
     }
 }
 
-/// Answer of one Hello prompt.
+/// The answer to one Hello prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Verified,
+    /// The user closed the dialog.
     Cancelled,
-    /// Not set up, busy, too many attempts or an API error.
+    /// Hello is not set up or busy, there were too many attempts, or Windows
+    /// reported an error. The text is for the user.
     Failed(String),
 }
 
-/// Why the gate kept a secret back. Travels inside `anyhow::Error` from
-/// `secrets::get`; callers find it with `downcast_ref`.
+/// Why the gate kept a secret back. `secrets::get` returns it inside an
+/// `anyhow::Error`; callers that treat a cancelled prompt differently find it
+/// with `downcast_ref`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Denied {
     Cancelled,
@@ -74,30 +92,38 @@ impl fmt::Display for Denied {
 
 impl std::error::Error for Denied {}
 
-/// Shows the Hello prompt and waits for the answer.
+/// Shows the Hello prompt and blocks until the answer is there. The app uses
+/// [`SystemVerifier`], the tests a script of answers.
 pub trait Verifier: Send + Sync {
     fn verify(&self, message: &str) -> Verdict;
 }
 
-/// What the watcher saw since its last look.
+/// What the watcher found out about the PC since its last look.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observation {
-    /// Time since the last keyboard or mouse input on the PC.
+    /// Time since the last keyboard or mouse input anywhere in this Windows
+    /// session, not only in Rift. `None` if Windows did not say.
     pub idle: Option<Duration>,
-    /// Wall clock time since the last look (much more than [`POLL`]: slept).
+    /// How far the clock on the wall moved since the last look. A gap much
+    /// longer than [`POLL`] means that the PC slept.
     pub wall_gap: Duration,
+    /// The Windows lock screen is shown.
     pub session_locked: bool,
 }
 
-/// The lock without prompts or clocks: every call gets `now`.
+/// The rules of the lock without prompts and without a clock. Every method gets
+/// the current time from outside.
 #[derive(Debug)]
 struct LockState {
     policy: Policy,
-    /// Last verification or activity while unlocked; `None` = locked.
+    /// Time of the last verification or activity while unlocked. `None` means
+    /// locked.
     active: Option<Instant>,
-    /// Counts finished prompts; with `last` it lets callers that waited
-    /// behind a prompt take its answer instead of asking again.
+    /// Number of prompts that were answered. A caller that had to wait behind
+    /// someone else's prompt sees here that there is a fresh answer in `last`,
+    /// and takes that instead of asking the user a second time.
     prompts: u64,
+    /// Why the last prompt failed, `None` if it was successful.
     last: Option<Denied>,
 }
 
@@ -111,6 +137,8 @@ impl LockState {
         }
     }
 
+    /// Whether a secret may be handed out: Hello is off, or there was activity
+    /// within the idle time.
     fn open(&self, now: Instant) -> bool {
         !self.policy.required
             || self
@@ -118,7 +146,9 @@ impl LockState {
                 .is_some_and(|t| now.saturating_duration_since(t) < self.policy.idle)
     }
 
-    /// Activity at `at` keeps an open lock open; an expired one locks.
+    /// Reports activity at `at`, which extends the time Rift stays unlocked. If
+    /// the idle time had already passed, this locks instead: late activity must
+    /// not open the lock again.
     fn touch(&mut self, now: Instant, at: Instant) {
         if !self.open(now) {
             self.active = None;
@@ -127,21 +157,44 @@ impl LockState {
         }
     }
 
+    /// Whether a caller may pass. Passing counts as activity, so the idle time
+    /// starts again.
+    fn pass(&mut self, now: Instant) -> bool {
+        let open = self.open(now);
+        if open {
+            self.touch(now, now);
+        }
+        open
+    }
+
+    /// Whether the watcher has something to do: Hello is on and Rift is
+    /// unlocked. Unlike [`Self::open`] this is false while Hello is off.
+    fn needs_watching(&self, now: Instant) -> bool {
+        self.policy.required && self.open(now)
+    }
+
+    /// Locks until the next successful prompt.
     fn lock(&mut self) {
         self.active = None;
     }
 }
 
+/// Where the gate gets the time from. `Instant::now` outside of tests.
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+/// Something the gate calls without knowing what it does.
 type Hook = Box<dyn Fn() + Send + Sync>;
 
+/// The lock together with the prompt that opens it. All methods can be called
+/// from several threads at once.
 pub struct Gate {
+    /// Only held for a moment, never while a prompt is shown.
     state: Mutex<LockState>,
-    /// Held while a prompt is shown: one dialog at a time.
+    /// Held while a prompt is shown, so that there is only one dialog at a
+    /// time.
     prompt: Mutex<()>,
     verifier: Box<dyn Verifier>,
     clock: Clock,
-    /// Runs after every successful verification (starts the watcher).
+    /// Called after each verification that unlocked Rift. Starts the watcher.
     on_unlock: Hook,
 }
 
@@ -156,10 +209,14 @@ impl Gate {
         }
     }
 
+    /// The lock state. A panic in another thread does not matter here, because
+    /// no method leaves the state half changed.
     fn state(&self) -> MutexGuard<'_, LockState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Applies new settings. Switching Hello off also forgets the verification,
+    /// so that switching it on later needs a new one.
     pub fn set_policy(&self, policy: Policy) {
         let watch = {
             let mut s = self.state();
@@ -167,40 +224,49 @@ impl Gate {
                 s.lock();
             }
             s.policy = policy;
-            // Just switched on after `confirm`: unlocked, so watch it.
-            policy.required && s.active.is_some() && s.open((self.clock)())
+            // The settings page asks with `confirm` before it switches Hello
+            // on. `ask` started no watcher then, because Hello was still off.
+            s.needs_watching((self.clock)())
         };
         if watch {
             (self.on_unlock)();
         }
     }
 
-    pub fn is_open(&self) -> bool {
+    /// See [`LockState::needs_watching`].
+    fn needs_watching(&self) -> bool {
+        self.state().needs_watching((self.clock)())
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
         self.state().open((self.clock)())
     }
 
-    /// Ok when Hello is off or Rift is unlocked; otherwise prompts once
-    /// (blocking) and unlocks on success.
+    /// Returns `Ok` at once if Hello is off or Rift is unlocked. Otherwise it
+    /// shows a prompt, blocks until the user has answered, and unlocks on
+    /// success. Calls that arrive while a prompt is open wait for it and get
+    /// the same answer.
     pub fn check(&self) -> Result<(), Denied> {
         let seen = {
             let mut s = self.state();
-            let now = (self.clock)();
-            if s.open(now) {
-                s.touch(now, now);
+            if s.pass((self.clock)()) {
                 return Ok(());
             }
             s.lock();
             s.prompts
         };
         let _one = self.prompt.lock().unwrap_or_else(|e| e.into_inner());
+        // Another call may have unlocked Rift while this one waited for the
+        // prompt, so look again.
         {
             let mut s = self.state();
-            let now = (self.clock)();
-            if s.open(now) {
-                s.touch(now, now);
+            if s.pass((self.clock)()) {
                 return Ok(());
             }
-            // A prompt finished while this call waited: same answer.
+            // A prompt ended without success while this call waited. Asking
+            // again would show one dialog per waiting connection to a user
+            // who just cancelled.
             if s.prompts != seen
                 && let Some(denied) = s.last.clone()
             {
@@ -214,14 +280,15 @@ impl Gate {
         }
     }
 
-    /// Prompts now, whatever the state (switching the setting on or off).
-    /// Success also unlocks.
+    /// Shows a prompt even if Rift is unlocked. The settings page uses it
+    /// before it switches Hello on or off. Success also unlocks.
     pub fn confirm(&self, message: &str) -> Verdict {
         let _one = self.prompt.lock().unwrap_or_else(|e| e.into_inner());
         self.ask(message)
     }
 
-    /// Shows the prompt; the caller holds `self.prompt`.
+    /// Shows the prompt, stores the answer and starts the watcher if Rift is
+    /// unlocked now. The caller must hold `self.prompt`.
     fn ask(&self, message: &str) -> Verdict {
         let verdict = self.verifier.verify(message);
         let verified = {
@@ -243,29 +310,33 @@ impl Gate {
         verdict
     }
 
-    /// Feeds one watcher look into the lock. Returns whether the watcher
-    /// should keep going (Hello on and still unlocked).
+    /// Takes in what the watcher saw: a locked session or a PC that slept locks
+    /// Rift, keyboard or mouse input keeps it unlocked. Returns whether the
+    /// watcher should go on.
     pub fn observe(&self, o: Observation) -> bool {
         let mut s = self.state();
         let now = (self.clock)();
         if o.session_locked || o.wall_gap > POLL + SLEEP_SLACK {
             s.lock();
         }
-        // Unknown idle time: no extension, only the expiry check.
+        // Without an idle time from Windows nothing is extended, and `touch`
+        // only checks whether the time is up.
         let last_input = o.idle.and_then(|idle| now.checked_sub(idle));
         let at = last_input.or(s.active).unwrap_or(now);
         s.touch(now, at);
-        s.policy.required && s.active.is_some() && s.open(now)
+        s.needs_watching(now)
     }
 }
 
-// ---- the app's gate ----
-
-/// HWND of the main window, owner of the Hello dialog (0 = none yet).
+/// Window handle of the main window, which owns the Hello dialog so that it
+/// opens in front of it. 0 until [`start`] ran.
 static OWNER: AtomicIsize = AtomicIsize::new(0);
+/// Set while a watcher thread runs, so there is never a second one.
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The gate of the app. Tests make their own with [`Gate::new`].
 static GATE: OnceLock<Gate> = OnceLock::new();
 
+/// [`GATE`], created on first use.
 fn gate() -> &'static Gate {
     GATE.get_or_init(|| {
         Gate::new(
@@ -276,6 +347,7 @@ fn gate() -> &'static Gate {
     })
 }
 
+/// Asks with the real Windows Hello dialog.
 struct SystemVerifier;
 
 impl Verifier for SystemVerifier {
@@ -284,7 +356,9 @@ impl Verifier for SystemVerifier {
     }
 }
 
-/// Polls idle time, session lock and sleep while Hello is on and unlocked.
+/// Starts the thread that looks at idle time, session lock and sleep. It ends
+/// by itself when Rift is locked or Hello is off, so it costs nothing then.
+/// Does nothing if it is already running.
 fn start_watcher() {
     if WATCHING.swap(true, Ordering::AcqRel) {
         return;
@@ -293,24 +367,12 @@ fn start_watcher() {
         .name("rift-hello".into())
         .spawn(|| {
             loop {
-                let mut wall = std::time::SystemTime::now();
-                loop {
-                    std::thread::sleep(POLL);
-                    let now = std::time::SystemTime::now();
-                    let o = Observation {
-                        idle: crate::platform::input_idle_time(),
-                        wall_gap: now.duration_since(wall).unwrap_or_default(),
-                        session_locked: crate::platform::session_locked(),
-                    };
-                    wall = now;
-                    if !gate().observe(o) {
-                        break;
-                    }
-                }
+                watch_until_locked();
                 WATCHING.store(false, Ordering::Release);
-                // Unlocked again between the last look and the store above:
-                // keep watching instead of leaving it unwatched.
-                if !gate().is_open() || WATCHING.swap(true, Ordering::AcqRel) {
+                // Rift may have been unlocked again between the last look and
+                // the line above. `start_watcher` saw `WATCHING` still set
+                // then and started nothing, so this thread has to go on.
+                if !gate().needs_watching() || WATCHING.swap(true, Ordering::AcqRel) {
                     return;
                 }
             }
@@ -320,42 +382,67 @@ fn start_watcher() {
     }
 }
 
-/// Applies the Hello settings (startup and every settings change). Cheap:
-/// no system call.
+/// Looks at the PC every [`POLL`] and returns once Rift is locked or Hello was
+/// switched off.
+fn watch_until_locked() {
+    let mut last_look = std::time::SystemTime::now();
+    loop {
+        std::thread::sleep(POLL);
+        let now = std::time::SystemTime::now();
+        let seen = Observation {
+            idle: crate::platform::input_idle_time(),
+            wall_gap: now.duration_since(last_look).unwrap_or_default(),
+            session_locked: crate::platform::session_locked(),
+        };
+        last_look = now;
+        if !gate().observe(seen) {
+            return;
+        }
+    }
+}
+
+/// Applies the Hello settings, at startup and after every change. Only writes a
+/// few fields and asks Windows nothing, so it is fine on the startup path.
 pub fn apply(s: &Settings) {
     gate().set_policy(Policy::from_settings(s));
 }
 
-/// At app start: applies the settings, remembers the main window as owner
-/// of the Hello dialog and, with `hello_on_start`, asks shortly after the
-/// window is shown (off the UI thread; cancel leaves Rift locked).
+/// Called once when the app starts: applies the settings and remembers the main
+/// window as owner of the Hello dialog. With `hello_on_start` it also asks
+/// shortly after the window is shown, in the background. If the user cancels
+/// that, Rift runs on and stays locked.
 pub fn start(s: &Settings, window: &gpui::Window, cx: &gpui::App) {
     apply(s);
     OWNER.store(crate::platform::window_handle(window), Ordering::Relaxed);
     if s.hello_required && s.hello_on_start {
         let ex = cx.background_executor().clone();
         cx.background_spawn(async move {
-            ex.timer(Duration::from_millis(300)).await;
+            ex.timer(START_PROMPT_DELAY).await;
             let _ = check();
         })
         .detach();
     }
 }
 
-/// The gate. Blocks while a prompt is shown: call it off the UI thread.
+/// [`Gate::check`] of the app's gate. Blocks while a prompt is shown, so call
+/// it off the UI thread.
 pub fn check() -> Result<(), Denied> {
     gate().check()
 }
 
-/// Prompts now (switching the setting on or off). Blocking.
+/// [`Gate::confirm`] of the app's gate. Blocks too.
 pub fn confirm(message: &str) -> Verdict {
     gate().confirm(message)
 }
 
+/// The last answer of [`probe`], `None` before the first one. The text in `Err`
+/// says why Hello cannot be used.
 static AVAILABILITY: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+/// Set while a probe runs.
 static PROBING: AtomicBool = AtomicBool::new(false);
 
-/// Last known answer of [`probe`]; `None` until one finished.
+/// Whether Windows Hello is set up, as far as known. `None` until a [`probe`]
+/// has finished.
 pub fn availability() -> Option<Result<(), String>> {
     AVAILABILITY
         .lock()
@@ -363,8 +450,9 @@ pub fn availability() -> Option<Result<(), String>> {
         .clone()
 }
 
-/// Asks Windows whether Hello is set up, off the UI thread, then calls
-/// `done` on the UI thread. Only one probe runs at a time.
+/// Asks Windows in the background whether Hello is set up, stores the answer
+/// for [`availability`] and calls `done` on the UI thread. If a probe is
+/// running already, this does nothing and `done` is not called.
 pub fn probe(cx: &mut gpui::App, done: impl FnOnce(&mut gpui::AsyncApp) + 'static) {
     if PROBING.swap(true, Ordering::AcqRel) {
         return;
@@ -406,10 +494,12 @@ mod tests {
         }
     }
 
+    /// A gate with a scripted prompt, a clock the test moves, and counters.
     struct Rig {
         gate: Arc<Gate>,
         now: Arc<Mutex<Instant>>,
         asked: Arc<AtomicUsize>,
+        /// How often the watcher would have been started.
         unlocks: Arc<AtomicUsize>,
     }
 
@@ -660,8 +750,12 @@ mod tests {
     #[test]
     fn watcher_stops_when_off() {
         let r = unlocked();
+        assert!(r.gate.needs_watching());
         r.gate.set_policy(Policy::OFF);
         assert!(!r.gate.observe(look(Some(Duration::ZERO))));
+        // Open for every caller, but there is nothing left to watch.
+        assert!(r.gate.is_open());
+        assert!(!r.gate.needs_watching());
     }
 
     #[test]

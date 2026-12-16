@@ -1,6 +1,10 @@
-//! Local shell tabs: PowerShell, Command Prompt, WSL and user profiles on a
-//! ConPTY. A local shell talks to the terminal view through the same
-//! `SessionHandle` / `SessionEvent` pair as an SSH session.
+//! Local shell tabs: PowerShell, Command Prompt, WSL distributions and the
+//! user's own profiles.
+//!
+//! [`detect`] finds out which shells this PC has, [`profile`] has the settings,
+//! [`launch`] puts both together into the command to start, and [`pty`] runs it
+//! on a Windows pseudo console (ConPTY). A local shell talks to the terminal
+//! view through the same `SessionHandle` and `SessionEvent` as an SSH session.
 
 pub mod detect;
 pub mod profile;
@@ -9,6 +13,7 @@ pub mod pty;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{App, Global, Task};
 use rust_i18n::t;
@@ -18,32 +23,37 @@ pub use profile::{LocalProfile, LocalShellSettings, ShellId};
 
 use crate::model::TagColor;
 
-/// How the program's arguments are passed.
+/// The arguments of a shell and how they are put on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Args {
-    /// Each argument escaped by the C runtime rules (built-in shells; the
-    /// WSL distro name comes from `wsl.exe` output).
+    /// Single arguments. Each is escaped, so it arrives in the program
+    /// unchanged. Used for the built-in shells.
     Escaped(Vec<String>),
-    /// Appended as typed (a user profile's own command line).
+    /// The argument text of a user profile, appended as typed.
     Raw(String),
 }
 
-/// Everything needed to start (and restart) one local shell.
+/// Everything needed to start one local shell. The tab keeps it, so it can
+/// start the shell again after it has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub id: ShellId,
     /// Tab title.
     pub title: String,
+    /// Full path for a built-in shell, whatever the user typed for a profile.
     pub program: String,
     pub args: Args,
-    /// Start folder; `None` = the user's home folder.
+    /// Folder to start in, `None` for the user's home folder.
     pub cwd: Option<PathBuf>,
+    /// Environment variables in addition to the ones Rift itself has.
     pub env: BTreeMap<String, String>,
+    /// Icon id for the tab, see `ui::conn_icons`.
     pub icon: Option<String>,
     pub color: Option<TagColor>,
 }
 
-/// Display name of a shell (menu entry, tab title).
+/// Name of a shell in menus and as tab title. `None` for a profile that does
+/// not exist (any more).
 pub fn shell_name(id: &ShellId, settings: &LocalShellSettings) -> Option<String> {
     Some(match id {
         ShellId::Pwsh => t!("local.shell.pwsh").to_string(),
@@ -58,7 +68,8 @@ pub fn shell_name(id: &ShellId, settings: &LocalShellSettings) -> Option<String>
     })
 }
 
-/// Every shell that can be opened, in menu order: built-ins, WSL, profiles.
+/// Every shell that can be opened, in menu order: the built-in ones, the WSL
+/// distributions, then the user's profiles.
 pub fn entries(found: &Detected, settings: &LocalShellSettings) -> Vec<(ShellId, String)> {
     let mut ids = Vec::new();
     if found.pwsh.is_some() {
@@ -77,8 +88,8 @@ pub fn entries(found: &Detected, settings: &LocalShellSettings) -> Vec<(ShellId,
         .collect()
 }
 
-/// The default shell: the configured one if it is still there, otherwise
-/// the first built-in found.
+/// The shell a new local tab starts: the one from the settings if it still
+/// exists, otherwise the first of [`entries`]. `None` if there is none at all.
 pub fn default_id(found: &Detected, settings: &LocalShellSettings) -> Option<ShellId> {
     let list = entries(found, settings);
     ShellId::parse(&settings.default)
@@ -86,7 +97,8 @@ pub fn default_id(found: &Detected, settings: &LocalShellSettings) -> Option<She
         .or_else(|| list.into_iter().next().map(|(id, _)| id))
 }
 
-/// How to start shell `id`, `None` when it is not (or no longer) there.
+/// The command that starts shell `id`. `None` if the shell does not exist (any
+/// more) or a profile has no program.
 pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> Option<Launch> {
     let title = shell_name(id, settings)?;
     let builtin = |program: &Option<PathBuf>, args: &[&str]| -> Option<Launch> {
@@ -109,7 +121,8 @@ pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> 
                 &found.powershell
             };
             let mut l = builtin(program, &["-NoLogo"])?;
-            // Shell integration: a fixed script, passed encoded (no file).
+            // Shell integration is a fixed script that goes on the command line
+            // in encoded form, so no file has to be written.
             if settings.powershell_integration
                 && let Args::Escaped(args) = &mut l.args
             {
@@ -122,10 +135,9 @@ pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> 
             if !found.wsl.contains(name) {
                 return None;
             }
-            let wsl = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-                .join(r"System32\wsl.exe");
+            // `--cd ~` starts in the Linux home folder instead of the Windows
+            // one.
+            let wsl = detect::system32_dir().join("wsl.exe");
             let mut l = builtin(&Some(wsl), &["-d", name, "--cd", "~"])?;
             l.icon = Some(wsl_icon(name));
             Some(l)
@@ -151,8 +163,8 @@ pub fn launch(id: &ShellId, found: &Detected, settings: &LocalShellSettings) -> 
     }
 }
 
-/// Icon of a WSL distribution: its OS logo when Rift has one
-/// ("Ubuntu-24.04" -> ubuntu), otherwise Tux.
+/// Icon id for a WSL distribution: the logo of its system if Rift has one
+/// ("Ubuntu-24.04" gives `ubuntu`), otherwise the Linux penguin.
 fn wsl_icon(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let base = lower
@@ -167,22 +179,26 @@ fn wsl_icon(name: &str) -> String {
     }
 }
 
-/// Detection result shared by every window; `None` until the first run ends.
+/// The result of the detection, shared by all windows. Detection runs once per
+/// start of Rift.
 #[derive(Default)]
 struct Shells {
+    /// `None` until detection has finished.
     found: Option<Arc<Detected>>,
+    /// Set while detection runs, so that it is not started twice.
     running: bool,
 }
 
 impl Global for Shells {}
 
-/// The shells found so far (`None` while the first detection runs).
+/// The shells that were found, `None` if detection has not finished yet.
 pub fn detected(cx: &App) -> Option<Arc<Detected>> {
     cx.try_global::<Shells>().and_then(|s| s.found.clone())
 }
 
-/// Starts detection on the background executor unless it ran or runs.
-/// Windows are redrawn when it ends (menus pick the result up).
+/// Starts detection in the background, unless it is running or has finished
+/// already. All windows are drawn again at the end, because their menus show
+/// the result.
 pub fn detect_in_background(cx: &mut App) {
     let shells = cx.default_global::<Shells>();
     if shells.running || shells.found.is_some() {
@@ -202,7 +218,11 @@ pub fn detect_in_background(cx: &mut App) {
     .detach();
 }
 
-/// The detection result, running detection first when there is none yet.
+/// How often [`when_detected`] looks whether the running detection has ended.
+const DETECT_POLL: Duration = Duration::from_millis(50);
+
+/// A task that gives the result of the detection, and starts it first if
+/// needed.
 pub fn when_detected(cx: &mut App) -> Task<Arc<Detected>> {
     if let Some(found) = detected(cx) {
         return Task::ready(found);
@@ -214,7 +234,7 @@ pub fn when_detected(cx: &mut App) -> Task<Arc<Detected>> {
             if let Some(found) = cx.update(|cx| detected(cx)) {
                 return found;
             }
-            executor.timer(std::time::Duration::from_millis(50)).await;
+            executor.timer(DETECT_POLL).await;
         }
     })
 }

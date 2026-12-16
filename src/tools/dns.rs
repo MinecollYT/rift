@@ -1,19 +1,23 @@
-//! DNS lookup through the system resolver: A/AAAA for a name, PTR for an
-//! address (`GetNameInfoW` with `NI_NAMEREQD`).
+//! DNS lookup with the resolver of Windows, so the result is what other
+//! programs on this PC get too (including the hosts file). A name gives its
+//! addresses, an address gives its name.
 
 use std::net::IpAddr;
 
-/// Result of a lookup.
+/// Result of [`lookup`]. Depending on the question either the addresses or the
+/// name are filled in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lookup {
+    /// IPv4 addresses of the name, without duplicates.
     pub v4: Vec<IpAddr>,
+    /// IPv6 addresses of the name, without duplicates.
     pub v6: Vec<IpAddr>,
-    /// PTR name, when the input was an address.
+    /// Name of the address, if an address was looked up.
     pub ptr: Option<String>,
 }
 
-/// Looks up `query`: an address gets its PTR name, a name its addresses.
-/// Blocking for PTR; run on the tokio runtime (it uses `spawn_blocking`).
+/// Looks up `query`, a name or an address (IPv6 also in brackets). An error if
+/// nothing was found. Must run on the tokio runtime.
 pub async fn lookup(query: &str) -> std::io::Result<Lookup> {
     let q = query.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = q.parse::<IpAddr>() {
@@ -40,16 +44,39 @@ pub async fn lookup(query: &str) -> std::io::Result<Lookup> {
     Ok(out)
 }
 
-/// Reverse lookup (PTR) of `ip`.
+/// Longest host name `GetNameInfoW` can return, with its terminating zero
+/// (`NI_MAXHOST` in ws2tcpip.h).
+#[cfg(windows)]
+const NI_MAXHOST: usize = 1025;
+
+/// The name that belongs to `ip` (PTR record). An address without a name is an
+/// error. Blocks until the resolver has answered.
 #[cfg(windows)]
 pub fn reverse(ip: IpAddr) -> std::io::Result<String> {
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, GetNameInfoW, IN_ADDR, IN6_ADDR, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN,
         SOCKADDR_IN6, WSACleanup, WSADATA, WSAStartup,
     };
-    let mut host = [0u16; 1025];
-    // SAFETY: WSAStartup/WSACleanup are reference counted; the sockaddr and
-    // the output buffer outlive the call and their sizes are passed along.
+    let mut host = [0u16; NI_MAXHOST];
+    let mut name_info = |sa: *const SOCKADDR, len: usize| {
+        // SAFETY: `sa` points to a sockaddr of `len` bytes that outlives the
+        // call; the output buffer is passed with its length in characters.
+        unsafe {
+            GetNameInfoW(
+                sa,
+                len as i32,
+                host.as_mut_ptr(),
+                host.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                // Without this flag the function returns the address as text
+                // when there is no name.
+                NI_NAMEREQD as i32,
+            )
+        }
+    };
+    // SAFETY: WSAStartup/WSACleanup are reference counted; a zeroed sockaddr
+    // is valid and lives until `name_info` returns.
     let rc = unsafe {
         let mut data: WSADATA = std::mem::zeroed();
         if WSAStartup(0x0202, &mut data) != 0 {
@@ -61,29 +88,16 @@ pub fn reverse(ip: IpAddr) -> std::io::Result<String> {
                 sa.sin_family = AF_INET;
                 sa.sin_addr = IN_ADDR::default();
                 sa.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
-                GetNameInfoW(
-                    (&sa as *const SOCKADDR_IN).cast::<SOCKADDR>(),
-                    size_of::<SOCKADDR_IN>() as i32,
-                    host.as_mut_ptr(),
-                    host.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                    NI_NAMEREQD as i32,
-                )
+                name_info((&sa as *const SOCKADDR_IN).cast(), size_of::<SOCKADDR_IN>())
             }
             IpAddr::V6(v6) => {
                 let mut sa: SOCKADDR_IN6 = std::mem::zeroed();
                 sa.sin6_family = AF_INET6;
                 sa.sin6_addr = IN6_ADDR::default();
                 sa.sin6_addr.u.Byte = v6.octets();
-                GetNameInfoW(
-                    (&sa as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
-                    size_of::<SOCKADDR_IN6>() as i32,
-                    host.as_mut_ptr(),
-                    host.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                    NI_NAMEREQD as i32,
+                name_info(
+                    (&sa as *const SOCKADDR_IN6).cast(),
+                    size_of::<SOCKADDR_IN6>(),
                 )
             }
         };

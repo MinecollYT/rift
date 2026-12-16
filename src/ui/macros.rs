@@ -177,6 +177,102 @@ impl MacroList {
             },
         );
     }
+
+    /// Row of macro `ix`: icon, name and first line, shortcut, then the buttons.
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let surf = super::style::surfaces(cx);
+        let muted = cx.theme().muted_foreground;
+        let m = &self.macros[ix];
+        let btn = |id: &'static str, icon: Icon, key: &str| {
+            let text = t!(key).to_string();
+            Button::new((id, ix))
+                .xsmall()
+                .ghost()
+                .icon(icon)
+                .tooltip(text.clone())
+                .accessibility_label(text)
+        };
+        let detail = preview(&m.text);
+        div()
+            .id(("macro", ix))
+            .h_flex()
+            .min_h(px(48.))
+            // Same icon column and text start as the "add" row below.
+            .gap_3()
+            .px_4()
+            .py_1p5()
+            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(20.))
+                    .mr_1()
+                    .flex()
+                    .justify_center()
+                    .child(conn_icons::macro_icon(m.icon.as_deref()).text_color(muted)),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_medium().truncate().child(label(m)))
+                    .child(div().text_xs().text_color(muted).truncate().child(detail)),
+            )
+            .children(m.shortcut.clone().map(|k| {
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(surf.card_border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(super::menu::binding_label(&k))
+            }))
+            .child(
+                btn("macro-up", Icon::new(IconName::ArrowUp), "macros.move_up")
+                    .disabled(ix == 0)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.move_by(ix, true, window, cx)
+                    })),
+            )
+            .child(
+                btn(
+                    "macro-down",
+                    Icon::new(IconName::ArrowDown),
+                    "macros.move_down",
+                )
+                .disabled(ix + 1 >= self.macros.len())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.move_by(ix, false, window, cx)
+                })),
+            )
+            .child(
+                btn("macro-edit", Icon::new(RiftIcon::Pencil), "macros.edit").on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_editor(Some(ix), window, cx)
+                    }),
+                ),
+            )
+            .child(
+                btn(
+                    "macro-duplicate",
+                    Icon::new(RiftIcon::CopyPlus),
+                    "macros.duplicate",
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.duplicate(ix, window, cx)
+                })),
+            )
+            .child(
+                btn("macro-delete", Icon::new(IconName::Delete), "common.delete").on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.ask_delete(ix, window, cx)
+                    }),
+                ),
+            )
+    }
 }
 
 impl Render for MacroList {
@@ -185,97 +281,7 @@ impl Render for MacroList {
         let surf = super::style::surfaces(cx);
         let muted = theme.muted_foreground;
         let count = self.macros.len();
-        let rows = self.macros.iter().enumerate().map(|(ix, m)| {
-            let btn = |id: &'static str, icon: Icon, key: &str| {
-                let text = t!(key).to_string();
-                Button::new((id, ix))
-                    .xsmall()
-                    .ghost()
-                    .icon(icon)
-                    .tooltip(text.clone())
-                    .accessibility_label(text)
-            };
-            let detail = preview(&m.text);
-            div()
-                .id(("macro", ix))
-                .h_flex()
-                .min_h(px(48.))
-                // Same icon column and text start as the "add" row below.
-                .gap_3()
-                .px_4()
-                .py_1p5()
-                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(20.))
-                        .mr_1()
-                        .flex()
-                        .justify_center()
-                        .child(conn_icons::macro_icon(m.icon.as_deref()).text_color(muted)),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().font_medium().truncate().child(label(m)))
-                        .child(div().text_xs().text_color(muted).truncate().child(detail)),
-                )
-                .children(m.shortcut.clone().map(|k| {
-                    div()
-                        .flex_none()
-                        .px_1p5()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(surf.card_border)
-                        .text_xs()
-                        .text_color(muted)
-                        .child(super::menu::binding_label(&k))
-                }))
-                .child(
-                    btn("macro-up", Icon::new(IconName::ArrowUp), "macros.move_up")
-                        .disabled(ix == 0)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.move_by(ix, true, window, cx)
-                        })),
-                )
-                .child(
-                    btn(
-                        "macro-down",
-                        Icon::new(IconName::ArrowDown),
-                        "macros.move_down",
-                    )
-                    .disabled(ix + 1 >= count)
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| this.move_by(ix, false, window, cx),
-                    )),
-                )
-                .child(
-                    btn("macro-edit", Icon::new(RiftIcon::Pencil), "macros.edit").on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.open_editor(Some(ix), window, cx)
-                        }),
-                    ),
-                )
-                .child(
-                    btn(
-                        "macro-duplicate",
-                        Icon::new(RiftIcon::CopyPlus),
-                        "macros.duplicate",
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| this.duplicate(ix, window, cx),
-                    )),
-                )
-                .child(
-                    btn("macro-delete", Icon::new(IconName::Delete), "common.delete").on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.ask_delete(ix, window, cx)
-                        }),
-                    ),
-                )
-        });
+        let rows: Vec<_> = (0..count).map(|ix| self.render_row(ix, cx)).collect();
         div()
             .v_flex()
             .w_full()
@@ -312,8 +318,6 @@ impl Render for MacroList {
             ))
     }
 }
-
-// ---------------------------------------------------------------- editor
 
 /// The macro editor dialog's form.
 pub struct MacroEditor {
@@ -364,29 +368,19 @@ pub fn open_editor(
             // The theme background is cleared for Mica.
             .bg(cx.theme().popover)
             .child(editor.clone())
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("macro-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("macro-save")
-                            .primary()
-                            .label(t!("common.save").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let mac = save_editor.update(cx, |e, cx| e.collect(cx));
-                                if let Some(mac) = mac {
-                                    window.close_dialog(cx);
-                                    on_save(mac, window, cx);
-                                }
-                            }),
-                    ),
-            )
+            .footer(super::dialogs::footer(
+                "macro-cancel",
+                Button::new("macro-save")
+                    .primary()
+                    .label(t!("common.save").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let mac = save_editor.update(cx, |e, cx| e.collect(cx));
+                        if let Some(mac) = mac {
+                            window.close_dialog(cx);
+                            on_save(mac, window, cx);
+                        }
+                    }),
+            ))
     });
 }
 
@@ -632,8 +626,6 @@ impl Render for MacroEditor {
     }
 }
 
-// ---------------------------------------------------------------- runner
-
 /// One entry of the "Run macro" list.
 #[derive(Clone)]
 pub struct RunItem {
@@ -781,67 +773,73 @@ impl MacroRunner {
         window.close_dialog(cx);
         on_run(mac, several, window, cx);
     }
+
+    /// Row `pos` of the filtered list; a click runs the macro.
+    fn render_row(&self, pos: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let surf = super::style::surfaces(cx);
+        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        let item = &self.items[self.shown[pos]];
+        let selected = pos == self.selected;
+        div()
+            .id(("run-item", pos))
+            .h_flex()
+            .gap_3()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(surf.selected))
+            .when(!selected, |d| d.hover(|s| s.bg(surf.hover)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.selected = pos;
+                this.run(false, window, cx);
+            }))
+            .child(
+                conn_icons::macro_icon(item.mac.icon.as_deref())
+                    .flex_none()
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(fg)
+                            .truncate()
+                            .child(label(&item.mac)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate()
+                            .child(preview(&item.mac.text)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .v_flex()
+                    .items_end()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(item.origin.clone())
+                    .children(item.mac.shortcut.as_deref().map(super::menu::binding_label)),
+            )
+    }
 }
 
 impl Render for MacroRunner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let surf = super::style::surfaces(cx);
-        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        let muted = cx.theme().muted_foreground;
         let max_h = (window.viewport_size().height - px(260.)).clamp(px(120.), px(360.));
-        let rows = self.shown.iter().enumerate().map(|(pos, &ix)| {
-            let item = &self.items[ix];
-            let selected = pos == self.selected;
-            div()
-                .id(("run-item", pos))
-                .h_flex()
-                .gap_3()
-                .px_2()
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .when(selected, |d| d.bg(surf.selected))
-                .when(!selected, |d| d.hover(|s| s.bg(surf.hover)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.selected = pos;
-                    this.run(false, window, cx);
-                }))
-                .child(
-                    conn_icons::macro_icon(item.mac.icon.as_deref())
-                        .flex_none()
-                        .text_color(muted),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(fg)
-                                .truncate()
-                                .child(label(&item.mac)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .truncate()
-                                .child(preview(&item.mac.text)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .v_flex()
-                        .items_end()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(item.origin.clone())
-                        .children(item.mac.shortcut.as_deref().map(super::menu::binding_label)),
-                )
-        });
+        let rows: Vec<_> = (0..self.shown.len())
+            .map(|pos| self.render_row(pos, cx))
+            .collect();
         let empty: Option<SharedString> = self.shown.is_empty().then(|| {
             if self.items.is_empty() {
                 t!("macros.none_here").to_string().into()
@@ -894,8 +892,6 @@ impl Render for MacroRunner {
             )
     }
 }
-
-// ---------------------------------------------------------------- inputs
 
 /// Asks for the values of `labels` (the `{input:...}` fields) in one
 /// dialog. `on_done` runs on Send with label -> value; never on Cancel.
@@ -963,27 +959,15 @@ pub fn ask_inputs(
                             .child(Input::new(s).id(("macro-input", i)).aria_label(l.clone()))
                     })),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("inputs-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("inputs-send")
-                            .primary()
-                            .label(t!("macros.send").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| ok(window, cx)),
-                    ),
-            )
+            .footer(super::dialogs::footer(
+                "inputs-cancel",
+                Button::new("inputs-send")
+                    .primary()
+                    .label(t!("macros.send").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| ok(window, cx)),
+            ))
     });
 }
-
-// ---------------------------------------------------------------- confirm
 
 /// "Ask before running": shows the exact bytes per group of sessions (see
 /// `macros::preview`, `macros::sent_lines`) and runs `on_run` on Run (or
@@ -1112,8 +1096,6 @@ pub fn confirm_run(
     });
 }
 
-// ---------------------------------------------------------------- targets
-
 /// Checkbox list of the open sessions, all checked at first.
 pub struct TargetPicker {
     names: Vec<String>,
@@ -1192,30 +1174,20 @@ pub fn choose_targets(
             .w(px(420.))
             .bg(cx.theme().popover)
             .child(picker.clone())
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("targets-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("targets-send")
-                            .primary()
-                            .label(t!("macros.send").to_string())
-                            .disabled(none)
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let chosen = p.read(cx).chosen();
-                                if !chosen.is_empty() {
-                                    window.close_dialog(cx);
-                                    on_send(chosen, window, cx);
-                                }
-                            }),
-                    ),
-            )
+            .footer(super::dialogs::footer(
+                "targets-cancel",
+                Button::new("targets-send")
+                    .primary()
+                    .label(t!("macros.send").to_string())
+                    .disabled(none)
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        let chosen = p.read(cx).chosen();
+                        if !chosen.is_empty() {
+                            window.close_dialog(cx);
+                            on_send(chosen, window, cx);
+                        }
+                    }),
+            ))
     });
 }
 

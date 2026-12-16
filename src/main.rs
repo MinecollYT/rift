@@ -1,3 +1,9 @@
+//! Rift, a connection manager and terminal for Windows.
+//!
+//! The program starts here: command line, config, language, theme and key
+//! bindings, then the main window with [`ui::app::RiftApp`] in it. All of this
+//! runs before the first frame, so nothing slow belongs here.
+
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -35,6 +41,7 @@ mod widgets;
 use gpui::{App, AppContext, TaskExt};
 use gpui_component::{Root, Theme, ThemeRegistry};
 
+// Compiles the locale files into the program and makes `t!` available.
 rust_i18n::i18n!("locales", fallback = "en");
 
 /// `gpui_component::init` with the theme global installed beforehand, with the
@@ -61,22 +68,21 @@ fn init_components(cx: &mut App) {
     theme.dark_theme = dark;
 }
 
-/// gpui-component themes are opaque. Clear the window surface and title bar
-/// so the Mica or Acrylic backdrop (or the background picture) shows through
-/// (kept with `Solid`). Must run again after every theme change (light/dark
-/// switch).
+/// Adapts the surface colors of the current theme to the window backdrop.
+/// gpui-component paints opaque surfaces; with Mica, Acrylic or a background
+/// picture the window, title bar and (half) the sidebar become see-through so
+/// the backdrop is visible. `Solid` stays opaque, in Rift's own window color. A
+/// theme change (light or dark) writes the original colors back, so this must
+/// run again after each one.
 fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
+    // The style helpers pick other fills on a picture than on Mica.
     cx.set_global(ui::style::PictureBackdrop(
         backdrop == model::Backdrop::Image,
     ));
     let theme = Theme::global_mut(cx);
     if backdrop == model::Backdrop::Solid {
         // A Windows 11 like neutral instead of the theme's pure black/white.
-        let bg: gpui::Hsla = if theme.mode.is_dark() {
-            gpui::rgb(0x202020).into()
-        } else {
-            gpui::rgb(0xf3f3f3).into()
-        };
+        let bg = ui::style::window_bg(theme.mode.is_dark());
         theme.colors.background = bg;
         theme.tokens.background = bg.into();
         theme.colors.title_bar = bg;
@@ -85,15 +91,6 @@ fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
     }
     let clear = gpui::transparent_black();
     let sidebar = theme.colors.sidebar.opacity(0.5);
-    // Menus, dialogs and popovers stay opaque so they read well over any
-    // backdrop; the gray of Windows 11 flyouts rather than near-black.
-    let popover: gpui::Hsla = if theme.mode.is_dark() {
-        gpui::rgb(0x2c2c2c).into()
-    } else {
-        gpui::rgb(0xf9f9f9).into()
-    };
-    theme.colors.popover = popover;
-    theme.tokens.popover = popover.into();
     theme.colors.background = clear;
     theme.tokens.background = clear.into();
     theme.colors.title_bar = clear;
@@ -102,26 +99,35 @@ fn make_theme_translucent(cx: &mut App, backdrop: model::Backdrop) {
     theme.tokens.sidebar = sidebar.into();
 }
 
-/// The `ssh://` link Rift was started with: the only argument (the handler
-/// command passes it quoted as one). Anything next to it means the command
-/// line was tampered with, and the link is ignored.
+/// The `ssh://` link Rift was started with. The registered link handler passes
+/// it as one quoted argument, so it must be the only one. Any second argument
+/// means that the command line was tampered with, and the link is ignored.
+/// `args` are the arguments without the program name.
 fn link_arg(mut args: impl Iterator<Item = String>) -> Option<String> {
     let first = args.next()?;
     (args.next().is_none() && link::is_link(&first) && first.len() <= link::MAX_LEN)
         .then_some(first)
 }
 
+/// Deletes every secret Rift stored in Credential Manager, for `rift.exe
+/// --purge-secrets`. Returns the exit code of the process (0 = all gone), which
+/// the uninstaller writes to its log on failure.
+fn purge_secrets() -> i32 {
+    match secrets::purge_credentials() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("purging credentials failed: {e:#}");
+            1
+        }
+    }
+}
+
+/// Handles the two special command lines (secret removal and `ssh://` links),
+/// then starts the app with one window.
 fn main() {
     // Run by the uninstaller when the user chose to remove Rift's data.
     if std::env::args().nth(1).as_deref() == Some("--purge-secrets") {
-        let code = match secrets::purge_credentials() {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("purging credentials failed: {e:#}");
-                1
-            }
-        };
-        std::process::exit(code);
+        std::process::exit(purge_secrets());
     }
     // Started from an ssh:// link: a running Rift of this user takes it.
     // Only then is the pipe touched, so normal starts pay nothing.

@@ -181,35 +181,32 @@ pub fn first_lines(out: &str, n: usize) -> String {
     lines.join("\n")
 }
 
+/// Reads past one escape sequence; `chars` stands right after its ESC.
+fn skip_escape(chars: &mut std::str::Chars) {
+    match chars.next() {
+        // CSI: parameters up to a final byte in @..~
+        Some('[') => {
+            chars.find(|c| ('@'..='~').contains(c));
+        }
+        // OSC: up to BEL or ESC \
+        Some(']') => {
+            let end = chars.find(|c| matches!(c, '\x07' | '\x1b'));
+            if end == Some('\x1b') {
+                chars.next();
+            }
+        }
+        // Any other escape is the one character already taken.
+        _ => {}
+    }
+}
+
 /// Drops CSI/OSC escape sequences and control characters (tabs become a space).
 fn strip_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.next() {
-                // CSI: parameters up to a final byte in @..~
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC: up to BEL or ESC \
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
+            '\x1b' => skip_escape(&mut chars),
             '\t' => out.push(' '),
             '\n' => out.push('\n'),
             c if c.is_control() => {}

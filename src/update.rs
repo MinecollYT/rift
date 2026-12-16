@@ -1,15 +1,21 @@
-//! Signed auto-update via GitHub Releases.
+//! Updates from GitHub Releases, checked against Rift's own signing key.
 //!
-//! Flow: `check` asks the GitHub API for the latest release, `download_and_install`
-//! downloads installer, manifest and `.sig`, verifies the SSH signature over the
-//! manifest (namespace `rift-release`), checks that the manifest names the
-//! release version and the installer's SHA-256, and only then starts the installer.
-//! The manifest (`rift-release <version> <sha256hex>\n`) binds the version to the
-//! signature, so an old genuine installer can not be passed off as a new release. A failed check or
-//! verification aborts without installing anything.
+//! 1. [`check`] asks the GitHub API for the latest release and returns it if it
+//!    is newer. [`plan`] decides from the settings what happens with it.
+//! 2. [`download_to`] loads the installer, its manifest and the signature of
+//!    the manifest, verifies them and stores all three in [`cache_dir`].
+//! 3. [`set_pending`] remembers the installer, and [`run_pending`] starts it
+//!    when Rift quits. [`launch`] verifies the stored files once more before
+//!    that.
 //!
-//! The HTTP client is blocking (ureq); the async fns do not suspend and are meant
-//! to run on a background executor, never on the UI thread.
+//! The manifest is one line, `rift-release <version> <sha256 of the
+//! installer>`, signed with `ssh-keygen -Y sign -n rift-release`. It ties the
+//! version to the signature, so an old but genuine installer cannot be passed
+//! off as a new release. If any check fails, nothing is installed.
+//!
+//! The HTTP client is ureq, which blocks, and [`check`] never yields although
+//! it is async. Everything that uses the network or verifies a file belongs on
+//! a background thread, never on the UI thread.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,32 +26,49 @@ use anyhow::{Context, Result, bail};
 use russh::keys::ssh_key::{PublicKey, SshSig};
 use sha2::{Digest, Sha256};
 
-/// OpenSSH public key that signs releases (private half: `~/.ssh/rift-sign`,
-/// never leaves the release machine). If it ever fails to parse, `check` and
-/// `download_and_install` refuse to do anything.
+/// The public key that releases are signed with, in OpenSSH format. The private
+/// half (`~/.ssh/rift-sign`) never leaves the machine that builds releases. If
+/// this line cannot be parsed, [`check`] and [`download_to`] refuse to work.
 pub const RELEASE_PUBKEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGyVDFlLKj21dau2pbulisKJ++8bA2u7zmHySNioaZWA rift-release";
 
-/// SshSig namespace used by `ssh-keygen -Y sign -n rift-release`.
+/// The purpose an SSH signature was made for. A signature that the same key
+/// made for something else has another namespace and is rejected.
 const NAMESPACE: &str = "rift-release";
+/// GitHub answers with the newest release that is neither a draft nor a
+/// prerelease.
 const LATEST_URL: &str = "https://api.github.com/repos/MinecollYT/rift/releases/latest";
+/// Size limit for the installer. Answers are read into memory, so each has a
+/// limit.
 const MAX_INSTALLER_BYTES: u64 = 300 * 1024 * 1024;
+/// Size limit for the answer of the GitHub API.
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Size limit for the manifest and for the signature (both are a few hundred
+/// bytes).
+const MAX_TEXT_BYTES: u64 = 64 * 1024;
+/// GitHub rejects API requests without a user agent.
+const USER_AGENT: &str = concat!("rift/", env!("CARGO_PKG_VERSION"));
+/// Limit for connecting, for the response header, and for the body of the small
+/// files.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Body read budget for the installer download (the 30 s phase timeouts do not cover it).
+/// Limit for the body of the installer, which is large and may come over a slow
+/// line.
 const INSTALLER_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// A newer release with everything needed to install it.
+/// A release that is newer than this Rift, with the addresses of the three
+/// files needed to install it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
+    /// Without the leading `v` of the tag.
     pub version: String,
     pub installer_url: String,
     pub manifest_url: String,
     pub sig_url: String,
 }
 
-/// Verifies `sig` (armored `SSH SIGNATURE` block) over `file` against the
-/// OpenSSH public key `pubkey`, in namespace `rift-release`.
+/// Checks `sig`, an armored `SSH SIGNATURE` block, over the bytes of `file`
+/// with the public key `pubkey` (OpenSSH format) and the namespace
+/// `rift-release`.
 pub fn verify(file: &[u8], sig: &str, pubkey: &str) -> Result<()> {
     let key = PublicKey::from_openssh(pubkey.trim()).context("invalid release public key")?;
     let sig = SshSig::from_pem(sig.trim()).context("invalid signature")?;
@@ -54,8 +77,9 @@ pub fn verify(file: &[u8], sig: &str, pubkey: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strict semver comparison. Unparsable versions are never newer, so a
-/// garbage tag can not trigger an update.
+/// Whether `candidate` is a higher semver version than `current`. A version
+/// that cannot be parsed is never newer, so a broken tag does not trigger an
+/// update.
 pub fn is_newer(current: &str, candidate: &str) -> bool {
     let parse = |v: &str| semver::Version::parse(v.trim().trim_start_matches('v')).ok();
     match (parse(current), parse(candidate)) {
@@ -64,6 +88,7 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// SHA-256 as lower-case hex, as the manifest has it.
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -71,8 +96,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Verifies the signed manifest `manifest` (signature `sig`) and that it
-/// belongs to `version` and to exactly the bytes in `installer`.
+/// Checks the signature of `manifest` and that it was made for this `version`
+/// and for exactly the bytes in `installer`.
 pub fn verify_release(
     installer: &[u8],
     manifest: &str,
@@ -81,6 +106,7 @@ pub fn verify_release(
     version: &str,
 ) -> Result<()> {
     verify(manifest.as_bytes(), sig, pubkey)?;
+    // The whole text is compared, so nothing in the manifest has to be parsed.
     let expected = format!("rift-release {version} {}\n", sha256_hex(installer));
     if manifest != expected {
         bail!("manifest does not match version or installer");
@@ -88,12 +114,14 @@ pub fn verify_release(
     Ok(())
 }
 
+/// Whether [`RELEASE_PUBKEY`] holds a usable key.
 fn pubkey_configured() -> bool {
     PublicKey::from_openssh(RELEASE_PUBKEY).is_ok()
 }
 
-/// ring provider (aws-lc-rs needs NASM). The deprecation only notes the
-/// missing post-quantum key exchange, which is fine for GitHub downloads.
+/// TLS settings with ring as the crypto library, because aws-lc-rs would need
+/// NASM to build. The constructor is only marked as deprecated because ring
+/// lacks the post-quantum key exchange, which is fine for GitHub downloads.
 #[allow(deprecated)]
 fn tls_config() -> ureq::tls::TlsConfig {
     ureq::tls::TlsConfig::builder()
@@ -101,6 +129,8 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
+/// An HTTP client that only speaks HTTPS. `body_timeout` limits how long
+/// reading the body may take.
 fn agent(body_timeout: Duration) -> ureq::Agent {
     // ureq (rustls-no-provider) never installs a crypto provider itself and
     // panics without one, so pass ring explicitly.
@@ -114,8 +144,9 @@ fn agent(body_timeout: Duration) -> ureq::Agent {
         .into()
 }
 
-/// Picks the installer and signature assets out of a `releases/latest` JSON
-/// body. `None` when the release is not newer than `current` or lacks assets.
+/// Reads the answer of [`LATEST_URL`]. `None` if the release is not newer than
+/// `current`, is a draft or prerelease, or lacks one of the three files. An
+/// error if the JSON is broken or a file is not offered over HTTPS.
 fn parse_release(json: &str, current: &str) -> Result<Option<Release>> {
     let v: wire::Value = wire::parse(json)?;
     let tag = v.tag_name.trim_start_matches('v').to_string();
@@ -150,8 +181,8 @@ fn parse_release(json: &str, current: &str) -> Result<Option<Release>> {
     }))
 }
 
-/// Asks GitHub for the latest release; `Some` only if it is strictly newer
-/// than `current` and carries installer plus signature.
+/// Asks GitHub for the latest release. Returns it only if it is newer than
+/// `current` and has all three files.
 pub async fn check(current: &str) -> Result<Option<Release>> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
@@ -159,7 +190,7 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
     let body = agent(TIMEOUT)
         .get(LATEST_URL)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .call()
         .context("update check failed")?
         .body_mut()
@@ -170,15 +201,18 @@ pub async fn check(current: &str) -> Result<Option<Release>> {
     parse_release(&body, current)
 }
 
+/// Loads `url` into memory. An answer longer than `limit` bytes is an error.
 fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
     let mut resp = agent(body_timeout)
         .get(url)
-        .header("User-Agent", concat!("rift/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .call()
         .with_context(|| format!("download failed: {url}"))?;
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
+        // One byte more than allowed, to tell "exactly at the limit" from "too
+        // long".
         .take(limit + 1)
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
@@ -187,7 +221,8 @@ fn download(url: &str, limit: u64, body_timeout: Duration) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// A verified installer waiting in the update folder ([`cache_dir`]).
+/// A verified installer that is stored in the update folder ([`cache_dir`]).
+/// Its manifest and signature lie next to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ready {
     pub version: String,
@@ -195,8 +230,9 @@ pub struct Ready {
 }
 
 impl Ready {
-    /// Paths for `version` in `dir`. File names come from the validated
-    /// version only, never from a URL.
+    /// The paths for `version` in `dir`. The file names are built from the
+    /// version only, which must be valid semver. A name from the network could
+    /// contain a path that leads out of the folder.
     fn at(dir: &Path, version: &str) -> Result<Self> {
         if semver::Version::parse(version).is_err() {
             bail!("invalid version");
@@ -207,15 +243,17 @@ impl Ready {
         })
     }
 
+    /// Path of the manifest.
     fn manifest(&self) -> PathBuf {
         self.installer.with_extension("exe.manifest")
     }
 
+    /// Path of the signature of the manifest.
     fn sig(&self) -> PathBuf {
         self.installer.with_extension("exe.manifest.sig")
     }
 
-    /// Deletes the installer and its manifest and signature.
+    /// Deletes the installer, the manifest and the signature.
     pub fn discard(&self) {
         for p in [self.installer.clone(), self.manifest(), self.sig()] {
             let _ = std::fs::remove_file(p);
@@ -223,8 +261,8 @@ impl Ready {
     }
 }
 
-/// Per-user update folder, `%LOCALAPPDATA%\Rift\updates` (only the user and
-/// admins can write there, unlike a shared temp folder).
+/// The update folder, `%LOCALAPPDATA%\Rift\updates`. Only the user and
+/// administrators can write there, unlike a shared temp folder.
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -233,16 +271,16 @@ pub fn cache_dir() -> PathBuf {
         .join("updates")
 }
 
-/// Downloads installer, manifest and signature, verifies them, and stores
-/// them in `dir` (anything else in there is deleted first). Nothing is
-/// written when the verification fails.
+/// Downloads the three files of `rel`, verifies them and stores them in `dir`,
+/// where everything else is deleted first. If the verification fails, nothing
+/// is written.
 pub fn download_to(dir: &Path, rel: &Release) -> Result<Ready> {
     if !pubkey_configured() {
         bail!("release public key not configured, updates disabled");
     }
     let ready = Ready::at(dir, &rel.version)?;
     let text = |url: &str| -> Result<String> {
-        String::from_utf8(download(url, 64 * 1024, TIMEOUT)?).context("not text")
+        String::from_utf8(download(url, MAX_TEXT_BYTES, TIMEOUT)?).context("not text")
     };
     let manifest = text(&rel.manifest_url)?;
     let sig = text(&rel.sig_url)?;
@@ -256,6 +294,7 @@ pub fn download_to(dir: &Path, rel: &Release) -> Result<Ready> {
     Ok(ready)
 }
 
+/// Writes the three files. If one of them fails, all are deleted again.
 fn store(ready: &Ready, installer: &[u8], manifest: &str, sig: &str) -> Result<()> {
     use std::io::Write;
     let dir = ready.installer.parent().context("no update folder")?;
@@ -269,6 +308,7 @@ fn store(ready: &Ready, installer: &[u8], manifest: &str, sig: &str) -> Result<(
     for (path, bytes) in files {
         let written = std::fs::OpenOptions::new()
             .write(true)
+            // Fail rather than write into a file that appeared after `prune`.
             .create_new(true)
             .open(&path)
             .and_then(|mut f| f.write_all(bytes));
@@ -280,7 +320,8 @@ fn store(ready: &Ready, installer: &[u8], manifest: &str, sig: &str) -> Result<(
     Ok(())
 }
 
-/// Deletes every file in the update folder (old or installed versions).
+/// Deletes every file in the update folder: older versions, and the installer
+/// of an update that has been installed.
 pub fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -292,13 +333,14 @@ pub fn prune(dir: &Path) {
     }
 }
 
-/// The verified installer of `version` from an earlier download, if it is
-/// still in `dir` and still passes the signature check. Files that fail it
-/// are deleted.
+/// The installer of `version` from an earlier download, if it is still in `dir`
+/// and still passes the signature check, so it need not be loaded again. Files
+/// that fail the check are deleted.
 pub fn cached(dir: &Path, version: &str) -> Option<Ready> {
     cached_with(dir, version, RELEASE_PUBKEY)
 }
 
+/// [`cached`] with the key given, so that tests can sign with their own.
 fn cached_with(dir: &Path, version: &str, pubkey: &str) -> Option<Ready> {
     let ready = Ready::at(dir, version).ok()?;
     if !ready.installer.is_file() {
@@ -314,9 +356,10 @@ fn cached_with(dir: &Path, version: &str, pubkey: &str) -> Option<Ready> {
     }
 }
 
-/// Opens the installer so nobody else can write, rename or delete it while
-/// the handle lives, then verifies the bytes read through that very handle.
-/// What gets executed is what was checked.
+/// Opens the installer so that nobody else can write, rename or delete it while
+/// the returned handle lives, and verifies the bytes read through that handle.
+/// Whoever starts the file before dropping the handle runs exactly what was
+/// checked.
 fn open_verified(ready: &Ready, pubkey: &str) -> Result<std::fs::File> {
     let mut f = open_locked(&ready.installer).context("could not open the update")?;
     let mut bytes = Vec::new();
@@ -332,6 +375,7 @@ fn open_verified(ready: &Ready, pubkey: &str) -> Result<std::fs::File> {
     Ok(f)
 }
 
+/// Opens a file so that others can only read it as long as the handle lives.
 #[cfg(windows)]
 fn open_locked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -347,14 +391,16 @@ fn open_locked(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Verifies the cached installer again and starts it silently. With
-/// `relaunch`, Setup starts Rift again when it is done (`/RELAUNCH=1`,
-/// non-elevated, see `installer/rift.iss`). The caller quits Rift right
-/// after. A file that fails the check is deleted and never run.
+/// Verifies the stored installer again and starts it without questions to the
+/// user. The caller quits Rift right after. With `relaunch` Setup starts Rift
+/// again at the end, without administrator rights (`/RELAUNCH=1`, see
+/// `installer/rift.iss`). An installer that fails the check is deleted and not
+/// run.
 pub fn launch(ready: &Ready, relaunch: bool) -> Result<()> {
     launch_with(ready, relaunch, RELEASE_PUBKEY)
 }
 
+/// [`launch`] with the key given, for the tests.
 fn launch_with(ready: &Ready, relaunch: bool, pubkey: &str) -> Result<()> {
     let lock = match open_verified(ready, pubkey) {
         Ok(f) => f,
@@ -377,35 +423,39 @@ fn launch_with(ready: &Ready, relaunch: bool, pubkey: &str) -> Result<()> {
     Ok(())
 }
 
-/// Installer to run when Rift quits, and whether to start Rift again after.
+/// The installer to run when Rift quits, and whether Rift starts again after
+/// it.
 static PENDING: Mutex<Option<(Ready, bool)>> = Mutex::new(None);
 
+/// Access to [`PENDING`].
 fn pending() -> std::sync::MutexGuard<'static, Option<(Ready, bool)>> {
     PENDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Remembers `ready` for [`run_pending`] at quit.
+/// Remembers `ready` until Rift quits, see [`run_pending`].
 pub fn set_pending(ready: Ready, relaunch: bool) {
     *pending() = Some((ready, relaunch));
 }
 
-/// "Restart now": the pending installer starts Rift again when done.
+/// "Restart now": the waiting installer starts Rift again when it is done. The
+/// caller then quits Rift.
 pub fn request_relaunch() {
     if let Some((_, relaunch)) = pending().as_mut() {
         *relaunch = true;
     }
 }
 
-/// The installer waiting for quit, if any.
+/// Version of the installer that waits for Rift to quit, if there is one.
 pub fn pending_version() -> Option<String> {
     pending().as_ref().map(|(r, _)| r.version.clone())
 }
 
-/// Called on quit: starts the pending installer. Without an explicit
-/// "restart now" (`relaunch`) it only runs while `auto_install` is still on,
-/// so turning the setting off before quitting keeps the old version.
+/// Called when Rift quits: starts the waiting installer and forgets it, so a
+/// second call does nothing. If the user did not ask for the restart, it only
+/// runs while `auto_install` is on. Whoever switches the setting off before
+/// quitting keeps the old version.
 pub fn run_pending(auto_install: bool) {
     let Some((ready, relaunch)) = pending().take() else {
         return;
@@ -418,25 +468,28 @@ pub fn run_pending(auto_install: bool) {
     }
 }
 
-/// What the startup check should do with its result.
+/// What the check at startup should do with its result.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
+    /// There is no newer version, or checking is off.
     Nothing,
-    /// Tell the user; they install with one click.
+    /// Tell the user, who can install it with one click.
     Offer(Release),
-    /// Download and verify in the background, install on quit.
+    /// Download and verify it now, install it when Rift quits.
     Prepare(Release),
 }
 
-/// Update settings as stored in `config.toml`.
+/// The two update settings of `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prefs {
+    /// `check_updates`: look for new versions at all.
     pub check: bool,
+    /// `auto_install_updates`: download and install them without asking.
     pub auto_install: bool,
 }
 
-/// Decides what to do with the result of the startup check. Automatic
-/// install only acts while checking is on.
+/// Decides what to do with `found`, the result of [`check`]. Automatic
+/// installation only counts while checking is on.
 pub fn plan(prefs: Prefs, found: Option<Release>) -> Plan {
     match found {
         Some(rel) if prefs.check && prefs.auto_install => Plan::Prepare(rel),
@@ -445,12 +498,13 @@ pub fn plan(prefs: Prefs, found: Option<Release>) -> Plan {
     }
 }
 
-/// Reads the update settings from `config.toml` without touching the file
-/// (no quarantine on a broken file; that is the config loader's job).
-/// Missing or unreadable values mean the defaults, which are on.
+/// Reads the update settings straight from `config.toml`. The file is never
+/// changed here; dealing with a broken one is the job of the config loader.
+/// Missing or unreadable values count as on, which is their default.
 pub fn prefs(config_path: &Path) -> Prefs {
     let table = std::fs::read_to_string(config_path)
         .ok()
+        // Editors may put a byte order mark at the start of the file.
         .and_then(|t| t.trim_start_matches('\u{feff}').parse::<toml::Table>().ok());
     let get = |key: &str| {
         table
@@ -464,7 +518,7 @@ pub fn prefs(config_path: &Path) -> Prefs {
     }
 }
 
-/// Minimal typed view of the GitHub release JSON.
+/// The fields of the GitHub release JSON that Rift reads.
 mod wire {
     use anyhow::Result;
     use serde::Deserialize;
