@@ -285,7 +285,9 @@ impl HostSpec {
     }
 
     /// The address with only the parts that were typed, for the quick connect
-    /// history. [`parse`] gives the same value for it again.
+    /// history. [`parse`] gives the same value for it again. A scheme is only
+    /// written where that needs it: for SFTP, and for a host named `ssh` with a
+    /// port, because [`is_link`] would take a plain `ssh:22` for a broken link.
     pub fn canonical(&self) -> String {
         let mut s = String::new();
         if self.sftp {
@@ -298,6 +300,9 @@ impl HostSpec {
         s.push_str(&self.host_display());
         if let Some(p) = self.port {
             s.push_str(&format!(":{p}"));
+        }
+        if is_link(&s) {
+            s.insert_str(0, SSH_SCHEME);
         }
         s
     }
@@ -551,6 +556,23 @@ mod tests {
         assert_eq!(parse(&b.canonical()), Ok(b.clone()));
         let none = Settings::default();
         assert_eq!(parse("h").unwrap().effective(&none), "h:22");
+    }
+
+    /// Hosts named like a scheme: the history entry must lead back to them.
+    #[test]
+    fn canonical_round_trips_for_hosts_named_like_a_scheme() {
+        assert_eq!(parse("ssh://SSH:22").unwrap().canonical(), "ssh://ssh:22");
+        for host in ["ssh", "sftp", "ssh.lan", "scp", "http"] {
+            for user in ["", "u@", "ssh@"] {
+                for port in ["", ":22"] {
+                    for scheme in ["ssh://", "sftp://"] {
+                        let spec = parse(&format!("{scheme}{user}{host}{port}")).unwrap();
+                        let text = spec.canonical();
+                        assert_eq!(parse(&text), Ok(spec), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
