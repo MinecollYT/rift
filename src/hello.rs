@@ -140,6 +140,12 @@ impl LockState {
         open
     }
 
+    /// Whether the watcher has something to do: Hello is on and Rift is
+    /// unlocked. Unlike [`Self::open`] this is false while Hello is off.
+    fn needs_watching(&self, now: Instant) -> bool {
+        self.policy.required && self.open(now)
+    }
+
     fn lock(&mut self) {
         self.active = None;
     }
@@ -181,14 +187,20 @@ impl Gate {
             }
             s.policy = policy;
             // Just switched on after `confirm`: unlocked, so watch it.
-            policy.required && s.active.is_some() && s.open((self.clock)())
+            s.needs_watching((self.clock)())
         };
         if watch {
             (self.on_unlock)();
         }
     }
 
-    pub fn is_open(&self) -> bool {
+    /// See [`LockState::needs_watching`].
+    fn needs_watching(&self) -> bool {
+        self.state().needs_watching((self.clock)())
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
         self.state().open((self.clock)())
     }
 
@@ -264,7 +276,7 @@ impl Gate {
         let last_input = o.idle.and_then(|idle| now.checked_sub(idle));
         let at = last_input.or(s.active).unwrap_or(now);
         s.touch(now, at);
-        s.policy.required && s.active.is_some() && s.open(now)
+        s.needs_watching(now)
     }
 }
 
@@ -306,7 +318,7 @@ fn start_watcher() {
                 WATCHING.store(false, Ordering::Release);
                 // Unlocked again between the last look and the store above:
                 // keep watching instead of leaving it unwatched.
-                if !gate().is_open() || WATCHING.swap(true, Ordering::AcqRel) {
+                if !gate().needs_watching() || WATCHING.swap(true, Ordering::AcqRel) {
                     return;
                 }
             }
@@ -675,8 +687,12 @@ mod tests {
     #[test]
     fn watcher_stops_when_off() {
         let r = unlocked();
+        assert!(r.gate.needs_watching());
         r.gate.set_policy(Policy::OFF);
         assert!(!r.gate.observe(look(Some(Duration::ZERO))));
+        // Open for every caller, but there is nothing left to watch.
+        assert!(r.gate.is_open());
+        assert!(!r.gate.needs_watching());
     }
 
     #[test]
