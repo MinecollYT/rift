@@ -5,43 +5,42 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Entity, IntoElement as _, ParentElement,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, IntoElement as _, ParentElement,
+    Styled, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::button::Button;
+use gpui_component::input::InputState;
 use gpui_component::switch::Switch;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _,
 };
 use rust_i18n::t;
+use uuid::Uuid;
 
+use super::parts::{self, Submit};
 use super::{Control, Field, Page, Row, Section, SettingsModel, dialogs, element, style};
 use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 use crate::ui::widgets::{kind_icon, kind_label};
 use crate::widgets::config::{
     self, CustomWidget, MAX_LINES, MIN_CUSTOM_SECS, POLL_CHOICES, WidgetKind, WidgetPlace,
+    WidgetSettings, WidgetSlot,
 };
 
 pub(super) fn widgets_page(m: &Entity<SettingsModel>) -> Page {
     let builtin = m.clone();
     let custom = m.clone();
     let add = m.clone();
-    let mut builtins = Section::new()
-        .title("widgets.settings.builtin")
-        .desc("widgets.settings.builtin_desc");
-    builtins.wide = Some(element(move |_, cx| builtin_list(&builtin, cx)));
-    builtins.bare = true;
-    let mut customs = Section::new()
-        .title("widgets.settings.custom")
-        .desc("widgets.settings.custom_desc");
-    customs.wide = Some(element(move |_, cx| custom_list(&custom, cx)));
-    customs.bare = true;
     let mut page = Page::new(vec![
-        builtins,
-        customs,
+        Section::new()
+            .title("widgets.settings.builtin")
+            .desc("widgets.settings.builtin_desc")
+            .list(move |_, cx| builtin_list(&builtin, cx)),
+        Section::new()
+            .title("widgets.settings.custom")
+            .desc("widgets.settings.custom_desc")
+            .list(move |_, cx| custom_list(&custom, cx)),
         Section::new().row(Row::new(
             "widgets-add",
             IconName::Plus,
@@ -76,6 +75,39 @@ fn edit_customs(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut Vec
     m.update(cx, |m, cx| {
         m.profile_op(|ws| ws.edit_profile(|p| f(&mut p.custom_widgets)), cx)
     });
+}
+
+/// Changes command widget `id`, if it still exists.
+fn edit_custom(
+    m: &Entity<SettingsModel>,
+    cx: &mut App,
+    id: Uuid,
+    f: impl FnOnce(&mut CustomWidget),
+) {
+    edit_customs(m, cx, |list| {
+        if let Some(w) = list.iter_mut().find(|w| w.id == id) {
+            f(w);
+        }
+    })
+}
+
+/// Changes the settings of the built-in widgets.
+fn edit_widgets(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut WidgetSettings)) {
+    m.update(cx, |m, cx| m.edit(|s| f(&mut s.widgets), cx))
+}
+
+/// Changes the built-in widget `kind`.
+fn edit_slot(
+    m: &Entity<SettingsModel>,
+    cx: &mut App,
+    kind: WidgetKind,
+    f: impl FnOnce(&mut WidgetSlot),
+) {
+    edit_widgets(m, cx, |w| {
+        if let Some(slot) = w.slot_mut(kind) {
+            f(slot)
+        }
+    })
 }
 
 fn place_label(p: WidgetPlace) -> String {
@@ -165,57 +197,11 @@ fn interval_button(
         .into_any_element()
 }
 
-/// Up and down buttons that move entry `ix` of `len`.
-fn move_buttons(
-    ix: usize,
-    len: usize,
-    name: &str,
-    disabled: bool,
-    shift: impl Fn(isize, &mut App) + 'static,
-) -> [AnyElement; 2] {
-    let shift = Rc::new(shift);
-    let button = |id: &'static str, icon: IconName, key: &str, step: isize, off: bool| {
-        let shift = shift.clone();
-        let label = format!("{} {name}", t!(key));
-        Button::new((id, ix))
-            .ghost()
-            .small()
-            .icon(icon)
-            .tooltip(label.clone())
-            .accessibility_label(label)
-            .disabled(disabled || off)
-            .on_click(move |_: &ClickEvent, _, cx| shift(step, cx))
-            .into_any_element()
-    };
-    [
-        button(
-            "widget-up",
-            IconName::ArrowUp,
-            "widgets.settings.move_up",
-            -1,
-            ix == 0,
-        ),
-        button(
-            "widget-down",
-            IconName::ArrowDown,
-            "widgets.settings.move_down",
-            1,
-            ix + 1 >= len,
-        ),
-    ]
-}
-
 /// A card with one line per entry.
-fn card(cx: &App, rows: impl IntoIterator<Item = gpui::Div>) -> AnyElement {
+fn card(cx: &App, rows: impl IntoIterator<Item = Div>) -> AnyElement {
     let surf = style::surfaces(cx);
-    div()
-        .v_flex()
+    parts::card(&surf)
         .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(surf.card_border)
-        .bg(surf.card)
-        .overflow_hidden()
         .children(rows.into_iter().enumerate().map(|(ix, row)| {
             row.h_flex()
                 .flex_wrap()
@@ -229,7 +215,7 @@ fn card(cx: &App, rows: impl IntoIterator<Item = gpui::Div>) -> AnyElement {
         .into_any_element()
 }
 
-fn title_block(icon: Icon, title: String, detail: Option<String>, cx: &App) -> gpui::Div {
+fn title_block(icon: Icon, title: String, detail: Option<String>, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     div()
         .h_flex()
@@ -259,192 +245,161 @@ fn title_block(icon: Icon, title: String, detail: Option<String>, cx: &App) -> g
 fn builtin_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let items = m.read(cx).settings(cx).widgets.items.clone();
     let len = items.len();
-    let rows: Vec<gpui::Div> = items
+    let rows = items
         .into_iter()
         .enumerate()
-        .map(|(ix, slot)| {
-            let kind = slot.kind;
-            let name = kind_label(kind);
-            let edit: EditWidgets = {
-                let m = m.clone();
-                Rc::new(
-                    move |cx: &mut App, f: &dyn Fn(&mut config::WidgetSettings)| {
-                        m.update(cx, |m, cx| m.edit(|s| f(&mut s.widgets), cx))
-                    },
-                )
-            };
-            let (e1, e2, e3, e4) = (edit.clone(), edit.clone(), edit.clone(), edit);
-            div()
-                .child(title_block(kind_icon(kind), name.clone(), None, cx))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(interval_button(ix, &name, slot.secs(), move |v, cx| {
-                            set_slot(&e4, cx, kind, |s| s.poll_secs = v)
-                        }))
-                        .child(place_button(
-                            ("widget-place", ix),
-                            &name,
-                            slot.place,
-                            false,
-                            move |p, cx| set_slot(&e1, cx, kind, |s| s.place = p),
-                        ))
-                        .child(
-                            Switch::new(("widget-on", ix))
-                                .checked(slot.enabled)
-                                .accessibility_label(name.clone())
-                                .on_click(move |v: &bool, _, cx| {
-                                    let v = *v;
-                                    set_slot(&e2, cx, kind, |s| s.enabled = v)
-                                }),
-                        )
-                        .children(move_buttons(ix, len, &name, false, move |step, cx| {
-                            e3(cx, &|w| w.shift(kind, step))
-                        })),
-                )
-        })
-        .collect();
+        .map(|(ix, slot)| builtin_row(m, ix, len, slot, cx));
     card(cx, rows)
 }
 
-type EditWidgets = Rc<dyn Fn(&mut App, &dyn Fn(&mut config::WidgetSettings))>;
-
-fn set_slot(
-    edit: &EditWidgets,
-    cx: &mut App,
-    kind: WidgetKind,
-    f: impl Fn(&mut config::WidgetSlot),
-) {
-    edit(cx, &|w| {
-        if let Some(slot) = w.slot_mut(kind) {
-            f(slot)
-        }
-    })
+/// Built-in widget `ix` of `len`: read interval, place, on/off and order.
+fn builtin_row(
+    m: &Entity<SettingsModel>,
+    ix: usize,
+    len: usize,
+    slot: WidgetSlot,
+    cx: &App,
+) -> Div {
+    let kind = slot.kind;
+    let name = kind_label(kind);
+    let (m_interval, m_place, m_on, m_move) = (m.clone(), m.clone(), m.clone(), m.clone());
+    div()
+        .child(title_block(kind_icon(kind), name.clone(), None, cx))
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .child(interval_button(ix, &name, slot.secs(), move |v, cx| {
+                    edit_slot(&m_interval, cx, kind, |s| s.poll_secs = v)
+                }))
+                .child(place_button(
+                    ("widget-place", ix),
+                    &name,
+                    slot.place,
+                    false,
+                    move |p, cx| edit_slot(&m_place, cx, kind, |s| s.place = p),
+                ))
+                .child(
+                    Switch::new(("widget-on", ix))
+                        .checked(slot.enabled)
+                        .accessibility_label(name.clone())
+                        .on_click(move |v: &bool, _, cx| {
+                            let v = *v;
+                            edit_slot(&m_on, cx, kind, |s| s.enabled = v)
+                        }),
+                )
+                .children(parts::move_buttons(
+                    MOVE_IDS,
+                    ix,
+                    len,
+                    &name,
+                    false,
+                    move |step, cx| edit_widgets(&m_move, cx, |w| w.shift(kind, step)),
+                )),
+        )
 }
+
+/// Element ids of the up and down buttons in both lists.
+const MOVE_IDS: [&str; 2] = ["widget-up", "widget-down"];
 
 fn custom_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let ws = m.read(cx).workspace.read(cx);
     let list = ws.profile.custom_widgets.clone();
     let read_only = !ws.profile_writable();
     if list.is_empty() {
-        let muted = cx.theme().muted_foreground;
-        return div()
-            .px_1()
-            .text_sm()
-            .text_color(muted)
-            .child(t!("widgets.settings.no_custom").to_string())
-            .into_any_element();
+        return parts::empty_list("widgets.settings.no_custom", cx).into_any_element();
     }
     let len = list.len();
-    let rows: Vec<gpui::Div> = list
+    let rows = list
         .into_iter()
         .enumerate()
-        .map(|(ix, w)| {
-            let id = w.id;
-            let name = w.title.clone();
-            let (m1, m2, m3, m4, m5) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
-            let current = w.clone();
-            let delete_label = format!("{} {name}", t!("common.delete"));
-            let edit_label = format!("{} {name}", t!("widgets.settings.edit"));
-            div()
-                .child(title_block(
-                    Icon::new(RiftIcon::Command),
-                    name.clone(),
-                    Some(w.command.clone()),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(place_button(
-                            ("custom-place", ix),
-                            &name,
-                            w.place,
-                            read_only,
-                            move |p, cx| {
-                                edit_customs(&m1, cx, |l| {
-                                    if let Some(w) = l.iter_mut().find(|w| w.id == id) {
-                                        w.place = p;
-                                    }
-                                })
-                            },
-                        ))
-                        .child(
-                            Switch::new(("custom-on", ix))
-                                .checked(w.enabled)
-                                .disabled(read_only)
-                                .accessibility_label(name.clone())
-                                .on_click(move |v: &bool, _, cx| {
-                                    let v = *v;
-                                    edit_customs(&m2, cx, |l| {
-                                        if let Some(w) = l.iter_mut().find(|w| w.id == id) {
-                                            w.enabled = v;
-                                        }
-                                    })
-                                }),
-                        )
-                        .children(move_buttons(ix, len, &name, read_only, move |step, cx| {
-                            edit_customs(&m3, cx, |l| config::shift(l, |w| w.id == id, step))
-                        }))
-                        .child(
-                            Button::new(("custom-edit", ix))
-                                .ghost()
-                                .small()
-                                .icon(RiftIcon::Pencil)
-                                .tooltip(edit_label.clone())
-                                .accessibility_label(edit_label)
-                                .disabled(read_only)
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    let m = m4.clone();
-                                    edit_dialog(
-                                        window,
-                                        cx,
-                                        current.clone(),
-                                        false,
-                                        move |w, cx| {
-                                            edit_customs(&m, cx, |l| {
-                                                if let Some(old) =
-                                                    l.iter_mut().find(|o| o.id == w.id)
-                                                {
-                                                    *old = w;
-                                                }
-                                            })
-                                        },
-                                    );
-                                }),
-                        )
-                        .child(
-                            Button::new(("custom-delete", ix))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Delete)
-                                .tooltip(delete_label.clone())
-                                .accessibility_label(delete_label)
-                                .disabled(read_only)
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    let m = m5.clone();
-                                    let title = t!("widgets.settings.delete_title").to_string();
-                                    let body =
-                                        t!("widgets.settings.delete_body", name = name).to_string();
-                                    dialogs::confirm(
-                                        window,
-                                        cx,
-                                        title,
-                                        body,
-                                        t!("common.delete").to_string(),
-                                        move |_, cx| {
-                                            edit_customs(&m, cx, |l| l.retain(|w| w.id != id))
-                                        },
-                                    );
-                                }),
-                        ),
-                )
-        })
-        .collect();
+        .map(|(ix, w)| custom_row(m, ix, len, w, read_only, cx));
     card(cx, rows)
 }
+
+/// Command widget `ix` of `len`: place, on/off, order, edit and delete.
+fn custom_row(
+    m: &Entity<SettingsModel>,
+    ix: usize,
+    len: usize,
+    w: CustomWidget,
+    read_only: bool,
+    cx: &App,
+) -> Div {
+    let id = w.id;
+    let name = w.title.clone();
+    let edit_label = format!("{} {name}", t!("widgets.settings.edit"));
+    let delete_label = format!("{} {name}", t!("common.delete"));
+    let (m_place, m_on, m_move, m_edit, m_delete) =
+        (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
+    div()
+        .child(title_block(
+            Icon::new(RiftIcon::Command),
+            name.clone(),
+            Some(w.command.clone()),
+            cx,
+        ))
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .child(place_button(
+                    ("custom-place", ix),
+                    &name,
+                    w.place,
+                    read_only,
+                    move |p, cx| edit_custom(&m_place, cx, id, |w| w.place = p),
+                ))
+                .child(
+                    Switch::new(("custom-on", ix))
+                        .checked(w.enabled)
+                        .disabled(read_only)
+                        .accessibility_label(name.clone())
+                        .on_click(move |v: &bool, _, cx| {
+                            let v = *v;
+                            edit_custom(&m_on, cx, id, |w| w.enabled = v)
+                        }),
+                )
+                .children(parts::move_buttons(
+                    MOVE_IDS,
+                    ix,
+                    len,
+                    &name,
+                    read_only,
+                    move |step, cx| {
+                        edit_customs(&m_move, cx, |l| config::shift(l, |w| w.id == id, step))
+                    },
+                ))
+                .child(
+                    parts::icon_button(("custom-edit", ix), RiftIcon::Pencil, edit_label)
+                        .disabled(read_only)
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            let m = m_edit.clone();
+                            edit_dialog(window, cx, w.clone(), false, move |w, cx| {
+                                edit_custom(&m, cx, w.id, |old| *old = w)
+                            });
+                        }),
+                )
+                .child(
+                    parts::icon_button(("custom-delete", ix), IconName::Delete, delete_label)
+                        .disabled(read_only)
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            let m = m_delete.clone();
+                            dialogs::confirm(
+                                window,
+                                cx,
+                                t!("widgets.settings.delete_title").to_string(),
+                                t!("widgets.settings.delete_body", name = name).to_string(),
+                                t!("common.delete").to_string(),
+                                move |_, cx| edit_customs(&m, cx, |l| l.retain(|w| w.id != id)),
+                            );
+                        }),
+                ),
+        )
+}
+
+/// Longest interval of a command widget: one day.
+const MAX_CUSTOM_SECS: u32 = 86_400;
 
 /// The values typed into the command widget dialog, if they are valid.
 fn parse_custom(
@@ -464,7 +419,7 @@ fn parse_custom(
         .trim()
         .parse::<u32>()
         .ok()?
-        .clamp(MIN_CUSTOM_SECS, 86_400);
+        .clamp(MIN_CUSTOM_SECS, MAX_CUSTOM_SECS);
     base.lines = lines.trim().parse::<u32>().ok()?.clamp(1, MAX_LINES);
     Some(base)
 }
@@ -486,7 +441,7 @@ fn edit_dialog(
     let interval = input(widget.interval_secs.to_string(), window, cx);
     let lines = input(widget.lines.to_string(), window, cx);
     let invalid = Rc::new(Cell::new(false));
-    let submit = {
+    let submit: Submit = {
         let (title, command, interval, lines) = (
             title.clone(),
             command.clone(),
@@ -514,16 +469,7 @@ fn edit_dialog(
             }
         })
     };
-    for state in [&title, &command, &interval, &lines] {
-        let submit = submit.clone();
-        window
-            .subscribe(state, cx, move |_, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    submit(window, cx);
-                }
-            })
-            .detach();
-    }
+    parts::submit_on_enter(&[&title, &command, &interval, &lines], &submit, window, cx);
     let heading = if new {
         t!("widgets.settings.add")
     } else {
@@ -535,72 +481,48 @@ fn edit_dialog(
         if first.replace(false) {
             title.update(cx, |s, cx| s.focus(window, cx));
         }
-        let field = |key: &str, state: &Entity<InputState>| {
-            let label: SharedString = t!(key).to_string().into();
-            div()
-                .v_flex()
-                .gap_1()
-                .child(div().text_sm().child(label.clone()))
-                .child(Input::new(state).aria_label(label))
-        };
-        let ok = submit.clone();
+        let theme = cx.theme();
         dialog
             .title(heading.clone())
             .w(px(480.))
-            .bg(cx.theme().popover)
+            .bg(theme.popover)
             .child(
                 div()
                     .v_flex()
                     .gap_3()
-                    .child(field("widgets.settings.field_title", &title))
-                    .child(field("widgets.settings.field_command", &command))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("widgets.settings.command_hint").to_string()),
-                    )
+                    .child(parts::labelled_input(
+                        "widgets.settings.field_title",
+                        &title,
+                    ))
+                    .child(parts::labelled_input(
+                        "widgets.settings.field_command",
+                        &command,
+                    ))
+                    .child(parts::small_text(
+                        t!("widgets.settings.command_hint").to_string(),
+                        theme.muted_foreground,
+                    ))
                     .child(
                         div()
                             .h_flex()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(field("widgets.settings.field_interval", &interval)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(field("widgets.settings.field_lines", &lines)),
-                            ),
+                            .child(div().flex_1().child(parts::labelled_input(
+                                "widgets.settings.field_interval",
+                                &interval,
+                            )))
+                            .child(div().flex_1().child(parts::labelled_input(
+                                "widgets.settings.field_lines",
+                                &lines,
+                            ))),
                     )
                     .when(invalid.get(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(t!("widgets.settings.invalid").to_string()),
-                        )
+                        d.child(parts::small_text(
+                            t!("widgets.settings.invalid").to_string(),
+                            theme.danger,
+                        ))
                     }),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("widget-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("widget-ok")
-                            .primary()
-                            .label(t!("common.ok").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| ok(window, cx)),
-                    ),
-            )
+            .footer(parts::dialog_footer("widget-cancel", "widget-ok", &submit))
     });
 }
 

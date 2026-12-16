@@ -6,32 +6,29 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Entity, IntoElement as _, ParentElement,
+    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, IntoElement, ParentElement,
     SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::button::Button;
+use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
 };
 use rust_i18n::t;
 
+use super::parts::{self, Submit};
 use super::{Control, Field, Page, Row, Section, SettingsModel, dialogs, element, style};
 use crate::local::{self, LocalProfile, LocalShellSettings, ShellId, profile};
 use crate::model::TagColor;
 use crate::ui::conn_icons;
 use crate::ui::connection_editor::{TAG_COLORS, color_key};
 use crate::ui::icon_picker;
+use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 use crate::ui::tabs::tag_color;
 
 pub(super) fn local_page(m: &Entity<SettingsModel>) -> Page {
     let (dflt, list, add) = (m.clone(), m.clone(), m.clone());
-    let mut profiles = Section::new()
-        .title("settings.local.profiles")
-        .desc("settings.local.profiles_desc");
-    profiles.wide = Some(element(move |_, cx| profile_list(&list, cx)));
-    profiles.bare = true;
     Page::new(vec![
         Section::new()
             .row(
@@ -69,23 +66,24 @@ pub(super) fn local_page(m: &Entity<SettingsModel>) -> Page {
                     },
                 })),
             ),
-        profiles,
+        Section::new()
+            .title("settings.local.profiles")
+            .desc("settings.local.profiles_desc")
+            .list(move |_, cx| profile_list(&list, cx)),
         Section::new().row(Row::new(
             "local-add",
             IconName::Plus,
             "settings.local.add",
-            Control::Element(element(move |_, _| {
-                let m = add.clone();
-                Button::new("local-add")
-                    .label(t!("settings.local.add_button").to_string())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let m = m.clone();
-                        edit_dialog(window, cx, LocalProfile::default(), true, move |p, cx| {
-                            edit_shells(&m, cx, |s| s.profiles.push(p))
-                        });
-                    })
-                    .into_any_element()
-            })),
+            parts::button(
+                "local-add",
+                "settings.local.add_button",
+                move |window, cx| {
+                    let m = add.clone();
+                    edit_dialog(window, cx, LocalProfile::default(), true, move |p, cx| {
+                        edit_shells(&m, cx, |s| s.profiles.push(p))
+                    });
+                },
+            ),
         )),
     ])
 }
@@ -154,112 +152,92 @@ fn profile_icon(p: &LocalProfile) -> Icon {
 
 fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let list = m.read(cx).settings(cx).local_shells.profiles.clone();
-    let muted = cx.theme().muted_foreground;
     if list.is_empty() {
-        return div()
-            .px_1()
-            .text_sm()
-            .text_color(muted)
-            .child(t!("settings.local.no_profiles").to_string())
-            .into_any_element();
+        return parts::empty_list("settings.local.no_profiles", cx).into_any_element();
     }
     let surf = style::surfaces(cx);
-    let mono = cx.theme().mono_font_family.clone();
-    let rows = list.into_iter().enumerate().map(|(ix, p)| {
-        let id = p.id;
-        let name = p.name.clone();
-        let (program, args) = p.command_line();
-        let command = if args.is_empty() {
-            program
-        } else {
-            format!("{program} {args}")
-        };
-        let (m1, m2) = (m.clone(), m.clone());
-        let current = p.clone();
-        let edit_label = format!("{} {name}", t!("settings.local.edit"));
-        let delete_label = format!("{} {name}", t!("common.delete"));
-        let icon = profile_icon(&p).map(|i| match p.color {
-            Some(c) => i.text_color(tag_color(c)),
-            None => i.text_color(muted),
-        });
-        div()
-            .h_flex()
-            .min_h(px(52.))
-            .gap_2()
-            .px_4()
-            .py_2()
-            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-            .child(div().flex_none().w(px(20.)).child(icon))
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .truncate()
-                            .text_color(muted)
-                            .font_family(mono.clone())
-                            .child(command),
-                    ),
-            )
-            .child(
-                Button::new(("local-edit", ix))
-                    .ghost()
-                    .small()
-                    .icon(crate::ui::icons::RiftIcon::Pencil)
-                    .tooltip(edit_label.clone())
-                    .accessibility_label(edit_label)
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let m = m1.clone();
-                        edit_dialog(window, cx, current.clone(), false, move |p, cx| {
+    parts::card(&surf)
+        .w_full()
+        .children(list.into_iter().enumerate().map(|(ix, p)| {
+            profile_row(m, ix, p, cx).when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+        }))
+        .into_any_element()
+}
+
+/// One profile: icon, name above its command line, edit and delete.
+fn profile_row(m: &Entity<SettingsModel>, ix: usize, p: LocalProfile, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let id = p.id;
+    let name = p.name.clone();
+    let (program, args) = p.command_line();
+    let command = if args.is_empty() {
+        program
+    } else {
+        format!("{program} {args}")
+    };
+    let icon = profile_icon(&p).text_color(p.color.map_or(muted, tag_color));
+    let edit_label = format!("{} {name}", t!("settings.local.edit"));
+    let delete_label = format!("{} {name}", t!("common.delete"));
+    let (edit_model, delete_model) = (m.clone(), m.clone());
+    div()
+        .h_flex()
+        .min_h(px(52.))
+        .gap_2()
+        .px_4()
+        .py_2()
+        .child(div().flex_none().w(px(20.)).child(icon))
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(muted)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(command),
+                ),
+        )
+        .child(
+            parts::icon_button(("local-edit", ix), RiftIcon::Pencil, edit_label).on_click(
+                move |_: &ClickEvent, window, cx| {
+                    let m = edit_model.clone();
+                    edit_dialog(window, cx, p.clone(), false, move |p, cx| {
+                        edit_shells(&m, cx, |s| {
+                            if let Some(old) = s.profiles.iter_mut().find(|o| o.id == p.id) {
+                                *old = p;
+                            }
+                        })
+                    });
+                },
+            ),
+        )
+        .child(
+            parts::icon_button(("local-delete", ix), IconName::Delete, delete_label).on_click(
+                move |_: &ClickEvent, window, cx| {
+                    let m = delete_model.clone();
+                    dialogs::confirm(
+                        window,
+                        cx,
+                        t!("settings.local.delete_title").to_string(),
+                        t!("settings.local.delete_body", name = name).to_string(),
+                        t!("common.delete").to_string(),
+                        move |_, cx| {
                             edit_shells(&m, cx, |s| {
-                                if let Some(old) = s.profiles.iter_mut().find(|o| o.id == p.id) {
-                                    *old = p;
+                                s.profiles.retain(|p| p.id != id);
+                                // The default shell is gone: back to automatic.
+                                if ShellId::parse(&s.default) == Some(ShellId::Profile(id)) {
+                                    s.default.clear();
                                 }
                             })
-                        });
-                    }),
-            )
-            .child(
-                Button::new(("local-delete", ix))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Delete)
-                    .tooltip(delete_label.clone())
-                    .accessibility_label(delete_label)
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let m = m2.clone();
-                        dialogs::confirm(
-                            window,
-                            cx,
-                            t!("settings.local.delete_title").to_string(),
-                            t!("settings.local.delete_body", name = name).to_string(),
-                            t!("common.delete").to_string(),
-                            move |_, cx| {
-                                edit_shells(&m, cx, |s| {
-                                    s.profiles.retain(|p| p.id != id);
-                                    if ShellId::parse(&s.default) == Some(ShellId::Profile(id)) {
-                                        s.default.clear();
-                                    }
-                                })
-                            },
-                        );
-                    }),
-            )
-    });
-    div()
-        .v_flex()
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(surf.card_border)
-        .bg(surf.card)
-        .overflow_hidden()
-        .children(rows)
-        .into_any_element()
+                        },
+                    );
+                },
+            ),
+        )
 }
 
 /// Why the dialog values cannot be saved.
@@ -290,6 +268,10 @@ fn parse_profile(
     Ok(base)
 }
 
+/// The profile being edited. Icon and color are picked with buttons and kept
+/// here; the text fields are read on OK.
+type Draft = Rc<RefCell<LocalProfile>>;
+
 /// Dialog for a new (`new`) or existing profile; `on_ok` gets the result.
 fn edit_dialog(
     window: &mut Window,
@@ -315,10 +297,9 @@ fn edit_dialog(
             .placeholder("LANG=C.UTF-8")
             .default_value(profile::env_text(&profile.env))
     });
-    // Icon and color are picked with buttons; kept here until OK.
-    let draft = Rc::new(RefCell::new(profile));
+    let draft: Draft = Rc::new(RefCell::new(profile));
     let invalid: Rc<Cell<Option<Invalid>>> = Rc::new(Cell::new(None));
-    let submit = {
+    let submit: Submit = {
         let (name, program, args, dir, env) = (
             name.clone(),
             program.clone(),
@@ -349,16 +330,7 @@ fn edit_dialog(
             }
         })
     };
-    for state in [&name, &program, &args, &dir] {
-        let submit = submit.clone();
-        window
-            .subscribe(state, cx, move |_, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    submit(window, cx);
-                }
-            })
-            .detach();
-    }
+    parts::submit_on_enter(&[&name, &program, &args, &dir], &submit, window, cx);
     let heading = if new {
         t!("settings.local.add")
     } else {
@@ -370,132 +342,102 @@ fn edit_dialog(
         if first.replace(false) {
             name.update(cx, |s, cx| s.focus(window, cx));
         }
-        let label = |key: &str| -> SharedString { t!(key).to_string().into() };
-        let field = |key: &str, state: &Entity<InputState>| {
-            div()
-                .v_flex()
-                .gap_1()
-                .child(div().text_sm().child(label(key)))
-                .child(Input::new(state).aria_label(label(key)))
-        };
-        let (icon_id, color) = {
-            let d = draft.borrow();
-            (d.icon.clone(), d.color)
-        };
-        let icon_button = {
-            let draft = draft.clone();
-            let shown = profile_icon(&draft.borrow());
-            Button::new("local-icon")
-                .outline()
-                .small()
-                .icon(shown)
-                .label(t!("icon_picker.choose").to_string())
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    let draft = draft.clone();
-                    icon_picker::open(
-                        window,
-                        cx,
-                        icon_picker::Kind::Connection,
-                        icon_id.clone(),
-                        move |icon, window, _| {
-                            draft.borrow_mut().icon = icon;
-                            window.refresh();
-                        },
-                    );
-                })
-        };
-        let color_label = color.map_or_else(
-            || t!("editor.color.none").to_string(),
-            |c| t!(color_key(c)).to_string(),
-        );
-        let color_button = {
-            let draft = draft.clone();
-            Button::new("local-color")
-                .outline()
-                .small()
-                .min_w(px(120.))
-                .justify_between()
-                .label(color_label.clone())
-                .dropdown_caret(true)
-                .accessibility_label(format!("{}: {color_label}", t!("editor.color.label")))
-                .dropdown_menu(move |menu, _, _| {
-                    let choices = std::iter::once(None).chain(TAG_COLORS.into_iter().map(Some));
-                    choices.fold(menu, |menu, c: Option<TagColor>| {
-                        let draft = draft.clone();
-                        let text = c.map_or_else(
-                            || t!("editor.color.none").to_string(),
-                            |c| t!(color_key(c)).to_string(),
-                        );
-                        menu.item(MenuItem::new(text).checked(c == color).on_click(
-                            move |window, _| {
-                                draft.borrow_mut().color = c;
-                                window.refresh();
-                            },
-                        ))
-                    })
-                })
-        };
         let error = invalid.get().map(|e| match e {
             Invalid::Missing => t!("settings.local.invalid").to_string(),
             Invalid::Env(line) => t!("settings.local.invalid_env", line = line).to_string(),
         });
-        let ok = submit.clone();
+        let theme = cx.theme();
+        let env_label: SharedString = t!("settings.local.field_env").to_string().into();
         dialog
             .title(heading.clone())
             .w(px(520.))
-            .bg(cx.theme().popover)
+            .bg(theme.popover)
             .child(
                 div()
                     .v_flex()
                     .gap_3()
-                    .child(field("settings.local.field_name", &name))
-                    .child(field("settings.local.field_program", &program))
-                    .child(field("settings.local.field_args", &args))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("settings.local.command_hint").to_string()),
-                    )
-                    .child(field("settings.local.field_dir", &dir))
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child(label("settings.local.field_env")))
-                            .child(
-                                Textarea::new(&env).aria_label(label("settings.local.field_env")),
-                            ),
-                    )
+                    .child(parts::labelled_input("settings.local.field_name", &name))
+                    .child(parts::labelled_input(
+                        "settings.local.field_program",
+                        &program,
+                    ))
+                    .child(parts::labelled_input("settings.local.field_args", &args))
+                    .child(parts::small_text(
+                        t!("settings.local.command_hint").to_string(),
+                        theme.muted_foreground,
+                    ))
+                    .child(parts::labelled_input("settings.local.field_dir", &dir))
+                    .child(parts::labelled(
+                        env_label.clone(),
+                        Textarea::new(&env).aria_label(env_label),
+                    ))
                     .child(
                         div()
                             .h_flex()
                             .gap_3()
-                            .child(icon_button)
-                            .child(color_button),
+                            .child(icon_button(&draft))
+                            .child(color_button(&draft)),
                     )
-                    .when_some(error, |d, e| {
-                        d.child(div().text_xs().text_color(cx.theme().danger).child(e))
-                    }),
+                    .when_some(error, |d, e| d.child(parts::small_text(e, theme.danger))),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("local-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("local-ok")
-                            .primary()
-                            .label(t!("common.ok").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| ok(window, cx)),
-                    ),
-            )
+            .footer(parts::dialog_footer("local-cancel", "local-ok", &submit))
     });
+}
+
+/// Shows the icon of the draft; opens the picker.
+fn icon_button(draft: &Draft) -> Button {
+    let shown = profile_icon(&draft.borrow());
+    let current = draft.borrow().icon.clone();
+    let draft = draft.clone();
+    Button::new("local-icon")
+        .outline()
+        .small()
+        .icon(shown)
+        .label(t!("icon_picker.choose").to_string())
+        .on_click(move |_: &ClickEvent, window, cx| {
+            let draft = draft.clone();
+            icon_picker::open(
+                window,
+                cx,
+                icon_picker::Kind::Connection,
+                current.clone(),
+                move |icon, window, _| {
+                    draft.borrow_mut().icon = icon;
+                    window.refresh();
+                },
+            );
+        })
+}
+
+/// Dropdown for the color of the draft, "none" first.
+fn color_button(draft: &Draft) -> impl IntoElement + use<> {
+    let name =
+        |color: Option<TagColor>| t!(color.map_or("editor.color.none", color_key)).to_string();
+    let current = draft.borrow().color;
+    let label = name(current);
+    let draft = draft.clone();
+    Button::new("local-color")
+        .outline()
+        .small()
+        .min_w(px(120.))
+        .justify_between()
+        .label(label.clone())
+        .dropdown_caret(true)
+        .accessibility_label(format!("{}: {label}", t!("editor.color.label")))
+        .dropdown_menu(move |menu, _, _| {
+            let choices = std::iter::once(None).chain(TAG_COLORS.into_iter().map(Some));
+            choices.fold(menu, |menu, color| {
+                let draft = draft.clone();
+                menu.item(
+                    MenuItem::new(name(color))
+                        .checked(color == current)
+                        .on_click(move |window, _| {
+                            draft.borrow_mut().color = color;
+                            window.refresh();
+                        }),
+                )
+            })
+        })
 }
 
 #[cfg(test)]
