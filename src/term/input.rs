@@ -136,7 +136,8 @@ pub fn key_to_bytes(key: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "escape" => return alt_prefix(vec![0x1b]),
         "tab" if m.shift => return Some(BACK_TAB.to_vec()),
         "tab" => return alt_prefix(vec![b'\t']),
-        // Backspace is DEL; with Ctrl it is BS, which shells use for a whole word.
+        // Backspace is DEL; with Ctrl it is BS. PowerShell deletes a whole word
+        // on that, bash and zsh by default only one character.
         "backspace" if m.control => return alt_prefix(vec![0x08]),
         "backspace" => return alt_prefix(vec![0x7f]),
         "space" if m.control => return alt_prefix(vec![0]),

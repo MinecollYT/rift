@@ -67,7 +67,8 @@ const MAX_FONT_SIZE: f32 = 72.0;
 /// on top of the grid adds it to find a cell.
 const PAD_X: f32 = 8.;
 const PAD_Y: f32 = 6.;
-/// Narrowest card of a prompt or failure.
+/// Narrowest card of a secret prompt and of a failed connection. The host key
+/// cards have no minimum.
 const CARD_MIN_W: f32 = 320.;
 /// Thickness of the bar and underline cursors.
 const THIN_CURSOR: f32 = 2.;
