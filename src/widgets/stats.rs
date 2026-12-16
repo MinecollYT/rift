@@ -30,7 +30,8 @@ fn piece(kind: WidgetKind) -> &'static str {
         }
         WidgetKind::Disks => {
             "echo @@rift:mounts; cat /proc/mounts; \
-             echo @@rift:df; timeout 5 df -P 2>/dev/null || df -P 2>/dev/null; "
+             echo @@rift:df; timeout 5 df -P 2>/dev/null || \
+             case $? in 124|143) ;; *) df -P 2>/dev/null ;; esac; "
         }
     }
 }
@@ -502,6 +503,18 @@ mod tests {
         // The /proc check and the end marker are always there.
         assert!(s.contains("@@rift:unsupported") && s.contains("@@rift:end"));
         assert!(snippet(&[]).contains("@@rift:end"));
+    }
+
+    /// A `df` that hangs on a dead network mount must not be started a second
+    /// time without the limit. 124 is the exit code of GNU `timeout`, 143 that
+    /// of BusyBox versions that pass on the SIGTERM.
+    #[test]
+    fn hung_df_is_not_run_again() {
+        let s = snippet(&[WidgetKind::Disks]);
+        let (limited, fallback) = s.split_once("timeout 5 df -P").unwrap();
+        assert!(!limited.contains("df -P"));
+        let (guard, _) = fallback.split_once("df -P").unwrap();
+        assert!(guard.contains("case $? in 124|143) ;; *)"), "{s}");
     }
 
     #[test]
