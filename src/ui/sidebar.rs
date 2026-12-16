@@ -1,4 +1,16 @@
-//! Connection sidebar: profile switcher, search box and folder tree.
+//! The sidebar: profile switcher, quick connect, search box, the tree of
+//! folders and connections, and the server widgets at the bottom.
+//!
+//! The tree is built in two steps. [`build_rows`] turns the profile into a flat
+//! list of visible [`Row`]s (folders that are closed or do not match the search
+//! are already left out), and `render_list` draws only those that are on
+//! screen. The list has the keyboard focus as a whole, single rows never do;
+//! `selected` says which one the keys act on.
+//!
+//! Opening and editing a connection is the window's job, the sidebar only sends
+//! a [`SidebarEvent`]. Changes of the tree itself (folders, order, icons,
+//! delete, import) are saved here. Moving and deleting can be undone from the
+//! toast that reports them. The rules for moving entries are in `crate::order`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -68,6 +80,7 @@ pub fn filter(profile: &Profile, query: &str) -> Vec<Uuid> {
 /// One visible line of the folder tree.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
+    /// A folder; `depth` is the number of folders above it.
     Folder {
         id: Uuid,
         depth: usize,
@@ -75,6 +88,7 @@ pub enum Row {
         expanded: bool,
         icon: Option<String>,
     },
+    /// A connection; `detail` is the second line, see [`detail`].
     Conn {
         id: Uuid,
         depth: usize,
@@ -98,7 +112,8 @@ impl Row {
     }
 }
 
-/// Label of a connection: its name, or the host if it has none.
+/// Label of a connection: its name, or the host if it has none. Used wherever a
+/// connection is shown.
 pub fn display_name(c: &Connection) -> &str {
     crate::order::conn_label(c)
 }
@@ -113,7 +128,8 @@ pub fn jump_problem_text(e: &JumpError) -> String {
     }
 }
 
-/// `user@host[:port]`, the second line of a list entry.
+/// `user@host[:port]`, the second line of a list entry. The port is only shown
+/// if it is not the default one of the protocol.
 fn detail(c: &Connection, identities: &[Identity]) -> String {
     let mut s = String::new();
     // File and RDP connections say what they are; SSH stays as it always looked.
@@ -133,15 +149,19 @@ fn detail(c: &Connection, identities: &[Identity]) -> String {
     s
 }
 
-/// Folders and connections in tree order: folders first, then connections,
-/// each sorted by name (or in list order with manual sorting). With `matches`, only matching connections and the
-/// folders above them are listed, all expanded; otherwise folders in
-/// `collapsed` hide their content.
+/// The visible lines of the tree from top to bottom. In each folder the
+/// subfolders come first, then the connections, both sorted by name or, with
+/// manual sorting, in the order of the profile's lists.
+///
+/// Without a search (`matches` is `None`), folders in `collapsed` hide their
+/// content. With one, only the connections in `matches` and the folders above
+/// them are listed, and all of these are open.
 pub fn build_rows(
     p: &Profile,
     collapsed: &HashSet<Uuid>,
     matches: Option<&HashSet<Uuid>>,
 ) -> Vec<Row> {
+    // Children by parent folder; `None` is the top level.
     let parents = effective_parents(p);
     let mut sub: HashMap<Option<Uuid>, Vec<&Folder>> = HashMap::new();
     for f in &p.folders {
@@ -167,6 +187,8 @@ pub fn build_rows(
         for c in conns.values().flatten() {
             let mut cur = conn_folder(c, &parents);
             while let Some(id) = cur {
+                // The folders above this one were already added by another
+                // match.
                 if !has_match.insert(id) {
                     break;
                 }
@@ -177,6 +199,8 @@ pub fn build_rows(
 
     let jump_problems = jump_problems(&p.connections);
 
+    // Walks down the tree and adds the rows to `out`. A struct, because a
+    // closure cannot call itself.
     struct Walk<'a> {
         identities: &'a [Identity],
         jump_problems: &'a HashMap<Uuid, JumpError>,
@@ -233,7 +257,8 @@ pub fn build_rows(
     walk.out
 }
 
-/// Every connection in `folder` and its subfolders, in tree order.
+/// Every connection in `folder` and its subfolders, in tree order. Closed
+/// folders count as well.
 pub fn folder_connections(p: &Profile, folder: Uuid) -> Vec<Uuid> {
     let rows = build_rows(p, &HashSet::new(), None);
     let Some(start) = rows.iter().position(|r| r.id() == folder) else {
@@ -242,6 +267,8 @@ pub fn folder_connections(p: &Profile, folder: Uuid) -> Vec<Uuid> {
     let Row::Folder { depth, .. } = rows[start] else {
         return Vec::new();
     };
+    // The content of a folder follows it with a greater depth. The first row
+    // that is not deeper is outside again.
     rows[start + 1..]
         .iter()
         .take_while(|r| match r {
@@ -277,6 +304,7 @@ pub fn drop_target(
     if row.id() == dragged {
         return None;
     }
+    // Only folders have an entry there, so this is a connection.
     if !parents.contains_key(&dragged) {
         return Some(match row {
             Row::Conn { id, .. } if frac < 0.5 => Target::Before(*id),
@@ -332,11 +360,16 @@ const INDENT: f32 = 14.;
 
 /// Distance from the list's top/bottom edge in which a drag scrolls it.
 const SCROLL_EDGE: f32 = 32.;
+/// How far the list scrolls per [`SCROLL_TICK`] in px.
 const SCROLL_STEP: f32 = 8.;
+/// Time between two scroll steps while a drag rests near an edge.
 const SCROLL_TICK: Duration = Duration::from_millis(16);
-/// Hovering a collapsed folder this long while dragging opens it.
+/// A closed folder opens after a drag has rested on it for this long.
 const EXPAND_AFTER: Duration = Duration::from_millis(600);
+/// The search for importable programs starts this long after the sidebar was
+/// created, so it does not slow down the start.
 const DETECT_DELAY: Duration = Duration::from_secs(3);
+/// Rows that Page up and Page down move the selection by.
 const PAGE_ROWS: isize = 10;
 
 /// Payload of a sidebar row drag.
@@ -404,10 +437,12 @@ struct DeleteToast;
 struct PendingSecrets(Rc<RefCell<Vec<(usize, Uuid)>>>);
 
 impl PendingSecrets {
+    /// Notes that the toast number `toast` decides about the secrets of `id`.
     fn add(&self, toast: usize, id: Uuid) {
         self.0.borrow_mut().push((toast, id));
     }
 
+    /// Whether the secrets of delete number `toast` are still kept.
     fn contains(&self, toast: usize) -> bool {
         self.0.borrow().iter().any(|(t, _)| *t == toast)
     }
@@ -419,6 +454,7 @@ impl PendingSecrets {
         Some(v.remove(ix).1)
     }
 
+    /// Takes all entries, to delete their secrets now.
     fn take_all(&self) -> Vec<Uuid> {
         self.0.borrow_mut().drain(..).map(|(_, id)| id).collect()
     }
@@ -438,21 +474,23 @@ fn delete_secrets(ids: &[Uuid]) {
 pub enum SidebarEvent {
     /// Open these connections at `place` (each in its own tab, or next to
     /// the focused pane).
-    Open {
-        ids: Vec<Uuid>,
-        place: Place,
-    },
+    Open { ids: Vec<Uuid>, place: Place },
+    /// Open the editor for this connection.
     Edit(Uuid),
     /// Open the editor on a copy of this connection.
     Duplicate(Uuid),
     /// New connection, in this folder (`None` = top level).
     NewConnection(Option<Uuid>),
+    /// Open the profile page of the settings.
     ManageProfiles,
     /// "Is the port open": port check of this connection in the tools tab.
     CheckPort(Uuid),
 }
 
+/// The sidebar of one window. What is open and selected is not saved and
+/// differs between windows.
 pub struct SidebarView {
+    /// Profile and settings, shared by all windows.
     workspace: Entity<Workspace>,
     /// Profile the tree state (collapsed, selected) belongs to.
     shown_profile: String,
@@ -461,8 +499,11 @@ pub struct SidebarView {
     search_locale: String,
     /// Folders the user closed (this session only).
     collapsed: HashSet<Uuid>,
+    /// The visible lines, rebuilt after every change (see [`Self::rebuild`]).
     rows: Vec<Row>,
+    /// The entry the keys and the menu act on.
     selected: Option<Uuid>,
+    /// Keyboard focus of the whole list.
     list_focus: FocusHandle,
     /// Set by Shift+F10 on the list: the list's menu then shows the
     /// selected row's entries (rows are never focused, so their own menus
@@ -483,8 +524,10 @@ pub struct SidebarView {
     drop: Option<Option<Target>>,
     /// List bounds from the last drag move (the drop recomputes from them).
     drag_bounds: Option<Bounds<Pixels>>,
-    /// -1 / 1 while a drag is near the top / bottom edge.
+    /// Direction of the automatic scrolling: -1 while a drag is near the top
+    /// edge, 1 near the bottom, 0 otherwise.
     scroll_dir: f32,
+    /// Runs while a drag is near an edge.
     autoscroll: Option<Task<()>>,
     /// Collapsed folder a drag hovers, opened after [`EXPAND_AFTER`].
     expand: Option<(Uuid, Task<()>)>,
@@ -504,6 +547,7 @@ impl SidebarView {
         self.reach.as_ref().is_none_or(|r| r.read(cx).tour_ready())
     }
 
+    /// Creates the sidebar and starts the search for importable programs.
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.search").to_string()));
@@ -624,6 +668,7 @@ impl SidebarView {
         self.reach = Some(reach);
     }
 
+    /// The focus handle of the list, where a new window puts the focus.
     pub fn list_focus(&self) -> &FocusHandle {
         &self.list_focus
     }
@@ -637,11 +682,13 @@ impl SidebarView {
             .then_some(id)
     }
 
+    /// Puts the keyboard focus into the search box.
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    /// Recomputes the visible rows after a profile, search or collapse change.
+    /// Computes the visible rows again and corrects the selection. To be called
+    /// after every change of the profile, the search or the open folders.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
         let ws = self.workspace.read(cx);
@@ -664,6 +711,7 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// Selects an entry and scrolls to it if it is visible.
     pub fn select(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.selected = Some(id);
         if let Some(ix) = self.rows.iter().position(|r| r.id() == id) {
@@ -672,6 +720,7 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// Opens or closes a folder.
     fn toggle_folder(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if !self.collapsed.remove(&id) {
             self.collapsed.insert(id);
@@ -679,6 +728,7 @@ impl SidebarView {
         self.rebuild(cx);
     }
 
+    /// Opens a connection at `place`; a folder opens or closes instead.
     fn open_row(&mut self, id: Uuid, place: Place, cx: &mut Context<Self>) {
         match self.rows.iter().find(|r| r.id() == id) {
             Some(Row::Folder { .. }) => self.toggle_folder(id, cx),
@@ -690,12 +740,15 @@ impl SidebarView {
         }
     }
 
+    /// [`Self::open_row`] for the selected entry.
     fn open_selected(&mut self, place: Place, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected {
             self.open_row(id, place, cx);
         }
     }
 
+    /// Moves the selection by `delta` rows and stops at the ends. Without a
+    /// selection it starts at the end it comes from.
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
@@ -712,13 +765,18 @@ impl SidebarView {
         self.select(self.rows[ix as usize].id(), cx);
     }
 
+    /// The selected entry, if it is visible.
     fn selected_row(&self) -> Option<Row> {
         let id = self.selected?;
         self.rows.iter().find(|r| r.id() == id).cloned()
     }
 
+    /// Keys of the list: move, open, edit, delete. Keys that mean nothing here
+    /// go on to the next handler.
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
+        // Shortcuts with modifiers are handled by the key bindings. Shift is
+        // allowed, Shift+Enter opens in a split.
         if m.control || m.alt || m.platform {
             return;
         }
@@ -726,6 +784,8 @@ impl SidebarView {
         match ev.keystroke.key.as_str() {
             "down" => self.move_selection(1, cx),
             "up" => self.move_selection(-1, cx),
+            // Half of the range, so that adding the current index cannot
+            // overflow.
             "home" => self.move_selection(isize::MIN / 2, cx),
             "end" => self.move_selection(isize::MAX / 2, cx),
             "pagedown" => self.move_selection(PAGE_ROWS, cx),
@@ -800,7 +860,8 @@ impl SidebarView {
         self.workspace.read(cx).profile_writable() && !self.searching(cx)
     }
 
-    /// Shortcut labels of Move up / Move down, as the keymap binds them.
+    /// What a row menu needs to know for its move entries. The shortcut labels
+    /// come from the keymap, as the user may have changed them.
     fn move_menu(&self, cx: &App) -> MoveMenu {
         let keymap = crate::keymap::effective(&self.workspace.read(cx).config.settings);
         let label = |a| {
@@ -825,6 +886,8 @@ impl SidebarView {
         bounds: Bounds<Pixels>,
         cx: &App,
     ) -> Option<Target> {
+        // The offset is negative once the list is scrolled down. Rows all have
+        // the same height, so the position gives the index.
         let offset = self.scroll.0.borrow().base_handle.offset().y;
         let y = f32::from(pos.y - bounds.top() - offset).max(0.);
         let ix = (y / ROW_H).floor();
@@ -834,6 +897,9 @@ impl SidebarView {
         drop_target(&self.workspace.read(cx).profile, &self.rows, dragged, at)
     }
 
+    /// A row is dragged and the mouse moved; also called outside of the list.
+    /// Updates the drop target and the scrolling near an edge. `bounds` are
+    /// those of the list.
     fn drag_move(
         &mut self,
         dragged: Uuid,
@@ -869,7 +935,8 @@ impl SidebarView {
         }
     }
 
-    /// Scrolls while a drag stays near an edge (mouse moves stop then).
+    /// Scrolls while a drag stays near an edge. This needs a timer: a mouse
+    /// that rests there sends no more events.
     fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
         if self.autoscroll.is_some() {
             return;
@@ -902,7 +969,8 @@ impl SidebarView {
         }));
     }
 
-    /// Opens a collapsed folder the drag rests on, after [`EXPAND_AFTER`].
+    /// Starts the timer that opens a closed folder the drag rests on, or stops
+    /// it if the drag moved on. Replacing `expand` drops the old timer.
     fn schedule_expand(&mut self, cx: &mut Context<Self>) {
         let folder = match self.drop {
             Some(Some(Target::Into(Some(f)))) if self.collapsed.contains(&f) => f,
@@ -911,6 +979,7 @@ impl SidebarView {
                 return;
             }
         };
+        // Still the same folder: its timer goes on.
         if self.expand.as_ref().is_some_and(|(f, _)| *f == folder) {
             return;
         }
@@ -928,7 +997,8 @@ impl SidebarView {
         self.expand = Some((folder, task));
     }
 
-    /// Forgets the drag state (drop, or the drag ended elsewhere).
+    /// Forgets everything about the drag, after a drop or when it ended
+    /// elsewhere.
     fn end_drag(&mut self) {
         self.drop = None;
         self.drag_bounds = None;
@@ -937,6 +1007,7 @@ impl SidebarView {
         self.expand = None;
     }
 
+    /// A row was dropped on the list: moves it, if that is allowed there.
     fn finish_drop(&mut self, drag: &RowDrag, window: &mut Window, cx: &mut Context<Self>) {
         // Recomputed at the release point: the list may have scrolled
         // since the last mouse move.
@@ -952,7 +1023,9 @@ impl SidebarView {
         cx.notify();
     }
 
-    /// Moves an entry, saves, selects it and offers Undo in a toast.
+    /// Moves an entry, saves, selects it and offers Undo in a toast. In a list
+    /// sorted by name, placing an entry between others switches to manual
+    /// order; the toast then says so.
     fn apply_move(
         &mut self,
         id: Uuid,
@@ -1134,13 +1207,15 @@ impl SidebarView {
         });
     }
 
-    /// Macro list for the folder dialog.
+    /// The editable macro list inside the folder dialog. It does not save by
+    /// itself, the dialog does that with its OK button.
     fn folder_macros(&self, macros: Vec<Macro>, cx: &mut Context<Self>) -> Entity<MacroList> {
         let keymap = crate::keymap::effective(&self.workspace.read(cx).config.settings);
         let no_save: Option<fn(&[Macro], &mut Window, &mut App)> = None;
         cx.new(|_| MacroList::new(macros, keymap, no_save))
     }
 
+    /// Asks for a name, icon and macros and creates a folder in `parent`.
     fn new_folder(&mut self, parent: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let macros = self.folder_macros(Vec::new(), cx);
@@ -1173,6 +1248,7 @@ impl SidebarView {
         );
     }
 
+    /// The same dialog for an existing folder.
     fn rename_folder(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let ws = self.workspace.read(cx);
         let Some(old) = ws.profile.folders.iter().find(|f| f.id == id) else {
@@ -1192,6 +1268,8 @@ impl SidebarView {
                 let macros = macros.read(cx).macros().to_vec();
                 this.update(cx, |this, cx| {
                     this.edit(window, cx, |p| {
+                        // The row is either a folder or a connection; only one
+                        // of these matches.
                         if let Some(f) = p.folders.iter_mut().find(|f| f.id == id) {
                             f.name = name;
                             f.icon = icon;
@@ -1226,6 +1304,7 @@ impl SidebarView {
         });
     }
 
+    /// Asks before an entry is deleted.
     fn confirm_delete(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         let (title, body) = match row {
             Row::Folder { name, .. } => (
@@ -1342,6 +1421,8 @@ impl SidebarView {
         if conn.is_some() && !self.pending_secrets.contains(toast) {
             return;
         }
+        // `put_back` can refuse, so a successful save alone does not mean that
+        // the entry is back. Only then does it own its secrets again.
         let mut back = false;
         if self.edit(window, cx, |p| back = order::put_back(p, removed)) && back {
             if conn.is_some() {
@@ -1352,6 +1433,7 @@ impl SidebarView {
         }
     }
 
+    /// Shows another profile. Errors go to a toast.
     pub(crate) fn switch_profile(
         &mut self,
         name: String,
@@ -1376,6 +1458,7 @@ impl SidebarView {
         self.rebuild(cx);
     }
 
+    /// Asks for a name, creates an empty profile and switches to it.
     fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         ask_name(
@@ -1542,6 +1625,8 @@ impl SidebarView {
         });
     }
 
+    /// The button with the profile name. Its menu lists the profiles and offers
+    /// imports, a new profile and the profile settings.
     fn render_profile_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let current = ws.profile_name.clone();
@@ -1681,6 +1766,8 @@ impl SidebarView {
             .into_any_element()
     }
 
+    /// One entry: icon, name and address, and its markers (reachability,
+    /// warning). A click selects it, a double-click opens it.
     fn render_row(
         &self,
         row: &Row,
@@ -1905,7 +1992,9 @@ fn reach_dot(
     )
 }
 
-/// Menu entry that runs `f` on the sidebar. `shortcut` is a locale key.
+/// Menu entry that runs `f` on the sidebar. `shortcut` is the locale key of the
+/// text shown for its key; the key itself is handled in
+/// [`SidebarView::key_down`].
 fn entry(
     label: String,
     icon: impl Into<Icon>,
@@ -1976,6 +2065,7 @@ fn move_items(menu: Menu, this: &WeakEntity<SidebarView>, id: Uuid, m: &MoveMenu
     ))
 }
 
+/// Context menu of a folder. `writable`: the profile can be changed.
 fn folder_menu(
     menu: Menu,
     this: &WeakEntity<SidebarView>,
@@ -2049,6 +2139,7 @@ fn folder_menu(
     ))
 }
 
+/// Context menu of a connection. `writable`: the profile can be changed.
 fn conn_menu(
     menu: Menu,
     this: &WeakEntity<SidebarView>,
@@ -2222,7 +2313,8 @@ fn import_target(c: &import::Candidate) -> String {
     target
 }
 
-/// Lists what an import adds and what it skips.
+/// Lists what an import adds and what it skips, with the reasons, so the user
+/// can judge it before anything is saved.
 fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
     let heading = |text: String| div().pt_2().text_sm().font_semibold().child(text);

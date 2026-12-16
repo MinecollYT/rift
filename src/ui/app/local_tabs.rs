@@ -1,5 +1,9 @@
-//! Local shell tabs in the main window: open, split, duplicate and the
-//! shell list of the "+" dropdown.
+//! Local shells (PowerShell, cmd, WSL and the like) in the main window: opening
+//! one in a tab or split, and the shell list of the "+" dropdown.
+//!
+//! Which shells exist and how to start them is decided in `crate::local`. The
+//! detection runs in the background; whoever needs its result before it is done
+//! waits for it or shows "searching".
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -61,7 +65,7 @@ impl RiftApp {
         .detach();
     }
 
-    /// Starts `launch` in a new tab, or next to the focused pane.
+    /// Starts `launch` in a new tab, or next to the focused pane with `split`.
     pub(super) fn open_local(
         &mut self,
         launch: Launch,
@@ -89,10 +93,12 @@ impl RiftApp {
 /// Opens an entry of the "+" dropdown at a place.
 type OpenAt = Rc<dyn Fn(Place, &mut Window, &mut App)>;
 
-/// The tab bar's "+" dropdown: local shells, each in a new tab, split right
-/// or split down.
+/// Content of the "+" dropdown in the tab bar: the local shells and a link to
+/// their settings page. Runs each time the menu opens.
 fn local_menu(workspace: Entity<Workspace>, app: WeakEntity<RiftApp>) -> LocalMenu {
     Rc::new(move |menu: Menu, _: &mut Window, cx: &mut App| {
+        // Does nothing if detection already ran or is running. It is only
+        // needed when the menu is opened before the delayed start.
         local::detect_in_background(cx);
         let menu = match local::detected(cx) {
             None => menu.item(MenuItem::new(t!("local.detecting").to_string()).disabled(true)),
@@ -115,6 +121,8 @@ fn local_menu(workspace: Entity<Workspace>, app: WeakEntity<RiftApp>) -> LocalMe
     })
 }
 
+/// Adds one row per shell, or a hint if none was found. The default shell (the
+/// one a new local tab uses) is marked at the right.
 fn shell_items(
     mut menu: Menu,
     found: &Detected,
@@ -150,6 +158,8 @@ fn shell_items(
     menu
 }
 
+/// Lets `item` open its entry in three places: a click on the row opens a tab,
+/// the two icons at its right end split to the right or below.
 fn open_anywhere(item: MenuItem, open: OpenAt) -> MenuItem {
     let (right, below) = (open.clone(), open.clone());
     item.on_click(move |w, cx| open(Place::Tab, w, cx))

@@ -18,6 +18,9 @@ struct Demo {
 }
 
 impl Tour {
+    /// Takes all README images. The order matters: the scenes from
+    /// `readme_hero` to `readme_import` work with the tabs that are already
+    /// open.
     pub(super) async fn readme(&self, cx: &mut Cx) {
         self.wait(cx, 1500).await;
         self.resize(cx, 1440., 900.);

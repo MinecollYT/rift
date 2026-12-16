@@ -1,8 +1,21 @@
-//! Tab bar and split-pane area. A tab is a layout of panes; every pane
-//! hosts its own view (SSH or local terminal, RDP desktop, file panel,
-//! tools, settings) with its own title and icon, so any kind can sit next
-//! to any other. Panes and tabs move by drag and drop (docking) or from the
-//! palette; their views move with them, nothing reconnects.
+//! The tab bar and the pane area below it.
+//!
+//! A tab is a layout of panes ([`PaneNode`]), and every pane hosts a view of
+//! its own (SSH or local terminal, RDP desktop, file panel, tools, settings)
+//! with its own title and icon. Any kind can therefore sit next to any other.
+//! Panes and tabs are moved by drag and drop (docking), from menus or from the
+//! palette; their views move with them and nothing reconnects.
+//!
+//! [`TabsView`] keeps the tabs (layout and focus, plain data) apart from the
+//! panes' content (`panes`, looked up by [`PaneId`]), so that moving a pane
+//! only changes ids in a tree. It does not know what the views do. Moving
+//! something to another window is asked for with [`TabsEvent::TearOff`] and
+//! done in `tab_window`.
+//!
+//! How a drag runs: the first move event is noted in `drag`, which makes every
+//! pane draw its drop overlay. The pane under the cursor keeps `drop_target` up
+//! to date. The release ends in a drop handler (tab, bar or pane), in
+//! [`TabsView::released_outside`] if it happens outside the window, or nowhere.
 
 use std::collections::HashMap;
 
@@ -24,15 +37,19 @@ use crate::keymap::cmd;
 use crate::model::TagColor;
 use crate::term::view::TerminalView;
 
-/// Ratio change per resize shortcut press.
+/// How far a resize shortcut moves the divider per press, as a share of the
+/// split.
 const RESIZE_STEP: f32 = 0.05;
 /// Width of the grab area of a split divider.
 const DIVIDER_GRAB: f32 = 6.;
 /// Height of the header of a pane in a tab with more than one pane.
 const PANE_HEADER_H: f32 = 26.;
+/// Distance from the left edge of the tab area to a point that lies on the
+/// first tab. A torn-off window opens with this point under the cursor.
 const FIRST_TAB_GRAB_X: f32 = 60.;
 
-/// Payload of a divider drag: the split at `path` in tab `tab`.
+/// Payload of a divider drag: the split at `path` in tab `tab` (see
+/// [`PaneNode::set_ratio`] for paths).
 struct DividerDrag {
     tab: usize,
     path: Vec<bool>,
@@ -86,7 +103,9 @@ pub fn outside_window(viewport: Size<Pixels>, pos: Point<Pixels>) -> bool {
     pos.x < px(0.) || pos.y < px(0.) || pos.x > viewport.width || pos.y > viewport.height
 }
 
-/// The active index after removing tab `removed` (`len` tabs left).
+/// The active index after removing tab `removed`; `len` is the number of tabs
+/// left. If the active tab itself was removed, the one after it becomes active,
+/// or the last one.
 fn active_after_remove(active: usize, removed: usize, len: usize) -> usize {
     if active > removed || active >= len {
         active.saturating_sub(1)
@@ -172,11 +191,13 @@ impl PaneKind {
     }
 }
 
-/// Title, kind and look of one pane; the tab shows its focused pane's.
+/// Title, kind and look of one pane. A tab shows those of its focused pane (see
+/// [`TabsView::tab_meta`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneMeta {
     pub title: String,
     pub kind: PaneKind,
+    /// Color tag of the connection, drawn on the icon.
     pub color: Option<TagColor>,
     /// Connection icon id (`conn_icons`); `None` shows the kind's icon.
     pub icon: Option<String>,
@@ -192,6 +213,7 @@ impl PaneMeta {
         }
     }
 
+    /// Sets color tag and connection icon.
     pub fn look(mut self, color: Option<TagColor>, icon: Option<String>) -> Self {
         self.color = color;
         self.icon = icon;
@@ -230,17 +252,21 @@ pub enum Place {
     Split(Axis),
 }
 
-/// One pane's content. `view` is `None` for an empty placeholder.
+/// The content of one pane. `view` is `None` for an empty placeholder, see
+/// [`PaneContent`] for `focus`.
 struct Slot {
     meta: PaneMeta,
     view: Option<AnyView>,
     focus: Option<FocusHandle>,
 }
 
-/// One tab: a layout of panes. Plain data, so its logic is unit-testable.
+/// One tab: a layout of panes without their content. Plain data, so its logic
+/// can be tested without a window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
     pub root: PaneNode,
+    /// The pane that gets the keys while the tab is active. Always part of
+    /// `root`.
     pub focused: PaneId,
     /// Pane shown alone (maximized) inside the tab.
     pub zoomed: Option<PaneId>,
@@ -267,6 +293,7 @@ impl Tab {
         if !self.root.contains(pane) {
             return false;
         }
+        // Found before the pane is removed, afterwards it has no neighbours.
         let next = if self.focused == pane {
             [
                 Direction::Left,
@@ -294,7 +321,9 @@ impl Tab {
         }
     }
 
-    /// Docks `node` at `zone` of pane `at` and focuses `focus`. Ends a zoom.
+    /// Docks `node` at `zone` of pane `at` and focuses `focus`, a pane in
+    /// `node`. Ends a zoom, otherwise the new pane would be hidden. False if
+    /// `at` is not in this tab.
     fn dock(&mut self, node: PaneNode, at: PaneId, zone: DropZone, focus: PaneId) -> bool {
         if !self.root.dock(at, node, zone) {
             return false;
@@ -353,7 +382,8 @@ impl DetachedTab {
     }
 }
 
-/// Stable element id of the split at `path` (a leading 1 bit marks the length).
+/// Stable element id of the split at `path`: one bit per step, with a leading 1
+/// so that paths of different length never get the same id.
 fn path_id(path: &[bool]) -> u64 {
     path.iter()
         .fold(1u64, |v, &b| v.wrapping_shl(1) | u64::from(b))
@@ -363,25 +393,31 @@ fn path_id(path: &[bool]) -> u64 {
 pub type LocalMenu =
     std::rc::Rc<dyn Fn(super::menu::Menu, &mut Window, &mut gpui::App) -> super::menu::Menu>;
 
-/// What is being dragged.
+/// What is being dragged inside this window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragSrc {
     Tab(usize),
     Pane(PaneId),
 }
 
+/// The tab bar and pane area of one window.
 pub struct TabsView {
     /// Local shell list of the "+" dropdown (set by the window).
     local_menu: Option<LocalMenu>,
     tabs: Vec<Tab>,
+    /// Index of the active tab; meaningless while `tabs` is empty.
     active: usize,
+    /// Number of the next new pane. Ids are never used twice in a window.
     next_pane: u64,
+    /// Content of every pane in every tab.
     panes: HashMap<PaneId, Slot>,
-    /// The active pane changed: move keyboard focus on the next render.
+    /// The active pane changed: the next render moves the keyboard focus there.
+    /// Most callers have no `Window` at hand, which focusing needs.
     refocus: bool,
+    /// Takes the keys while no pane can (no tab open, empty pane).
     focus: FocusHandle,
-    /// Tab or pane being dragged and the bounds of this view, to tell a
-    /// release outside the window (tear-off).
+    /// Tab or pane being dragged, and the bounds of this view at that time. The
+    /// bounds say where the first tab is when the drag ends as a tear-off.
     drag: Option<(DragSrc, Bounds<Pixels>)>,
     /// Pane and zone under the dragged tab or pane.
     drop_target: Option<(PaneId, DropZone)>,
@@ -465,6 +501,8 @@ pub fn tag_color(c: TagColor) -> Hsla {
     .into()
 }
 
+/// Icon button of the tab bar. `label` is its tooltip and the name that screen
+/// readers get.
 fn bar_button(id: &'static str, icon: impl Into<Icon>, label: String) -> Button {
     Button::new(id)
         .ghost()
@@ -490,17 +528,21 @@ impl TabsView {
         }
     }
 
+    /// Sets the content of the dropdown next to "+". Without it there is no
+    /// dropdown.
     pub fn set_local_menu(&mut self, menu: LocalMenu) {
         self.local_menu = Some(menu);
     }
 
+    /// A new, unused pane id.
     fn alloc_pane(&mut self) -> PaneId {
         let id = PaneId(self.next_pane);
         self.next_pane += 1;
         id
     }
 
-    /// Opens `content` at `place` and focuses it. Returns the new pane.
+    /// Opens `content` at `place` and focuses it. Returns the new pane. A split
+    /// without any open tab becomes a tab.
     pub fn open(&mut self, content: PaneContent, place: Place, cx: &mut Context<Self>) -> PaneId {
         let slot = Slot {
             meta: content.meta,
@@ -525,12 +567,14 @@ impl TabsView {
         pane
     }
 
+    /// Appends `tab` and makes it the active one.
     fn push_tab(&mut self, tab: Tab) {
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
     }
 
-    /// Splits the focused pane with an empty placeholder pane.
+    /// Splits the focused pane with an empty placeholder pane, which takes over
+    /// the kind of its neighbour.
     pub fn split_empty(&mut self, axis: Axis, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -566,6 +610,8 @@ impl TabsView {
             .clone()
     }
 
+    /// Makes tab `ix` the active one and focuses its pane. Ignored if there is
+    /// no such tab.
     pub fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
@@ -579,8 +625,8 @@ impl TabsView {
         drop(self.take_tab(ix, cx));
     }
 
-    /// Removes tab `ix` from the list (its slots stay). Fixes the active
-    /// index.
+    /// Removes tab `ix` from the list and corrects the active index. Its panes
+    /// stay in `panes`; the caller takes them out or docks them somewhere.
     fn remove_tab(&mut self, ix: usize) -> Tab {
         let tab = self.tabs.remove(ix);
         self.active = active_after_remove(self.active, ix, self.tabs.len());
@@ -612,6 +658,7 @@ impl TabsView {
         })
     }
 
+    /// Takes the content of all panes of `layout` out of this view.
     fn take_slots(&mut self, layout: &PaneNode) -> Vec<(PaneId, Slot)> {
         layout
             .leaves()
@@ -628,8 +675,9 @@ impl TabsView {
         }
     }
 
-    /// Removes `pane` from its tab's layout (closing the tab if it was the
-    /// last pane); its slot stays. Returns it as a layout of its own.
+    /// Removes `pane` from the layout of its tab, which closes if this was its
+    /// last pane. Returns the pane as a layout of its own. Its content stays in
+    /// `panes`.
     fn detach_pane(&mut self, pane: PaneId) -> Option<PaneNode> {
         let ix = self.tab_of_pane(pane)?;
         if self.tabs[ix].remove(pane) {
@@ -638,8 +686,9 @@ impl TabsView {
         Some(PaneNode::Leaf(pane))
     }
 
-    /// Appends and activates a tab taken out of another tab bar. Its panes
-    /// get ids of this one; layout and focused pane stay.
+    /// Appends and activates a tab that was taken out of another tab bar. Its
+    /// panes get new ids, since the old ones may be in use here. Layout and
+    /// focused pane stay the same.
     pub fn insert_tab(&mut self, detached: DetachedTab, cx: &mut Context<Self>) {
         let DetachedTab { mut tab, slots } = detached;
         let mut ids = HashMap::new();
@@ -742,6 +791,7 @@ impl TabsView {
         }
     }
 
+    /// The pane that shows `view`.
     fn pane_of_view(&self, view: &AnyView) -> Option<PaneId> {
         self.panes
             .iter()
@@ -753,6 +803,7 @@ impl TabsView {
             .map(|(p, _)| *p)
     }
 
+    /// Index of the tab whose layout contains `pane`.
     fn tab_of_pane(&self, pane: PaneId) -> Option<usize> {
         self.tabs.iter().position(|t| t.root.contains(pane))
     }
@@ -811,6 +862,8 @@ impl TabsView {
         }
     }
 
+    /// Activates the tab `step` places to the right (negative: to the left),
+    /// starting over at the ends.
     pub fn cycle(&mut self, step: isize, cx: &mut Context<Self>) {
         let n = self.tabs.len() as isize;
         if n > 0 {
@@ -823,6 +876,9 @@ impl TabsView {
         self.change_active_tab(cx, |tab| tab.focus_dir(dir))
     }
 
+    /// Runs `change` on the active tab. If it returns true, the keyboard focus
+    /// follows the tab's focused pane. Returns what `change` returned, false
+    /// without a tab.
     fn change_active_tab(
         &mut self,
         cx: &mut Context<Self>,
@@ -836,8 +892,8 @@ impl TabsView {
         changed
     }
 
-    /// Moves the nearest divider. False if there is none on that axis (or
-    /// a pane is maximized).
+    /// Moves the nearest divider around the focused pane. False if there is
+    /// none on that axis or a pane is maximized.
     pub fn resize(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.zoomed_pane().is_none()
@@ -916,7 +972,9 @@ impl TabsView {
                 self.tabs[ix].dock(node, target, zone, focus);
                 self.active = ix;
             }
-            // Cannot happen (checked by the callers); keep the panes anyway.
+            // The callers have checked this, so it should not happen. If it
+            // does, the panes live on in a tab of their own and no session is
+            // lost.
             None => self.push_tab(Tab::new(node, focus)),
         }
         self.refocus = true;
@@ -955,8 +1013,8 @@ impl TabsView {
         if tab.root.contains(pane) {
             return;
         }
-        // Any pane of the target tab finds it again after the source tab
-        // may have closed (indices shift).
+        // Taking the pane out may close its old tab, which shifts the indices.
+        // A pane of the target tab finds that tab again.
         let anchor = tab.focused;
         let Some(node) = self.detach_pane(pane) else {
             return;
@@ -990,7 +1048,7 @@ impl TabsView {
         cx.notify();
     }
 
-    /// The terminal in the tab's focused pane, if it shows one.
+    /// The terminal in `pane`, if it shows one.
     fn terminal_in(&self, pane: PaneId) -> Option<Entity<TerminalView>> {
         let view = self.panes.get(&pane)?.view.clone()?;
         view.downcast::<TerminalView>().ok()
@@ -1007,6 +1065,9 @@ impl TabsView {
             .find_map(|p| self.terminal_in(p)?.read(cx).log_file())
     }
 
+    /// A click into `pane` of the active tab: it becomes the focused one and
+    /// gets the keys, right away and not on the next render, so that a control
+    /// in it can take the focus during the same click.
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.focused != pane
@@ -1018,7 +1079,9 @@ impl TabsView {
         window.focus(&self.active_focus(), cx);
     }
 
-    /// A drag of a tab or pane moved: remember it (draws the drop zones).
+    /// A tab or pane was dragged a bit further. The first call starts the drag,
+    /// which makes the panes draw their drop zones. `bounds` are those of this
+    /// view.
     fn track_drag(&mut self, src: DragSrc, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         if self.drag.is_none() {
             self.drop_target = None;
@@ -1027,7 +1090,8 @@ impl TabsView {
         self.drag = Some((src, bounds));
     }
 
-    /// The cursor moved during a drag; `bounds` are those of `pane`.
+    /// The cursor moved during a drag. Called for every pane on every move;
+    /// `bounds` are those of `pane`, `pos` is the cursor.
     fn track_drop(
         &mut self,
         pane: PaneId,
@@ -1040,8 +1104,10 @@ impl TabsView {
             let y = (pos.y - bounds.top()) / bounds.size.height;
             Some((pane, drop_zone(x, y)))
         } else if self.drop_target.is_some_and(|(p, _)| p == pane) {
+            // The cursor left this pane.
             None
         } else {
+            // Not over this pane, and another one may be the target.
             return;
         };
         if self.drop_target != target {
@@ -1050,7 +1116,8 @@ impl TabsView {
         }
     }
 
-    /// Something was dropped on `pane`: dock it in the zone last shown.
+    /// Something was dropped on `pane`: docks it in the zone that was
+    /// highlighted last.
     fn drop_on_pane(&mut self, src: DragSrc, pane: PaneId, cx: &mut Context<Self>) {
         let zone = match self.drop_target.take() {
             Some((p, zone)) if p == pane => zone,
@@ -1064,6 +1131,8 @@ impl TabsView {
         cx.notify();
     }
 
+    /// The mouse button was released outside of this view. If that ends a drag
+    /// outside of the window, the dragged tab or pane is torn off.
     fn released_outside(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let Some((src, root)) = self.drag.take() else {
             return;
@@ -1087,7 +1156,8 @@ impl TabsView {
         }
     }
 
-    /// Context menu of a pane (its header).
+    /// Context menu of a pane header. `movable`: the pane can go to another
+    /// window.
     fn pane_menu(
         menu: Menu,
         this: &WeakEntity<Self>,
@@ -1138,6 +1208,9 @@ impl TabsView {
         )
     }
 
+    /// Context menu of tab `ix`. `log_term` is the terminal in its focused
+    /// pane, it adds the entry for the session log. `movable`: the tab can go
+    /// to another window.
     fn tab_menu(
         menu: Menu,
         this: &WeakEntity<Self>,
@@ -1171,6 +1244,9 @@ impl TabsView {
         )
     }
 
+    /// One tab of the bar: icon, title, recording dot, number of panes and
+    /// close button. It can be dragged, and takes drops of other tabs (reorder)
+    /// and of panes (dock into this tab).
     fn render_tab(&self, ix: usize, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
@@ -1289,6 +1365,8 @@ impl TabsView {
             )
     }
 
+    /// The tabs, followed by the buttons for a new tab, local shells and tools;
+    /// file panel and macros sit at the right end.
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs: Vec<_> = self
             .tabs
@@ -1382,7 +1460,8 @@ impl TabsView {
             )
     }
 
-    /// `path` leads from the tab's root to `node` (`false` = `a`, `true` = `b`).
+    /// Draws a layout from `node` down. `path` leads from the tab's root to
+    /// `node` (`false` is `a`, `true` is `b`). `header`: panes get a header.
     fn render_node(
         &self,
         node: &PaneNode,
@@ -1404,6 +1483,8 @@ impl TabsView {
         }
     }
 
+    /// Two drawn halves with a divider between them. It can be dragged, and a
+    /// double-click makes both halves equal.
     fn render_split(
         &self,
         axis: Axis,
@@ -1444,6 +1525,8 @@ impl TabsView {
             .on_drag_move(
                 cx.listener(move |this, ev: &DragMoveEvent<DividerDrag>, _, cx| {
                     let d = ev.drag(cx);
+                    // Every split on the way gets the move event of any divider
+                    // drag, also the ones around and inside the dragged one.
                     if d.path != own_path {
                         return;
                     }
@@ -1480,6 +1563,7 @@ impl TabsView {
             .into_any_element()
     }
 
+    /// Sets the divider of the split at `path` in tab `tab`.
     fn set_ratio(&mut self, tab: usize, path: &[bool], ratio: f32, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.root.set_ratio(path, ratio)
@@ -1589,8 +1673,9 @@ impl TabsView {
             .into_any_element()
     }
 
-    /// Drop zones over `pane` while a tab or pane is dragged; the zone under
-    /// the cursor is highlighted where the dropped pane will go.
+    /// The layer over `pane` that takes the drop while a tab or pane is
+    /// dragged. It marks the half of the pane where the dropped content will
+    /// go. Nothing without a drag, or over the dragged content itself.
     fn render_drop_overlay(&self, pane: PaneId, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (src, _) = self.drag?;
         // A pane onto itself, or a tab onto its own layout: nothing to do.
@@ -1636,8 +1721,10 @@ impl TabsView {
         )
     }
 
-    /// A pane of a split tab is its own rounded card (the focused one with
-    /// an accent edge) with a header; a lone pane fills the content layer.
+    /// One pane. In a split it is a rounded card of its own, the focused one
+    /// with an accent edge; a lone pane fills the content layer. `header` can
+    /// be set without `in_split`: a maximized pane keeps its header to restore
+    /// it.
     fn render_pane(
         &self,
         pane: PaneId,
@@ -1710,6 +1797,7 @@ impl TabsView {
     }
 }
 
+/// What the window shows while no tab is open.
 fn no_tabs_hint(cx: &App) -> AnyElement {
     div()
         .size_full()
@@ -1752,11 +1840,13 @@ fn split_zone(axis: Axis) -> DropZone {
 impl Render for TabsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.refocus) {
+            // Deferred, so the focus does not change in the middle of a render.
             let focus = self.active_focus();
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
         let surf = super::style::surfaces(cx);
         let tab = self.tabs.get(self.active);
+        // What is drawn: the maximized pane alone, or the whole layout.
         let shown = tab.map(|t| match t.zoomed_pane() {
             Some(z) => PaneNode::Leaf(z),
             None => t.root.clone(),

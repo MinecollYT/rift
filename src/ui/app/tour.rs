@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::*;
 use crate::model::{Credentials, Folder, Forward, ForwardKind, Login, Protocol, TagColor};
 
+/// The tour is one long async function on the UI thread; this is its context.
 type Cx = AsyncWindowContext;
 
 /// Starts the tour if `RIFT_TOUR_OUT` is set.
@@ -54,26 +55,42 @@ pub(super) fn maybe_start(window: &mut Window, cx: &mut Context<RiftApp>) {
     .detach();
 }
 
+/// The running tour. Its methods are small steps (click, type, capture) and the
+/// scenes built from them.
 struct Tour {
+    /// The main window's view.
     this: WeakEntity<RiftApp>,
+    /// Folder for the PNG files.
     out: PathBuf,
+    /// Name prefixes from `RIFT_TOUR_ONLY`; empty means everything.
     only: Vec<String>,
+    /// Folder with the fake import sources, if given.
     fixtures: Option<PathBuf>,
 }
 
 /// Demo profile ids the steps refer to.
 struct Ids {
+    /// SSH with a jump host and forwards, cannot be reached.
     db: Uuid,
+    /// SFTP over a jump host, cannot be reached.
     sftp: Uuid,
+    /// Plain FTP, shows the warning about the missing encryption.
     ftp: Uuid,
     ftps: Uuid,
+    /// RDP to a closed local port.
     rdp: Uuid,
+    /// The local echo SSH server.
     echo: Uuid,
+    /// SSH server whose host key differs from the known one.
     mismatch: Uuid,
+    /// The local FTP server.
     local_ftp: Uuid,
+    /// The echo server again, for a login that gets cancelled.
     cancel: Uuid,
 }
 
+/// Mouse events for `Window::dispatch_event`, at a position in logical pixels.
+/// They only exist inside the app, the real pointer does not move.
 fn mouse_move((x, y): (f32, f32), pressed_button: Option<MouseButton>) -> PlatformInput {
     PlatformInput::MouseMove(MouseMoveEvent {
         position: point(px(x), px(y)),
@@ -102,16 +119,19 @@ fn mouse_up(button: MouseButton, (x, y): (f32, f32)) -> PlatformInput {
 }
 
 impl Tour {
+    /// Whether the capture `name` was asked for, see `RIFT_TOUR_ONLY`.
     fn wanted(&self, name: &str) -> bool {
         self.only.is_empty() || self.only.iter().any(|p| name.starts_with(p.as_str()))
     }
 
+    /// Lets the app go on for `ms` milliseconds.
     async fn wait(&self, cx: &mut Cx, ms: u64) {
         cx.background_executor()
             .timer(Duration::from_millis(ms))
             .await;
     }
 
+    /// Runs `f` on the main view. `None` if the window is gone.
     fn app<R>(
         &self,
         cx: &mut Cx,
@@ -120,6 +140,8 @@ impl Tour {
         self.this.update_in(cx, f).ok()
     }
 
+    /// Runs `f` on the window without borrowing the main view, which event
+    /// handlers may need for themselves. `None` if the window is gone.
     fn win<R>(&self, cx: &mut Cx, f: impl FnOnce(&mut Window, &mut App) -> R) -> Option<R> {
         cx.update(f).ok()
     }
@@ -152,6 +174,7 @@ impl Tour {
         self.wait(cx, 250).await;
     }
 
+    /// Presses a key, written as in the keymap ("alt-enter").
     fn key(&self, cx: &mut Cx, k: &'static str) {
         let ks = Keystroke::parse(k).ok();
         self.win(cx, move |window, cx| {
@@ -289,6 +312,7 @@ impl Tour {
         self.wait(cx, 150).await;
     }
 
+    /// Moves the mouse to `(x, y)`.
     async fn hover(&self, cx: &mut Cx, x: f32, y: f32) {
         self.win(cx, |window, cx| {
             window.dispatch_event(mouse_move((x, y), None), cx);
@@ -314,10 +338,12 @@ impl Tour {
         });
     }
 
+    /// Sets the size of the window in logical pixels.
     fn resize(&self, cx: &mut Cx, w: f32, h: f32) {
         self.win(cx, |window, _| window.resize(size(px(w), px(h))));
     }
 
+    /// Opens a connection in a new tab, like a double-click in the sidebar.
     fn open_conn(&self, cx: &mut Cx, id: Uuid) {
         self.app(cx, |app, window, cx| {
             if let Some(t) = app.workspace.read(cx).target(id) {
@@ -326,6 +352,7 @@ impl Tour {
         });
     }
 
+    /// Opens the editor for a connection.
     fn edit_conn(&self, cx: &mut Cx, id: Uuid) {
         self.app(cx, |app, window, cx| {
             if let Some(conn) = app.connection(id, cx) {
@@ -339,6 +366,7 @@ impl Tour {
         app.settings.as_ref().and_then(WeakEntity::upgrade)
     }
 
+    /// Opens the settings tab, or switches it, to `page`.
     fn show_settings(&self, cx: &mut Cx, page: SettingsPage) {
         self.app(cx, |app, window, cx| {
             app.open_settings(Some(page), window, cx);
@@ -348,6 +376,7 @@ impl Tour {
         });
     }
 
+    /// Closes all tabs.
     fn close_tabs(&self, cx: &mut Cx) {
         self.app(cx, |app, _, cx| {
             app.tabs.update(cx, |t, cx| {
@@ -377,6 +406,7 @@ impl Tour {
         false
     }
 
+    /// Answers the prompt in the focused terminal; `None` cancels it.
     fn answer(&self, cx: &mut Cx, text: Option<&str>) {
         if let Some(t) = self.term(cx) {
             let text = text.map(str::to_string);
@@ -386,6 +416,7 @@ impl Tour {
         }
     }
 
+    /// Sends `bytes` to the focused terminal as if a macro had run.
     fn send(&self, cx: &mut Cx, bytes: &[u8]) {
         if let Some(t) = self.term(cx) {
             let b = bytes.to_vec();
@@ -393,6 +424,8 @@ impl Tour {
         }
     }
 
+    /// The whole tour. The scenes build on each other: each one leaves the
+    /// window without dialogs, and most of them without tabs.
     async fn run(&self, cx: &mut Cx) {
         self.wait(cx, 1500).await;
         self.resize(cx, 1280., 820.);
@@ -494,7 +527,8 @@ impl Tour {
         self.reset(cx).await;
     }
 
-    /// Every settings page, scrolled through.
+    /// Every settings page from top to bottom, plus the shortcut recorder and
+    /// the editors of the identities page.
     async fn settings_pages(&self, cx: &mut Cx) {
         for (i, page) in SettingsPage::ALL.iter().enumerate() {
             let page = *page;
@@ -545,6 +579,7 @@ impl Tour {
                 _ => {}
             }
         }
+        // Opening a page again reuses the tab, so it is only closed at the end.
         self.close_tabs(cx);
     }
 
@@ -722,6 +757,8 @@ impl Tour {
         self.wait(cx, 300).await;
     }
 
+    /// All dialogs that need no session: imports, macros, profile sharing, keys
+    /// and confirmations.
     async fn dialogs(&self, cx: &mut Cx, ids: &Ids) {
         // Import previews with fake data.
         if let Some(fx) = self.fixtures.clone() {
@@ -900,6 +937,8 @@ impl Tour {
         self.reset(cx).await;
     }
 
+    /// Terminals, file panel and RDP, in every state that can be reached with
+    /// the local test servers.
     async fn sessions(&self, cx: &mut Cx, ids: &Ids) {
         // Unknown host key, password prompt, connected terminal.
         self.open_conn(cx, ids.echo);
@@ -1007,7 +1046,7 @@ impl Tour {
         self.shot(cx, "78_term_files_panel_no_sftp_failed").await;
         self.app(cx, |app, window, cx| app.toggle_files(window, cx));
         // The echo server never answers the widget reads: the tour sets the
-        // "answered without data" state, the sidebar widgets show "—".
+        // "answered without data" state, in which the widgets show a dash.
         if let Some(t) = self.term(cx) {
             self.win(cx, |window, cx| {
                 window.focus(&t.read(cx).focus_handle().clone(), cx)
@@ -1108,6 +1147,8 @@ impl Tour {
     }
 }
 
+/// Made-up PuTTY sessions. The real ones would come from the registry of this
+/// computer.
 fn fake_putty() -> Vec<crate::import::PuttySession> {
     let s =
         |key: &str, host: &str, port: u32, user: &str, proto: &str| crate::import::PuttySession {
@@ -1162,6 +1203,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
         find("ftp (local)"),
         find("echo cancel"),
     ) {
+        // The profile was filled by an earlier run.
         return Ids {
             db,
             sftp,
@@ -1215,6 +1257,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
             public_key: None,
         },
     };
+    // Login with its own user name and a password that is not saved.
     let own = |user: &str| {
         Credentials::Own(Login {
             username: user.into(),
@@ -1301,6 +1344,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
             Some(web.id),
         )
     };
+    // Shows what happens to a name that is too long for the sidebar.
     let long = Connection {
         credentials: own("administrator-with-a-long-name"),
         ..c(
@@ -1311,6 +1355,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
             Some(web.id),
         )
     };
+    // The jump host does not exist.
     let broken = Connection {
         jump_host: Some(Uuid::new_v4()),
         credentials: own("root"),
@@ -1394,6 +1439,7 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
             Some(test.id),
         )
     };
+    // Without a name, user and folder.
     let loose = Connection {
         credentials: own(""),
         ..c("", "192.0.2.99", 22, Protocol::Ssh, None)
@@ -1448,7 +1494,9 @@ fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
     ids
 }
 
-/// Saves the client area of `hwnd` as a PNG.
+/// Saves the client area of `hwnd` as a PNG. The window draws itself into a
+/// bitmap (`PrintWindow`), so it may be covered by others. If that gives only
+/// black, the same area is copied from the screen instead.
 fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -1487,6 +1535,7 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
             let mut bi: BITMAPINFO = std::mem::zeroed();
             bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bi.bmiHeader.biWidth = w;
+            // A negative height asks for the rows from top to bottom.
             bi.bmiHeader.biHeight = -h;
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 32;
@@ -1524,6 +1573,8 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
             buf = grab(true);
         }
         for p in buf.as_chunks_mut::<4>().0 {
+            // Windows delivers BGRA, the PNG needs RGBA. The alpha value is not
+            // set by GDI.
             p.swap(0, 2);
             p[3] = 255;
         }

@@ -1,14 +1,20 @@
-//! Reachability dots in the sidebar: a TCP connect to each connection's
-//! host:port (settings `tools.reachability*`, off by default).
+//! Reachability dots in the sidebar: a TCP connect to the host and port of each
+//! connection (settings `tools.reachability*`, off by default).
 //!
-//! A full pass starts at once when the option is turned on, the profile
-//! switches and once after the first frame (never on the startup path); a
-//! new or edited connection is checked on its own. After that a pass runs
-//! every N seconds while the window is visible. Checks run in parallel on the
-//! tokio runtime, each dot updates as soon as its own answer arrives; until
-//! then it shows "checking". Results are kept per profile, so switching back
-//! shows the last known state while it is checked again. Connections behind
-//! a jump host are skipped (Rift cannot reach them directly).
+//! A full pass starts at once when the option is turned on, when the profile
+//! switches, and once after the first frame (never on the startup path). A new
+//! or edited connection is checked on its own. After that a pass runs at the
+//! interval from the settings while the window is visible.
+//!
+//! Checks run in parallel on the tokio runtime and each dot changes as soon as
+//! its own answer arrives. Until then it shows "checking". Results are kept per
+//! profile, so switching back shows the last known state while it is checked
+//! again. Connections behind a jump host are skipped, because Rift cannot reach
+//! them directly.
+//!
+//! The rules are split into two plain structs that the tests use without a
+//! window: [`Schedule`] decides what to check now, [`Results`] keeps the
+//! answers. [`Reachability`] connects both to GPUI and the network.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -37,24 +43,30 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum Reach {
     /// No answer yet.
     Checking,
+    /// The port accepted a connection.
     Up,
+    /// Refused, timed out, or the name could not be resolved.
     Down,
 }
 
-/// What one check covers: connection, host, port.
+/// What one pass covers: id, host and port of each connection.
 type Targets = Vec<(Uuid, String, u16)>;
 
+/// Runs the checks for one window; the sidebar of that window asks it for the
+/// dots.
 pub struct Reachability {
     workspace: Entity<Workspace>,
     schedule: Schedule,
     results: Results,
-    /// Running checks; dropping one cancels it.
+    /// Running and finished passes. Dropping one cancels its checks, see
+    /// [`AbortOnDrop`].
     jobs: Vec<Task<()>>,
     _tick: Task<()>,
     _observe: gpui::Subscription,
 }
 
 impl Reachability {
+    /// Starts watching `workspace`. Nothing is checked before the first frame.
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Profile switch, option turned on, connection added or edited.
         let observe = cx.observe_in(&workspace, window, |this, _, window, cx| {
@@ -65,6 +77,9 @@ impl Reachability {
         window.on_next_frame(move |window, cx| {
             let _ = this.update(cx, |this, cx| this.sync(window, cx));
         });
+        // Wakes up more often than any pass is due. `sync` compares the clock,
+        // so a changed interval or a window that becomes visible again takes
+        // effect within one tick.
         let tick = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -100,7 +115,9 @@ impl Reachability {
             .flatten()
     }
 
-    /// Starts whatever the current state asks for.
+    /// Compares the settings, the profile and the clock with the last call and
+    /// starts or cancels checks to match. Called on every workspace change and
+    /// every [`TICK`]; mostly there is nothing to do.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws = self.workspace.read(cx);
         let s = &ws.config.settings.tools;
@@ -132,6 +149,9 @@ impl Reachability {
         cx.notify();
     }
 
+    /// Checks `targets` in the background and applies the answers as they come
+    /// in. `generation` is the pass they belong to; [`Results::apply`] ignores
+    /// answers of a pass that was replaced meanwhile.
     fn spawn_job(&mut self, generation: u64, targets: Targets, cx: &mut Context<Self>) {
         if targets.is_empty() {
             return;
@@ -139,6 +159,8 @@ impl Reachability {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let checks = AbortOnDrop(runtime::get().spawn(check_each(targets, check, tx)));
         self.jobs.push(cx.spawn(async move |this, cx| {
+            // Moved into this task, so dropping the task also stops the network
+            // side.
             let _checks = checks;
             while let Some((id, up)) = rx.recv().await {
                 let applied = this.update(cx, |this, cx| {
@@ -154,7 +176,8 @@ impl Reachability {
     }
 }
 
-/// Aborts the tokio task when the job is dropped (cancelled).
+/// Aborts the tokio task when it is dropped. GPUI cancels a dropped task by
+/// itself, tokio would let it run on.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -175,16 +198,21 @@ enum Action {
     Some(Targets),
 }
 
-/// When to check what. Pure, so the rules are testable without a window.
+/// Decides when to check what. Remembers what the last call saw.
 #[derive(Default)]
 struct Schedule {
     enabled: bool,
+    /// Profile of the last full pass.
     profile: Option<String>,
+    /// Connections at the last call, to find new and edited ones.
     targets: Targets,
+    /// Start of the last full pass; the interval counts from here.
     last_full: Option<Instant>,
 }
 
 impl Schedule {
+    /// Takes the current state and returns what to do about it. `visible`:
+    /// whether the window can be seen at the moment.
     fn decide(
         &mut self,
         enabled: bool,
@@ -199,10 +227,13 @@ impl Schedule {
             *self = Self::default();
             return if was { Action::Stop } else { Action::Idle };
         }
+        // Just turned on or another profile: check everything now, even in a
+        // hidden window. The regular passes wait until it is visible.
         let fresh = !self.enabled || self.profile.as_deref() != Some(profile);
         let due = self
             .last_full
             .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+        // Compares id, host and port, so renaming a connection checks nothing.
         let changed: Targets = targets
             .iter()
             .filter(|t| !self.targets.contains(t))
@@ -226,20 +257,26 @@ impl Schedule {
 /// Last known answers per profile, and which ones are still out.
 #[derive(Default)]
 struct Results {
+    /// Last answer per profile name and connection (true: reachable).
     cache: HashMap<String, HashMap<Uuid, bool>>,
+    /// The profile that is shown.
     profile: String,
+    /// Connections whose answer is still out.
     pending: HashSet<Uuid>,
     /// Bumped by a full pass: answers of an older one are dropped.
     generation: u64,
 }
 
 impl Results {
+    /// Answers of the profile that is shown.
     fn current(&self) -> &HashMap<Uuid, bool> {
         static EMPTY: std::sync::LazyLock<HashMap<Uuid, bool>> =
             std::sync::LazyLock::new(HashMap::new);
         self.cache.get(&self.profile).unwrap_or(&EMPTY)
     }
 
+    /// What the dot shows. An old answer wins over "checking", so the dots do
+    /// not flicker on every pass.
     fn get(&self, id: Uuid) -> Option<Reach> {
         match self.current().get(&id) {
             Some(true) => Some(Reach::Up),
@@ -248,7 +285,8 @@ impl Results {
         }
     }
 
-    /// A full pass: cached answers stay visible until the new ones arrive.
+    /// A full pass begins: cached answers stay visible until the new ones
+    /// arrive. Returns the generation its answers have to carry.
     fn start_all(&mut self, profile: &str, targets: &Targets) -> u64 {
         self.generation += 1;
         self.profile = profile.to_string();
@@ -260,7 +298,8 @@ impl Results {
         self.generation
     }
 
-    /// New or edited connections: their old answer no longer applies.
+    /// New or edited connections: their old answer no longer applies. They join
+    /// the running generation, so a pass in progress goes on.
     fn start_some(&mut self, targets: &Targets) -> u64 {
         let cache = self.cache.entry(self.profile.clone()).or_default();
         for (id, ..) in targets {
@@ -283,6 +322,8 @@ impl Results {
         true
     }
 
+    /// Forgets everything. The generation still moves on, so answers that are
+    /// already on their way are ignored.
     fn stop(&mut self) {
         *self = Self {
             generation: self.generation + 1,
@@ -291,6 +332,8 @@ impl Results {
     }
 }
 
+/// The connections Rift can check: with a host and a port, and not behind a
+/// jump host.
 fn targets(p: &Profile) -> Targets {
     p.connections
         .iter()
@@ -302,6 +345,7 @@ fn targets(p: &Profile) -> Targets {
 /// Name lookup and one TCP connect, together at most [`CHECK_TIMEOUT`].
 async fn check(host: String, port: u16) -> bool {
     let probe = async {
+        // Only the first address is tried; the port comes from the connection.
         let addr = resolve(&host).await.ok()?.first().copied()?;
         let probe = tcp_probe(SocketAddr::new(addr.ip(), port), CHECK_TIMEOUT).await;
         Some(matches!(probe, Probe::Open(_)))
@@ -322,6 +366,7 @@ where
     let mut set = JoinSet::new();
     let mut todo = targets.into_iter();
     loop {
+        // Keep the slots full: one finished check makes room for the next.
         while set.len() < CONCURRENCY {
             let Some((id, host, port)) = todo.next() else {
                 break;
@@ -331,10 +376,12 @@ where
         }
         match set.join_next().await {
             Some(Ok(answer)) => {
+                // Nobody listens any more: the pass was cancelled.
                 if tx.send(answer).is_err() {
                     return;
                 }
             }
+            // A check that panicked has no answer; its dot stays on "checking".
             Some(Err(_)) => {}
             None => return,
         }

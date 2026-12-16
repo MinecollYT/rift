@@ -1,4 +1,14 @@
-//! GPUI views.
+//! Everything that draws: the GPUI views and the parts they share.
+//!
+//! `app` is the root view of a window. It owns the sidebar (`sidebar`,
+//! `quick_connect`, `reach`), the tab area (`tabs` with the split layout in
+//! `panes`), the status bar and the dialogs, and reacts to what they report.
+//! `tab_window` knows all open windows. A pane shows a terminal
+//! (`crate::term::view`), a file panel (`files`), a desktop (`rdp_view`), the
+//! tools, the settings or the welcome page.
+//!
+//! Logic that does not need a window lives outside of this module, where it can
+//! be tested.
 
 pub mod app;
 pub mod auth_editor;
