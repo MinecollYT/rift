@@ -202,7 +202,8 @@ und macht aus der Ausgabe Befehlsblöcke:
 - Korrekturen für fehlgeschlagene Befehle: Nach `gti status` erscheint klein `git status` neben dem
   Cursor. Tab oder ein Klick fügt es ein, Esc oder Weitertippen blendet es aus; von selbst läuft nie
   etwas. Das passiert auf deinem PC mit eingebauten Regeln (angelehnt an
-  [thefuck](https://github.com/nvbn/thefuck)) und ist abschaltbar.
+  [thefuck](https://github.com/nvbn/thefuck)) und ist abschaltbar.<br>
+  <img src="docs/screenshots/de/command-fix.png" alt="Terminal von build-01: gti pull ist mit command not found fehlgeschlagen und hat einen roten Balken, neben dem Cursor des neuen Prompts bietet ein kleines Feld git pull mit dem Hinweis auf die Tab-Taste an" width="720">
 - Eine Benachrichtigung, wenn ein langer Befehl (Standard 10 s) fertig wird, während sein Tab nicht
   sichtbar ist; ein Klick holt den Bereich in den Fokus.
 - Einrichtung, global und pro Verbindung: Automatisch (Standard; Rift schickt nach dem Login für bash,
