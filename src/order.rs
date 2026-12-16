@@ -10,8 +10,10 @@
 //! file therefore needs no field for the position.
 //!
 //! Profile files can be edited by hand, so a folder may name a parent that does
-//! not exist or be its own ancestor. Everything here goes through
-//! [`effective_parents`], which repairs both the way the sidebar shows it.
+//! not exist or be its own ancestor. Whatever follows the tree (moving, stepping,
+//! deleting) goes through [`effective_parents`], which repairs both the way the
+//! sidebar shows it. [`layout`], [`restore`] and [`put_back`] use the parents as
+//! they are stored, so that an undo brings back exactly what was there.
 
 use std::collections::{HashMap, HashSet};
 

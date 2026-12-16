@@ -37,8 +37,8 @@ fn prepare(path: &Path, overwrite: bool) -> io::Result<()> {
 pub fn write_private(path: &Path, contents: &[u8], overwrite: bool) -> io::Result<()> {
     prepare(path, overwrite)?;
     let tmp = temp_path(path);
-    // A leftover of an earlier crash: the file must be created anew, or it
-    // would keep its old ACL.
+    // A leftover of an earlier crash: `create_owner_only` only creates new
+    // files and would fail on it.
     let _ = std::fs::remove_file(&tmp);
     let result = (|| {
         let mut f = create_owner_only(&tmp)?;

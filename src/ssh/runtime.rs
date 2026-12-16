@@ -1,9 +1,10 @@
 //! The one tokio runtime for everything in Rift that talks to the network
-//! through async libraries: SSH sessions, file transfer, RDP, the tools page.
+//! through async libraries (SSH sessions, file transfer, RDP, the tools page),
+//! and for a small helper task of every local shell.
 //!
 //! russh and the other libraries need tokio, which GPUI does not provide. The
-//! runtime is created when the first of them is used, never on the startup
-//! path, so a start without a connection does not pay for its threads.
+//! runtime is created when the first of them is used, so a start that opens
+//! neither a connection nor a local shell does not pay for its threads.
 
 use std::sync::OnceLock;
 
