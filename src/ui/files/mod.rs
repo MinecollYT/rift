@@ -136,6 +136,32 @@ enum Phase {
     Blocked(String),
 }
 
+/// Where the error above the list came from. This decides when it goes away,
+/// apart from its close button.
+#[derive(Clone, Debug, PartialEq)]
+enum PanelError {
+    /// The folder could not be listed. Gone once a listing succeeds.
+    Load(String),
+    /// Something the user wanted to do failed. It survives a reload of the same
+    /// folder, because a failed change starts one by itself. Gone with the next
+    /// operation or in another folder.
+    Operation(String),
+}
+
+impl PanelError {
+    /// What is left of `error` after a folder was listed successfully.
+    /// `same_folder`: it is the one that was already shown.
+    fn after_load(error: Option<Self>, same_folder: bool) -> Option<Self> {
+        error.filter(|e| same_folder && matches!(e, Self::Operation(_)))
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Load(m) | Self::Operation(m) => m,
+        }
+    }
+}
+
 /// A remote file that is open in an editor as a local copy.
 struct EditFile {
     id: u64,
@@ -192,8 +218,8 @@ pub struct FilePanelView {
     /// Where a selection with Shift started.
     anchor: Option<usize>,
     loading: bool,
-    /// Last error, shown above the list until the next action.
-    error: Option<String>,
+    /// The error above the list, if there is one to show.
+    error: Option<PanelError>,
     /// The path bar shows the text field instead of the folder buttons.
     editing_path: bool,
     path_input: Entity<InputState>,
@@ -894,10 +920,10 @@ impl FilePanelView {
                         });
                         this.cwd = dir;
                         this.entries = entries;
-                        this.error = None;
+                        this.error = PanelError::after_load(this.error.take(), same);
                         this.rebuild(keep.as_deref());
                     }
-                    Err(e) => this.error = Some(e.message()),
+                    Err(e) => this.error = Some(PanelError::Load(e.message())),
                 }
                 cx.notify();
             })
@@ -955,10 +981,19 @@ impl FilePanelView {
         path::remote_join(&self.cwd, name)
     }
 
-    /// Shows `message` above the list.
+    /// Shows `message` above the list, as the error of an operation.
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
-        self.error = Some(message);
+        self.error = Some(PanelError::Operation(message));
         cx.notify();
+    }
+
+    /// The user starts something new: the error of the last operation goes. One
+    /// from loading stays, the list is still out of date.
+    fn start_operation(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.error, Some(PanelError::Operation(_))) {
+            self.error = None;
+            cx.notify();
+        }
     }
 
     /// Sorts by `key`, or turns the order around if that is already the column.
@@ -1134,7 +1169,8 @@ impl FilePanelView {
 
     /// Runs a change on the browse connection, then lists the folder again with
     /// `select` selected. It reloads after an error as well, because part of
-    /// the change may have been made. The error is shown above the list.
+    /// the change may have been made. The error is shown above the list and
+    /// stays there when the reload succeeds.
     fn change<Fut>(
         &mut self,
         select: Option<String>,
@@ -1146,6 +1182,7 @@ impl FilePanelView {
         let Some(rx) = self.browse(f) else {
             return;
         };
+        self.start_operation(cx);
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
             this.update(cx, |this, cx| {
@@ -1420,6 +1457,7 @@ impl FilePanelView {
         if self.phase != Phase::Ready {
             return;
         }
+        self.start_operation(cx);
         for local in paths {
             if local.is_dir() {
                 self.fail(
@@ -1458,6 +1496,7 @@ impl FilePanelView {
     /// the target folder, otherwise it is the one chosen last or the Downloads
     /// folder.
     fn download_selected(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_operation(cx);
         let files: Vec<String> = self
             .selection()
             .iter()
@@ -1528,6 +1567,7 @@ impl FilePanelView {
         let Some(remote) = self.full_path(&e.name) else {
             return;
         };
+        self.start_operation(cx);
         // Already open: show the local copy again.
         if let Some(f) = self.edits.iter().find(|f| f.remote == remote) {
             let local = f.local.clone();
@@ -2812,7 +2852,9 @@ impl Render for FilePanelView {
             .v_flex()
             .when(!self.attached(), |d| d.bg(surf.layer))
             .child(self.render_toolbar(cx))
-            .when_some(self.error.clone(), |d, err| d.child(error_line(err, cx)))
+            .when_some(self.error.as_ref(), |d, err| {
+                d.child(error_line(err.message().to_string(), cx))
+            })
             .when(follow_hint, |d| d.child(follow_hint_line(cx)))
             .child(match self.session_notice(cx) {
                 // The pane's focus lives here until the list shows, so the
@@ -3166,6 +3208,18 @@ fn downloads_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_errors_survive_the_reload_after_them() {
+        let op = || Some(PanelError::Operation("denied".into()));
+        let load = || Some(PanelError::Load("gone".into()));
+        assert_eq!(PanelError::after_load(op(), true), op());
+        // Another folder: the error is about something that is out of sight.
+        assert_eq!(PanelError::after_load(op(), false), None);
+        assert_eq!(PanelError::after_load(load(), true), None);
+        assert_eq!(PanelError::after_load(load(), false), None);
+        assert_eq!(PanelError::after_load(None, true), None);
+    }
 
     #[test]
     fn narrow_lists_hide_columns_before_the_name_shrinks() {
