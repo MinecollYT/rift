@@ -12,8 +12,6 @@ use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, decode_secret_key};
 use zeroize::Zeroizing;
 
-use crate::keymgr::files::pub_path;
-
 /// Result of importing a private key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedKey {
@@ -24,8 +22,7 @@ pub struct ImportedKey {
     pub encrypted: bool,
 }
 
-/// Parses a private key (OpenSSH, PKCS#1 or PKCS#8 PEM) without storing it
-/// anywhere. An encrypted key is no error, see [`ImportedKey`].
+/// Parse a private key (OpenSSH, PKCS#1 or PKCS#8 PEM). Never stores anything.
 pub fn import(pem_or_openssh: &str) -> Result<ImportedKey> {
     let text = Zeroizing::new(pem_or_openssh.trim().replace("\r\n", "\n"));
     // OpenSSH container: the public half is readable even when encrypted.
@@ -48,8 +45,7 @@ pub fn import(pem_or_openssh: &str) -> Result<ImportedKey> {
     }
 }
 
-/// Generates an Ed25519 key without a passphrase. Returns (private key in
-/// OpenSSH format, public key line).
+/// Generate an Ed25519 key. Returns (private key in OpenSSH format, public key line).
 pub fn generate_ed25519(comment: &str) -> (Zeroizing<String>, String) {
     let mut key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .expect("ed25519 key generation cannot fail");
@@ -64,13 +60,11 @@ pub fn generate_ed25519(comment: &str) -> (Zeroizing<String>, String) {
     (private, public)
 }
 
-/// Public key line for a private key file: from the `.pub` next to it if
-/// there is a valid one, else derived from the key. Fails for an encrypted
-/// PEM key without a `.pub`, because its public half is encrypted too. Does
-/// not check whether `path` is on the network, unlike the connect and
-/// `keymgr::inventory`.
+/// Public key for a private key file: the sibling `.pub` if present, else derived.
 pub fn public_from_file(path: &Path) -> Result<String> {
-    if let Ok(text) = std::fs::read_to_string(pub_path(path))
+    let mut pub_name = path.as_os_str().to_owned();
+    pub_name.push(".pub");
+    if let Ok(text) = std::fs::read_to_string(&pub_name)
         && let Ok(key) = PublicKey::from_openssh(text.trim())
     {
         return Ok(key.to_openssh()?);
