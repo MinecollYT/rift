@@ -17,11 +17,14 @@ use crate::transfer::{self, Cancel, FileTransfer as _, TransferError};
 
 use super::*;
 
-const EXPLICIT: u16 = 21021;
+/// Plain FTP, and FTPS after `AUTH TLS`.
+pub(super) const EXPLICIT: u16 = 21021;
+/// FTPS from the first byte.
 const IMPLICIT: u16 = 21990;
 /// Explicit FTPS with a self-signed certificate outside the test CA.
 const OTHER_CERT: u16 = 21022;
 
+/// A login as `alice`, without a trusted certificate.
 fn target(port: u16, security: Security, roots: Arc<rustls::RootCertStore>) -> FtpTarget {
     FtpTarget {
         host: "127.0.0.1".into(),
@@ -35,6 +38,7 @@ fn target(port: u16, security: Security, roots: Arc<rustls::RootCertStore>) -> F
     }
 }
 
+/// The password of `alice`.
 fn pass() -> Zeroizing<String> {
     Zeroizing::new("s3cret".into())
 }
@@ -51,6 +55,7 @@ fn no_roots() -> Arc<rustls::RootCertStore> {
     Arc::new(roots)
 }
 
+/// Roots with the CA that signed the server's certificate.
 fn ca_roots() -> Arc<rustls::RootCertStore> {
     let pem = sh("ftp", "cat /etc/vsftpd/tls/ca.pem");
     let ca = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();

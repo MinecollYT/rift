@@ -1,8 +1,9 @@
-//! First-run welcome page logic, pure and tested: origin presets, key
-//! discovery and the picks that "Get started" applies.
+//! What the welcome page decides, without its UI: which settings come with the
+//! program the user is used to, which SSH keys are on this PC, and what "Get
+//! started" will change. The page itself is `ui::welcome`.
 //!
-//! Preset values and their sources are listed in `docs/presets.md`. A value
-//! without an official source is never set here.
+//! The values per program and their sources are listed in `docs/presets.md`. A
+//! value without an official source is never set here.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,7 @@ pub enum Origin {
 }
 
 impl Origin {
+    /// In the order of the list on the page.
     pub const ALL: [Origin; 7] = [
         Origin::WindowsTerminal,
         Origin::MobaXterm,
@@ -109,11 +111,14 @@ pub fn discover_keys(ssh_dir: &Path) -> Vec<PathBuf> {
 /// A key that "Get started" can add as an identity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyPick {
+    /// Becomes the name of the identity: the file name, or the comment of an
+    /// agent key.
     pub name: String,
     /// Key file or agent.
     pub auth: Auth,
     /// OpenSSH one-line public key.
     pub public_key: String,
+    /// Ticked on the page.
     pub checked: bool,
 }
 
@@ -149,6 +154,9 @@ pub fn pick_from_pub(pub_path: &Path) -> Option<KeyPick> {
 /// Everything the welcome page collects until "Get started".
 #[derive(Debug, Clone, PartialEq)]
 pub struct WelcomeState {
+    /// The settings before the page opened. The picks are only applied to a
+    /// copy (see [`Self::settings`]), so another origin does not leave values
+    /// of the one picked before.
     base: Settings,
     pub origin: Origin,
     pub language: Language,
@@ -160,9 +168,8 @@ pub struct WelcomeState {
     pub agent_keys: Vec<KeyPick>,
     /// `None` = keep the current config folder.
     pub config_dir: Option<PathBuf>,
-    /// Shell integration for new connections. Preselected: what the
-    /// settings say (Off on a fresh install; Rift types nothing into a
-    /// server unless the user opts in).
+    /// Shell integration of connections that do not choose their own.
+    /// Preselected is what the settings say.
     pub shell_integration: ShellIntegration,
 }
 
@@ -218,19 +225,23 @@ impl WelcomeState {
         s
     }
 
-    /// Identities for the ticked keys, files first.
-    /// Identities for the ticked keys, with the default user name.
-    pub fn identities(&self) -> Vec<Identity> {
-        let username = self.settings().default_user;
+    /// The ticked keys, files first.
+    fn ticked(&self) -> impl Iterator<Item = &KeyPick> {
         self.file_keys
             .iter()
             .chain(&self.agent_keys)
             .filter(|k| k.checked)
+    }
+
+    /// Identities for the ticked keys, with the default user name.
+    pub fn identities(&self) -> Vec<Identity> {
+        let username = &self.base.default_user;
+        self.ticked()
             .map(|k| Identity {
                 id: Uuid::new_v4(),
                 name: k.name.clone(),
                 login: Login {
-                    // Empty: asked on the first connect.
+                    // Empty on a fresh install: asked on connect.
                     username: username.clone(),
                     auth: k.auth.clone(),
                     public_key: Some(k.public_key.clone()),
@@ -270,7 +281,7 @@ impl WelcomeState {
         if n.shell_integration != b.shell_integration {
             out.push(Change::ShellIntegration(n.shell_integration));
         }
-        let ids = self.identities().len();
+        let ids = self.ticked().count();
         if ids > 0 {
             out.push(Change::Identities(ids));
         }

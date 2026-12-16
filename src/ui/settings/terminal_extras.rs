@@ -1,32 +1,34 @@
-//! Settings > Terminal: the session log and highlighting rules sections.
+//! Settings > Terminal: the sections for shell integration, the session log and
+//! the highlighting rules (with their dialog).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Entity, Hsla, IntoElement as _, ParentElement,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, Hsla, IntoElement, ParentElement,
+    Styled, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::InputState;
 use gpui_component::switch::Switch;
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
-};
+use gpui_component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 
-use super::{Control, Field, Row, Section, SettingsModel, choice, dialogs, element, style};
+use super::parts::{self, Submit};
+use super::{Control, Field, Row, Section, SettingsModel, choice, dialogs, style};
 use crate::model::{HighlightRule, HlColor, LogFormat, ShellIntegration};
 use crate::term::highlight::{self, MAX_PATTERN, RuleError};
 use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 
+/// Formats of the session log and their labels.
 const LOG_FORMATS: &[(LogFormat, &str)] = &[
     (LogFormat::Plain, "log.format.plain"),
     (LogFormat::Raw, "log.format.raw"),
 ];
 
+/// Colors a rule can have and their labels.
 pub(super) const COLORS: [(HlColor, &str); 9] = [
     (HlColor::Red, "editor.color.red"),
     (HlColor::Orange, "editor.color.orange"),
@@ -39,6 +41,7 @@ pub(super) const COLORS: [(HlColor, &str); 9] = [
     (HlColor::Gray, "editor.color.gray"),
 ];
 
+/// Name of a rule color in the UI language.
 fn color_label(c: HlColor) -> String {
     let key = COLORS
         .iter()
@@ -60,6 +63,7 @@ fn terminal_bg(cx: &App) -> Hsla {
     gpui::rgb((u32::from(p.bg.r) << 16) | (u32::from(p.bg.g) << 8) | u32::from(p.bg.b)).into()
 }
 
+/// Shell integration modes and their labels.
 const SHELL_INTEGRATIONS: &[(ShellIntegration, &str)] = &[
     (ShellIntegration::Off, "shell.mode.off"),
     (ShellIntegration::Automatic, "shell.mode.automatic"),
@@ -129,15 +133,14 @@ pub(super) fn shell_integration_section(m: &Entity<SettingsModel>) -> Section {
                 "shell-help",
                 IconName::Info,
                 "settings.shell_integration_lines",
-                Control::Element(element(move |_, cx| {
-                    let font = m.read(cx).settings(cx).font_family.clone();
-                    Button::new("shell-help")
-                        .label(t!("settings.shell_integration_lines_button").to_string())
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            crate::ui::shell_help::open(font.clone().into(), window, cx)
-                        })
-                        .into_any_element()
-                })),
+                parts::button(
+                    "shell-help",
+                    "settings.shell_integration_lines_button",
+                    move |window, cx| {
+                        let font = m.read(cx).settings(cx).font_family.clone();
+                        crate::ui::shell_help::open(font.into(), window, cx)
+                    },
+                ),
             )
             .desc("settings.shell_integration_lines_desc"),
         )
@@ -185,6 +188,7 @@ pub(super) fn log_section(cx: &App) -> Section {
         )
 }
 
+/// Changes the highlighting rules and saves them.
 fn edit_rules(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut Vec<HighlightRule>)) {
     m.update(cx, |m, cx| m.edit(|s| f(&mut s.highlight_rules), cx));
 }
@@ -193,11 +197,6 @@ fn edit_rules(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut Vec<H
 pub(super) fn highlight_sections(m: &Entity<SettingsModel>) -> Vec<Section> {
     let list = m.clone();
     let add = m.clone();
-    let mut rules = Section::new()
-        .title("highlight.rules")
-        .desc("highlight.rules_desc");
-    rules.wide = Some(element(move |_, cx| rule_list(&list, cx)));
-    rules.bare = true;
     vec![
         Section::new().title("highlight.title").row(
             Row::new(
@@ -209,23 +208,24 @@ pub(super) fn highlight_sections(m: &Entity<SettingsModel>) -> Vec<Section> {
             .desc("highlight.enabled_desc")
             .field(field!(highlight_enabled)),
         ),
-        rules,
+        Section::new()
+            .title("highlight.rules")
+            .desc("highlight.rules_desc")
+            .list(move |_, cx| rule_list(&list, cx)),
         Section::new().row(Row::new(
             "highlight-add",
             IconName::Plus,
             "highlight.add",
-            Control::Element(element(move |_, _| {
-                let m = add.clone();
-                Button::new("highlight-add")
-                    .label(t!("highlight.add_button").to_string())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let m = m.clone();
-                        rule_dialog(window, cx, HighlightRule::default(), true, move |r, cx| {
-                            edit_rules(&m, cx, |l| l.push(r))
-                        });
-                    })
-                    .into_any_element()
-            })),
+            parts::button(
+                "highlight-add",
+                "highlight.add_button",
+                move |window, cx| {
+                    let m = add.clone();
+                    rule_dialog(window, cx, HighlightRule::default(), true, move |r, cx| {
+                        edit_rules(&m, cx, |l| l.push(r))
+                    });
+                },
+            ),
         )),
     ]
 }
@@ -253,197 +253,149 @@ fn flags(r: &HighlightRule) -> String {
     parts.join(", ")
 }
 
+/// One card row per rule. Rules have no id, so the actions address them by
+/// position; the list is drawn again after every change.
 fn rule_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let list = m.read(cx).settings(cx).highlight_rules.clone();
-    let theme = cx.theme();
-    let muted = theme.muted_foreground;
-    let mono = theme.mono_font_family.clone();
     if list.is_empty() {
-        return div()
-            .px_1()
-            .text_sm()
-            .text_color(muted)
-            .child(t!("highlight.no_rules").to_string())
-            .into_any_element();
+        return parts::empty_list("highlight.no_rules", cx).into_any_element();
     }
     let surf = style::surfaces(cx);
-    let bg = terminal_bg(cx);
     let len = list.len();
-    let rows = list.into_iter().enumerate().map(|(ix, rule)| {
-        let name = rule.text.clone();
-        let broken = highlight::compile(&rule).is_err();
-        let (m_on, m_up, m_down, m_edit, m_del) =
-            (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
-        let edit_label = format!("{} {name}", t!("highlight.edit"));
-        let delete_label = format!("{} {name}", t!("common.delete"));
-        let current = rule.clone();
-        let shift = |id: &'static str, icon: IconName, key: &str, step: isize, off: bool| {
-            let m = if step < 0 {
-                m_up.clone()
-            } else {
-                m_down.clone()
-            };
-            let label = format!("{} {name}", t!(key));
-            Button::new((id, ix))
-                .ghost()
-                .small()
-                .icon(icon)
-                .tooltip(label.clone())
-                .accessibility_label(label)
-                .disabled(off)
-                .on_click(move |_: &ClickEvent, _, cx| {
-                    edit_rules(&m, cx, |l| {
-                        let to = ix as isize + step;
-                        if to >= 0 && (to as usize) < l.len() {
-                            l.swap(ix, to as usize);
+    style::card(&surf)
+        .w_full()
+        .children(list.into_iter().enumerate().map(|(ix, rule)| {
+            div()
+                .h_flex()
+                .flex_wrap()
+                .min_h(px(52.))
+                .gap_x_2()
+                .gap_y_1()
+                .px_4()
+                .py_2()
+                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+                .child(rule_summary(&rule, cx))
+                .child(rule_actions(m, ix, len, rule))
+        }))
+        .into_any_element()
+}
+
+/// `text` as a rule of this color paints it, on the terminal background.
+fn sample(text: String, color: HlColor, cx: &App) -> Div {
+    div()
+        .truncate()
+        .px_2()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(terminal_bg(cx))
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_sm()
+        .text_color(shade(color, cx))
+        .child(text)
+}
+
+/// Left side of a list entry: sample, color name, flags and whether the rule
+/// is broken (a regex from the config file that does not compile).
+fn rule_summary(rule: &HighlightRule, cx: &App) -> Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    div()
+        .h_flex()
+        .flex_1()
+        .min_w(px(160.))
+        .gap_3()
+        // A fixed column, so the details line up in every row.
+        .child(
+            sample(rule.text.clone(), rule.color, cx)
+                .flex_none()
+                .w(px(180.)),
+        )
+        .child(
+            div()
+                .v_flex()
+                .min_w_0()
+                .child(parts::small_text(color_label(rule.color), muted))
+                .child(parts::small_text(flags(rule), muted).truncate())
+                .when(highlight::compile(rule).is_err(), |d| {
+                    d.child(parts::small_text(
+                        t!("highlight.broken").to_string(),
+                        theme.danger,
+                    ))
+                }),
+        )
+}
+
+/// Right side of entry `ix` of `len`: on/off, up, down, edit and delete.
+fn rule_actions(m: &Entity<SettingsModel>, ix: usize, len: usize, rule: HighlightRule) -> Div {
+    let name = rule.text.clone();
+    let edit_label = format!("{} {name}", t!("highlight.edit"));
+    let delete_label = format!("{} {name}", t!("common.delete"));
+    let (m_on, m_move, m_edit, m_delete) = (m.clone(), m.clone(), m.clone(), m.clone());
+    div()
+        .h_flex()
+        .gap_2()
+        .child(
+            Switch::new(("highlight-on", ix))
+                .checked(rule.enabled)
+                .accessibility_label(format!("{} {name}", t!("highlight.rule_on")))
+                .on_click(move |v: &bool, _, cx| {
+                    let v = *v;
+                    edit_rules(&m_on, cx, |l| {
+                        if let Some(r) = l.get_mut(ix) {
+                            r.enabled = v;
                         }
                     })
+                }),
+        )
+        .children(parts::move_buttons(
+            ["highlight-up", "highlight-down"],
+            ix,
+            len,
+            &name,
+            false,
+            move |step, cx| {
+                edit_rules(&m_move, cx, |l| {
+                    if let Some(to) = ix.checked_add_signed(step).filter(|to| *to < l.len()) {
+                        l.swap(ix, to);
+                    }
                 })
-        };
-        div()
-            .h_flex()
-            .flex_wrap()
-            .min_h(px(52.))
-            .gap_x_2()
-            .gap_y_1()
-            .px_4()
-            .py_2()
-            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-            .child(
-                div()
-                    .h_flex()
-                    .flex_1()
-                    .min_w(px(160.))
-                    .gap_3()
-                    .child(
-                        // Sample: the text in its color on the terminal background.
-                        // A fixed column, so the details line up in every row.
-                        div()
-                            .flex_none()
-                            .w(px(180.))
-                            .truncate()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(bg)
-                            .font_family(mono.clone())
-                            .text_sm()
-                            .text_color(shade(rule.color, cx))
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(color_label(rule.color)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(flags(&rule)),
-                            )
-                            .when(broken, |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().danger)
-                                        .child(t!("highlight.broken").to_string()),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        Switch::new(("highlight-on", ix))
-                            .checked(rule.enabled)
-                            .accessibility_label(format!("{} {name}", t!("highlight.rule_on")))
-                            .on_click(move |v: &bool, _, cx| {
-                                let v = *v;
-                                edit_rules(&m_on, cx, |l| {
-                                    if let Some(r) = l.get_mut(ix) {
-                                        r.enabled = v;
-                                    }
-                                })
-                            }),
-                    )
-                    .child(shift(
-                        "highlight-up",
-                        IconName::ArrowUp,
-                        "widgets.settings.move_up",
-                        -1,
-                        ix == 0,
-                    ))
-                    .child(shift(
-                        "highlight-down",
-                        IconName::ArrowDown,
-                        "widgets.settings.move_down",
-                        1,
-                        ix + 1 >= len,
-                    ))
-                    .child(
-                        Button::new(("highlight-edit", ix))
-                            .ghost()
-                            .small()
-                            .icon(RiftIcon::Pencil)
-                            .tooltip(edit_label.clone())
-                            .accessibility_label(edit_label)
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let m = m_edit.clone();
-                                rule_dialog(window, cx, current.clone(), false, move |r, cx| {
-                                    edit_rules(&m, cx, |l| {
-                                        if let Some(old) = l.get_mut(ix) {
-                                            *old = r;
-                                        }
-                                    })
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new(("highlight-delete", ix))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Delete)
-                            .tooltip(delete_label.clone())
-                            .accessibility_label(delete_label)
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let m = m_del.clone();
-                                dialogs::confirm(
-                                    window,
-                                    cx,
-                                    t!("highlight.delete_title").to_string(),
-                                    t!("highlight.delete_body", name = name).to_string(),
-                                    t!("common.delete").to_string(),
-                                    move |_, cx| {
-                                        edit_rules(&m, cx, |l| {
-                                            if ix < l.len() {
-                                                l.remove(ix);
-                                            }
-                                        })
-                                    },
-                                );
-                            }),
-                    ),
-            )
-    });
-    div()
-        .v_flex()
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(surf.card_border)
-        .bg(surf.card)
-        .overflow_hidden()
-        .children(rows)
-        .into_any_element()
+            },
+        ))
+        .child(
+            parts::icon_button(("highlight-edit", ix), RiftIcon::Pencil, edit_label).on_click(
+                move |_: &ClickEvent, window, cx| {
+                    let m = m_edit.clone();
+                    rule_dialog(window, cx, rule.clone(), false, move |r, cx| {
+                        edit_rules(&m, cx, |l| {
+                            if let Some(old) = l.get_mut(ix) {
+                                *old = r;
+                            }
+                        })
+                    });
+                },
+            ),
+        )
+        .child(
+            parts::icon_button(("highlight-delete", ix), IconName::Delete, delete_label).on_click(
+                move |_: &ClickEvent, window, cx| {
+                    let m = m_delete.clone();
+                    dialogs::confirm(
+                        window,
+                        cx,
+                        t!("highlight.delete_title").to_string(),
+                        t!("highlight.delete_body", name = name).to_string(),
+                        t!("common.delete").to_string(),
+                        move |_, cx| {
+                            edit_rules(&m, cx, |l| {
+                                if ix < l.len() {
+                                    l.remove(ix);
+                                }
+                            })
+                        },
+                    );
+                },
+            ),
+        )
 }
 
 /// Translated reason a rule cannot be saved.
@@ -460,6 +412,10 @@ fn rule_error(e: &RuleError) -> String {
     }
 }
 
+/// The rule being edited. Color and checkboxes change it at once; the text is
+/// read from its field on OK.
+type Draft = Rc<RefCell<HighlightRule>>;
+
 /// Dialog for a new (`new`) or existing rule; `on_ok` gets the edited rule.
 fn rule_dialog(
     window: &mut Window,
@@ -469,9 +425,9 @@ fn rule_dialog(
     on_ok: impl Fn(HighlightRule, &mut App) + 'static,
 ) {
     let text = cx.new(|cx| InputState::new(window, cx).default_value(rule.text.clone()));
-    let draft = Rc::new(RefCell::new(rule));
+    let draft: Draft = Rc::new(RefCell::new(rule));
     let error: Rc<RefCell<Option<String>>> = Rc::default();
-    let submit = {
+    let submit: Submit = {
         let (text, draft, error) = (text.clone(), draft.clone(), error.clone());
         Rc::new(move |window: &mut Window, cx: &mut App| {
             let mut r = draft.borrow().clone();
@@ -491,16 +447,7 @@ fn rule_dialog(
             }
         })
     };
-    {
-        let submit = submit.clone();
-        window
-            .subscribe(&text, cx, move |_, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    submit(window, cx);
-                }
-            })
-            .detach();
-    }
+    parts::submit_on_enter(&[&text], &submit, window, cx);
     let heading = if new {
         t!("highlight.add")
     } else {
@@ -513,7 +460,6 @@ fn rule_dialog(
             text.update(cx, |s, cx| s.focus(window, cx));
         }
         let current = draft.borrow().clone();
-        let label: SharedString = t!("highlight.field_text").to_string().into();
         let check = |id: &'static str, key: &str, on: bool, set: fn(&mut HighlightRule, bool)| {
             let draft = draft.clone();
             Checkbox::new(id)
@@ -524,36 +470,11 @@ fn rule_dialog(
                     window.refresh();
                 })
         };
-        let color_menu = {
-            let draft = draft.clone();
-            let picked = current.color;
-            let name = color_label(picked);
-            let color_title = t!("highlight.field_color").to_string();
-            Button::new("highlight-color")
-                .outline()
-                .small()
-                .min_w(px(140.))
-                .justify_between()
-                .label(name.clone())
-                .dropdown_caret(true)
-                .accessibility_label(format!("{color_title}: {name}"))
-                .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |menu, _, _| {
-                    COLORS.iter().fold(menu, |menu, (c, key)| {
-                        let (draft, c) = (draft.clone(), *c);
-                        menu.item(
-                            MenuItem::new(t!(*key).to_string())
-                                .checked(c == picked)
-                                .on_click(move |window, _| {
-                                    draft.borrow_mut().color = c;
-                                    window.refresh();
-                                }),
-                        )
-                    })
-                })
-        };
-        let ok = submit.clone();
         let theme = cx.theme();
-        let sample_text = text.read(cx).value().to_string();
+        let mut sample_text = text.read(cx).value().to_string();
+        if sample_text.is_empty() {
+            sample_text = t!("highlight.sample").to_string();
+        }
         dialog
             .title(heading.clone())
             .w(px(480.))
@@ -562,13 +483,7 @@ fn rule_dialog(
                 div()
                     .v_flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child(label.clone()))
-                            .child(Input::new(&text).aria_label(label)),
-                    )
+                    .child(parts::labelled_input("highlight.field_text", &text))
                     .child(
                         div()
                             .h_flex()
@@ -578,25 +493,8 @@ fn rule_dialog(
                                     .text_sm()
                                     .child(t!("highlight.field_color").to_string()),
                             )
-                            .child(color_menu)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .bg(terminal_bg(cx))
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_sm()
-                                    .text_color(shade(current.color, cx))
-                                    .child(if sample_text.is_empty() {
-                                        t!("highlight.sample").to_string()
-                                    } else {
-                                        sample_text
-                                    }),
-                            ),
+                            .child(color_button(&draft))
+                            .child(sample(sample_text, current.color, cx).flex_1().min_w_0()),
                     )
                     .child(
                         div()
@@ -621,32 +519,46 @@ fn rule_dialog(
                                 |r, v| r.regex = v,
                             )),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("highlight.regex_hint", max = MAX_PATTERN).to_string()),
-                    )
+                    .child(parts::small_text(
+                        t!("highlight.regex_hint", max = MAX_PATTERN).to_string(),
+                        theme.muted_foreground,
+                    ))
                     .when_some(error.borrow().clone(), |d, e| {
-                        d.child(div().text_xs().text_color(theme.danger).child(e))
+                        d.child(parts::small_text(e, theme.danger))
                     }),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("highlight-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("highlight-ok")
-                            .primary()
-                            .label(t!("common.ok").to_string())
-                            .on_click(move |_: &ClickEvent, window, cx| ok(window, cx)),
-                    ),
-            )
+            .footer(parts::dialog_footer(
+                "highlight-cancel",
+                "highlight-ok",
+                &submit,
+            ))
     });
+}
+
+/// Dropdown for the color of the draft.
+fn color_button(draft: &Draft) -> impl IntoElement + use<> {
+    let picked = draft.borrow().color;
+    let name = color_label(picked);
+    let draft = draft.clone();
+    Button::new("highlight-color")
+        .outline()
+        .small()
+        .min_w(px(140.))
+        .justify_between()
+        .label(name.clone())
+        .dropdown_caret(true)
+        .accessibility_label(format!("{}: {name}", t!("highlight.field_color")))
+        .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |menu, _, _| {
+            COLORS.iter().fold(menu, |menu, (c, key)| {
+                let (draft, c) = (draft.clone(), *c);
+                menu.item(
+                    MenuItem::new(t!(*key).to_string())
+                        .checked(c == picked)
+                        .on_click(move |window, _| {
+                            draft.borrow_mut().color = c;
+                            window.refresh();
+                        }),
+                )
+            })
+        })
 }

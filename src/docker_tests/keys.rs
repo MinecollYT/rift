@@ -3,7 +3,7 @@
 //! "copy to server" code and then used to log in; PPK files made by
 //! puttygen are read and used the same way.
 
-use russh::keys::ssh_key::PublicKey;
+use russh::keys::ssh_key::{PrivateKey, PublicKey};
 
 use crate::keymgr::copy_id::{self, Installed};
 use crate::keymgr::{self, KeyKind, OutFormat};
@@ -20,20 +20,33 @@ fn put(bytes: &[u8]) -> String {
     path
 }
 
-/// `type base64` of an OpenSSH public key line (no comment).
-fn bare(line: &str) -> String {
-    line.split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
+/// [`bare`] line of `key`.
 fn bare_key(key: &PublicKey) -> String {
     bare(&key.to_openssh().unwrap())
 }
 
+/// Saves `key` as an OpenSSH file on this PC, encrypted if there is a `pass`.
+fn save_key(env: &Env, name: &str, key: &PrivateKey, pass: Option<&str>) -> PathBuf {
+    let path = env.dir.path().join(name);
+    let text = keymgr::encode_private(key, OutFormat::OpenSsh, pass).unwrap();
+    std::fs::write(&path, text.as_bytes()).unwrap();
+    path
+}
+
+/// Runs the "copy to server" fallback for servers without SFTP.
+async fn install_by_shell(live: &Live, key: &PublicKey) -> String {
+    live.h
+        .exec_input(
+            copy_id::FALLBACK_COMMAND.into(),
+            copy_id::fallback_input(key),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 /// Key file login as `user`.
-fn key_login(user: &str, path: std::path::PathBuf) -> Resolved {
+fn key_login(user: &str, path: PathBuf) -> Resolved {
     let mut r = key_file(path);
     r.login.username = user.into();
     r
@@ -103,14 +116,7 @@ async fn docker_keymgr_generated_keys_log_in() {
         );
         assert_eq!(modes, "700 other\n600 other\n");
 
-        let plain = env.dir.path().join(format!("{kind:?}"));
-        std::fs::write(
-            &plain,
-            keymgr::encode_private(&key, OutFormat::OpenSsh, None)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let plain = save_key(&env, &format!("{kind:?}"), &key, None);
         let live = login(
             conn(SSH_PORT),
             key_login("other", plain),
@@ -121,15 +127,7 @@ async fn docker_keymgr_generated_keys_log_in() {
         assert_eq!(live.seen.password_prompts, 0, "{kind:?}");
         assert_eq!(live.run("id -un").await.trim(), "other");
         // Shell fallback (no SFTP) on the real shell: finds the key too.
-        let out = live
-            .h
-            .exec_input(
-                copy_id::FALLBACK_COMMAND.into(),
-                copy_id::fallback_input(key.public_key()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let out = install_by_shell(&live, key.public_key()).await;
         assert_eq!(
             copy_id::fallback_result(&out),
             Ok(Installed::AlreadyThere),
@@ -137,14 +135,7 @@ async fn docker_keymgr_generated_keys_log_in() {
         );
         live.close().await;
 
-        let locked = env.dir.path().join(format!("{kind:?}-locked"));
-        std::fs::write(
-            &locked,
-            keymgr::encode_private(&key, OutFormat::OpenSsh, Some(PASSPHRASE))
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let locked = save_key(&env, &format!("{kind:?}-locked"), &key, Some(PASSPHRASE));
         let script = Script {
             passphrase: Some(PASSPHRASE),
             ..Script::trusting()
@@ -165,15 +156,7 @@ async fn docker_keymgr_shell_fallback_adds() {
     let _g = AUTHORIZED_KEYS.lock().await;
     let before = sh("sshd", &format!("cat /home/{USER}/.ssh/authorized_keys"));
     let live = login(conn(SSH_PORT), pw(), &env, Script::password()).await;
-    let out = live
-        .h
-        .exec_input(
-            copy_id::FALLBACK_COMMAND.into(),
-            copy_id::fallback_input(key.public_key()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let out = install_by_shell(&live, key.public_key()).await;
     assert_eq!(
         copy_id::fallback_result(&out),
         Ok(Installed::Added),
@@ -263,14 +246,7 @@ async fn docker_keymgr_ppk_both_ways() {
             "{kind} v{version}"
         );
         authorize("sshd", public).await;
-        let path = env.dir.path().join(format!("{kind}-v{version}"));
-        std::fs::write(
-            &path,
-            keymgr::encode_private(&key, OutFormat::OpenSsh, None)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let path = save_key(&env, &format!("{kind}-v{version}"), &key, None);
         let live = login(conn(SSH_PORT), key_file(path), &env, Script::trusting()).await;
         assert_eq!(live.seen.password_prompts, 0, "{kind} v{version}");
         live.close().await;

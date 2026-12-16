@@ -12,6 +12,9 @@ use crate::term::correction::Correction;
 use crate::term::fix::{self, Failed};
 use crate::term::setup::Setup;
 
+/// Login shells with a snippet; each has a user of the same name.
+const SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
+
 /// A logged-in terminal whose setup is running.
 struct Shell {
     live: Live,
@@ -19,15 +22,17 @@ struct Shell {
     setup: Setup,
     /// The login shell question, until it is answered.
     asked: Option<tokio::sync::oneshot::Receiver<Result<String, crate::ssh::session::ExecError>>>,
+    /// Commands the integration reported as finished.
     finished: Vec<Finished>,
 }
 
 impl Shell {
+    /// Logs in as `user`, whose login shell has that name, and starts the setup.
     async fn login(user: &str, env: &Env) -> Self {
         let live = login(conn(SHELLS_PORT), pw_as(user), env, Script::password()).await;
         let asked = Some(live.h.exec("echo $SHELL".into()));
-        // The same size as the PTY `login` asks for, or wrapped lines differ.
-        let mut term = TermCore::new(80, 24, 1000);
+        // The same size as the PTY, or wrapped lines differ.
+        let mut term = TermCore::new(PTY.0, PTY.1, 1000);
         // The prompt can arrive together with the login.
         term.feed(&live.seen.output);
         Self {
@@ -39,6 +44,7 @@ impl Shell {
         }
     }
 
+    /// Sends bytes to the server.
     fn write(&self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.live.h.write(bytes.to_vec());
@@ -88,6 +94,7 @@ impl Shell {
         }
     }
 
+    /// The visible text.
     fn screen(&self) -> String {
         self.term.grid_text().join("\n").trim_end().to_string()
     }
@@ -99,7 +106,7 @@ impl Shell {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_shell_setup_survives_typing_at_login() {
     let env = env();
-    for user in ["bash", "zsh", "fish"] {
+    for user in SHELLS {
         let file = unique("/tmp/typed");
         let command = format!("echo 'a  \"b\" ;ä' $SHELL >> {file}");
         let mut s = Shell::login(user, &env).await;
@@ -140,7 +147,7 @@ async fn docker_shell_setup_survives_typing_at_login() {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_shell_snippets_report_commands() {
     let env = env();
-    for user in ["bash", "zsh", "fish"] {
+    for user in SHELLS {
         let mut s = Shell::login(user, &env).await;
         s.until("the setup", |s| !s.setup.active()).await;
         assert!(s.term.integrated(), "{user}:\n{}", s.screen());
@@ -290,7 +297,7 @@ async fn docker_shell_secret_question_at_login_is_left_alone() {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_shell_correction_lands_at_the_prompt() {
     let env = env();
-    for user in ["bash", "zsh", "fish"] {
+    for user in SHELLS {
         let mut s = Shell::login(user, &env).await;
         s.until("the setup", |s| !s.setup.active()).await;
         let mut correction = Correction::new(true);

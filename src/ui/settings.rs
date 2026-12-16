@@ -8,23 +8,30 @@
 //! every change) and emits [`SettingsEvent`] so the app can re-apply theme,
 //! keymap and terminal look. Profiles and the config folder are changed
 //! through the workspace too, so the sidebar follows on its own.
+//!
+//! How a page comes to be: a `*_page` function describes it as a [`Page`] of
+//! [`Section`]s of [`Row`]s, each row with a [`Control`] that knows how to read
+//! and write its setting. `render_section` and `render_row` draw that
+//! description. Pages are built anew on every render, so they never hold old
+//! values; the search and "Reset this page" work on the same description. To add
+//! a setting, add a row (with `field!`, or it is not reset with its page).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::menu::{DropdownMenuExt as _, MenuItem};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
-    img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter,
+    Focusable as _, Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
-use gpui_component::theme::{Theme, ThemeMode};
+use gpui_component::theme::{Theme, ThemeColor, ThemeMode};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
@@ -41,18 +48,20 @@ use super::shortcut_recorder::{Recorded, ShortcutField, ShortcutRecorder};
 use super::style;
 use crate::keymap;
 use crate::model::{
-    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, PinMode,
+    Action, Backdrop, Bell, CopyMode, CursorStyle, KeymapPreset, Language, Macro, PinMode,
     PlainFtpWarning, Rgba, SearchDirection, Settings, Theme as ThemeSetting,
 };
 use crate::{i18n, platform, store, update};
 
 mod local_page;
+mod parts;
 mod tools_page;
 mod widgets_page;
 
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
 pub const RIFT_PURPLE: u32 = 0x8344ff;
 
+/// What the host of the settings page has to act on.
 #[allow(clippy::large_enum_variant, reason = "rare UI event, cloned once")]
 pub enum SettingsEvent {
     /// Settings changed (and were saved if possible): re-apply theme
@@ -64,7 +73,12 @@ pub enum SettingsEvent {
 
 /// Accent color for `settings` (Rift purple unless the user picked one).
 pub fn accent_color(settings: &Settings) -> Hsla {
-    match settings.accent {
+    accent_hsla(settings.accent)
+}
+
+/// An accent as a theme color, `None` = Rift purple.
+fn accent_hsla(accent: Option<Rgba>) -> Hsla {
+    match accent {
         None => rgb(RIFT_PURPLE).into(),
         Some(c) => gpui::Rgba {
             r: c.r as f32 / 255.,
@@ -87,51 +101,52 @@ pub fn apply_theme(settings: &Settings, window: Option<&mut Window>, cx: &mut Ap
     let accent = accent_color(settings);
     Theme::update(cx, |theme| {
         let dark = theme.mode.is_dark();
-        let c = &mut theme.colors;
-        // Opaque fills (a translucent accent over the light window dropped
-        // white text to about 3.6:1); hover and pressed are a shade darker,
-        // or lighter when the text on the accent is black (orange, green).
-        let fg = super::style::text_on(accent);
-        let toward = if fg == gpui::white() { -1. } else { 1. };
-        let shade = |d: f32| gpui::Hsla {
-            l: (accent.l + toward * d).clamp(0., 1.),
-            a: 1.,
-            ..accent
-        };
-        let (hover, active) = (shade(0.05), shade(0.1));
-        c.primary = accent;
-        c.primary_hover = hover;
-        c.primary_active = active;
-        c.button_primary = accent;
-        c.button_primary_hover = hover;
-        c.button_primary_active = active;
-        c.primary_foreground = fg;
-        c.button_primary_foreground = fg;
-        // Secondary text (descriptions, subtitles, placeholders): at least
-        // 4.5:1 on every surface, also on the hover/selected fills (#E5E5E5
-        // light, #434343 dark inputs). gpui-component's #737373 / #A3A3A3
-        // were 4.27:1 / 3.9:1 there.
-        c.muted_foreground = if dark {
-            gpui::rgb(0xb4b4b4).into()
-        } else {
-            gpui::rgb(0x616161).into()
-        };
-        c.ring = accent;
-        // Text fields and selects: gpui-component draws their 1 px outline in
-        // `input`, whose default almost vanishes on Mica. At least 3:1 against
-        // the cards (WCAG 1.4.11): about #8A8A8A on light, #6B6B6B on dark.
-        c.input = if dark {
-            gpui::hsla(0., 0., 1., 0.36)
-        } else {
-            gpui::hsla(0., 0., 0., 0.46)
-        };
-        // Off switch track: same rule, the thumb (white) stays readable on it.
-        c.switch = if dark {
-            gpui::rgb(0x808080).into()
-        } else {
-            gpui::rgb(0x8a8a8a).into()
-        };
+        set_accent(&mut theme.colors, accent);
+        raise_contrast(&mut theme.colors, dark);
     });
+}
+
+/// Buttons, focus rings and everything else in the accent color.
+fn set_accent(c: &mut ThemeColor, accent: Hsla) {
+    // Opaque fills (a translucent accent over the light window dropped
+    // white text to about 3.6:1); hover and pressed are a shade darker,
+    // or lighter when the text on the accent is black (orange, green).
+    let fg = style::text_on(accent);
+    let toward = if fg == gpui::white() { -1. } else { 1. };
+    let shade = |d: f32| Hsla {
+        l: (accent.l + toward * d).clamp(0., 1.),
+        a: 1.,
+        ..accent
+    };
+    let (hover, active) = (shade(0.05), shade(0.1));
+    c.primary = accent;
+    c.primary_hover = hover;
+    c.primary_active = active;
+    c.button_primary = accent;
+    c.button_primary_hover = hover;
+    c.button_primary_active = active;
+    c.primary_foreground = fg;
+    c.button_primary_foreground = fg;
+    c.ring = accent;
+}
+
+/// Replaces the gpui-component colors that have too little contrast.
+fn raise_contrast(c: &mut ThemeColor, dark: bool) {
+    // Secondary text (descriptions, subtitles, placeholders): at least
+    // 4.5:1 on every surface, also on the hover/selected fills (#E5E5E5
+    // light, #434343 dark inputs). gpui-component's #737373 / #A3A3A3
+    // were 4.27:1 / 3.9:1 there.
+    c.muted_foreground = rgb(if dark { 0xb4b4b4 } else { 0x616161 }).into();
+    // Text fields and selects: gpui-component draws their 1 px outline in
+    // `input`, whose default almost vanishes on Mica. At least 3:1 against
+    // the cards (WCAG 1.4.11): about #8A8A8A on light, #6B6B6B on dark.
+    c.input = if dark {
+        gpui::hsla(0., 0., 1., 0.36)
+    } else {
+        gpui::hsla(0., 0., 0., 0.46)
+    };
+    // Off switch track: same rule, the thumb (white) stays readable on it.
+    c.switch = rgb(if dark { 0x808080 } else { 0x8a8a8a }).into();
 }
 
 /// Named accent choices; `None` = Rift purple.
@@ -145,6 +160,7 @@ pub const ACCENTS: [(&str, Option<u32>); 7] = [
     ("editor.color.red", Some(0xef4444)),
 ];
 
+/// An opaque color from `0xRRGGBB`.
 fn rgba_of(hex: u32) -> Rgba {
     Rgba {
         r: (hex >> 16) as u8,
@@ -206,6 +222,7 @@ pub fn set_binding(settings: &mut Settings, action: Action, value: Option<String
     }
 }
 
+/// Result of "Check now" on this page.
 #[derive(Clone)]
 enum UpdateState {
     Idle,
@@ -222,7 +239,10 @@ enum UpdateState {
 /// and write through this entity.
 pub struct SettingsModel {
     workspace: Entity<Workspace>,
+    /// Shown above the page until the next change succeeds.
     error: Option<String>,
+    /// Actions whose field holds text that is not a shortcut. Nothing is saved
+    /// for them, and the text stays so it can be corrected.
     invalid: BTreeSet<Action>,
     update: UpdateState,
     /// Number of open SSH sessions, asked before an update closes Rift.
@@ -232,10 +252,14 @@ pub struct SettingsModel {
 impl EventEmitter<SettingsEvent> for SettingsModel {}
 
 impl SettingsModel {
+    /// The settings as they are now.
     fn settings<'a>(&self, cx: &'a App) -> &'a Settings {
         &self.workspace.read(cx).config.settings
     }
 
+    /// Changes the settings with `f`, saves them and tells the app. If nothing
+    /// changed, nothing happens. If saving is not possible, the change still
+    /// applies until Rift closes, and the page says so.
     fn edit(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let language = self.settings(cx).language;
         let result = self.workspace.update(cx, |ws, cx| {
@@ -256,34 +280,32 @@ impl SettingsModel {
         match result {
             Ok(write) => {
                 self.error = None;
-                // The disk write runs off the UI thread (detached, so closing
-                // the page does not cancel it); a failure shows up here.
-                cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { write.run() })
-                        .await;
-                    if let Err(e) = result {
-                        this.update(cx, |this, cx| {
-                            this.fail(
-                                t!("settings.error_save", error = e.to_string()).to_string(),
-                                cx,
-                            )
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
+                self.write_in_background(write, cx);
             }
             Err(_) if !writable => self.error = Some(t!("settings.error_not_saved").to_string()),
-            Err(e) => {
-                self.error = Some(t!("settings.error_save", error = e.to_string()).to_string())
-            }
+            Err(e) => self.error = Some(save_error(&e)),
         }
         cx.emit(SettingsEvent::Changed(settings));
         cx.notify();
     }
 
+    /// Writes config.toml off the UI thread (detached, so closing the page does
+    /// not cancel it); a failure shows up on the page.
+    fn write_in_background(&self, write: app::ConfigWrite, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { write.run() })
+                .await;
+            if let Err(e) = result {
+                this.update(cx, |this, cx| this.fail(save_error(&e), cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Shows `msg` above the page.
     fn fail(&mut self, msg: String, cx: &mut Context<Self>) {
         self.error = Some(msg);
         cx.notify();
@@ -312,6 +334,7 @@ impl SettingsModel {
         }
     }
 
+    /// "Move...": asks for a folder and moves the whole config there.
     fn move_config_dir(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -339,25 +362,21 @@ impl SettingsModel {
                     }
                 })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    let saved = this.workspace.update(cx, |ws, cx| {
+            this.update(cx, |this, cx| {
+                let moved = result.and_then(|()| {
+                    this.error = None;
+                    this.workspace.update(cx, |ws, cx| {
                         cx.notify();
                         ws.moved_to(dir)
-                    });
-                    this.error = None;
-                    if let Err(e) = saved {
-                        this.fail(
-                            t!("settings.storage.error", error = e.to_string()).to_string(),
-                            cx,
-                        );
-                    }
-                    cx.notify();
+                    })
+                });
+                match moved {
+                    Ok(()) => cx.notify(),
+                    Err(e) => this.fail(
+                        t!("settings.storage.error", error = e.to_string()).to_string(),
+                        cx,
+                    ),
                 }
-                Err(e) => this.fail(
-                    t!("settings.storage.error", error = e.to_string()).to_string(),
-                    cx,
-                ),
             })
             .ok();
         })
@@ -418,6 +437,7 @@ impl SettingsModel {
             .detach();
     }
 
+    /// "Check now" on the updates page.
     fn check_updates_now(&mut self, cx: &mut Context<Self>) {
         // A failed install can be retried after a new check.
         self.workspace.update(cx, |ws, cx| {
@@ -467,6 +487,11 @@ impl SettingsModel {
     }
 }
 
+/// Message for a failed write of config.toml.
+fn save_error(e: &std::io::Error) -> String {
+    t!("settings.error_save", error = e.to_string()).to_string()
+}
+
 /// Pages in nav order, for [`SettingsView::with_page`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -485,6 +510,7 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    /// All pages, in the order of the nav.
     pub(crate) const ALL: [SettingsPage; 12] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
@@ -500,6 +526,7 @@ impl SettingsPage {
         SettingsPage::About,
     ];
 
+    /// Name in the nav and above the page.
     pub(crate) fn title(self) -> String {
         t!(match self {
             SettingsPage::Appearance => "settings.page.appearance",
@@ -518,6 +545,7 @@ impl SettingsPage {
         .to_string()
     }
 
+    /// Icon in the nav.
     pub(crate) fn icon(self) -> Icon {
         match self {
             SettingsPage::Appearance => Icon::new(IconName::Palette),
@@ -536,12 +564,15 @@ impl SettingsPage {
     }
 }
 
+/// The settings tab: page list on the left, the picked page on the right.
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     identities: Entity<IdentitiesView>,
     /// The profile's global macros.
     macros: Entity<MacroList>,
     page: SettingsPage,
+    /// One shortcut field per action. Kept for the life of the view, so text
+    /// and focus survive a render.
     bindings: BTreeMap<Action, Entity<ShortcutRecorder>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
@@ -584,45 +615,12 @@ impl SettingsView {
         });
         let identities = cx.new(|cx| IdentitiesView::new(&workspace, cx));
         let effective = keymap::effective(model.read(cx).settings(cx));
-        let macros = {
-            let save_model = model.downgrade();
-            let initial = workspace.read(cx).profile.macros.clone();
-            let keymap = effective.clone();
-            cx.new(|_| {
-                MacroList::new(
-                    initial,
-                    keymap,
-                    Some(
-                        move |list: &[crate::model::Macro], _: &mut Window, cx: &mut App| {
-                            let list = list.to_vec();
-                            save_model
-                                .update(cx, |m, cx| {
-                                    m.profile_op(|ws| ws.set_global_macros(list), cx)
-                                })
-                                .ok();
-                        },
-                    ),
-                )
-            })
-        };
+        let macros = Self::global_macros(&model, &workspace, effective.clone(), cx);
         let mut subs = Vec::new();
         let mut bindings = BTreeMap::new();
         for (action, keys) in effective {
-            let input =
-                cx.new(|cx| InputState::new(window, cx).default_value(keys.unwrap_or_default()));
-            subs.push(
-                cx.subscribe_in(&input, window, move |this, input, ev, _, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        let text = input.read(cx).value().to_string();
-                        this.commit_binding(action, &text, cx);
-                    }
-                }),
-            );
-            let recorder = cx.new(|cx| ShortcutRecorder::new(input, window, cx));
-            subs.push(cx.subscribe(&recorder, move |this, r, _: &Recorded, cx| {
-                let text = r.read(cx).input().read(cx).value().to_string();
-                this.commit_binding(action, &text, cx);
-            }));
+            let (recorder, committed) = Self::shortcut_recorder(action, keys, window, cx);
+            subs.extend(committed);
             bindings.insert(action, recorder);
         }
         let search = cx.new(|cx| {
@@ -648,10 +646,8 @@ impl SettingsView {
         subs.push(cx.observe_in(&workspace, window, |this, ws, window, cx| {
             this.sync_bindings(window, cx);
             let ws = ws.read(cx);
-            let (list, keymap) = (
-                ws.profile.macros.clone(),
-                keymap::effective(&ws.config.settings),
-            );
+            let list = ws.profile.macros.clone();
+            let keymap = keymap::effective(&ws.config.settings);
             this.macros.update(cx, |m, cx| m.sync(&list, keymap, cx));
             cx.notify();
         }));
@@ -666,6 +662,50 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             _subscriptions: subs,
         }
+    }
+
+    /// The editor for the profile's global macros; every change is saved.
+    fn global_macros(
+        model: &Entity<SettingsModel>,
+        workspace: &Entity<Workspace>,
+        keymap: super::macros::Keymap,
+        cx: &mut Context<Self>,
+    ) -> Entity<MacroList> {
+        let model = model.downgrade();
+        let initial = workspace.read(cx).profile.macros.clone();
+        let save = move |list: &[Macro], _: &mut Window, cx: &mut App| {
+            let list = list.to_vec();
+            model
+                .update(cx, |m, cx| {
+                    m.profile_op(|ws| ws.set_global_macros(list), cx)
+                })
+                .ok();
+        };
+        cx.new(|_| MacroList::new(initial, keymap, Some(save)))
+    }
+
+    /// The shortcut field of `action`. A shortcut counts once it is recorded,
+    /// or typed and finished with Enter or by leaving the field.
+    fn shortcut_recorder(
+        action: Action,
+        keys: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ShortcutRecorder>, [Subscription; 2]) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).default_value(keys.unwrap_or_default()));
+        let typed = cx.subscribe_in(&input, window, move |this, input, ev, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let text = input.read(cx).value().to_string();
+                this.commit_binding(action, &text, cx);
+            }
+        });
+        let recorder = cx.new(|cx| ShortcutRecorder::new(input, window, cx));
+        let recorded = cx.subscribe(&recorder, move |this, r, _: &Recorded, cx| {
+            let text = r.read(cx).input().read(cx).value().to_string();
+            this.commit_binding(action, &text, cx);
+        });
+        (recorder, [typed, recorded])
     }
 
     /// Opens on `page` instead of Appearance.
@@ -686,6 +726,8 @@ impl SettingsView {
         &self.search
     }
 
+    /// Saves `text` as the shortcut of `action`, or marks the field as invalid if
+    /// it is not one.
     fn commit_binding(&mut self, action: Action, text: &str, cx: &mut Context<Self>) {
         self.model
             .update(cx, |m, cx| match parse_binding_input(text) {
@@ -724,6 +766,7 @@ impl SettingsView {
         }
     }
 
+    /// The description of `page` with the current settings.
     fn build_page(&self, page: SettingsPage, cx: &App) -> Page {
         let m = &self.model;
         match page {
@@ -742,6 +785,7 @@ impl SettingsView {
         }
     }
 
+    /// Shows `page` from the top and ends a search.
     fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -751,76 +795,82 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The page list.
     fn render_nav(&self, width: NavWidth, cx: &mut Context<Self>) -> impl IntoElement {
-        let surf = style::surfaces(cx);
-        let theme = cx.theme();
-        let (fg, muted, accent) = (theme.foreground, theme.muted_foreground, theme.primary);
+        // Search results come from all pages: no entry is the current one.
         let searching = !self.search.read(cx).value().trim().is_empty();
         div()
             .id("settings-nav")
             .flex_none()
-            .w(px(match width {
-                NavWidth::Wide => 232.,
-                NavWidth::Compact => 184.,
-                NavWidth::Icons => 52.,
-            }))
+            .w(width.pixels())
             .h_full()
             .v_flex()
             .gap_0p5()
             .px_2()
             .py_3()
             .overflow_y_scroll()
-            .children(SettingsPage::ALL.into_iter().map(|page| {
-                let selected = !searching && page == self.page;
-                let title = page.title();
-                div()
-                    .relative()
-                    .child(
-                        Button::new(("settings-nav", page as usize))
-                            .ghost()
-                            .w_full()
-                            .h(px(36.))
-                            .px_3()
-                            .rounded_md()
-                            .text_sm()
-                            .when(selected, |b| b.bg(surf.selected).text_color(fg))
-                            .when(!selected, |b| b.text_color(fg))
-                            // A child instead of icon + label: the button
-                            // centers those, the nav is left-aligned.
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h_flex()
-                                    .gap_3()
-                                    .child(page.icon().text_color(if selected {
-                                        fg
-                                    } else {
-                                        muted
-                                    }))
-                                    .when(width != NavWidth::Icons, |d| d.child(title.clone())),
-                            )
-                            .when(width == NavWidth::Icons, |b| b.tooltip(title.clone()))
-                            .accessibility_label(title)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.select_page(page, window, cx)
-                            })),
-                    )
-                    .when(selected, |d| {
-                        // Accent pill on the selected entry, as in Windows 11.
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(10.))
-                                .w(px(3.))
-                                .h(px(16.))
-                                .rounded_full()
-                                .bg(accent),
-                        )
-                    })
-            }))
+            .children(
+                SettingsPage::ALL
+                    .into_iter()
+                    .map(|page| Self::nav_entry(page, !searching && page == self.page, width, cx)),
+            )
     }
 
+    /// One entry of the page list.
+    fn nav_entry(
+        page: SettingsPage,
+        selected: bool,
+        width: NavWidth,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let (fg, muted, accent) = (theme.foreground, theme.muted_foreground, theme.primary);
+        let selected_bg = style::surfaces(cx).selected;
+        let title = page.title();
+        div()
+            .relative()
+            .child(
+                Button::new(("settings-nav", page as usize))
+                    .ghost()
+                    .w_full()
+                    .h(px(36.))
+                    .px_3()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(fg)
+                    .when(selected, |b| b.bg(selected_bg))
+                    // A child instead of icon + label: the button
+                    // centers those, the nav is left-aligned.
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_flex()
+                            .gap_3()
+                            .child(page.icon().text_color(if selected { fg } else { muted }))
+                            .when(width != NavWidth::Icons, |d| d.child(title.clone())),
+                    )
+                    .when(width == NavWidth::Icons, |b| b.tooltip(title.clone()))
+                    .accessibility_label(title)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.select_page(page, window, cx)
+                    })),
+            )
+            .when(selected, |d| {
+                // Accent pill on the selected entry, as in Windows 11.
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(10.))
+                        .w(px(3.))
+                        .h(px(16.))
+                        .rounded_full()
+                        .bg(accent),
+                )
+            })
+    }
+
+    /// The scrolling area right of the nav: a page, or the search results.
     fn render_content(
         &self,
         narrow: bool,
@@ -828,111 +878,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let surf = style::surfaces(cx);
-        let muted = cx.theme().muted_foreground;
-        let mut body = div().v_flex().w_full().max_w(px(1000.)).mx_auto();
-        if query.is_empty() {
-            let page = self.build_page(self.page, cx);
-            let defaults = Settings::default();
-            let current = self.model.read(cx).settings(cx);
-            let changed = page
-                .fields()
-                .filter(|f| (f.changed)(current, &defaults))
-                .count();
-            let fields: Vec<Field> = page.fields().copied().collect();
-            let model = self.model.clone();
-            body = body
-                .child(
-                    div()
-                        .h_flex()
-                        // The reset button moves below the title when the
-                        // column is too narrow for both.
-                        .flex_wrap()
-                        .items_end()
-                        .justify_between()
-                        .gap_x_4()
-                        .gap_y_1()
-                        .pb_3()
-                        .child(style::page_title(self.page.title()))
-                        .when(changed > 0, |d| {
-                            d.child(
-                                Button::new("reset-page")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(RiftIcon::RotateCcw))
-                                    .label(t!("settings.reset_page", count = changed).to_string())
-                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                        let fields = fields.clone();
-                                        model.update(cx, |m, cx| {
-                                            m.invalid.clear();
-                                            m.edit(
-                                                |s| {
-                                                    let d = Settings::default();
-                                                    for f in &fields {
-                                                        (f.reset)(s, &d);
-                                                    }
-                                                },
-                                                cx,
-                                            );
-                                        })
-                                    }),
-                            )
-                        }),
-                )
-                .children(
-                    page.sections
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, s)| render_section(&self.model, ix, s, &surf, window, cx)),
-                );
+        let body = div().v_flex().w_full().max_w(px(CONTENT_MAX_W)).mx_auto();
+        let body = if query.is_empty() {
+            self.current_page(body, window, cx)
         } else {
-            let mut any = false;
-            body = body.child(style::page_title(t!("settings.search_results").to_string()));
-            for page in SettingsPage::ALL {
-                let built = self.build_page(page, cx);
-                let page_title = page.title();
-                let page_hit = page_title.to_lowercase().contains(&query);
-                for (ix, mut section) in built.sections.into_iter().enumerate() {
-                    if !page_hit {
-                        section.rows.retain(|r| r.matches(&query));
-                        if section.rows.is_empty() && section.wide.is_none() {
-                            continue;
-                        }
-                        if section.wide.is_some() && section.rows.is_empty() {
-                            let hit = section
-                                .title
-                                .as_deref()
-                                .is_some_and(|t| t.to_lowercase().contains(&query));
-                            if !hit {
-                                continue;
-                            }
-                        }
-                    }
-                    any = true;
-                    section.title = Some(match section.title {
-                        Some(t) => format!("{page_title} > {t}"),
-                        None => page_title.clone(),
-                    });
-                    body = body.child(render_section(
-                        &self.model,
-                        page as usize * 100 + ix,
-                        section,
-                        &surf,
-                        window,
-                        cx,
-                    ));
-                }
-            }
-            if !any {
-                body = body.child(
-                    div()
-                        .pt_4()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(t!("settings.no_results").to_string()),
-                );
-            }
-        }
+            self.search_results(body, &query, window, cx)
+        };
         // Menus opened in here keep their margin to this area.
         div()
             .relative()
@@ -954,6 +905,111 @@ impl SettingsView {
             )
             .into_any_element()
     }
+
+    /// Adds the page picked in the nav to `body`.
+    fn current_page(&self, body: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let surf = style::surfaces(cx);
+        let page = self.build_page(self.page, cx);
+        body.child(self.page_header(&page, cx)).children(
+            page.sections
+                .into_iter()
+                .enumerate()
+                .map(|(ix, s)| render_section(&self.model, ix, s, &surf, window, cx)),
+        )
+    }
+
+    /// Page title, and "Reset this page" while something on it was changed.
+    fn page_header(&self, page: &Page, cx: &App) -> Div {
+        let defaults = Settings::default();
+        let current = self.model.read(cx).settings(cx);
+        let fields: Vec<Field> = page.fields().copied().collect();
+        let changed = fields
+            .iter()
+            .filter(|f| (f.changed)(current, &defaults))
+            .count();
+        let model = self.model.clone();
+        div()
+            .h_flex()
+            // The reset button moves below the title when the
+            // column is too narrow for both.
+            .flex_wrap()
+            .items_end()
+            .justify_between()
+            .gap_x_4()
+            .gap_y_1()
+            .pb_3()
+            .child(style::page_title(self.page.title()))
+            .when(changed > 0, |d| {
+                d.child(
+                    Button::new("reset-page")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(RiftIcon::RotateCcw))
+                        .label(t!("settings.reset_page", count = changed).to_string())
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            model.update(cx, |m, cx| {
+                                m.invalid.clear();
+                                m.edit(
+                                    |s| {
+                                        let d = Settings::default();
+                                        for f in &fields {
+                                            (f.reset)(s, &d);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })
+                        }),
+                )
+            })
+    }
+
+    /// Adds the matching rows of all pages to `body`, in their sections. A
+    /// match on a page title keeps that whole page.
+    fn search_results(
+        &self,
+        body: Div,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let surf = style::surfaces(cx);
+        let mut body = body.child(style::page_title(t!("settings.search_results").to_string()));
+        let mut any = false;
+        for page in SettingsPage::ALL {
+            let page_title = page.title();
+            let page_hit = page_title.to_lowercase().contains(query);
+            let sections = self.build_page(page, cx).sections;
+            for (ix, mut section) in sections.into_iter().enumerate() {
+                if !page_hit && !section.keep_matches(query) {
+                    continue;
+                }
+                any = true;
+                section.title = Some(match section.title {
+                    Some(t) => format!("{page_title} > {t}"),
+                    None => page_title.clone(),
+                });
+                body = body.child(render_section(
+                    &self.model,
+                    page as usize * SECTION_IDS_PER_PAGE + ix,
+                    section,
+                    &surf,
+                    window,
+                    cx,
+                ));
+            }
+        }
+        if any {
+            return body;
+        }
+        body.child(
+            div()
+                .pt_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t!("settings.no_results").to_string()),
+        )
+    }
 }
 
 impl Render for SettingsView {
@@ -968,14 +1024,7 @@ impl Render for SettingsView {
         }
         let error = self.model.read(cx).error.clone();
         let danger = cx.theme().danger;
-        let width = window.viewport_size().width;
-        let nav = if width < px(NAV_ICONS_BELOW) {
-            NavWidth::Icons
-        } else if width < px(1100.) {
-            NavWidth::Compact
-        } else {
-            NavWidth::Wide
-        };
+        let nav = NavWidth::for_window(window.viewport_size().width);
         div()
             .v_flex()
             .size_full()
@@ -1006,6 +1055,17 @@ impl Render for SettingsView {
 /// keep a readable width next to the connection sidebar.
 const NAV_ICONS_BELOW: f32 = 880.;
 
+/// Window width below which the page list gets narrower.
+const NAV_COMPACT_BELOW: f32 = 1100.;
+
+/// Widest the column of cards gets on large windows.
+const CONTENT_MAX_W: f32 = 1000.;
+
+/// Search results show sections of several pages at once. Their element ids are
+/// page number times this, plus the section's place on its page.
+const SECTION_IDS_PER_PAGE: usize = 100;
+
+/// How much room the page list takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavWidth {
     Wide,
@@ -1013,12 +1073,37 @@ enum NavWidth {
     Icons,
 }
 
+impl NavWidth {
+    fn for_window(width: Pixels) -> Self {
+        if width < px(NAV_ICONS_BELOW) {
+            NavWidth::Icons
+        } else if width < px(NAV_COMPACT_BELOW) {
+            NavWidth::Compact
+        } else {
+            NavWidth::Wide
+        }
+    }
+
+    fn pixels(self) -> Pixels {
+        px(match self {
+            NavWidth::Wide => 232.,
+            NavWidth::Compact => 184.,
+            NavWidth::Icons => 52.,
+        })
+    }
+}
+
 // ---- page model ----
 
+/// Reads a setting for its control.
 type Get<T> = fn(&Settings) -> T;
+/// Writes the value picked in a control.
 type Set<T> = fn(&mut Settings, T);
+/// Builds an element on every render.
 type ElementFn = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+/// Index of the current option of a dropdown.
 type ChoiceGet = Rc<dyn Fn(&Settings) -> usize>;
+/// Picks the option with this index.
 type ChoiceSet = Rc<dyn Fn(&mut Settings, usize)>;
 
 /// One `Settings` field: whether it differs from the default, and how to
@@ -1029,6 +1114,7 @@ struct Field {
     reset: fn(&mut Settings, &Settings),
 }
 
+/// `Field` of a `Settings` member: `field!(theme)`.
 macro_rules! field {
     ($f:ident) => {
         Some(Field {
@@ -1041,7 +1127,9 @@ macro_rules! field {
 // After `field!`, which it uses.
 mod terminal_extras;
 
+/// What sits at the right end of a row.
 enum Control {
+    /// On/off switch.
     Switch(Get<bool>, Set<bool>),
     /// Dropdown; the value is an index into the labels.
     Choice {
@@ -1049,16 +1137,20 @@ enum Control {
         get: ChoiceGet,
         set: ChoiceSet,
     },
+    /// Number field with stepper.
     Number {
+        /// Smallest value, largest value, step.
         range: (f64, f64, f64),
         get: Get<f64>,
         set: Set<f64>,
     },
+    /// Text field.
     Text(Get<String>, Set<String>),
     /// Any element (buttons, custom inputs).
     Element(ElementFn),
 }
 
+/// One setting (or button) with its icon, label and description.
 struct Row {
     /// Key of the row's input state; unique within the settings view.
     id: &'static str,
@@ -1068,10 +1160,12 @@ struct Row {
     /// Description shown as a warning (shortcut clash) or error.
     note: Option<(String, Hsla)>,
     control: Control,
+    /// For "Reset this page"; `None` for rows that do not hold a setting.
     field: Option<Field>,
 }
 
 impl Row {
+    /// A row labelled with the text of `label_key`.
     fn new(id: &'static str, icon: impl Into<Icon>, label_key: &str, control: Control) -> Self {
         Self {
             id,
@@ -1094,6 +1188,7 @@ impl Row {
         self
     }
 
+    /// Whether the search finds this row. `query` is lower case.
     fn matches(&self, query: &str) -> bool {
         self.label.to_lowercase().contains(query)
             || self
@@ -1103,6 +1198,7 @@ impl Row {
     }
 }
 
+/// A titled group of rows on one card.
 #[derive(Default)]
 struct Section {
     title: Option<String>,
@@ -1133,8 +1229,28 @@ impl Section {
         self.rows.push(row);
         self
     }
+
+    /// A list or editor that draws its own card.
+    fn list(mut self, f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        self.wide = Some(element(f));
+        self.bare = true;
+        self
+    }
+
+    /// Drops the rows that do not match `query`. False if nothing is left to
+    /// show; a list has no rows and counts by the section's title.
+    fn keep_matches(&mut self, query: &str) -> bool {
+        self.rows.retain(|r| r.matches(query));
+        let title_hit = || {
+            self.title
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(query))
+        };
+        !self.rows.is_empty() || (self.wide.is_some() && title_hit())
+    }
 }
 
+/// Everything on one settings page.
 struct Page {
     sections: Vec<Section>,
     /// Fields without a row of their own (key binding overrides).
@@ -1149,6 +1265,7 @@ impl Page {
         }
     }
 
+    /// The settings "Reset this page" puts back.
     fn fields(&self) -> impl Iterator<Item = &Field> {
         self.sections
             .iter()
@@ -1159,6 +1276,8 @@ impl Page {
 
 // ---- rendering ----
 
+/// Draws a section: title, description, the card with its rows, then the free
+/// content. `ix` must be unique among the sections shown at once.
 fn render_section(
     m: &Entity<SettingsModel>,
     ix: usize,
@@ -1168,14 +1287,6 @@ fn render_section(
     cx: &mut App,
 ) -> AnyElement {
     let has_rows = !section.rows.is_empty();
-    let card = |d: gpui::Div| {
-        d.v_flex()
-            .rounded_lg()
-            .border_1()
-            .border_color(surf.card_border)
-            .bg(surf.card)
-            .overflow_hidden()
-    };
     let rows: Vec<AnyElement> = section
         .rows
         .into_iter()
@@ -1191,21 +1302,30 @@ fn render_section(
         .when_some(section.description, |d, t| {
             d.child(style::section_desc(t, cx))
         })
-        .when(has_rows, |d| d.child(card(div()).children(rows)))
+        .when(has_rows, |d| d.child(style::card(surf).children(rows)))
         .when_some(section.wide, |d, wide| {
             let inner = wide(window, cx);
             if section.bare {
                 d.child(inner)
             } else {
-                d.child(card(div()).when(has_rows, |d| d.mt_2()).p_4().child(inner))
+                d.child(
+                    style::card(surf)
+                        .when(has_rows, |d| d.mt_2())
+                        .p_4()
+                        .child(inner),
+                )
             }
         })
         .into_any_element()
 }
 
+/// Height of a row with a label and a one-line description; taller ones grow.
+const ROW_MIN_H: f32 = 64.;
+
 /// Width of a row's icon column including the gap to the label.
 const ROW_ICON_COLUMN: f32 = 36.;
 
+/// Draws one row, with a line above it if `divider` is set.
 fn render_row(
     m: &Entity<SettingsModel>,
     row: Row,
@@ -1223,7 +1343,7 @@ fn render_row(
     div()
         .h_flex()
         .w_full()
-        .min_h(px(64.))
+        .min_h(px(ROW_MIN_H))
         .flex_wrap()
         .items_center()
         .gap_x_4()
@@ -1343,6 +1463,7 @@ fn field_input(
     state.read(cx).input.clone()
 }
 
+/// Draws the control of row `id` and connects it to its setting.
 fn render_control(
     m: &Entity<SettingsModel>,
     id: &'static str,
@@ -1433,6 +1554,8 @@ fn render_control(
 }
 
 // ---- pages ----
+
+// The options of the dropdowns: value and `t!()` key, in menu order.
 
 const LANGUAGES: &[(Language, &str)] = &[
     (Language::System, "settings.language.system"),
@@ -1559,15 +1682,10 @@ pub fn accent_swatches(current: Option<Rgba>, pick: PickAccent, cx: &App) -> Any
         .flex_wrap()
         .gap_1()
         .children(swatches.enumerate().map(|(i, (key, value))| {
-            let color: Hsla = match value {
-                None => rgb(RIFT_PURPLE).into(),
-                Some(c) => gpui::Rgba {
-                    r: c.r as f32 / 255.,
-                    g: c.g as f32 / 255.,
-                    b: c.b as f32 / 255.,
-                    a: 1.,
-                }
-                .into(),
+            // Opaque, also for a translucent custom color.
+            let color = Hsla {
+                a: 1.,
+                ..accent_hsla(value)
             };
             let name: SharedString = t!(key).to_string().into();
             let pick = pick.clone();
@@ -1591,6 +1709,7 @@ pub fn accent_swatches(current: Option<Rgba>, pick: PickAccent, cx: &App) -> Any
         .into_any_element()
 }
 
+/// Wraps a closure for [`Control::Element`] and [`Section::wide`].
 fn element(f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> ElementFn {
     Rc::new(f)
 }
@@ -1715,6 +1834,46 @@ fn background_image_row(m: &Entity<SettingsModel>, cx: &App) -> Row {
     })
 }
 
+/// Picture, blur and dimming; shown while the window background is a picture.
+fn background_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
+    Section::new()
+        .title("settings.background.title")
+        .row(background_image_row(m, cx))
+        .row(
+            Row::new(
+                "background-blur",
+                RiftIcon::Droplet,
+                "settings.background.blur",
+                percent_slider(
+                    m,
+                    "background-blur",
+                    "settings.background.blur",
+                    |s| s.background_blur,
+                    |s, v| s.background_blur = v,
+                ),
+            )
+            .desc("settings.background.blur_desc")
+            .field(field!(background_blur)),
+        )
+        .row(
+            Row::new(
+                "background-dim",
+                RiftIcon::SunDim,
+                "settings.background.dim",
+                percent_slider(
+                    m,
+                    "background-dim",
+                    "settings.background.dim",
+                    |s| s.background_dim,
+                    |s, v| s.background_dim = v,
+                ),
+            )
+            .desc("settings.background.dim_desc")
+            .field(field!(background_dim)),
+        )
+}
+
+/// Language, theme, window background and accent.
 fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let picture = m.read(cx).settings(cx).backdrop == Backdrop::Image;
     let mut sections = vec![
@@ -1761,338 +1920,154 @@ fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
             ),
     ];
     if picture {
-        sections.push(
-            Section::new()
-                .title("settings.background.title")
-                .row(background_image_row(m, cx))
-                .row(
-                    Row::new(
-                        "background-blur",
-                        RiftIcon::Droplet,
-                        "settings.background.blur",
-                        percent_slider(
-                            m,
-                            "background-blur",
-                            "settings.background.blur",
-                            |s| s.background_blur,
-                            |s, v| s.background_blur = v,
-                        ),
-                    )
-                    .desc("settings.background.blur_desc")
-                    .field(field!(background_blur)),
-                )
-                .row(
-                    Row::new(
-                        "background-dim",
-                        RiftIcon::SunDim,
-                        "settings.background.dim",
-                        percent_slider(
-                            m,
-                            "background-dim",
-                            "settings.background.dim",
-                            |s| s.background_dim,
-                            |s, v| s.background_dim = v,
-                        ),
-                    )
-                    .desc("settings.background.dim_desc")
-                    .field(field!(background_dim)),
-                ),
-        );
+        sections.push(background_section(m, cx));
     }
     Page::new(sections)
 }
 
+/// Font, cursor, behavior, shell integration, session log and highlighting. The
+/// last three are in `terminal_extras`.
 fn terminal_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let mut page = Page::new(vec![
-        Section::new()
-            .title("settings.group.font")
-            .row(
-                Row::new(
-                    "font-family",
-                    RiftIcon::Type,
-                    "settings.font_family",
-                    Control::Text(|s| s.font_family.clone(), |s, v| s.font_family = v),
-                )
-                .desc("settings.font_family_desc")
-                .field(field!(font_family)),
-            )
-            .row(
-                Row::new(
-                    "font-size",
-                    IconName::ALargeSmall,
-                    "settings.font_size",
-                    Control::Number {
-                        range: (6., 72., 1.),
-                        get: |s| s.font_size as f64,
-                        set: |s, v| s.font_size = v as f32,
-                    },
-                )
-                .field(field!(font_size)),
-            )
-            .row(
-                Row::new(
-                    "line-height",
-                    RiftIcon::MoveVertical,
-                    "settings.line_height",
-                    Control::Number {
-                        range: (0.8, 3.0, 0.1),
-                        get: |s| (s.line_height as f64 * 10.).round() / 10.,
-                        set: |s, v| s.line_height = v as f32,
-                    },
-                )
-                .field(field!(line_height)),
-            ),
-        Section::new()
-            .title("settings.group.cursor")
-            .row(
-                Row::new(
-                    "cursor",
-                    RiftIcon::TextCursor,
-                    "settings.cursor.label",
-                    choice(CURSORS, |s| s.cursor, |s, v| s.cursor = v),
-                )
-                .field(field!(cursor)),
-            )
-            .row(
-                Row::new(
-                    "cursor-blink",
-                    RiftIcon::Timer,
-                    "settings.cursor_blink",
-                    Control::Switch(|s| s.cursor_blink, |s, v| s.cursor_blink = v),
-                )
-                .field(field!(cursor_blink)),
-            ),
-        Section::new()
-            .title("settings.group.behavior")
-            .row(
-                Row::new(
-                    "scrollback",
-                    RiftIcon::ScrollText,
-                    "settings.scrollback",
-                    Control::Number {
-                        range: (0., 1_000_000., 1000.),
-                        get: |s| s.scrollback as f64,
-                        set: |s, v| s.scrollback = v as usize,
-                    },
-                )
-                .desc("settings.scrollback_hint")
-                .field(field!(scrollback)),
-            )
-            .row(
-                Row::new(
-                    "copy-mode",
-                    RiftIcon::Clipboard,
-                    "settings.copy_mode.label",
-                    choice(COPY_MODES, |s| s.copy_mode, |s, v| s.copy_mode = v),
-                )
-                .desc("settings.copy_mode_hint")
-                .field(field!(copy_mode)),
-            )
-            .row(
-                Row::new(
-                    "search-direction",
-                    RiftIcon::MoveVertical,
-                    "settings.search_direction.label",
-                    choice(
-                        SEARCH_DIRECTIONS,
-                        |s| s.search_direction,
-                        |s, v| s.search_direction = v,
-                    ),
-                )
-                .desc("settings.search_direction_hint")
-                .field(field!(search_direction)),
-            )
-            .row(
-                Row::new(
-                    "bell",
-                    IconName::Bell,
-                    "settings.bell.label",
-                    choice(BELLS, |s| s.bell, |s, v| s.bell = v),
-                )
-                .desc("settings.bell.desc")
-                .field(field!(bell)),
-            ),
+        font_section(),
+        cursor_section(),
+        behavior_section(),
+        terminal_extras::shell_integration_section(m),
+        terminal_extras::log_section(cx),
     ]);
-    page.sections
-        .push(terminal_extras::shell_integration_section(m));
-    page.sections.push(terminal_extras::log_section(cx));
     page.sections.extend(terminal_extras::highlight_sections(m));
     page.extra.push(terminal_extras::highlight_extra());
     page
 }
 
+/// Family, size and line height.
+fn font_section() -> Section {
+    Section::new()
+        .title("settings.group.font")
+        .row(
+            Row::new(
+                "font-family",
+                RiftIcon::Type,
+                "settings.font_family",
+                Control::Text(|s| s.font_family.clone(), |s, v| s.font_family = v),
+            )
+            .desc("settings.font_family_desc")
+            .field(field!(font_family)),
+        )
+        .row(
+            Row::new(
+                "font-size",
+                IconName::ALargeSmall,
+                "settings.font_size",
+                Control::Number {
+                    range: (6., 72., 1.),
+                    get: |s| s.font_size as f64,
+                    set: |s, v| s.font_size = v as f32,
+                },
+            )
+            .field(field!(font_size)),
+        )
+        .row(
+            Row::new(
+                "line-height",
+                RiftIcon::MoveVertical,
+                "settings.line_height",
+                Control::Number {
+                    range: (0.8, 3.0, 0.1),
+                    get: |s| (s.line_height as f64 * 10.).round() / 10.,
+                    set: |s, v| s.line_height = v as f32,
+                },
+            )
+            .field(field!(line_height)),
+        )
+}
+
+/// Cursor shape and blinking.
+fn cursor_section() -> Section {
+    Section::new()
+        .title("settings.group.cursor")
+        .row(
+            Row::new(
+                "cursor",
+                RiftIcon::TextCursor,
+                "settings.cursor.label",
+                choice(CURSORS, |s| s.cursor, |s, v| s.cursor = v),
+            )
+            .field(field!(cursor)),
+        )
+        .row(
+            Row::new(
+                "cursor-blink",
+                RiftIcon::Timer,
+                "settings.cursor_blink",
+                Control::Switch(|s| s.cursor_blink, |s, v| s.cursor_blink = v),
+            )
+            .field(field!(cursor_blink)),
+        )
+}
+
+/// Scrollback, copying, search direction and bell.
+fn behavior_section() -> Section {
+    Section::new()
+        .title("settings.group.behavior")
+        .row(
+            Row::new(
+                "scrollback",
+                RiftIcon::ScrollText,
+                "settings.scrollback",
+                Control::Number {
+                    range: (0., 1_000_000., 1000.),
+                    get: |s| s.scrollback as f64,
+                    set: |s, v| s.scrollback = v as usize,
+                },
+            )
+            .desc("settings.scrollback_hint")
+            .field(field!(scrollback)),
+        )
+        .row(
+            Row::new(
+                "copy-mode",
+                RiftIcon::Clipboard,
+                "settings.copy_mode.label",
+                choice(COPY_MODES, |s| s.copy_mode, |s, v| s.copy_mode = v),
+            )
+            .desc("settings.copy_mode_hint")
+            .field(field!(copy_mode)),
+        )
+        .row(
+            Row::new(
+                "search-direction",
+                RiftIcon::MoveVertical,
+                "settings.search_direction.label",
+                choice(
+                    SEARCH_DIRECTIONS,
+                    |s| s.search_direction,
+                    |s, v| s.search_direction = v,
+                ),
+            )
+            .desc("settings.search_direction_hint")
+            .field(field!(search_direction)),
+        )
+        .row(
+            Row::new(
+                "bell",
+                IconName::Bell,
+                "settings.bell.label",
+                choice(BELLS, |s| s.bell, |s, v| s.bell = v),
+            )
+            .desc("settings.bell.desc")
+            .field(field!(bell)),
+        )
+}
+
+/// Defaults for new connections, security, Windows Hello, file transfer, closing
+/// and the network tools.
 fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(vec![
-        Section::new()
-            .title("settings.group.defaults")
-            .desc("settings.defaults_hint")
-            .row(
-                Row::new(
-                    "default-port",
-                    RiftIcon::Hash,
-                    "settings.default_port",
-                    Control::Number {
-                        range: (1., 65535., 1.),
-                        get: |s| s.default_port as f64,
-                        set: |s, v| s.default_port = v as u16,
-                    },
-                )
-                .field(field!(default_port)),
-            )
-            .row(
-                Row::new(
-                    "default-user",
-                    RiftIcon::UserRound,
-                    "settings.default_user",
-                    Control::Text(
-                        |s| s.default_user.clone(),
-                        |s, v| s.default_user = v.trim().into(),
-                    ),
-                )
-                .field(field!(default_user)),
-            )
-            .row(
-                Row::new(
-                    "default-keepalive",
-                    RiftIcon::HeartPulse,
-                    "settings.default_keepalive",
-                    Control::Number {
-                        range: (0., 3600., 5.),
-                        get: |s| s.default_keepalive_secs as f64,
-                        set: |s, v| s.default_keepalive_secs = v as u32,
-                    },
-                )
-                .desc("editor.keepalive_hint")
-                .field(field!(default_keepalive_secs)),
-            )
-            .row(
-                Row::new(
-                    "connect-timeout",
-                    RiftIcon::Hourglass,
-                    "settings.connect_timeout",
-                    Control::Number {
-                        range: (1., 300., 1.),
-                        get: |s| s.connect_timeout_secs as f64,
-                        set: |s, v| s.connect_timeout_secs = v as u32,
-                    },
-                )
-                .field(field!(connect_timeout_secs)),
-            )
-            .row(
-                Row::new(
-                    "ssh-link-handler",
-                    RiftIcon::Zap,
-                    "settings.ssh_link_handler",
-                    Control::Switch(|s| s.ssh_link_handler, |s, v| s.ssh_link_handler = v),
-                )
-                .desc("settings.ssh_link_handler_desc")
-                .field(field!(ssh_link_handler)),
-            ),
-        Section::new()
-            .title("settings.group.security")
-            .row(
-                Row::new(
-                    "remember-unlocked-keys",
-                    RiftIcon::Lock,
-                    "settings.remember_unlocked_keys",
-                    Control::Switch(
-                        |s| s.remember_unlocked_keys,
-                        |s, v| s.remember_unlocked_keys = v,
-                    ),
-                )
-                .desc("settings.remember_unlocked_keys_desc")
-                .field(field!(remember_unlocked_keys)),
-            )
-            .row(
-                Row::new(
-                    "allow-network-key-paths",
-                    RiftIcon::ShieldAlert,
-                    "settings.allow_network_key_paths",
-                    Control::Switch(
-                        |s| s.allow_network_key_paths,
-                        |s, v| s.allow_network_key_paths = v,
-                    ),
-                )
-                .desc("settings.allow_network_key_paths_desc")
-                .field(field!(allow_network_key_paths)),
-            )
-            .row(
-                Row::new(
-                    "forward-agent-default",
-                    RiftIcon::ShieldAlert,
-                    "settings.forward_agent_default",
-                    Control::Switch(
-                        |s| s.forward_agent_default,
-                        |s, v| s.forward_agent_default = v,
-                    ),
-                )
-                .desc("settings.forward_agent_default_desc")
-                .field(field!(forward_agent_default)),
-            ),
+        new_connections_section(),
+        security_section(),
         hello_section(m, cx),
-        Section::new()
-            .title("settings.group.file_transfer")
-            .row(
-                Row::new(
-                    "ftps-pin-mode",
-                    RiftIcon::Lock,
-                    "settings.ftps_pin_mode",
-                    choice(PIN_MODES, |s| s.ftps_pin_mode, |s, v| s.ftps_pin_mode = v),
-                )
-                .desc("settings.ftps_pin_mode_desc")
-                .field(field!(ftps_pin_mode)),
-            )
-            .row(
-                Row::new(
-                    "plain-ftp-warning",
-                    RiftIcon::ShieldAlert,
-                    "settings.plain_ftp_warning",
-                    choice(
-                        PLAIN_FTP_WARNINGS,
-                        |s| s.plain_ftp_warning,
-                        |s, v| s.plain_ftp_warning = v,
-                    ),
-                )
-                .desc("settings.plain_ftp_warning_desc")
-                .field(field!(plain_ftp_warning)),
-            )
-            .row(
-                Row::new(
-                    "follow-terminal-dir",
-                    RiftIcon::Folders,
-                    "settings.follow_terminal_dir",
-                    Control::Switch(|s| s.follow_terminal_dir, |s, v| s.follow_terminal_dir = v),
-                )
-                .desc("settings.follow_terminal_dir_desc")
-                .field(field!(follow_terminal_dir)),
-            )
-            .row(
-                Row::new(
-                    "editor-path",
-                    RiftIcon::SquarePen,
-                    "settings.editor_path",
-                    Control::Text(
-                        |s| s.editor_path.clone(),
-                        |s, v| s.editor_path = v.trim().into(),
-                    ),
-                )
-                .desc("settings.editor_path_desc")
-                .field(field!(editor_path)),
-            )
-            .row(
-                Row::new(
-                    "edit-max-mb",
-                    RiftIcon::Gauge,
-                    "settings.edit_max_mb",
-                    Control::Number {
-                        range: (0., 10240., 5.),
-                        get: |s| s.edit_max_mb as f64,
-                        set: |s, v| s.edit_max_mb = v as u32,
-                    },
-                )
-                .desc("settings.edit_max_mb_desc")
-                .field(field!(edit_max_mb)),
-            ),
+        file_transfer_section(),
         Section::new().title("settings.group.closing").row(
             Row::new(
                 "confirm-close",
@@ -2107,85 +2082,289 @@ fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     ])
 }
 
+/// What a new connection starts with, the connect timeout and ssh:// links.
+fn new_connections_section() -> Section {
+    Section::new()
+        .title("settings.group.defaults")
+        .desc("settings.defaults_hint")
+        .row(
+            Row::new(
+                "default-port",
+                RiftIcon::Hash,
+                "settings.default_port",
+                Control::Number {
+                    range: (1., 65535., 1.),
+                    get: |s| s.default_port as f64,
+                    set: |s, v| s.default_port = v as u16,
+                },
+            )
+            .field(field!(default_port)),
+        )
+        .row(
+            Row::new(
+                "default-user",
+                RiftIcon::UserRound,
+                "settings.default_user",
+                Control::Text(
+                    |s| s.default_user.clone(),
+                    |s, v| s.default_user = v.trim().into(),
+                ),
+            )
+            .field(field!(default_user)),
+        )
+        .row(
+            Row::new(
+                "default-keepalive",
+                RiftIcon::HeartPulse,
+                "settings.default_keepalive",
+                Control::Number {
+                    range: (0., 3600., 5.),
+                    get: |s| s.default_keepalive_secs as f64,
+                    set: |s, v| s.default_keepalive_secs = v as u32,
+                },
+            )
+            .desc("editor.keepalive_hint")
+            .field(field!(default_keepalive_secs)),
+        )
+        .row(
+            Row::new(
+                "connect-timeout",
+                RiftIcon::Hourglass,
+                "settings.connect_timeout",
+                Control::Number {
+                    range: (1., 300., 1.),
+                    get: |s| s.connect_timeout_secs as f64,
+                    set: |s, v| s.connect_timeout_secs = v as u32,
+                },
+            )
+            .field(field!(connect_timeout_secs)),
+        )
+        .row(
+            Row::new(
+                "ssh-link-handler",
+                RiftIcon::Zap,
+                "settings.ssh_link_handler",
+                Control::Switch(|s| s.ssh_link_handler, |s, v| s.ssh_link_handler = v),
+            )
+            .desc("settings.ssh_link_handler_desc")
+            .field(field!(ssh_link_handler)),
+        )
+}
+
+/// Unlocked keys, keys on network paths and agent forwarding.
+fn security_section() -> Section {
+    Section::new()
+        .title("settings.group.security")
+        .row(
+            Row::new(
+                "remember-unlocked-keys",
+                RiftIcon::Lock,
+                "settings.remember_unlocked_keys",
+                Control::Switch(
+                    |s| s.remember_unlocked_keys,
+                    |s, v| s.remember_unlocked_keys = v,
+                ),
+            )
+            .desc("settings.remember_unlocked_keys_desc")
+            .field(field!(remember_unlocked_keys)),
+        )
+        .row(
+            Row::new(
+                "allow-network-key-paths",
+                RiftIcon::ShieldAlert,
+                "settings.allow_network_key_paths",
+                Control::Switch(
+                    |s| s.allow_network_key_paths,
+                    |s, v| s.allow_network_key_paths = v,
+                ),
+            )
+            .desc("settings.allow_network_key_paths_desc")
+            .field(field!(allow_network_key_paths)),
+        )
+        .row(
+            Row::new(
+                "forward-agent-default",
+                RiftIcon::ShieldAlert,
+                "settings.forward_agent_default",
+                Control::Switch(
+                    |s| s.forward_agent_default,
+                    |s, v| s.forward_agent_default = v,
+                ),
+            )
+            .desc("settings.forward_agent_default_desc")
+            .field(field!(forward_agent_default)),
+        )
+}
+
+/// FTPS certificates, the plain FTP warning and the file panel.
+fn file_transfer_section() -> Section {
+    Section::new()
+        .title("settings.group.file_transfer")
+        .row(
+            Row::new(
+                "ftps-pin-mode",
+                RiftIcon::Lock,
+                "settings.ftps_pin_mode",
+                choice(PIN_MODES, |s| s.ftps_pin_mode, |s, v| s.ftps_pin_mode = v),
+            )
+            .desc("settings.ftps_pin_mode_desc")
+            .field(field!(ftps_pin_mode)),
+        )
+        .row(
+            Row::new(
+                "plain-ftp-warning",
+                RiftIcon::ShieldAlert,
+                "settings.plain_ftp_warning",
+                choice(
+                    PLAIN_FTP_WARNINGS,
+                    |s| s.plain_ftp_warning,
+                    |s, v| s.plain_ftp_warning = v,
+                ),
+            )
+            .desc("settings.plain_ftp_warning_desc")
+            .field(field!(plain_ftp_warning)),
+        )
+        .row(
+            Row::new(
+                "follow-terminal-dir",
+                RiftIcon::Folders,
+                "settings.follow_terminal_dir",
+                Control::Switch(|s| s.follow_terminal_dir, |s, v| s.follow_terminal_dir = v),
+            )
+            .desc("settings.follow_terminal_dir_desc")
+            .field(field!(follow_terminal_dir)),
+        )
+        .row(
+            Row::new(
+                "editor-path",
+                RiftIcon::SquarePen,
+                "settings.editor_path",
+                Control::Text(
+                    |s| s.editor_path.clone(),
+                    |s, v| s.editor_path = v.trim().into(),
+                ),
+            )
+            .desc("settings.editor_path_desc")
+            .field(field!(editor_path)),
+        )
+        .row(
+            Row::new(
+                "edit-max-mb",
+                RiftIcon::Gauge,
+                "settings.edit_max_mb",
+                Control::Number {
+                    range: (0., 10240., 5.),
+                    get: |s| s.edit_max_mb as f64,
+                    set: |s, v| s.edit_max_mb = v as u32,
+                },
+            )
+            .desc("settings.edit_max_mb_desc")
+            .field(field!(edit_max_mb)),
+        )
+}
+
+/// Row of one action: the recorder and "back to the preset's shortcut".
+fn shortcut_row(
+    m: &Entity<SettingsModel>,
+    action: Action,
+    recorder: &Entity<ShortcutRecorder>,
+    effective: &super::macros::Keymap,
+    cx: &App,
+) -> Row {
+    let overridden = m
+        .read(cx)
+        .settings(cx)
+        .keymap_overrides
+        .contains_key(&action);
+    let key = action_key(action);
+    let label = t!(&key).to_string();
+    let (recorder, m_reset) = (recorder.clone(), m.clone());
+    let control = element(move |_, _| {
+        let m = m_reset.clone();
+        div()
+            .h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(232.))
+                    .child(ShortcutField::new(&recorder, label.clone()).small()),
+            )
+            .child(
+                parts::icon_button(
+                    ("reset-binding", action as usize),
+                    RiftIcon::RotateCcw,
+                    t!("settings.reset").to_string(),
+                )
+                .disabled(!overridden)
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    m.update(cx, |m, cx| {
+                        m.invalid.remove(&action);
+                        m.edit(|s| drop(s.keymap_overrides.remove(&action)), cx);
+                        cx.notify();
+                    })
+                }),
+            )
+            .into_any_element()
+    });
+    let mut row = Row::new(
+        "binding",
+        RiftIcon::Keyboard,
+        &key,
+        Control::Element(control),
+    );
+    row.note = shortcut_note(m.read(cx), action, overridden, effective, cx);
+    row
+}
+
+/// What to say about the shortcut of `action`, the most important thing only:
+/// not a valid shortcut, used twice, types a character, changed by the user.
+fn shortcut_note(
+    model: &SettingsModel,
+    action: Action,
+    overridden: bool,
+    effective: &super::macros::Keymap,
+    cx: &App,
+) -> Option<(String, Hsla)> {
+    let theme = cx.theme();
+    if model.invalid.contains(&action) {
+        return Some((t!("settings.shortcut_invalid").to_string(), theme.danger));
+    }
+    let clashes = keymap::clashes_with(effective, action);
+    if !clashes.is_empty() {
+        let names: Vec<String> = clashes
+            .iter()
+            .map(|a| t!(action_key(*a)).to_string())
+            .collect();
+        return Some((
+            t!("settings.shortcut_clash", actions = names.join(", ")).to_string(),
+            theme.warning,
+        ));
+    }
+    let keys = effective.get(&action).and_then(|k| k.as_deref());
+    if let Some(text) = keys.and_then(altgr_note) {
+        return Some((text, theme.warning));
+    }
+    overridden.then(|| {
+        (
+            t!("settings.shortcut_custom").to_string(),
+            theme.muted_foreground,
+        )
+    })
+}
+
+/// Preset and one row per action. Resetting the page also drops all shortcuts the
+/// user changed.
 fn keyboard_page(
     m: &Entity<SettingsModel>,
     bindings: &BTreeMap<Action, Entity<ShortcutRecorder>>,
     cx: &App,
 ) -> Page {
-    let model = m.read(cx);
-    let settings = model.settings(cx);
-    let effective = keymap::effective(settings);
-    let theme = cx.theme();
-    let (warning, danger, muted) = (theme.warning, theme.danger, theme.muted_foreground);
+    let effective = keymap::effective(m.read(cx).settings(cx));
     let mut shortcuts = Section::new()
         .title("settings.group.shortcuts")
         .desc("settings.shortcuts_hint");
     for (action, recorder) in bindings {
-        let action = *action;
-        let overridden = settings.keymap_overrides.contains_key(&action);
-        let invalid = model.invalid.contains(&action);
-        let clashes = keymap::clashes_with(&effective, action);
-        let altgr = effective
-            .get(&action)
-            .cloned()
-            .flatten()
-            .and_then(|k| altgr_note(&k));
-        let note = if invalid {
-            Some((t!("settings.shortcut_invalid").to_string(), danger))
-        } else if !clashes.is_empty() {
-            let names: Vec<String> = clashes
-                .iter()
-                .map(|a| t!(action_key(*a)).to_string())
-                .collect();
-            Some((
-                t!("settings.shortcut_clash", actions = names.join(", ")).to_string(),
-                warning,
-            ))
-        } else if let Some(text) = altgr {
-            Some((text, warning))
-        } else if overridden {
-            Some((t!("settings.shortcut_custom").to_string(), muted))
-        } else {
-            None
-        };
-        let label = t!(action_key(action)).to_string();
-        let (recorder, reset_model, aria) = (recorder.clone(), m.clone(), label.clone());
-        let mut row = Row::new(
-            "binding",
-            RiftIcon::Keyboard,
-            &action_key(action),
-            Control::Element(element(move |_, _| {
-                let reset_model = reset_model.clone();
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(232.))
-                            .child(ShortcutField::new(&recorder, aria.clone()).small()),
-                    )
-                    .child(
-                        Button::new(("reset-binding", action as usize))
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(RiftIcon::RotateCcw))
-                            .tooltip(t!("settings.reset").to_string())
-                            .accessibility_label(t!("settings.reset").to_string())
-                            .disabled(!overridden)
-                            .on_click(move |_: &ClickEvent, _, cx| {
-                                reset_model.update(cx, |m, cx| {
-                                    m.invalid.remove(&action);
-                                    m.edit(|s| drop(s.keymap_overrides.remove(&action)), cx);
-                                    cx.notify();
-                                })
-                            }),
-                    )
-                    .into_any_element()
-            })),
-        );
-        row.label = label;
-        row.note = note;
-        shortcuts = shortcuts.row(row);
+        shortcuts = shortcuts.row(shortcut_row(m, *action, recorder, &effective, cx));
     }
     let mut page = Page::new(vec![
         Section::new().row(
@@ -2207,61 +2386,63 @@ fn keyboard_page(
     page
 }
 
+/// The profiles, "New profile" and "Import".
 fn profiles_page(m: &Entity<SettingsModel>) -> Page {
-    let list = m.clone();
-    let new = m.clone();
-    let import = m.clone();
-    let mut section = Section::new().desc("settings.profiles.hint");
-    section.wide = Some(element(move |_, cx| profile_list(&list, cx)));
-    section.bare = true;
+    let (list, new, import) = (m.clone(), m.clone(), m.clone());
     Page::new(vec![
-        section,
+        Section::new()
+            .desc("settings.profiles.hint")
+            .list(move |_, cx| profile_list(&list, cx)),
         Section::new().row(Row::new(
             "new-profile",
             IconName::Plus,
             "settings.profiles.new",
-            Control::Element(element(move |_, _| {
-                let m = new.clone();
-                Button::new("new-profile")
-                    .label(t!("settings.profiles.create").to_string())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let m = m.clone();
-                        ask_profile_name(
-                            window,
-                            cx,
-                            t!("settings.profiles.new").to_string(),
-                            String::new(),
-                            move |name, cx| {
-                                m.update(cx, |m, cx| {
-                                    m.profile_op(|ws| store::create_profile(&ws.dir, &name), cx)
-                                })
-                            },
-                        );
-                    })
-                    .into_any_element()
-            })),
+            parts::button(
+                "new-profile",
+                "settings.profiles.create",
+                move |window, cx| {
+                    let m = new.clone();
+                    ask_profile_name(
+                        window,
+                        cx,
+                        t!("settings.profiles.new").to_string(),
+                        String::new(),
+                        move |name, cx| {
+                            profile_op(&m, cx, |ws| store::create_profile(&ws.dir, &name))
+                        },
+                    );
+                },
+            ),
         )),
         Section::new().row(
             Row::new(
                 "import-profile",
                 IconName::Inbox,
                 "share.import",
-                Control::Element(element(move |_, _| {
-                    let m = import.clone();
-                    Button::new("import-profile")
-                        .label(t!("share.import_button").to_string())
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            let ws = m.read(cx).workspace.clone();
-                            profile_share::import(ws, window, cx);
-                        })
-                        .into_any_element()
-                })),
+                parts::button(
+                    "import-profile",
+                    "share.import_button",
+                    move |window, cx| {
+                        let ws = import.read(cx).workspace.clone();
+                        profile_share::import(ws, window, cx);
+                    },
+                ),
             )
             .desc("share.import_desc"),
         ),
     ])
 }
 
+/// [`SettingsModel::profile_op`] for click handlers.
+fn profile_op(
+    m: &Entity<SettingsModel>,
+    cx: &mut App,
+    op: impl FnOnce(&mut Workspace) -> std::io::Result<()>,
+) {
+    m.update(cx, |m, cx| m.profile_op(op, cx))
+}
+
+/// Asks for a profile name; `on_name` runs only on OK.
 fn ask_profile_name(
     window: &mut Window,
     cx: &mut App,
@@ -2293,158 +2474,12 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let active = ws.profile_name.clone();
     let names = ws.profile_names();
     let surf = style::surfaces(cx);
-    let theme = cx.theme();
-    let (muted, accent) = (theme.muted_foreground, theme.primary);
-    div()
-        .v_flex()
+    style::card(&surf)
         .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(surf.card_border)
-        .bg(surf.card)
-        .overflow_hidden()
         .children(names.into_iter().enumerate().map(|(ix, name)| {
             let is_active = name == active;
-            let btn = |id: &'static str, key: &str| {
-                Button::new((id, ix)).small().label(t!(key).to_string())
-            };
-            // Same icon buttons as the other lists (identities, macros).
-            let icon_btn = |id: &'static str, icon: Icon, key: &str| {
-                let text = t!(key).to_string();
-                Button::new((id, ix))
-                    .small()
-                    .ghost()
-                    .icon(icon)
-                    .tooltip(text.clone())
-                    .accessibility_label(text)
-            };
-            let (m1, m2, m3, m4) = (m.clone(), m.clone(), m.clone(), m.clone());
-            let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
-            let (m5, n5) = (m.clone(), name.clone());
-            // Name and badge on the left; the actions wrap below them (and
-            // among themselves) when the card gets narrow.
-            let title = div()
-                .h_flex()
-                .flex_1()
-                .min_w(px(120.))
-                .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(20.))
-                        .mr_2()
-                        .flex()
-                        .justify_center()
-                        .child(Icon::new(IconName::User).text_color(muted)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .when(is_active, |d| d.font_semibold())
-                        .child(crate::store::profile_label(&name)),
-                )
-                .when(is_active, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .text_xs()
-                            .bg(accent.opacity(0.15))
-                            .child(t!("settings.profiles.active").to_string()),
-                    )
-                });
-            let actions = div()
-                .h_flex()
-                .flex_wrap()
-                .max_w_full()
-                .gap_2()
-                .when(!is_active, |d| {
-                    d.child(btn("activate", "settings.profiles.activate").on_click(
-                        move |_: &ClickEvent, _, cx| {
-                            let n = n1.clone();
-                            m1.update(cx, |m, cx| m.profile_op(|ws| ws.switch_profile(&n), cx))
-                        },
-                    ))
-                })
-                .child(
-                    icon_btn(
-                        "rename",
-                        Icon::new(RiftIcon::Pencil),
-                        "settings.profiles.rename",
-                    )
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let (m, from) = (m2.clone(), n2.clone());
-                        ask_profile_name(
-                            window,
-                            cx,
-                            t!("settings.profiles.rename").to_string(),
-                            from.clone(),
-                            move |to, cx| {
-                                m.update(cx, |m, cx| {
-                                    m.profile_op(|ws| ws.rename_profile(&from, &to), cx)
-                                })
-                            },
-                        );
-                    }),
-                )
-                .child(
-                    icon_btn(
-                        "duplicate",
-                        Icon::new(RiftIcon::CopyPlus),
-                        "settings.profiles.duplicate",
-                    )
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        let (m, from) = (m3.clone(), n3.clone());
-                        ask_profile_name(
-                            window,
-                            cx,
-                            t!("settings.profiles.duplicate").to_string(),
-                            format!("{from} 2"),
-                            move |to, cx| {
-                                m.update(cx, |m, cx| {
-                                    m.profile_op(|ws| ws.duplicate_profile(&from, &to), cx)
-                                })
-                            },
-                        );
-                    }),
-                )
-                .child(
-                    icon_btn("export", Icon::new(RiftIcon::Download), "share.export").on_click(
-                        move |_: &ClickEvent, window, cx| {
-                            let ws = m5.read(cx).workspace.clone();
-                            profile_share::export(ws, n5.clone(), window, cx);
-                        },
-                    ),
-                )
-                .child(
-                    Button::new(("delete", ix))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Delete)
-                        .tooltip(t!("common.delete").to_string())
-                        .accessibility_label(t!("common.delete").to_string())
-                        .disabled(is_active)
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            let (m, name) = (m4.clone(), n4.clone());
-                            dialogs::confirm(
-                                window,
-                                cx,
-                                t!("settings.profiles.delete_title").to_string(),
-                                t!("settings.profiles.delete_body", name = name).to_string(),
-                                t!("common.delete").to_string(),
-                                move |_, cx| {
-                                    m.update(cx, |m, cx| {
-                                        m.profile_op(|ws| ws.delete_profile(&name), cx)
-                                    })
-                                },
-                            );
-                        }),
-                );
+            // The actions wrap below the name (and among themselves) when the
+            // card gets narrow.
             div()
                 .h_flex()
                 .flex_wrap()
@@ -2454,12 +2489,148 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
                 .px_4()
                 .py_2()
                 .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                .child(title)
-                .child(actions)
+                .child(profile_title(&name, is_active, cx))
+                .child(profile_actions(m, ix, &name, is_active))
         }))
         .into_any_element()
 }
 
+/// Icon, name and the "Active" badge.
+fn profile_title(name: &str, is_active: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .h_flex()
+        .flex_1()
+        .min_w(px(120.))
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .w(px(20.))
+                .mr_2()
+                .flex()
+                .justify_center()
+                .child(Icon::new(IconName::User).text_color(theme.muted_foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .when(is_active, |d| d.font_semibold())
+                .child(store::profile_label(name)),
+        )
+        .when(is_active, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .text_xs()
+                    .bg(theme.primary.opacity(0.15))
+                    .child(t!("settings.profiles.active").to_string()),
+            )
+        })
+}
+
+/// Switch to, rename, duplicate, export and delete. The active profile cannot
+/// be deleted.
+fn profile_actions(m: &Entity<SettingsModel>, ix: usize, name: &str, is_active: bool) -> Div {
+    type OnClick = fn(&Entity<SettingsModel>, &str, &mut Window, &mut App);
+    let click = |action: OnClick| {
+        let (m, name) = (m.clone(), name.to_string());
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| action(&m, &name, window, cx)
+    };
+    let icon_button = |id: &'static str, icon: Icon, key: &str, action: OnClick| {
+        parts::icon_button((id, ix), icon, t!(key).to_string()).on_click(click(action))
+    };
+    div()
+        .h_flex()
+        .flex_wrap()
+        .max_w_full()
+        .gap_2()
+        .when(!is_active, |d| {
+            d.child(
+                Button::new(("activate", ix))
+                    .small()
+                    .label(t!("settings.profiles.activate").to_string())
+                    .on_click(click(|m, name, _, cx| {
+                        profile_op(m, cx, |ws| ws.switch_profile(name))
+                    })),
+            )
+        })
+        .child(icon_button(
+            "rename",
+            Icon::new(RiftIcon::Pencil),
+            "settings.profiles.rename",
+            rename_profile,
+        ))
+        .child(icon_button(
+            "duplicate",
+            Icon::new(RiftIcon::CopyPlus),
+            "settings.profiles.duplicate",
+            duplicate_profile,
+        ))
+        .child(icon_button(
+            "export",
+            Icon::new(RiftIcon::Download),
+            "share.export",
+            |m, name, window, cx| {
+                let ws = m.read(cx).workspace.clone();
+                profile_share::export(ws, name.to_string(), window, cx);
+            },
+        ))
+        .child(
+            icon_button(
+                "delete",
+                Icon::new(IconName::Delete),
+                "common.delete",
+                delete_profile,
+            )
+            .disabled(is_active),
+        )
+}
+
+/// Asks for the new name and renames the profile.
+fn rename_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
+    let (m, from) = (m.clone(), name.to_string());
+    ask_profile_name(
+        window,
+        cx,
+        t!("settings.profiles.rename").to_string(),
+        from.clone(),
+        move |to, cx| profile_op(&m, cx, |ws| ws.rename_profile(&from, &to)),
+    );
+}
+
+/// Asks for a name and copies the profile.
+fn duplicate_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
+    let (m, from) = (m.clone(), name.to_string());
+    ask_profile_name(
+        window,
+        cx,
+        t!("settings.profiles.duplicate").to_string(),
+        format!("{from} 2"),
+        move |to, cx| profile_op(&m, cx, |ws| ws.duplicate_profile(&from, &to)),
+    );
+}
+
+/// Deletes the profile after a confirmation.
+fn delete_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
+    let (m, name) = (m.clone(), name.to_string());
+    dialogs::confirm(
+        window,
+        cx,
+        t!("settings.profiles.delete_title").to_string(),
+        t!("settings.profiles.delete_body", name = name).to_string(),
+        t!("common.delete").to_string(),
+        move |_, cx| profile_op(&m, cx, |ws| ws.delete_profile(&name)),
+    );
+}
+
+/// Where the config folder is, and moving it.
 fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let dir = m.read(cx).workspace.read(cx).dir.display().to_string();
     let m = m.clone();
@@ -2470,7 +2641,7 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
         Control::Element(element(move |_, _| {
             let m = m.clone();
             // Portable mode keeps the config next to rift.exe; moving is refused.
-            let portable = crate::platform::portable_mode();
+            let portable = platform::portable_mode();
             Button::new("move-config")
                 .label(t!("settings.storage.move").to_string())
                 .disabled(portable)
@@ -2482,7 +2653,7 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
         })),
     );
     // A disabled button shows no tooltip everywhere: say why in the row too.
-    row.description = Some(if crate::platform::portable_mode() {
+    row.description = Some(if platform::portable_mode() {
         format!("{dir}\n{}", t!("settings.storage.portable"))
     } else {
         dir
@@ -2490,6 +2661,7 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(vec![Section::new().desc("settings.storage.hint").row(row)])
 }
 
+/// Automatic checks and installs, and the state of the current update.
 fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let status_text = update_status(m.read(cx), cx);
     let status = m.clone();
@@ -2524,56 +2696,54 @@ fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
                     "update-status",
                     RiftIcon::Download,
                     "settings.updates.status",
-                    Control::Element(element(move |_, cx| {
-                        let model = status.read(cx);
-                        let state = model.update.clone();
-                        let install = model.workspace.read(cx).install.clone();
-                        let (m1, m2) = (status.clone(), status.clone());
-                        let running = matches!(install, Some(app::Install::Running));
-                        let busy = running || matches!(state, UpdateState::Checking);
-                        let ready = update::pending_version().is_some();
-                        let m3 = status.clone();
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .when(ready, |d| {
-                                d.child(
-                                    Button::new("restart-update")
-                                        .primary()
-                                        .label(t!("settings.updates.restart_now").to_string())
-                                        .on_click(move |_: &ClickEvent, window, cx| {
-                                            SettingsModel::request_restart(&m3, window, cx)
-                                        }),
-                                )
-                            })
-                            .when(
-                                !ready
-                                    && install.is_none()
-                                    && matches!(state, UpdateState::Available(_)),
-                                |d| {
-                                    d.child(
-                                        Button::new("install-update")
-                                            .primary()
-                                            .label(t!("settings.updates.install").to_string())
-                                            .on_click(move |_: &ClickEvent, window, cx| {
-                                                SettingsModel::request_install(&m2, window, cx)
-                                            }),
-                                    )
-                                },
-                            )
-                            .child(
-                                Button::new("check-updates")
-                                    .label(t!("settings.updates.check_now").to_string())
-                                    .disabled(busy)
-                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                        m1.update(cx, |m, cx| m.check_updates_now(cx))
-                                    }),
-                            )
-                            .into_any_element()
-                    })),
+                    Control::Element(element(move |_, cx| update_buttons(&status, cx))),
                 )
             }),
     ])
+}
+
+/// "Restart now" or "Install", whichever is next, and "Check now".
+fn update_buttons(m: &Entity<SettingsModel>, cx: &App) -> AnyElement {
+    let model = m.read(cx);
+    let install = &model.workspace.read(cx).install;
+    let running = matches!(install, Some(app::Install::Running));
+    let busy = running || matches!(model.update, UpdateState::Checking);
+    let ready = update::pending_version().is_some();
+    let installable =
+        !ready && install.is_none() && matches!(model.update, UpdateState::Available(_));
+    let (m_restart, m_install, m_check) = (m.clone(), m.clone(), m.clone());
+    div()
+        .h_flex()
+        .gap_2()
+        .when(ready, |d| {
+            d.child(
+                Button::new("restart-update")
+                    .primary()
+                    .label(t!("settings.updates.restart_now").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        SettingsModel::request_restart(&m_restart, window, cx)
+                    }),
+            )
+        })
+        .when(installable, |d| {
+            d.child(
+                Button::new("install-update")
+                    .primary()
+                    .label(t!("settings.updates.install").to_string())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        SettingsModel::request_install(&m_install, window, cx)
+                    }),
+            )
+        })
+        .child(
+            Button::new("check-updates")
+                .label(t!("settings.updates.check_now").to_string())
+                .disabled(busy)
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    m_check.update(cx, |m, cx| m.check_updates_now(cx))
+                }),
+        )
+        .into_any_element()
 }
 
 /// Text of the update status row.
@@ -2605,29 +2775,26 @@ fn update_status(m: &SettingsModel, cx: &App) -> String {
     }
 }
 
+/// The identities editor, which is a view of its own.
 fn identities_page(view: &Entity<IdentitiesView>) -> Page {
     let view = view.clone();
-    let mut section = Section::new();
-    section.wide = Some(element(move |_, _| {
+    Page::new(vec![Section::new().list(move |_, _| {
         div().w_full().child(view.clone()).into_any_element()
-    }));
-    section.bare = true;
-    Page::new(vec![section])
+    })])
 }
 
+/// The profile's global macros.
 fn macros_page(list: &Entity<MacroList>) -> Page {
     let list = list.clone();
-    let mut section = Section::new()
-        .title("settings.macros.title")
-        .desc("settings.macros.hint");
-    section.wide = Some(element(move |_, _| {
-        div().w_full().child(list.clone()).into_any_element()
-    }));
-    // The list draws its own card.
-    section.bare = true;
-    Page::new(vec![section])
+    Page::new(vec![
+        Section::new()
+            .title("settings.macros.title")
+            .desc("settings.macros.hint")
+            .list(move |_, _| div().w_full().child(list.clone()).into_any_element()),
+    ])
 }
 
+/// Version, license texts and the welcome page.
 fn about_page(m: &Entity<SettingsModel>) -> Page {
     let m = m.clone();
     let mut header = Section::new();
@@ -2679,15 +2846,9 @@ fn about_page(m: &Entity<SettingsModel>) -> Page {
                 "show-welcome",
                 RiftIcon::Sparkles,
                 "settings.about.show_welcome",
-                Control::Element(element(move |_, _| {
-                    let m = m.clone();
-                    Button::new("show-welcome")
-                        .label(t!("settings.about.open").to_string())
-                        .on_click(move |_: &ClickEvent, _, cx| {
-                            m.update(cx, |_, cx| cx.emit(SettingsEvent::ShowWelcome))
-                        })
-                        .into_any_element()
-                })),
+                parts::button("show-welcome", "settings.about.open", move |_, cx| {
+                    m.update(cx, |_, cx| cx.emit(SettingsEvent::ShowWelcome))
+                }),
             )),
     ])
 }
@@ -2696,7 +2857,7 @@ fn about_page(m: &Entity<SettingsModel>) -> Page {
 /// texts). Opens it in the default app; a toast if it is missing (dev builds).
 fn open_install_file(id: &'static str, file: &'static str) -> Control {
     Control::Element(element(move |_, _| {
-        let path = crate::platform::exe_dir().map(|d| d.join(file));
+        let path = platform::exe_dir().map(|d| d.join(file));
         let shown = path
             .as_ref()
             .map_or_else(|| file.to_string(), |p| p.display().to_string());
@@ -2722,32 +2883,26 @@ fn open_install_file(id: &'static str, file: &'static str) -> Control {
 /// availability probe (never at startup, only once this page is shown) and a
 /// successful Hello check to turn on or off. Not reset by "Reset this page".
 fn hello_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
-    let avail = crate::hello::availability();
+    let switch = m.clone();
     let mut required = Row::new(
         "hello-required",
         RiftIcon::Lock,
         "settings.hello_required",
-        Control::Element(Rc::new({
-            let m = m.clone();
-            move |_, cx| hello_switch(&m, cx)
-        })),
+        Control::Element(element(move |_, cx| hello_switch(&switch, cx))),
     )
     .desc("settings.hello_required_desc");
-    match &avail {
-        None => {
-            required.note = Some((
-                t!("settings.hello_checking").to_string(),
-                cx.theme().muted_foreground,
-            ))
-        }
-        Some(Err(e)) => {
-            required.note = Some((
-                t!("settings.hello_unavailable", error = e).to_string(),
-                cx.theme().danger,
-            ))
-        }
-        Some(Ok(())) => {}
-    }
+    let theme = cx.theme();
+    required.note = match crate::hello::availability() {
+        None => Some((
+            t!("settings.hello_checking").to_string(),
+            theme.muted_foreground,
+        )),
+        Some(Err(e)) => Some((
+            t!("settings.hello_unavailable", error = e).to_string(),
+            theme.danger,
+        )),
+        Some(Ok(())) => None,
+    };
     Section::new()
         .title("settings.group.hello")
         .row(required)
@@ -2777,6 +2932,8 @@ fn hello_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
         )
 }
 
+/// The "Require Windows Hello" switch. Starts the availability probe the first
+/// time it is shown; the switch is off limits until that is done.
 fn hello_switch(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let on = m.read(cx).settings(cx).hello_required;
     let avail = crate::hello::availability();

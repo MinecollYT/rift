@@ -1,10 +1,20 @@
-//! Keyboard shortcut presets, user overrides and GPUI key binding setup.
+//! Keyboard shortcuts: the presets, the user's changes to them, and the key
+//! bindings GPUI gets from both.
 //!
-//! Preset data comes from each origin app's official docs (see
-//! `.superpowers/sdd/PLAN/keymap-data.md`); undocumented actions stay unbound.
-//! Binding strings use GPUI keystroke syntax, multi-key sequences separated by
-//! spaces. `plus` / `minus` name the physical `=`/`+` and `-` keys (Windows
-//! Terminal naming) and are translated for GPUI in [`to_gpui`].
+//! A preset takes over the shortcuts of another program as its official docs
+//! list them. What the docs do not mention stays unbound; only some of Rift's
+//! own actions are bound in every preset.
+//!
+//! Shortcuts are written in GPUI's keystroke syntax (`ctrl-shift-t`), and
+//! several keystrokes one after the other are separated by spaces
+//! (`ctrl-b c`). The only addition are the names `plus` and `minus` for the
+//! physical `=`/`+` and `-` keys, as in Windows Terminal; [`to_gpui`]
+//! translates them. The settings store shortcuts in this form, so the syntax
+//! is part of the file format.
+//!
+//! What the user types or presses in the settings goes through
+//! [`normalize_input`] or [`binding_from_keystroke`] first. At startup [`bind`]
+//! registers the shortcuts, [`rebind`] does after every change.
 
 use std::collections::BTreeMap;
 
@@ -92,7 +102,8 @@ pub mod cmd {
     }
 }
 
-/// Columns: WindowsTerminal, MobaXterm, RoyalTs, Putty, Tmux. "" = unbound.
+/// The shortcuts of all presets. Columns: WindowsTerminal, MobaXterm, RoyalTs,
+/// Putty, Tmux (see [`preset`]). "" = unbound.
 const TABLE: &[(Action, [&str; 5])] = &[
     (
         Action::NewTab,
@@ -300,11 +311,7 @@ pub fn conflicts(map: &BTreeMap<Action, Option<String>>) -> Vec<(String, Vec<Act
     let mut by_keys: BTreeMap<(String, Option<&str>), Vec<Action>> = BTreeMap::new();
     for (action, keys) in map {
         let Some(keys) = keys else { continue };
-        let norm = keys
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
+        let norm = normalized_strokes(keys).join(" ");
         if !norm.is_empty() {
             by_keys
                 .entry((norm, context(*action)))
@@ -363,6 +370,7 @@ pub fn clashes_with(map: &BTreeMap<Action, Option<String>>, action: Action) -> V
     out
 }
 
+/// The keystrokes of a binding in lower case, the form they are compared in.
 fn normalized_strokes(keys: &str) -> Vec<String> {
     keys.split_whitespace().map(str::to_lowercase).collect()
 }
@@ -442,9 +450,13 @@ pub fn is_valid_binding(binding: &str) -> bool {
 /// its key. A trailing `-` is the minus key itself (`ctrl--`).
 pub(crate) fn split_stroke(stroke: &str) -> (&str, &str) {
     match stroke.rfind('-') {
+        // "ctrl-d"
         Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
+        // "ctrl--"
         Some(i) if i > 0 && stroke[..i].ends_with('-') => stroke.split_at(i),
+        // "-"
         Some(0) if stroke.len() == 1 => ("", stroke),
+        // "ctrl-": no key
         Some(i) => (&stroke[..=i], ""),
         None => ("", stroke),
     }
@@ -494,17 +506,45 @@ pub fn normalize_input(text: &str) -> String {
         .join(" ")
 }
 
+/// One keystroke for [`normalize_input`]; kept as typed if it makes no sense.
 fn normalize_stroke(stroke: &str) -> String {
-    // `+` separates when the stroke has no `-` separator ("ctrl+alt+d",
-    // "ctrl++" for the plus character); "ctrl-+" keeps `+` as the key.
+    rewrite_stroke(stroke).unwrap_or_else(|| stroke.to_string())
+}
+
+/// `None` if the stroke has no key or a modifier nobody knows.
+fn rewrite_stroke(stroke: &str) -> Option<String> {
+    let (mods, key) = split_typed_stroke(stroke);
+    if key.is_empty() {
+        return None;
+    }
+    let mut held = [false; MODIFIERS.len()];
+    for word in mods.split('-').filter(|w| !w.is_empty()) {
+        for name in modifier_alias(word)? {
+            if let Some(i) = MODIFIERS.iter().position(|m| m == name) {
+                held[i] = true;
+            }
+        }
+    }
+    Some(join_stroke(held, &normalize_key(key)))
+}
+
+/// [`split_stroke`] for typed text, where `+` can separate as well. It does
+/// when the stroke has no `-` separator ("ctrl+alt+d", "ctrl++" for the plus
+/// character); "ctrl-+" keeps `+` as the key.
+fn split_typed_stroke(stroke: &str) -> (String, String) {
     // Everything but the last character, cut on a char boundary: the key
     // may be multi-byte ("ctrl-ä", "strg+€").
     let body = stroke
         .char_indices()
         .last()
         .map_or("", |(i, _)| &stroke[..i]);
-    let multi = stroke.chars().nth(1).is_some();
-    let dash_sep = multi && body.contains('-');
+    let plus_separates = !body.is_empty() && stroke.contains('+') && !body.contains('-');
+    if !plus_separates {
+        let (mods, key) = split_stroke(stroke);
+        return (mods.to_string(), key.to_string());
+    }
+    // Trade the two characters, split at `-` as usual, and trade them back in
+    // the key.
     let swap = |s: &str| -> String {
         s.chars()
             .map(|c| match c {
@@ -514,50 +554,38 @@ fn normalize_stroke(stroke: &str) -> String {
             })
             .collect()
     };
-    let (mods, key) = if multi && stroke.contains('+') && !dash_sep {
-        let swapped = swap(stroke);
-        let (m, k) = split_stroke(&swapped);
-        (m.to_string(), swap(k))
-    } else {
-        let (m, k) = split_stroke(stroke);
-        (m.to_string(), k.to_string())
-    };
-    if key.is_empty() {
-        return stroke.to_string();
+    let swapped = swap(stroke);
+    let (mods, key) = split_stroke(&swapped);
+    (mods.to_string(), swap(key))
+}
+
+/// A typed key under the name GPUI knows it by. Unknown keys stay as typed.
+fn normalize_key(key: String) -> String {
+    if let Some(name) = key_alias(&key) {
+        return name.to_string();
     }
-    let mut flags = [false; 5];
-    const ORDER: [&str; 5] = ["ctrl", "alt", "shift", "win", "fn"];
-    for word in mods.split('-').filter(|w| !w.is_empty()) {
-        let Some(names) = modifier_alias(word) else {
-            return stroke.to_string();
-        };
-        for name in names {
-            if let Some(i) = ORDER.iter().position(|o| o == name) {
-                flags[i] = true;
-            }
-        }
-    }
-    let key = key_alias(&key)
-        .map(str::to_string)
-        .or_else(|| {
-            let lower = key.to_ascii_lowercase();
-            NAMED_KEYS.contains(&lower.as_str()).then_some(lower)
-        })
-        .unwrap_or(key);
+    let lower = key.to_ascii_lowercase();
     // Key caps print letters upper case; GPUI would read "D" as shift-d.
-    let key = if key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
-        key.to_ascii_lowercase()
+    if key.len() == 1 || NAMED_KEYS.contains(&lower.as_str()) {
+        lower
     } else {
         key
-    };
+    }
+}
+
+/// Modifier names in the order Rift writes them.
+const MODIFIERS: [&str; 5] = ["ctrl", "alt", "shift", "win", "fn"];
+
+/// Writes a keystroke; `held` says for each of [`MODIFIERS`] if it is held.
+fn join_stroke(held: [bool; MODIFIERS.len()], key: &str) -> String {
     let mut out = String::new();
-    for (i, name) in ORDER.iter().enumerate() {
-        if flags[i] {
+    for (name, held) in MODIFIERS.iter().zip(held) {
+        if held {
             out.push_str(name);
             out.push('-');
         }
     }
-    out.push_str(&key);
+    out.push_str(key);
     out
 }
 
@@ -570,20 +598,8 @@ pub fn binding_from_keystroke(k: &gpui::Keystroke) -> Option<String> {
         return None;
     }
     let m = &k.modifiers;
-    let mut out = String::new();
-    for (on, name) in [
-        (m.control, "ctrl-"),
-        (m.alt, "alt-"),
-        (m.shift, "shift-"),
-        (m.platform, "win-"),
-        (m.function, "fn-"),
-    ] {
-        if on {
-            out.push_str(name);
-        }
-    }
-    out.push_str(&k.key);
-    Some(out)
+    let held = [m.control, m.alt, m.shift, m.platform, m.function];
+    Some(join_stroke(held, &k.key))
 }
 
 /// Strokes of `binding` that hold Ctrl+Alt and therefore are AltGr on
@@ -619,54 +635,81 @@ pub fn altgr_chars(
 pub fn layout_altgr_char(key: &str, shift: bool) -> Option<char> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VK_TO_VSC, MapVirtualKeyExW, ToUnicodeEx, VK_CONTROL, VK_LCONTROL,
-        VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RMENU, VK_SHIFT, VkKeyScanExW,
+        VK_MENU, VK_RMENU, VK_SHIFT,
     };
-    let lower = key.to_ascii_lowercase();
-    // SAFETY: plain Win32 calls on stack buffers of the documented sizes.
-    unsafe {
-        let hkl = GetKeyboardLayout(0);
-        let vk = match lower.as_str() {
-            "plus" => u32::from(VK_OEM_PLUS),
-            "minus" => u32::from(VK_OEM_MINUS),
-            _ => {
-                let mut chars = key.chars();
-                let c = chars.next()?;
-                if chars.next().is_some() {
-                    return None; // named keys type no AltGr characters
-                }
-                let mut units = [0u16; 2];
-                if c.encode_utf16(&mut units).len() != 1 {
-                    return None;
-                }
-                let scan = VkKeyScanExW(units[0], hkl);
-                if scan == -1 {
-                    return None;
-                }
-                (scan as u16 & 0xff) as u32
-            }
-        };
-        let mut state = [0u8; 256];
-        for k in [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU] {
-            state[usize::from(k)] = 0x80;
-        }
-        if shift {
-            state[usize::from(VK_SHIFT)] = 0x80;
-        }
-        let scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
-        let mut buf = [0u16; 8];
-        // Flag 4: do not change the keyboard state (no dead key left behind).
-        let n = ToUnicodeEx(vk, scan, state.as_ptr(), buf.as_mut_ptr(), 8, 4, hkl);
-        let n = n.unsigned_abs() as usize;
-        if n == 0 {
-            return None;
-        }
-        char::decode_utf16(buf[..n].iter().copied())
-            .next()?
-            .ok()
-            .filter(|c| !c.is_control())
+    /// Set in a key state byte while the key is down.
+    const DOWN: u8 = 0x80;
+    /// `ToUnicodeEx` flag: do not change the keyboard state (no dead key left
+    /// behind that would change what the user types next).
+    const KEEP_STATE: u32 = 1 << 2;
+
+    // SAFETY: no pointers; 0 means the calling thread.
+    let layout = unsafe { GetKeyboardLayout(0) };
+    let vk = virtual_key(key, layout)?;
+    let mut state = [0u8; 256];
+    // Windows reports AltGr as Ctrl and the right Alt key together.
+    for k in [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU] {
+        state[usize::from(k)] = DOWN;
     }
+    if shift {
+        state[usize::from(VK_SHIFT)] = DOWN;
+    }
+    let mut buf = [0u16; 8];
+    // SAFETY: `state` has the 256 bytes the call reads, `buf` is as long as
+    // the length passed with it, and both live longer than the call.
+    let n = unsafe {
+        let scan = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout);
+        ToUnicodeEx(
+            vk,
+            scan,
+            state.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            KEEP_STATE,
+            layout,
+        )
+    };
+    // Negative for a dead key (an accent waiting for its letter), whose
+    // character is in the buffer all the same.
+    let n = n.unsigned_abs() as usize;
+    char::decode_utf16(buf[..n].iter().copied())
+        .next()?
+        .ok()
+        .filter(|c| !c.is_control())
 }
 
+/// The virtual key code of `key` on the keyboard `layout`. `None` for named
+/// keys, which type no AltGr characters, and keys the layout does not have.
+#[cfg(windows)]
+fn virtual_key(
+    key: &str,
+    layout: windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_OEM_MINUS, VK_OEM_PLUS, VkKeyScanExW,
+    };
+    match key.to_ascii_lowercase().as_str() {
+        "plus" => return Some(VK_OEM_PLUS.into()),
+        "minus" => return Some(VK_OEM_MINUS.into()),
+        _ => {}
+    }
+    let mut chars = key.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let mut units = [0u16; 2];
+    if c.encode_utf16(&mut units).len() != 1 {
+        return None;
+    }
+    // SAFETY: no pointers.
+    let scan = unsafe { VkKeyScanExW(units[0], layout) };
+    // The low byte is the key, the high byte the modifiers the character
+    // needs; -1 means that no key types it.
+    (scan != -1).then_some((scan as u16 & 0xff) as u32)
+}
+
+/// Other systems have no AltGr that counts as Ctrl+Alt.
 #[cfg(not(windows))]
 pub fn layout_altgr_char(_key: &str, _shift: bool) -> Option<char> {
     None
@@ -681,11 +724,7 @@ pub fn to_gpui(binding: &str) -> (String, bool) {
     let strokes: Vec<String> = binding
         .split_whitespace()
         .map(|stroke| {
-            let (mods, key) = match stroke.rfind('-') {
-                // A trailing '-' is the minus key itself ("ctrl--").
-                Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
-                _ => ("", stroke),
-            };
+            let (mods, key) = split_stroke(stroke);
             let key = match key.to_ascii_lowercase().as_str() {
                 "plus" => {
                     physical = true;
@@ -771,7 +810,10 @@ impl Global for BaseBindings {}
 
 /// The effective keymap and macro shortcuts Rift's bindings were last
 /// built from.
-struct BoundKeymap(BTreeMap<Action, Option<String>>, Vec<String>);
+struct BoundKeymap {
+    actions: BTreeMap<Action, Option<String>>,
+    macro_keys: Vec<String>,
+}
 
 impl Global for BoundKeymap {}
 
@@ -783,7 +825,7 @@ impl Global for BoundKeymap {}
 pub fn rebind(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if cx
         .try_global::<BoundKeymap>()
-        .is_some_and(|b| b.0 == effective(settings) && b.1 == macro_keys)
+        .is_some_and(|b| b.macro_keys == macro_keys && b.actions == effective(settings))
     {
         return;
     }
@@ -818,36 +860,53 @@ pub(crate) fn terminal_bindings() -> [KeyBinding; 2] {
     ]
 }
 
+/// Registers the shortcuts of `settings` and the macros on top of whatever is
+/// bound already.
 fn bind_all(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if !cx.has_global::<BaseBindings>() {
         let base = cx.key_bindings().borrow().bindings().cloned().collect();
         cx.set_global(BaseBindings(base));
     }
-    cx.set_global(BoundKeymap(effective(settings), macro_keys.to_vec()));
-    // First, so a user shortcut on plain Tab still wins over it.
+    let actions = effective(settings);
+    // The order decides who wins when the same keys are bound twice: the
+    // binding registered last. So a user shortcut on plain Tab wins over the
+    // terminal's, and an action over a macro with the same shortcut (the macro
+    // editor warns about it).
     let mut bindings = Vec::from(terminal_bindings());
-    // Macro shortcuts first: on an exact clash with an action (the macro
-    // editor warns about it) the action, bound later, wins.
     for keys in macro_keys {
-        let (strokes, physical) = to_gpui(keys);
         let action = Box::new(cmd::MacroKey { keys: keys.clone() });
-        match KeyBinding::load(&strokes, action, None, physical, None, cx) {
+        match load_binding(keys, action, None, cx) {
             Ok(b) => bindings.push(b),
             Err(e) => eprintln!("skipping macro shortcut {keys:?}: {e}"),
         }
     }
-    for (action, keys) in effective(settings) {
+    for (action, keys) in &actions {
         let Some(keys) = keys else { continue };
-        let (strokes, physical) = to_gpui(&keys);
-        let ctx = context(action).map(|c| {
-            std::rc::Rc::new(gpui::KeyBindingContextPredicate::parse(c).expect("valid context"))
-        });
-        match KeyBinding::load(&strokes, gpui_action(action), ctx, physical, None, cx) {
+        match load_binding(keys, gpui_action(*action), context(*action), cx) {
             Ok(b) => bindings.push(b),
             Err(e) => eprintln!("skipping key binding {keys:?} for {action:?}: {e}"),
         }
     }
     cx.bind_keys(bindings);
+    cx.set_global(BoundKeymap {
+        actions,
+        macro_keys: macro_keys.to_vec(),
+    });
+}
+
+/// Builds the GPUI binding of `keys` (Rift's syntax), active in the key
+/// context `context` or everywhere.
+fn load_binding(
+    keys: &str,
+    action: Box<dyn gpui::Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Result<KeyBinding, gpui::InvalidKeystrokeError> {
+    let (strokes, physical) = to_gpui(keys);
+    let context = context.map(|c| {
+        std::rc::Rc::new(gpui::KeyBindingContextPredicate::parse(c).expect("valid context"))
+    });
+    KeyBinding::load(&strokes, action, context, physical, None, cx)
 }
 
 #[cfg(test)]

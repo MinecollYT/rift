@@ -40,6 +40,7 @@ async fn keygen(env: &Env, args: &str) -> PathBuf {
     path
 }
 
+/// A fresh key no server knows.
 fn ed25519() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
@@ -75,11 +76,7 @@ async fn docker_ssh_password_login_shell_and_exec() {
     );
 
     live.h.write(b"echo rift-$((6*7))\n".to_vec());
-    let script = live.script.clone();
-    pump(&mut live.rx, &script, &mut live.seen, |s| {
-        s.output().contains("rift-42")
-    })
-    .await;
+    live.until(|s| s.output().contains("rift-42")).await;
     assert!(live.seen.output().contains("rift-42"), "{:?}", live.seen);
     assert_eq!(live.run("id -un").await.trim(), USER);
     let seen = live.close().await;
@@ -99,15 +96,17 @@ async fn docker_ssh_exit_is_closed_by_server() {
     let env = env();
     let mut live = login(conn(SSH_PORT), pw(), &env, Script::password()).await;
     live.h.write(b"exit 7\n".to_vec());
-    let script = live.script.clone();
-    pump(&mut live.rx, &script, &mut live.seen, |_| false).await;
+    live.until(|_| false).await;
     let reason = live.seen.closed.unwrap();
     assert_eq!(reason.kind, ErrorKind::ClosedByServer, "{reason:?}");
     assert!(!reason.is_failure());
     assert!(reason.report().contains('7'), "{}", reason.report());
 }
 
+/// Wrong as password and as passphrase, and easy to find in a report.
 const WRONG: &str = "Wr0ng-Pa55-xyzzy";
+/// Nothing listens here.
+const CLOSED_PORT: u16 = 22299;
 
 /// Wrong password: asked three times, then the error panel's kind; the
 /// typed password never shows up in the report.
@@ -158,13 +157,14 @@ async fn docker_ssh_wrong_user() {
 async fn docker_ssh_wrong_port_is_refused() {
     let env = env();
     let started = std::time::Instant::now();
-    let seen = closed(conn(22299), pw(), &env, &Script::password()).await;
+    let seen = closed(conn(CLOSED_PORT), pw(), &env, &Script::password()).await;
     let reason = seen.closed.unwrap();
     assert_eq!(reason.kind, ErrorKind::Refused, "{reason:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(seen.password_prompts, 0);
 }
 
+/// A name that does not exist has an error of its own.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_ssh_unknown_host_name() {
@@ -181,7 +181,7 @@ async fn docker_ssh_unknown_host_name() {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_ssh_to_ftp_port_is_not_ssh() {
     let env = env();
-    let seen = closed(conn(21021), pw(), &env, &Script::password()).await;
+    let seen = closed(conn(super::ftp::EXPLICIT), pw(), &env, &Script::password()).await;
     let reason = seen.closed.unwrap();
     assert_eq!(reason.kind, ErrorKind::NotSsh, "{reason:?}");
     assert!(reason.report().contains("220"), "{}", reason.report());
@@ -212,9 +212,13 @@ async fn docker_ssh_host_key_mismatch_blocks() {
     let real = known_hosts::fingerprint(&host_key("sshd", "ed25519"));
     assert!(reason.report().contains(&real), "{}", reason.report());
     assert_eq!(std::fs::read(&env.known_hosts).unwrap(), before);
+}
 
-    // Rejecting an unknown key ends it too and saves nothing.
-    let env = super::env();
+/// Rejecting an unknown key ends the connection and saves nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_ssh_host_key_rejected() {
+    let env = env();
     let script = Script {
         trust_host: false,
         ..Script::password()
@@ -231,12 +235,7 @@ async fn docker_ssh_host_key_mismatch_blocks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_ssh_openssh_known_hosts_file() {
-    let ecdsa = sh("sshd", "cat /etc/ssh/ssh_host_ecdsa_key.pub");
-    let ecdsa = ecdsa
-        .split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let ecdsa = bare(&sh("sshd", "cat /etc/ssh/ssh_host_ecdsa_key.pub"));
     let f = unique("/tmp/kh");
     let hashed = sh(
         "sshd",
@@ -254,8 +253,7 @@ async fn docker_ssh_openssh_known_hosts_file() {
     );
     live.close().await;
 
-    let ed = sh("sshd", "cat /etc/ssh/ssh_host_ed25519_key.pub");
-    let ed = ed.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let ed = bare(&sh("sshd", "cat /etc/ssh/ssh_host_ed25519_key.pub"));
     let env = super::env();
     std::fs::write(&env.known_hosts, format!("@revoked * {ed}\n")).unwrap();
     let seen = closed(conn(SSH_PORT), pw(), &env, &Script::password()).await;
@@ -329,7 +327,7 @@ async fn docker_ssh_encrypted_key() {
             &format!("-t rsa -b 2048 -m {format} -N 'c0rrect horse'"),
         )
         .await;
-        let (_h, mut rx) = connect(conn(SSH_PORT), key_file(path), (80, 24), opts(&env)).await;
+        let (_h, mut rx) = connect(conn(SSH_PORT), key_file(path), PTY, opts(&env)).await;
         let mut seen = Seen::default();
         pump(&mut rx, &script, &mut seen, |s| s.connected).await;
         assert!(seen.connected, "{format}: {:?}", seen.closed);
@@ -385,6 +383,16 @@ async fn docker_ssh_key_refused() {
 
 // ---------------------------------------------------------------- agent forwarding
 
+/// Message types of the SSH agent protocol (draft-miller-ssh-agent).
+mod agent_msg {
+    pub const FAILURE: u8 = 5;
+    pub const SUCCESS: u8 = 6;
+    pub const REQUEST_IDENTITIES: u8 = 11;
+    pub const IDENTITIES_ANSWER: u8 = 12;
+    pub const REMOVE_ALL_IDENTITIES: u8 = 19;
+    pub const EXTENSION: u8 = 27;
+}
+
 /// An SSH agent on a fresh named pipe holding `key` (listing only; it
 /// cannot sign). Records the type byte of every request.
 #[cfg(windows)]
@@ -397,11 +405,13 @@ fn fake_agent(key: PublicKey) -> (String, Arc<Mutex<Vec<u8>>>) {
         .create(&pipe)
         .unwrap();
     let blob = key.to_bytes().unwrap();
-    let mut answer = vec![12u8, 0, 0, 0, 1];
+    let comment = b"rift-test";
+    // One key: its public blob and its comment, each with a length before it.
+    let mut answer = vec![agent_msg::IDENTITIES_ANSWER, 0, 0, 0, 1];
     answer.extend_from_slice(&(blob.len() as u32).to_be_bytes());
     answer.extend_from_slice(&blob);
-    answer.extend_from_slice(&[0, 0, 0, 9]);
-    answer.extend_from_slice(b"rift-test");
+    answer.extend_from_slice(&(comment.len() as u32).to_be_bytes());
+    answer.extend_from_slice(comment);
     let (name, seen) = (pipe.clone(), requests.clone());
     tokio::spawn(async move {
         while server.connect().await.is_ok() {
@@ -422,9 +432,9 @@ fn fake_agent(key: PublicKey) -> (String, Arc<Mutex<Vec<u8>>>) {
                     }
                     seen.lock().unwrap().push(body[0]);
                     let reply: &[u8] = match body[0] {
-                        11 => &answer,
-                        27 => &[6],
-                        _ => &[5],
+                        agent_msg::REQUEST_IDENTITIES => &answer,
+                        agent_msg::EXTENSION => &[agent_msg::SUCCESS],
+                        _ => &[agent_msg::FAILURE],
                     };
                     let mut out = (reply.len() as u32).to_be_bytes().to_vec();
                     out.extend_from_slice(reply);
@@ -453,53 +463,59 @@ async fn docker_ssh_agent_forwarding() {
 
     let mut c = conn(SSH_PORT);
     c.forward_agent = true;
-    let (h, mut rx) = connect(c, pw(), (80, 24), o.clone()).await;
-    let mut seen = Seen::default();
-    let script = Script::password();
-    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
-    assert!(seen.connected, "{seen:?}");
-    let listed = h.exec("ssh-add -L".into()).await.unwrap().unwrap();
+    let session = connect(c, pw(), PTY, o.clone()).await;
+    let live = logged_in(session, Script::password()).await;
+    let listed = live.run("ssh-add -L").await;
     let want = key.public_key().to_openssh().unwrap();
     assert!(
         listed.contains(want.split_whitespace().nth(1).unwrap()),
         "{listed}"
     );
-    let removed = h.exec("ssh-add -D".into()).await.unwrap();
+    let removed = live.h.exec("ssh-add -D".into()).await.unwrap();
     assert!(removed.is_err(), "ssh-add -D must fail: {removed:?}");
     assert!(
-        !requests.lock().unwrap().contains(&19),
+        !requests
+            .lock()
+            .unwrap()
+            .contains(&agent_msg::REMOVE_ALL_IDENTITIES),
         "REMOVE_ALL reached the agent: {:?}",
         requests.lock().unwrap()
     );
-    assert!(seen.forward_errors.is_empty(), "{seen:?}");
-    h.close();
-    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert!(live.seen.forward_errors.is_empty(), "{:?}", live.seen);
+    live.close().await;
 
     // Off (the default): no agent socket on the server.
-    let (h, mut rx) = connect(conn(SSH_PORT), pw(), (80, 24), o).await;
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
-    let r = h.exec("ssh-add -L".into()).await.unwrap();
+    let session = connect(conn(SSH_PORT), pw(), PTY, o).await;
+    let live = logged_in(session, Script::password()).await;
+    let r = live.h.exec("ssh-add -L".into()).await.unwrap();
     assert!(
         matches!(&r, Err(crate::ssh::ExecError::Exit(2, _))),
         "agent must not be reachable: {r:?}"
     );
-    let sock = h
-        .exec("echo \"[$SSH_AUTH_SOCK]\"".into())
-        .await
-        .unwrap()
-        .unwrap();
+    let sock = live.run("echo \"[$SSH_AUTH_SOCK]\"").await;
     assert_eq!(sock.trim(), "[]");
-    h.close();
+    live.close().await;
 }
 
 // ---------------------------------------------------------------- jump host
 
-fn hop(port: u16) -> Hop {
-    Hop {
-        conn: conn(port),
+/// Starts a session to `target` through the main server.
+async fn through_jump_host(
+    target: Connection,
+    env: &Env,
+) -> (SessionHandle, mpsc::Receiver<SessionEvent>) {
+    let hop = Hop {
+        conn: conn(SSH_PORT),
         login: pw(),
-    }
+    };
+    connect_via(vec![hop], target, pw(), PTY, opts(env)).await
+}
+
+/// The server that only the jump host reaches.
+fn target() -> Connection {
+    let mut c = conn(22);
+    c.host = TARGET_HOST.into();
+    c
 }
 
 /// Through the jump host to `target`, which only the jump host reaches.
@@ -509,38 +525,26 @@ fn hop(port: u16) -> Hop {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_ssh_jump_host() {
     let env = env();
-    let mut target = conn(22);
-    target.host = TARGET_HOST.into();
-    let (h, mut rx) = connect_via(
-        vec![hop(SSH_PORT)],
-        target.clone(),
-        pw(),
-        (80, 24),
-        opts(&env),
-    )
-    .await;
-    let script = Script::password();
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
-    assert!(seen.connected, "{seen:?}");
+    let session = through_jump_host(target(), &env).await;
+    let live = logged_in(session, Script::password()).await;
     assert_eq!(
-        seen.hops,
+        live.seen.hops,
         [format!("127.0.0.1:{SSH_PORT}"), "target:22".into()]
     );
-    assert_eq!(seen.host_key_prompts, 2);
-    assert_eq!(seen.password_prompts, 2);
-    assert_eq!(
-        h.exec("hostname".into()).await.unwrap().unwrap().trim(),
-        TARGET_HOST
-    );
+    assert_eq!(live.seen.host_key_prompts, 2);
+    assert_eq!(live.seen.password_prompts, 2);
+    assert_eq!(live.run("hostname").await.trim(), TARGET_HOST);
     let saved = std::fs::read_to_string(&env.known_hosts).unwrap();
     assert!(saved.lines().any(|l| l.starts_with("target ")), "{saved}");
-    h.close();
-    pump(&mut rx, &script, &mut seen, |_| false).await;
+    live.close().await;
+}
 
-    // The target's key changes (here: another key stored): blocked behind
-    // the jump host, no password for the target.
-    let env = super::env();
+/// The target's key changes (here: another key stored): blocked behind
+/// the jump host, no password for the target.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_ssh_jump_host_target_key_mismatch_blocks() {
+    let env = env();
     known_hosts::add(
         &env.known_hosts,
         "127.0.0.1",
@@ -549,26 +553,22 @@ async fn docker_ssh_jump_host() {
     )
     .unwrap();
     known_hosts::add(&env.known_hosts, TARGET_HOST, 22, ed25519().public_key()).unwrap();
-    let (_h, mut rx) = connect_via(
-        vec![hop(SSH_PORT)],
-        target.clone(),
-        pw(),
-        (80, 24),
-        opts(&env),
-    )
-    .await;
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |_| false).await;
+    let session = through_jump_host(target(), &env).await;
+    let seen = ended(session, &Script::password()).await;
     assert_eq!(seen.blocked, 1);
     assert_eq!(seen.password_prompts, 1, "only the jump host's");
     assert_eq!(seen.closed.unwrap().kind, ErrorKind::HostKeyChanged);
+}
 
-    // A name the jump host cannot reach: a tunnel error naming both.
-    let mut nowhere = target;
+/// A name the jump host cannot reach: a tunnel error naming both.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_ssh_jump_host_cannot_reach_the_target() {
+    let env = env();
+    let mut nowhere = target();
     nowhere.host = "nowhere.invalid".into();
-    let (_h, mut rx) = connect_via(vec![hop(SSH_PORT)], nowhere, pw(), (80, 24), opts(&env)).await;
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |_| false).await;
+    let session = through_jump_host(nowhere, &env).await;
+    let seen = ended(session, &Script::password()).await;
     let reason = seen.closed.unwrap();
     assert_eq!(reason.kind, ErrorKind::JumpTunnel, "{reason:?}");
     assert!(reason.report().contains("nowhere.invalid"));
@@ -579,34 +579,14 @@ async fn docker_ssh_jump_host() {
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_ssh_target_needs_the_jump_host() {
     let env = env();
-    let mut target = conn(22);
-    target.host = TARGET_HOST.into();
-    let seen = closed(target, pw(), &env, &Script::password()).await;
+    let seen = closed(target(), pw(), &env, &Script::password()).await;
     assert!(!seen.connected);
     assert_eq!(seen.password_prompts, 0);
 }
 
 // ---------------------------------------------------------------- forwards
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-async fn dial(port: u16) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match TcpStream::connect(("127.0.0.1", port)).await {
-            Ok(s) => return s,
-            Err(e) if Instant::now() > deadline => panic!("port {port}: {e}"),
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-        }
-    }
-}
-
+/// Sends `msg` to an echo service and expects it back.
 async fn round_trip(s: &mut TcpStream, msg: &[u8]) {
     s.write_all(msg).await.unwrap();
     let mut back = vec![0; msg.len()];
@@ -627,16 +607,31 @@ async fn banner(s: &mut TcpStream) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// The parts of SOCKS 5 (RFC 1928) the forward test needs.
+mod socks5 {
+    pub const VERSION: u8 = 5;
+    pub const NO_AUTH: u8 = 0;
+    pub const CONNECT: u8 = 1;
+    pub const IPV4: u8 = 1;
+    pub const DOMAIN: u8 = 3;
+    pub const SUCCEEDED: u8 = 0;
+}
+
+/// Asks the SOCKS proxy on `port` for a connection to `addr` (written as
+/// `atyp` says) and `to`. Returns the stream and the proxy's reply code.
 async fn socks_connect(port: u16, atyp: u8, addr: &[u8], to: u16) -> (TcpStream, u8) {
+    use socks5::{CONNECT, NO_AUTH, VERSION};
     let mut s = dial(port).await;
-    s.write_all(&[5, 1, 0]).await.unwrap();
+    // One login method on offer: none.
+    s.write_all(&[VERSION, 1, NO_AUTH]).await.unwrap();
     let mut choice = [0; 2];
     s.read_exact(&mut choice).await.unwrap();
-    assert_eq!(choice, [5, 0]);
-    let mut req = vec![5, 1, 0, atyp];
+    assert_eq!(choice, [VERSION, NO_AUTH]);
+    let mut req = vec![VERSION, CONNECT, 0, atyp];
     req.extend_from_slice(addr);
     req.extend_from_slice(&to.to_be_bytes());
     s.write_all(&req).await.unwrap();
+    // Version, code, reserved, then an IPv4 address and port.
     let mut reply = [0; 10];
     timeout(Duration::from_secs(10), s.read_exact(&mut reply))
         .await
@@ -709,16 +704,16 @@ async fn docker_ssh_port_forwards() {
     assert!(banner(&mut t).await.starts_with("SSH-2.0-OpenSSH"));
 
     // -D: by address and by name; a closed port is refused.
-    let (mut s, code) = socks_connect(socks, 1, &[127, 0, 0, 1], ECHO_PORT).await;
-    assert_eq!(code, 0);
+    let (mut s, code) = socks_connect(socks, socks5::IPV4, &[127, 0, 0, 1], ECHO_PORT).await;
+    assert_eq!(code, socks5::SUCCEEDED);
     round_trip(&mut s, b"through -D").await;
     let mut name = vec![TARGET_HOST.len() as u8];
     name.extend_from_slice(TARGET_HOST.as_bytes());
-    let (mut s, code) = socks_connect(socks, 3, &name, 22).await;
-    assert_eq!(code, 0);
+    let (mut s, code) = socks_connect(socks, socks5::DOMAIN, &name, 22).await;
+    assert_eq!(code, socks5::SUCCEEDED);
     assert!(banner(&mut s).await.starts_with("SSH-2.0-OpenSSH"));
-    let (_, code) = socks_connect(socks, 1, &[127, 0, 0, 1], 1).await;
-    assert_ne!(code, 0);
+    let (_, code) = socks_connect(socks, socks5::IPV4, &[127, 0, 0, 1], 1).await;
+    assert_ne!(code, socks5::SUCCEEDED);
 
     // -R: the server listens on its loopback only and sends to this PC.
     let mut listening = String::new();
@@ -749,11 +744,7 @@ async fn docker_ssh_port_forwards() {
     assert!(live.seen.forward_errors.is_empty(), "{:?}", live.seen);
     // The shell still works next to all of it.
     live.h.write(b"echo shell-$((1+1))\n".to_vec());
-    let script = live.script.clone();
-    pump(&mut live.rx, &script, &mut live.seen, |s| {
-        s.output().contains("shell-2")
-    })
-    .await;
+    live.until(|s| s.output().contains("shell-2")).await;
     live.close().await;
 
     // Everything stops with the session.
@@ -779,11 +770,7 @@ async fn docker_ssh_remote_forward_refused() {
         ..Forward::default()
     }];
     let mut live = login(c, pw(), &env, Script::password()).await;
-    let script = live.script.clone();
-    pump(&mut live.rx, &script, &mut live.seen, |s| {
-        !s.forward_errors.is_empty()
-    })
-    .await;
+    live.until(|s| !s.forward_errors.is_empty()).await;
     assert_eq!(live.seen.forward_errors[0].kind, ErrorKind::Forward);
     assert_eq!(live.run("echo ok").await.trim(), "ok");
     live.close().await;
