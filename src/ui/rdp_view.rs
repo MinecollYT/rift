@@ -390,7 +390,8 @@ impl RdpView {
                         v.state = State::Closed(Closed::Failed {
                             key: "rdp.error.secret",
                             details: format!("{e:#}"),
-                        })
+                        });
+                        cx.notify();
                     }
                 })
             });
