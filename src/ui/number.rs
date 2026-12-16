@@ -25,9 +25,10 @@ impl Spec {
         i18n::places_for_step(self.step)
     }
 
-    /// `v` as the field shows it.
+    /// `v` as the field shows it. A whole number has no decimals ("13", "12,5").
     pub fn format(&self, v: f64) -> String {
-        i18n::number(v, self.places())
+        let places = if v.fract() == 0. { 0 } else { self.places() };
+        i18n::number(v, places)
     }
 
     /// What the user typed, clamped to the range. `None` if it is no number.
@@ -101,5 +102,14 @@ mod tests {
         assert_eq!(FONT_SIZE.parse("2"), Some(6.));
         assert_eq!(FONT_SIZE.parse("100"), Some(72.));
         assert_eq!(FONT_SIZE.parse("x"), None);
+    }
+
+    /// What a field shows is read back as the same number, and a whole one has
+    /// no ",0" behind it.
+    #[test]
+    fn whole_numbers_have_no_decimals() {
+        assert_eq!(FONT_SIZE.format(13.), "13");
+        assert_eq!(FONT_SIZE.parse(&FONT_SIZE.format(13.)), Some(13.));
+        assert_eq!(FONT_SIZE.parse(&FONT_SIZE.format(12.5)), Some(12.5));
     }
 }
