@@ -27,6 +27,7 @@ use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 use crate::ui::tabs::tag_color;
 
+/// Default shell, PowerShell integration and the user's profiles.
 pub(super) fn local_page(m: &Entity<SettingsModel>) -> Page {
     let (dflt, list, add) = (m.clone(), m.clone(), m.clone());
     Page::new(vec![
@@ -88,6 +89,7 @@ pub(super) fn local_page(m: &Entity<SettingsModel>) -> Page {
     ])
 }
 
+/// Changes the local shell settings and saves them.
 fn edit_shells(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut LocalShellSettings)) {
     m.update(cx, |m, cx| m.edit(|s| f(&mut s.local_shells), cx));
 }
@@ -143,6 +145,7 @@ fn default_button(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+/// The profile's own icon, or the terminal icon.
 fn profile_icon(p: &LocalProfile) -> Icon {
     p.icon
         .as_deref()
@@ -150,6 +153,7 @@ fn profile_icon(p: &LocalProfile) -> Icon {
         .map_or_else(|| Icon::new(IconName::SquareTerminal), |i| i.icon())
 }
 
+/// One card row per profile.
 fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let list = m.read(cx).settings(cx).local_shells.profiles.clone();
     if list.is_empty() {
@@ -243,7 +247,9 @@ fn profile_row(m: &Entity<SettingsModel>, ix: usize, p: LocalProfile, cx: &App) 
 /// Why the dialog values cannot be saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Invalid {
+    /// Name or program is empty.
     Missing,
+    /// This line of the environment is not `NAME=value`.
     Env(usize),
 }
 

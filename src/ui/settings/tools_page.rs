@@ -16,6 +16,7 @@ macro_rules! tool_field {
     };
 }
 
+/// The "Tools" section of the connections page.
 pub(super) fn tools_section() -> Section {
     Section::new()
         .title("settings.group.tools")

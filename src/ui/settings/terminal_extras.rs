@@ -1,4 +1,5 @@
-//! Settings > Terminal: the session log and highlighting rules sections.
+//! Settings > Terminal: the sections for shell integration, the session log and
+//! the highlighting rules (with their dialog).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,11 +22,13 @@ use crate::term::highlight::{self, MAX_PATTERN, RuleError};
 use crate::ui::icons::RiftIcon;
 use crate::ui::menu::{DropdownMenuExt as _, MenuItem};
 
+/// Formats of the session log and their labels.
 const LOG_FORMATS: &[(LogFormat, &str)] = &[
     (LogFormat::Plain, "log.format.plain"),
     (LogFormat::Raw, "log.format.raw"),
 ];
 
+/// Colors a rule can have and their labels.
 pub(super) const COLORS: [(HlColor, &str); 9] = [
     (HlColor::Red, "editor.color.red"),
     (HlColor::Orange, "editor.color.orange"),
@@ -38,6 +41,7 @@ pub(super) const COLORS: [(HlColor, &str); 9] = [
     (HlColor::Gray, "editor.color.gray"),
 ];
 
+/// Name of a rule color in the UI language.
 fn color_label(c: HlColor) -> String {
     let key = COLORS
         .iter()
@@ -59,6 +63,7 @@ fn terminal_bg(cx: &App) -> Hsla {
     gpui::rgb((u32::from(p.bg.r) << 16) | (u32::from(p.bg.g) << 8) | u32::from(p.bg.b)).into()
 }
 
+/// Shell integration modes and their labels.
 const SHELL_INTEGRATIONS: &[(ShellIntegration, &str)] = &[
     (ShellIntegration::Off, "shell.mode.off"),
     (ShellIntegration::Automatic, "shell.mode.automatic"),
@@ -183,6 +188,7 @@ pub(super) fn log_section(cx: &App) -> Section {
         )
 }
 
+/// Changes the highlighting rules and saves them.
 fn edit_rules(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut Vec<HighlightRule>)) {
     m.update(cx, |m, cx| m.edit(|s| f(&mut s.highlight_rules), cx));
 }
@@ -247,6 +253,8 @@ fn flags(r: &HighlightRule) -> String {
     parts.join(", ")
 }
 
+/// One card row per rule. Rules have no id, so the actions address them by
+/// position; the list is drawn again after every change.
 fn rule_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let list = m.read(cx).settings(cx).highlight_rules.clone();
     if list.is_empty() {

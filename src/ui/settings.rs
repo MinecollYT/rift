@@ -8,6 +8,13 @@
 //! every change) and emits [`SettingsEvent`] so the app can re-apply theme,
 //! keymap and terminal look. Profiles and the config folder are changed
 //! through the workspace too, so the sidebar follows on its own.
+//!
+//! How a page comes to be: a `*_page` function describes it as a [`Page`] of
+//! [`Section`]s of [`Row`]s, each row with a [`Control`] that knows how to read
+//! and write its setting. `render_section` and `render_row` draw that
+//! description. Pages are built anew on every render, so they never hold old
+//! values; the search and "Reset this page" work on the same description. To add
+//! a setting, add a row (with `field!`, or it is not reset with its page).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -54,6 +61,7 @@ mod widgets_page;
 /// Rift purple, the default accent (from the app icon, `docs/icons/final/rift.svg`).
 pub const RIFT_PURPLE: u32 = 0x8344ff;
 
+/// What the host of the settings page has to act on.
 #[allow(clippy::large_enum_variant, reason = "rare UI event, cloned once")]
 pub enum SettingsEvent {
     /// Settings changed (and were saved if possible): re-apply theme
@@ -68,6 +76,7 @@ pub fn accent_color(settings: &Settings) -> Hsla {
     accent_hsla(settings.accent)
 }
 
+/// An accent as a theme color, `None` = Rift purple.
 fn accent_hsla(accent: Option<Rgba>) -> Hsla {
     match accent {
         None => rgb(RIFT_PURPLE).into(),
@@ -151,6 +160,7 @@ pub const ACCENTS: [(&str, Option<u32>); 7] = [
     ("editor.color.red", Some(0xef4444)),
 ];
 
+/// An opaque color from `0xRRGGBB`.
 fn rgba_of(hex: u32) -> Rgba {
     Rgba {
         r: (hex >> 16) as u8,
@@ -212,6 +222,7 @@ pub fn set_binding(settings: &mut Settings, action: Action, value: Option<String
     }
 }
 
+/// Result of "Check now" on this page.
 #[derive(Clone)]
 enum UpdateState {
     Idle,
@@ -228,7 +239,10 @@ enum UpdateState {
 /// and write through this entity.
 pub struct SettingsModel {
     workspace: Entity<Workspace>,
+    /// Shown above the page until the next change succeeds.
     error: Option<String>,
+    /// Actions whose field holds text that is not a shortcut. Nothing is saved
+    /// for them, and the text stays so it can be corrected.
     invalid: BTreeSet<Action>,
     update: UpdateState,
     /// Number of open SSH sessions, asked before an update closes Rift.
@@ -238,10 +252,14 @@ pub struct SettingsModel {
 impl EventEmitter<SettingsEvent> for SettingsModel {}
 
 impl SettingsModel {
+    /// The settings as they are now.
     fn settings<'a>(&self, cx: &'a App) -> &'a Settings {
         &self.workspace.read(cx).config.settings
     }
 
+    /// Changes the settings with `f`, saves them and tells the app. If nothing
+    /// changed, nothing happens. If saving is not possible, the change still
+    /// applies until Rift closes, and the page says so.
     fn edit(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let language = self.settings(cx).language;
         let result = self.workspace.update(cx, |ws, cx| {
@@ -287,6 +305,7 @@ impl SettingsModel {
         .detach();
     }
 
+    /// Shows `msg` above the page.
     fn fail(&mut self, msg: String, cx: &mut Context<Self>) {
         self.error = Some(msg);
         cx.notify();
@@ -315,6 +334,7 @@ impl SettingsModel {
         }
     }
 
+    /// "Move...": asks for a folder and moves the whole config there.
     fn move_config_dir(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -417,6 +437,7 @@ impl SettingsModel {
             .detach();
     }
 
+    /// "Check now" on the updates page.
     fn check_updates_now(&mut self, cx: &mut Context<Self>) {
         // A failed install can be retried after a new check.
         self.workspace.update(cx, |ws, cx| {
@@ -466,6 +487,7 @@ impl SettingsModel {
     }
 }
 
+/// Message for a failed write of config.toml.
 fn save_error(e: &std::io::Error) -> String {
     t!("settings.error_save", error = e.to_string()).to_string()
 }
@@ -488,6 +510,7 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    /// All pages, in the order of the nav.
     pub(crate) const ALL: [SettingsPage; 12] = [
         SettingsPage::Appearance,
         SettingsPage::Terminal,
@@ -503,6 +526,7 @@ impl SettingsPage {
         SettingsPage::About,
     ];
 
+    /// Name in the nav and above the page.
     pub(crate) fn title(self) -> String {
         t!(match self {
             SettingsPage::Appearance => "settings.page.appearance",
@@ -521,6 +545,7 @@ impl SettingsPage {
         .to_string()
     }
 
+    /// Icon in the nav.
     pub(crate) fn icon(self) -> Icon {
         match self {
             SettingsPage::Appearance => Icon::new(IconName::Palette),
@@ -539,12 +564,15 @@ impl SettingsPage {
     }
 }
 
+/// The settings tab: page list on the left, the picked page on the right.
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     identities: Entity<IdentitiesView>,
     /// The profile's global macros.
     macros: Entity<MacroList>,
     page: SettingsPage,
+    /// One shortcut field per action. Kept for the life of the view, so text
+    /// and focus survive a render.
     bindings: BTreeMap<Action, Entity<ShortcutRecorder>>,
     /// Shown in the window title bar while this tab is active.
     search: Entity<InputState>,
@@ -698,6 +726,8 @@ impl SettingsView {
         &self.search
     }
 
+    /// Saves `text` as the shortcut of `action`, or marks the field as invalid if
+    /// it is not one.
     fn commit_binding(&mut self, action: Action, text: &str, cx: &mut Context<Self>) {
         self.model
             .update(cx, |m, cx| match parse_binding_input(text) {
@@ -736,6 +766,7 @@ impl SettingsView {
         }
     }
 
+    /// The description of `page` with the current settings.
     fn build_page(&self, page: SettingsPage, cx: &App) -> Page {
         let m = &self.model;
         match page {
@@ -754,6 +785,7 @@ impl SettingsView {
         }
     }
 
+    /// Shows `page` from the top and ends a search.
     fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -763,6 +795,7 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The page list.
     fn render_nav(&self, width: NavWidth, cx: &mut Context<Self>) -> impl IntoElement {
         // Search results come from all pages: no entry is the current one.
         let searching = !self.search.read(cx).value().trim().is_empty();
@@ -783,6 +816,7 @@ impl SettingsView {
             )
     }
 
+    /// One entry of the page list.
     fn nav_entry(
         page: SettingsPage,
         selected: bool,
@@ -836,6 +870,7 @@ impl SettingsView {
             })
     }
 
+    /// The scrolling area right of the nav: a page, or the search results.
     fn render_content(
         &self,
         narrow: bool,
@@ -1030,6 +1065,7 @@ const CONTENT_MAX_W: f32 = 1000.;
 /// page number times this, plus the section's place on its page.
 const SECTION_IDS_PER_PAGE: usize = 100;
 
+/// How much room the page list takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavWidth {
     Wide,
@@ -1059,10 +1095,15 @@ impl NavWidth {
 
 // ---- page model ----
 
+/// Reads a setting for its control.
 type Get<T> = fn(&Settings) -> T;
+/// Writes the value picked in a control.
 type Set<T> = fn(&mut Settings, T);
+/// Builds an element on every render.
 type ElementFn = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+/// Index of the current option of a dropdown.
 type ChoiceGet = Rc<dyn Fn(&Settings) -> usize>;
+/// Picks the option with this index.
 type ChoiceSet = Rc<dyn Fn(&mut Settings, usize)>;
 
 /// One `Settings` field: whether it differs from the default, and how to
@@ -1073,6 +1114,7 @@ struct Field {
     reset: fn(&mut Settings, &Settings),
 }
 
+/// `Field` of a `Settings` member: `field!(theme)`.
 macro_rules! field {
     ($f:ident) => {
         Some(Field {
@@ -1085,7 +1127,9 @@ macro_rules! field {
 // After `field!`, which it uses.
 mod terminal_extras;
 
+/// What sits at the right end of a row.
 enum Control {
+    /// On/off switch.
     Switch(Get<bool>, Set<bool>),
     /// Dropdown; the value is an index into the labels.
     Choice {
@@ -1093,16 +1137,20 @@ enum Control {
         get: ChoiceGet,
         set: ChoiceSet,
     },
+    /// Number field with stepper.
     Number {
+        /// Smallest value, largest value, step.
         range: (f64, f64, f64),
         get: Get<f64>,
         set: Set<f64>,
     },
+    /// Text field.
     Text(Get<String>, Set<String>),
     /// Any element (buttons, custom inputs).
     Element(ElementFn),
 }
 
+/// One setting (or button) with its icon, label and description.
 struct Row {
     /// Key of the row's input state; unique within the settings view.
     id: &'static str,
@@ -1112,10 +1160,12 @@ struct Row {
     /// Description shown as a warning (shortcut clash) or error.
     note: Option<(String, Hsla)>,
     control: Control,
+    /// For "Reset this page"; `None` for rows that do not hold a setting.
     field: Option<Field>,
 }
 
 impl Row {
+    /// A row labelled with the text of `label_key`.
     fn new(id: &'static str, icon: impl Into<Icon>, label_key: &str, control: Control) -> Self {
         Self {
             id,
@@ -1138,6 +1188,7 @@ impl Row {
         self
     }
 
+    /// Whether the search finds this row. `query` is lower case.
     fn matches(&self, query: &str) -> bool {
         self.label.to_lowercase().contains(query)
             || self
@@ -1147,6 +1198,7 @@ impl Row {
     }
 }
 
+/// A titled group of rows on one card.
 #[derive(Default)]
 struct Section {
     title: Option<String>,
@@ -1198,6 +1250,7 @@ impl Section {
     }
 }
 
+/// Everything on one settings page.
 struct Page {
     sections: Vec<Section>,
     /// Fields without a row of their own (key binding overrides).
@@ -1212,6 +1265,7 @@ impl Page {
         }
     }
 
+    /// The settings "Reset this page" puts back.
     fn fields(&self) -> impl Iterator<Item = &Field> {
         self.sections
             .iter()
@@ -1222,6 +1276,8 @@ impl Page {
 
 // ---- rendering ----
 
+/// Draws a section: title, description, the card with its rows, then the free
+/// content. `ix` must be unique among the sections shown at once.
 fn render_section(
     m: &Entity<SettingsModel>,
     ix: usize,
@@ -1269,6 +1325,7 @@ const ROW_MIN_H: f32 = 64.;
 /// Width of a row's icon column including the gap to the label.
 const ROW_ICON_COLUMN: f32 = 36.;
 
+/// Draws one row, with a line above it if `divider` is set.
 fn render_row(
     m: &Entity<SettingsModel>,
     row: Row,
@@ -1406,6 +1463,7 @@ fn field_input(
     state.read(cx).input.clone()
 }
 
+/// Draws the control of row `id` and connects it to its setting.
 fn render_control(
     m: &Entity<SettingsModel>,
     id: &'static str,
@@ -1496,6 +1554,8 @@ fn render_control(
 }
 
 // ---- pages ----
+
+// The options of the dropdowns: value and `t!()` key, in menu order.
 
 const LANGUAGES: &[(Language, &str)] = &[
     (Language::System, "settings.language.system"),
@@ -1649,6 +1709,7 @@ pub fn accent_swatches(current: Option<Rgba>, pick: PickAccent, cx: &App) -> Any
         .into_any_element()
 }
 
+/// Wraps a closure for [`Control::Element`] and [`Section::wide`].
 fn element(f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> ElementFn {
     Rc::new(f)
 }
@@ -1812,6 +1873,7 @@ fn background_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
         )
 }
 
+/// Language, theme, window background and accent.
 fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let picture = m.read(cx).settings(cx).backdrop == Backdrop::Image;
     let mut sections = vec![
@@ -1863,6 +1925,8 @@ fn appearance_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(sections)
 }
 
+/// Font, cursor, behavior, shell integration, session log and highlighting. The
+/// last three are in `terminal_extras`.
 fn terminal_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let mut page = Page::new(vec![
         font_section(),
@@ -1876,6 +1940,7 @@ fn terminal_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     page
 }
 
+/// Family, size and line height.
 fn font_section() -> Section {
     Section::new()
         .title("settings.group.font")
@@ -1917,6 +1982,7 @@ fn font_section() -> Section {
         )
 }
 
+/// Cursor shape and blinking.
 fn cursor_section() -> Section {
     Section::new()
         .title("settings.group.cursor")
@@ -1994,6 +2060,8 @@ fn behavior_section() -> Section {
         )
 }
 
+/// Defaults for new connections, security, Windows Hello, file transfer, closing
+/// and the network tools.
 fn connections_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(vec![
         new_connections_section(),
@@ -2083,6 +2151,7 @@ fn new_connections_section() -> Section {
         )
 }
 
+/// Unlocked keys, keys on network paths and agent forwarding.
 fn security_section() -> Section {
     Section::new()
         .title("settings.group.security")
@@ -2127,6 +2196,7 @@ fn security_section() -> Section {
         )
 }
 
+/// FTPS certificates, the plain FTP warning and the file panel.
 fn file_transfer_section() -> Section {
     Section::new()
         .title("settings.group.file_transfer")
@@ -2282,6 +2352,8 @@ fn shortcut_note(
     })
 }
 
+/// Preset and one row per action. Resetting the page also drops all shortcuts the
+/// user changed.
 fn keyboard_page(
     m: &Entity<SettingsModel>,
     bindings: &BTreeMap<Action, Entity<ShortcutRecorder>>,
@@ -2314,6 +2386,7 @@ fn keyboard_page(
     page
 }
 
+/// The profiles, "New profile" and "Import".
 fn profiles_page(m: &Entity<SettingsModel>) -> Page {
     let (list, new, import) = (m.clone(), m.clone(), m.clone());
     Page::new(vec![
@@ -2369,6 +2442,7 @@ fn profile_op(
     m.update(cx, |m, cx| m.profile_op(op, cx))
 }
 
+/// Asks for a profile name; `on_name` runs only on OK.
 fn ask_profile_name(
     window: &mut Window,
     cx: &mut App,
@@ -2519,6 +2593,7 @@ fn profile_actions(m: &Entity<SettingsModel>, ix: usize, name: &str, is_active: 
         )
 }
 
+/// Asks for the new name and renames the profile.
 fn rename_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
     let (m, from) = (m.clone(), name.to_string());
     ask_profile_name(
@@ -2530,6 +2605,7 @@ fn rename_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx
     );
 }
 
+/// Asks for a name and copies the profile.
 fn duplicate_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
     let (m, from) = (m.clone(), name.to_string());
     ask_profile_name(
@@ -2541,6 +2617,7 @@ fn duplicate_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window,
     );
 }
 
+/// Deletes the profile after a confirmation.
 fn delete_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx: &mut App) {
     let (m, name) = (m.clone(), name.to_string());
     dialogs::confirm(
@@ -2553,6 +2630,7 @@ fn delete_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx
     );
 }
 
+/// Where the config folder is, and moving it.
 fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let dir = m.read(cx).workspace.read(cx).dir.display().to_string();
     let m = m.clone();
@@ -2583,6 +2661,7 @@ fn storage_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     Page::new(vec![Section::new().desc("settings.storage.hint").row(row)])
 }
 
+/// Automatic checks and installs, and the state of the current update.
 fn updates_page(m: &Entity<SettingsModel>, cx: &App) -> Page {
     let status_text = update_status(m.read(cx), cx);
     let status = m.clone();
@@ -2696,6 +2775,7 @@ fn update_status(m: &SettingsModel, cx: &App) -> String {
     }
 }
 
+/// The identities editor, which is a view of its own.
 fn identities_page(view: &Entity<IdentitiesView>) -> Page {
     let view = view.clone();
     Page::new(vec![Section::new().list(move |_, _| {
@@ -2703,6 +2783,7 @@ fn identities_page(view: &Entity<IdentitiesView>) -> Page {
     })])
 }
 
+/// The profile's global macros.
 fn macros_page(list: &Entity<MacroList>) -> Page {
     let list = list.clone();
     Page::new(vec![
@@ -2713,6 +2794,7 @@ fn macros_page(list: &Entity<MacroList>) -> Page {
     ])
 }
 
+/// Version, license texts and the welcome page.
 fn about_page(m: &Entity<SettingsModel>) -> Page {
     let m = m.clone();
     let mut header = Section::new();
@@ -2850,6 +2932,8 @@ fn hello_section(m: &Entity<SettingsModel>, cx: &App) -> Section {
         )
 }
 
+/// The "Require Windows Hello" switch. Starts the availability probe the first
+/// time it is shown; the switch is off limits until that is done.
 fn hello_switch(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let on = m.read(cx).settings(cx).hello_required;
     let avail = crate::hello::availability();

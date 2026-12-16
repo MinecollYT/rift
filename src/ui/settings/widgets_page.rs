@@ -1,5 +1,9 @@
 //! Settings > Widgets: poll interval, the built-in widgets (on/off, place,
 //! order) and the profile's command widgets.
+//!
+//! The built-in widgets are part of the settings (config.toml), the command
+//! widgets belong to the profile. The latter are read-only while the profile
+//! file cannot be written.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -28,6 +32,7 @@ use crate::widgets::config::{
     WidgetSettings, WidgetSlot,
 };
 
+/// Built-in widgets, command widgets and "Add".
 pub(super) fn widgets_page(m: &Entity<SettingsModel>) -> Page {
     let builtin = m.clone();
     let custom = m.clone();
@@ -67,10 +72,12 @@ pub(super) fn widgets_page(m: &Entity<SettingsModel>) -> Page {
     page
 }
 
+/// Whether the profile, and with it the command widgets, can be changed.
 fn writable(m: &Entity<SettingsModel>, cx: &App) -> bool {
     m.read(cx).workspace.read(cx).profile_writable()
 }
 
+/// Changes the command widgets and saves the profile.
 fn edit_customs(m: &Entity<SettingsModel>, cx: &mut App, f: impl FnOnce(&mut Vec<CustomWidget>)) {
     m.update(cx, |m, cx| {
         m.profile_op(|ws| ws.edit_profile(|p| f(&mut p.custom_widgets)), cx)
@@ -110,6 +117,7 @@ fn edit_slot(
     })
 }
 
+/// Name of a place in the UI language.
 fn place_label(p: WidgetPlace) -> String {
     t!(match p {
         WidgetPlace::Sidebar => "widgets.place.sidebar",
@@ -152,6 +160,7 @@ fn place_button(
         .into_any_element()
 }
 
+/// "5 s" or "10 min".
 fn interval_label(secs: u32) -> String {
     if secs >= 60 && secs.is_multiple_of(60) {
         t!("widgets.interval.mins", n = secs / 60).to_string()
@@ -215,6 +224,7 @@ fn card(cx: &App, rows: impl IntoIterator<Item = Div>) -> AnyElement {
         .into_any_element()
 }
 
+/// Left side of a row: icon, title and `detail` (a command) below it.
 fn title_block(icon: Icon, title: String, detail: Option<String>, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     div()
@@ -242,6 +252,7 @@ fn title_block(icon: Icon, title: String, detail: Option<String>, cx: &App) -> D
         )
 }
 
+/// One row per built-in widget, in the order they are shown.
 fn builtin_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let items = m.read(cx).settings(cx).widgets.items.clone();
     let len = items.len();
@@ -302,6 +313,7 @@ fn builtin_row(
 /// Element ids of the up and down buttons in both lists.
 const MOVE_IDS: [&str; 2] = ["widget-up", "widget-down"];
 
+/// One row per command widget of the profile.
 fn custom_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let ws = m.read(cx).workspace.read(cx);
     let list = ws.profile.custom_widgets.clone();
