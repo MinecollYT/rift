@@ -218,14 +218,18 @@ impl WelcomeState {
         s
     }
 
-    /// Identities for the ticked keys, files first.
-    /// Identities for the ticked keys, with the default user name.
-    pub fn identities(&self) -> Vec<Identity> {
-        let username = self.settings().default_user;
+    /// The ticked keys, files first.
+    fn ticked(&self) -> impl Iterator<Item = &KeyPick> {
         self.file_keys
             .iter()
             .chain(&self.agent_keys)
             .filter(|k| k.checked)
+    }
+
+    /// Identities for the ticked keys, with the default user name.
+    pub fn identities(&self) -> Vec<Identity> {
+        let username = &self.base.default_user;
+        self.ticked()
             .map(|k| Identity {
                 id: Uuid::new_v4(),
                 name: k.name.clone(),
@@ -270,7 +274,7 @@ impl WelcomeState {
         if n.shell_integration != b.shell_integration {
             out.push(Change::ShellIntegration(n.shell_integration));
         }
-        let ids = self.identities().len();
+        let ids = self.ticked().count();
         if ids > 0 {
             out.push(Change::Identities(ids));
         }
