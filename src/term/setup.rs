@@ -15,8 +15,15 @@
 //! unchanged. Without that, a key typed before the probe could end up in front
 //! of it on the same line, and one typed after it would be read by the probe in
 //! place of Rift's answer. Every way the setup can end releases the held input,
-//! and nobody has to wait for long: a login that asks a question is reachable
-//! after [`HOLD_LIMIT`] or at once with Ctrl+C.
+//! and nobody has to wait for long: before the probe it takes [`HOLD_LIMIT`] at
+//! most, and Ctrl+C ends the wait at once.
+//!
+//! The output can also pause because something asks for a password. The probe
+//! must not end up there, so the line with the cursor is checked first
+//! ([`asks_something`]). Whoever types early may be answering such a question,
+//! therefore held input needs a line that looks like a prompt ([`is_prompt`]).
+//! Should the probe get no report all the same, the held lines are only written
+//! at a recognisable prompt, see [`Setup::flush_checked`].
 //!
 //! Held input may be a password. It is never logged, wiped from memory when it
 //! was written or dropped, and never carried over to another session.
@@ -52,11 +59,66 @@ const SETTLE_MAX: Duration = Duration::from_secs(1);
 const MAX_HELD: usize = 64 * 1024;
 /// Input held for longer than this is worth a hint on screen.
 const HINT_AFTER: Duration = Duration::from_millis(300);
+/// Characters a shell prompt usually ends with: the classic ones, and those of
+/// common themes (starship, pure, oh-my-zsh, lambda). With another last
+/// character the setup still runs, only not for somebody who types early.
+const PROMPT_ENDS: &[char] = &[
+    '$', '#', '%', '>', '\u{276F}', '\u{279C}', '\u{3BB}', '\u{BB}', '\u{203A}', '\u{2192}',
+    '\u{25B6}', '\u{E0B0}',
+];
+/// Words of a question for a secret, in lower case. They count wherever they
+/// stand in the line.
+const SECRET_WORDS: &[&str] = &[
+    "password",
+    "passphrase",
+    "passcode",
+    "passwort",
+    "kennwort",
+    "verification code",
+    "one-time",
+    "einmalcode",
+    "einmalpasswort",
+    "sicherheitscode",
+    "best\u{e4}tigungscode",
+];
+/// Short ones, which are also names of folders and hosts (`~/code$ `). They do
+/// not count in front of a character that only a shell prompt ends with.
+const SHORT_SECRET_WORDS: &[&str] = &["pin", "code", "otp", "token", "tan", "2fa", "totp"];
+/// Around pasted text when the shell asked for bracketed paste.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 /// What Ctrl+C sends.
 const CTRL_C: &[u8] = b"\x03";
 
 /// Bytes to write to the shell now (often none). Wiped when dropped.
 pub type Write = Zeroizing<Vec<u8>>;
+
+/// Whether the cursor's line looks like a question: a secret, a menu, yes or no.
+fn asks_something(line: &str) -> bool {
+    let line = line.trim().to_lowercase();
+    let shell = line.ends_with(PROMPT_ENDS) && !line.ends_with('>');
+    line.ends_with([':', '?'])
+        || SECRET_WORDS.iter().any(|w| line.contains(w))
+        || (!shell
+            && line
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| SHORT_SECRET_WORDS.contains(&w)))
+        || ["[y/", "(y/", "[j/", "(j/", "(yes/", "(ja/"]
+            .iter()
+            .any(|w| line.contains(w))
+}
+
+/// Whether the cursor's line looks like a shell prompt. The default theme of
+/// oh-my-zsh has its arrow at the start and the folder behind it.
+fn is_prompt(line: &str) -> bool {
+    let line = line.trim();
+    !asks_something(line) && (line.ends_with(PROMPT_ENDS) || line.starts_with('\u{279C}'))
+}
+
+/// Where `part` occurs last in `bytes`.
+fn find_last(bytes: &[u8], part: &[u8]) -> Option<usize> {
+    bytes.windows(part.len()).rposition(|w| w == part)
+}
 
 fn nothing() -> Write {
     Write::default()
@@ -73,7 +135,8 @@ enum Stage {
     /// The snippet is sent, the prompt with marks is due.
     Answered,
     /// The probe got its line without a setup; the shell's prompt is due.
-    Releasing,
+    /// `reported`: it did run in a shell, so that a shell gets the input.
+    Releasing { reported: bool },
 }
 
 /// The setup of one session. See the module text.
@@ -89,6 +152,8 @@ pub struct Setup {
     /// Input to write once the setup is over, and when its first byte came.
     held: Write,
     first_key: Option<Instant>,
+    /// Part of the held input was dropped, see [`Self::lost_input`].
+    lost: bool,
 }
 
 impl Setup {
@@ -117,6 +182,7 @@ impl Setup {
             changed: now,
             held: nothing(),
             first_key: None,
+            lost: false,
         }
     }
 
@@ -130,10 +196,17 @@ impl Setup {
         self.active() && self.first_key.is_some_and(|t| now - t >= HINT_AFTER)
     }
 
+    /// Whether part of the held input was dropped because nothing looked like a
+    /// shell. Stays true until the user types again, so it can be shown.
+    pub fn lost_input(&self) -> bool {
+        self.lost
+    }
+
     /// Takes user input (keys, paste, macros) and returns what to write now:
     /// the input itself without a running setup, otherwise usually nothing.
     pub fn input(&mut self, bytes: Vec<u8>, now: Instant) -> Write {
         let bytes = Zeroizing::new(bytes);
+        self.lost = false;
         if !self.active() {
             return bytes;
         }
@@ -166,16 +239,17 @@ impl Setup {
             Stage::Login { .. } => self.finish(),
             Stage::Probed(probe) => {
                 let line = shell_integration::reply_to_timeout(probe).unwrap_or_default();
-                self.go(Stage::Releasing, now);
+                self.go(Stage::Releasing { reported: false }, now);
                 Zeroizing::new(line.into())
             }
             // Already on the way back to the prompt, which takes a moment.
-            Stage::Off | Stage::Answered | Stage::Releasing => nothing(),
+            Stage::Off | Stage::Answered | Stage::Releasing { .. } => nothing(),
         }
     }
 
     /// The session ended or starts over: forget everything, write nothing.
     pub fn cancel(&mut self) {
+        self.lost = false;
         self.finish().zeroize();
     }
 
@@ -205,7 +279,7 @@ impl Setup {
         // An empty line means that the running shell is not one Rift knows.
         let unknown = reply.trim().is_empty();
         let next = if unknown {
-            Stage::Releasing
+            Stage::Releasing { reported: true }
         } else {
             Stage::Answered
         };
@@ -231,9 +305,25 @@ impl Setup {
                 if term.integrated() || term.alt_screen() || waited || elapsed > SETUP_DEADLINE {
                     return self.finish();
                 }
+                // Quiet after some output: something waits for input now.
+                if self.generation == self.before || quiet < QUIET {
+                    return nothing();
+                }
+                let line = term.before_cursor();
+                if asks_something(&line) {
+                    return self.finish();
+                }
+                if self.first_key.is_some() && !is_prompt(&line) {
+                    // An empty line is no prompt yet: the login is still busy,
+                    // and `HOLD_LIMIT` ends the wait.
+                    return if line.trim().is_empty() {
+                        nothing()
+                    } else {
+                        self.finish()
+                    };
+                }
                 match *shell {
-                    // Quiet after some output: this is the prompt.
-                    Some(shell) if self.generation != self.before && quiet >= QUIET => {
+                    Some(shell) => {
                         let probe = Probe::fresh();
                         let line = probe.line(shell);
                         // The terminal removes the echo of this line again.
@@ -244,7 +334,7 @@ impl Setup {
                         self.go(Stage::Probed(Some(probe)), now);
                         Zeroizing::new(line.into_bytes())
                     }
-                    _ => nothing(),
+                    None => nothing(),
                 }
             }
             Stage::Probed(_) => {
@@ -270,15 +360,48 @@ impl Setup {
                 }
                 nothing()
             }
-            Stage::Releasing => {
+            Stage::Releasing { reported } => {
+                let reported = *reported;
                 term.arm_erase(None);
                 let answered = self.changed > self.since && quiet >= SETTLE;
                 if answered || elapsed >= SETTLE_MAX {
-                    return self.finish();
+                    return if reported {
+                        self.finish()
+                    } else {
+                        self.flush_checked(&term.before_cursor())
+                    };
                 }
                 nothing()
             }
         }
+    }
+
+    /// Ends the setup after a probe that never reported. Nobody knows what read
+    /// it, so `line`, where the cursor is now, decides. At a shell prompt all of
+    /// the input follows. Anywhere else the lines were typed for a screen that
+    /// is gone and could be a password: only what stands before the first Enter
+    /// is written, which runs nothing, and the rest is wiped.
+    fn flush_checked(&mut self, line: &str) -> Write {
+        let mut held = self.finish();
+        let enter = held.iter().position(|b| matches!(b, b'\r' | b'\n'));
+        if let Some(at) = enter.filter(|_| !is_prompt(line)) {
+            let interrupt = held[at..].contains(&CTRL_C[0]);
+            held[at..].zeroize();
+            held.truncate(at);
+            // Cut inside a paste: without its end marker the reader would take
+            // everything typed from now on as part of the paste.
+            if let Some(start) = find_last(&held, PASTE_START)
+                && find_last(&held[start..], PASTE_END).is_none()
+            {
+                held.extend_from_slice(PASTE_END);
+            }
+            // Ctrl+C was meant to end whatever is there, so it still goes out.
+            if interrupt {
+                held.extend_from_slice(CTRL_C);
+            }
+            self.lost = true;
+        }
+        held
     }
 
     /// Ends the setup and returns the held input.
@@ -428,6 +551,13 @@ mod tests {
         let mut s = Sim::new();
         s.output(b"Current password: ");
         s.pass(5000);
+        s.key(b"old\r");
+        assert_eq!(s.sent(), "old\r");
+        // A menu that leaves the cursor on an empty line is not recognised as a
+        // question, but the answer does not wait longer than the limit.
+        let mut s = Sim::new();
+        s.output(b"1) work\r\n2) home\r\n");
+        s.pass(1000);
         s.key(b"old\r");
         s.pass(2900);
         assert_eq!(s.sent(), "");
@@ -619,5 +749,148 @@ mod tests {
         assert!(!s.setup.shows_hint(s.now));
         s.pass(300);
         assert!(s.setup.shows_hint(s.now));
+    }
+
+    /// Questions at login that the probe must never be typed into.
+    const QUESTIONS: [&str; 12] = [
+        "Enter passphrase for key '/home/me/.ssh/id': ",
+        "Passphrase: ",
+        "Password: ",
+        "Passwort: ",
+        "Aktuelles Kennwort: ",
+        "Neues Passwort eingeben",
+        "Enter PIN> ",
+        "OTP code> ",
+        "Verification code",
+        "Attach to tmux? ",
+        "Continue [y/N] ",
+        "Weiter (j/n) ",
+    ];
+
+    /// Prompts of common shells and themes.
+    const PROMPTS: [&str; 10] = [
+        "me@host:~$ ",
+        "root@host:/# ",
+        "host% ",
+        "me@host ~> ",
+        "\u{276F} ",
+        "\u{279C}  ~ ",
+        "\u{3BB} ",
+        "PS C:\\> ",
+        "\u{BB} ",
+        "me@host:~/code$ ",
+    ];
+
+    #[test]
+    fn the_probe_is_never_typed_into_a_question() {
+        for question in QUESTIONS {
+            // Nobody typed yet: no setup, and the answer goes straight out.
+            let mut s = Sim::new();
+            s.shell(Some("/bin/bash"));
+            s.output(format!("Welcome\r\n{question}").as_bytes());
+            s.pass(1000);
+            assert_eq!(s.sent(), "", "{question}");
+            assert!(!s.setup.active(), "{question}");
+            s.key(b"secret\r");
+            assert_eq!(s.sent(), "secret\r");
+            // Typed already: the answer follows as soon as the question is seen.
+            let mut s = Sim::new();
+            s.key(b"secret\r");
+            s.shell(Some("/bin/bash"));
+            s.output(question.as_bytes());
+            s.pass(500);
+            assert_eq!(s.sent(), "secret\r", "{question}");
+            assert!(!s.setup.active());
+        }
+    }
+
+    #[test]
+    fn held_input_and_a_usual_prompt_still_get_the_setup() {
+        for prompt in PROMPTS {
+            let mut s = Sim::new();
+            s.key(b"ls\r");
+            s.shell(Some("/bin/zsh"));
+            s.output(format!("Last login: today\r\n{prompt}").as_bytes());
+            s.pass(600);
+            let sent = s.sent();
+            assert!(sent.contains("RiftReady"), "{prompt}: {sent:?}");
+            assert!(!sent.contains("ls\r"), "{prompt}");
+        }
+        // starship: the text right of the cursor does not count.
+        let mut s = Sim::new();
+        s.key(b"ls\r");
+        s.shell(Some("/bin/zsh"));
+        s.output("~/src on main\r\n\u{276F} \x1b7   12:30 took 3s:\x1b8".as_bytes());
+        s.pass(600);
+        assert!(s.sent().contains("RiftReady"));
+    }
+
+    #[test]
+    fn an_unusual_prompt_gets_the_setup_only_without_input() {
+        let unusual = "~/src |";
+        let mut s = Sim::new();
+        s.shell(Some("/bin/zsh"));
+        s.output(unusual.as_bytes());
+        s.pass(600);
+        assert!(s.sent().contains("RiftReady"));
+        let mut s = Sim::new();
+        s.key(b"ls\r");
+        s.shell(Some("/bin/zsh"));
+        s.output(unusual.as_bytes());
+        s.pass(600);
+        assert_eq!(s.sent(), "ls\r");
+    }
+
+    /// A pause of the login before the prompt is no reason to give up yet.
+    #[test]
+    fn an_empty_line_is_waited_out() {
+        let mut s = Sim::new();
+        s.key(b"ls\r");
+        s.shell(Some("/bin/bash"));
+        s.output(b"Welcome\r\n");
+        s.pass(1000);
+        assert_eq!(s.sent(), "");
+        s.output(PROMPT);
+        s.pass(600);
+        assert!(s.sent().contains("RiftReady"));
+    }
+
+    /// The probe got no report and something else asks now: only the first line
+    /// is written, without its Enter, and the rest is gone.
+    #[test]
+    fn held_lines_are_not_replayed_into_a_question() {
+        for screen in ["\r\nPassphrase: ", "\r\n~/src |", "\r\n"] {
+            let (mut s, _) = Sim::probed();
+            s.key(b" a\rsecret\rreboot\r");
+            s.output(screen.as_bytes());
+            s.pass(5000);
+            assert_eq!(s.sent(), "\nls a", "{screen:?}");
+            assert!(!s.setup.active() && s.setup.held.is_empty());
+            assert!(s.setup.lost_input(), "{screen:?}");
+            // The notice goes with the next key.
+            s.key(b"x");
+            assert!(!s.setup.lost_input());
+            assert_eq!(s.sent(), "x");
+        }
+        // At a prompt everything follows.
+        let (mut s, _) = Sim::probed();
+        s.key(b" a\rsecond\r");
+        s.output(b"\r\nme@host:~$ ");
+        s.pass(5000);
+        assert_eq!(s.sent(), "\nls a\rsecond\r");
+        assert!(!s.setup.lost_input());
+        // A paste that was cut is closed, so that later keys count as keys.
+        let (mut s, _) = Sim::probed();
+        s.key(b"\x1b[200~a\rsecret\x1b[201~");
+        s.output(b"\r\nPassphrase: ");
+        s.pass(5000);
+        assert_eq!(s.sent(), "\nls\x1b[200~a\x1b[201~");
+        // Ctrl+C still gets through, it ends whatever asks.
+        let (mut s, _) = Sim::probed();
+        s.key(b"\rsecret\r");
+        s.key(b"\x03");
+        s.output(b"\r\nPassphrase: ");
+        s.pass(1500);
+        assert_eq!(s.sent(), "\nls\x03");
     }
 }

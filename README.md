@@ -453,7 +453,9 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   command is set and never when the shell already sends OSC 133 marks. What you type during those
   first moments is held in memory (at most 64 KiB, never logged) and follows unchanged once the shell
   is ready, so it cannot mix with the script. If that does not work out, your input goes out after a
-  few seconds without a setup; Ctrl+C skips the wait.
+  few seconds without a setup; Ctrl+C skips the wait. A login that asks for a password or anything
+  else gets no script. If the screen shows no prompt after a failed setup, only the first line of your
+  input is sent, without Enter, and Rift says so.
   Nothing is written on the server. Off is the default. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;
   reported command lines and history entries need it, so server output or a nested shell cannot

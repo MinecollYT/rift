@@ -497,7 +497,9 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
   OSC-133-Markierungen sendet. Was du in diesen ersten Momenten tippst, wartet im Arbeitsspeicher
   (höchstens 64 KiB, nie protokolliert) und folgt unverändert, sobald die Shell bereit ist; so kann es
   sich nicht mit dem Skript vermischen. Klappt die Einrichtung nicht, geht deine Eingabe nach wenigen
-  Sekunden ohne sie raus; Strg+C überspringt das Warten. Auf dem Server wird nichts gespeichert. Aus ist
+  Sekunden ohne sie raus; Strg+C überspringt das Warten. Fragt der Login nach einem Passwort oder
+  etwas anderem, schickt Rift kein Skript. Ist nach einer gescheiterten Einrichtung kein Prompt zu
+  sehen, geht nur die erste Zeile deiner Eingabe raus, ohne Enter, und Rift sagt es dir. Auf dem Server wird nichts gespeichert. Aus ist
   der Standard. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
   Arbeitsspeicher und werden nie protokolliert. Das Snippet trägt eine zufällige Nonce pro Sitzung;
   gemeldete Befehlszeilen und Verlaufseinträge brauchen sie, also können Serverausgaben oder eine

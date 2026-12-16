@@ -2,7 +2,7 @@
 # tests of `scripts/docker-tests.ps1`. Debian 12 on purpose: its fish 3.6
 # sends no marks of its own, while fish 4 does and would need no setup.
 # One user per shell, named after it, plus `dash` (a shell Rift has no
-# snippet for). Passwords are for tests only. No volumes.
+# snippet for) and `asks` (see below). Passwords are for tests only. No volumes.
 FROM debian:12-slim
 
 RUN apt-get update \
@@ -16,7 +16,13 @@ RUN apt-get update \
     # width of umlauts, and a wrapped command line looks cut off.
     && echo 'LANG=C.UTF-8' > /etc/default/locale \
     # Without it zsh greets a new user with its setup menu.
-    && touch /home/zsh/.zshrc
+    && touch /home/zsh/.zshrc \
+    # `asks`: a login that wants a secret before it shows a prompt. What was
+    # read goes to a file, so the test sees who got it.
+    && useradd -m -s /bin/bash asks && echo 'asks:test' | chpasswd \
+    && printf '%s\n' 'case $- in *i*)' \
+        'read -r -s -p "Passphrase: " p; printf "%s" "$p" > ~/got; echo;;' \
+        'esac' > /home/asks/.bashrc
 
 EXPOSE 22
 CMD ["/usr/sbin/sshd", "-D", "-e", "-o", "MaxStartups=100:30:200"]

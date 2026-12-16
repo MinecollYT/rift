@@ -774,6 +774,20 @@ impl TermCore {
         }
     }
 
+    /// Text between the start of the cursor's line and the cursor: what the
+    /// shell or program printed last, usually its prompt. Wrapped rows count as
+    /// one line. Anything right of the cursor (a clock in the prompt) is left
+    /// out.
+    pub fn before_cursor(&self) -> String {
+        let cursor = cursor_point(&self.term);
+        let start = Point::new(logical_start(&self.term, cursor.line), Column(0));
+        if cursor <= start {
+            return String::new();
+        }
+        let last = cursor.sub(&self.term, Boundary::Grid, 1);
+        self.term.bounds_to_string(start, last)
+    }
+
     /// Text of grid rows `from..=to`, wrapped rows joined, trailing blanks off.
     pub fn rows_text(&self, from: Line, to: Line) -> String {
         let from = from.max(self.term.topmost_line());

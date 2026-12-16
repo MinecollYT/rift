@@ -559,7 +559,7 @@ impl TerminalView {
                     let hint = v.shell.setup.shows_hint(Instant::now());
                     v.setup_tick();
                     // Draw the hint, and remove it at the end.
-                    if hint {
+                    if hint || v.shell.setup.lost_input() {
                         cx.notify();
                     }
                     v.shell.setup.active()
@@ -595,7 +595,15 @@ impl TerminalView {
     /// Says that typed input is waiting for the setup, so a slow login does
     /// not look like a frozen terminal.
     pub(super) fn render_setup_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.connected() || !self.shell.setup.shows_hint(Instant::now()) {
+        // Dropped input is said until the next key, or the user would wonder.
+        let text = if self.shell.setup.lost_input() {
+            t!("shell.setup_lost")
+        } else if self.shell.setup.shows_hint(Instant::now()) {
+            t!("shell.setup_hint")
+        } else {
+            return None;
+        };
+        if !self.connected() {
             return None;
         }
         let theme = cx.theme();
@@ -612,7 +620,7 @@ impl TerminalView {
                 .border_color(theme.border)
                 .text_xs()
                 .text_color(theme.popover_foreground)
-                .child(t!("shell.setup_hint").to_string())
+                .child(text.to_string())
                 .into_any_element(),
         )
     }

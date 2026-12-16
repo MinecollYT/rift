@@ -172,3 +172,31 @@ async fn docker_shell_unknown_shell_gets_the_input() {
     assert!(!s.setup.active() && !s.term.integrated());
     s.live.close().await;
 }
+
+/// A login that asks for a passphrase: only its `read` gets the secret. Neither
+/// the probe nor the secret reaches the shell or its history, whether the user
+/// types at once or after a while.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_secret_question_at_login_is_left_alone() {
+    let env = env();
+    for wait_ms in [0, 2000] {
+        let mut s = Shell::login("asks", &env).await;
+        let typing = Clock::now() + Duration::from_millis(wait_ms);
+        s.until("the moment to type", |_| Clock::now() >= typing)
+            .await;
+        s.key(b"s3cret-phrase\r");
+        s.until("the prompt", |s| s.screen().ends_with('$')).await;
+        assert!(!s.setup.active() && !s.term.integrated());
+        s.key(b"history > ~/hist; echo do\"ne\"\r");
+        s.until("the history", |s| s.screen().contains("done"))
+            .await;
+        assert_eq!(s.live.run("cat ~/got").await, "s3cret-phrase", "{wait_ms}");
+        let history = s.live.run("cat ~/hist").await;
+        for trace in ["s3cret", "stty", "RiftReady"] {
+            assert!(!history.contains(trace), "{wait_ms}: {history}");
+            assert!(!s.screen().contains(trace), "{wait_ms}:\n{}", s.screen());
+        }
+        s.live.close().await;
+    }
+}
