@@ -5,10 +5,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Commands kept per connection.
 const MAX_PER_KEY: usize = 1000;
+/// Longest command that is kept or typed back, in bytes.
+const MAX_COMMAND: usize = 4096;
 
 /// One command and the tab it ran in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,11 +23,15 @@ pub struct Entry {
 
 // ponytail: one global lock and a linear filter over at most 1000 entries per key;
 // fine for a picker, index it if the history ever grows large.
-type Store = Mutex<HashMap<String, VecDeque<Entry>>>;
+type Store = HashMap<String, VecDeque<Entry>>;
 
-fn store() -> &'static Store {
-    static STORE: OnceLock<Store> = OnceLock::new();
-    STORE.get_or_init(Store::default)
+/// The history of all connections, locked. Newest entry last in each.
+fn store() -> MutexGuard<'static, Store> {
+    static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+    STORE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// History key of a saved connection's tabs.
@@ -49,7 +55,7 @@ pub fn new_session() -> u64 {
 /// no control characters (C0, DEL, C1: no line breaks, no escapes) and no
 /// invisible format or bidi characters (that could hide what it does).
 pub fn is_safe(command: &str) -> bool {
-    command.len() <= 4096
+    command.len() <= MAX_COMMAND
         && !command.chars().any(|c| {
             c.is_control()
                 || matches!(c,
@@ -70,8 +76,9 @@ pub fn add(key: &str, session: u64, command: &str, worked: bool) {
     if command.is_empty() || !is_safe(command) {
         return;
     }
-    let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = store();
     let list = map.entry(key.to_string()).or_default();
+    // The same command again in the same tab: only its result is new.
     if let Some(last) = list.back_mut()
         && last.command == command
         && last.session == session
@@ -91,8 +98,8 @@ pub fn add(key: &str, session: u64, command: &str, worked: bool) {
 
 /// Everything remembered for `key`, oldest first.
 pub fn entries(key: &str) -> Vec<Entry> {
-    let map = store().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(key)
+    store()
+        .get(key)
         .map(|l| l.iter().cloned().collect())
         .unwrap_or_default()
 }
@@ -100,8 +107,8 @@ pub fn entries(key: &str) -> Vec<Entry> {
 /// The commands of `key` that worked, oldest first. Corrections of failed ones
 /// are partly taken from them.
 pub fn worked(key: &str) -> Vec<String> {
-    let map = store().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(key)
+    store()
+        .get(key)
         .into_iter()
         .flatten()
         .filter(|e| e.worked)

@@ -28,13 +28,14 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::{Flags, Hyperlink};
+use alacritty_terminal::term::cell::{Cell, Hyperlink};
 
-use super::core::TermCore;
+use super::core::{TermCore, is_spacer, logical_end, logical_start};
 use super::osc133::Mark;
 
 /// Hyperlink id of Rift's markers; never a real link.
 const LINK_ID: &str = "rift-shell-integration";
+/// The markers' address is this prefix, the block id, `:` and [`Kind::tag`].
 const URI_PREFIX: &str = "rift-block:";
 /// Blocks kept per terminal (the oldest are forgotten first).
 const MAX_BLOCKS: usize = 2000;
@@ -44,7 +45,7 @@ const PROMPT_ROWS: i32 = 2;
 const COMMAND_ROWS: i32 = 400;
 /// How far up a marker is looked for after new output (more scrolled in
 /// one go: found again by the next full scan).
-const PROBE_ROWS: i32 = 1000;
+const SHIFT_ROWS: i32 = 1000;
 /// At most one full grid scan per this interval (server output must not be
 /// able to force one per chunk).
 const SCAN_INTERVAL: Duration = Duration::from_millis(250);
@@ -61,6 +62,7 @@ enum Kind {
 }
 
 impl Kind {
+    /// Letter in the marker's address, read back by [`parse_marker`].
     fn tag(self) -> char {
         match self {
             Kind::Prompt => 'p',
@@ -69,6 +71,7 @@ impl Kind {
     }
 }
 
+/// A marker and the cell it was last seen on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Marker {
     id: u64,
@@ -87,9 +90,12 @@ pub enum Phase {
     Done,
 }
 
+/// What is known about one prompt and its command, without its place on screen
+/// (that is [`Span`]).
 #[derive(Debug, Clone)]
 struct Block {
     id: u64,
+    /// The command line, known once it was entered.
     command: String,
     /// Command line the shell reported (`633;E`), preferred over the grid.
     reported: Option<String>,
@@ -108,6 +114,18 @@ struct Block {
     /// Where the cursor stood at `B`, i.e. where input begins: rows below the
     /// P marker and the column. Relative, so scrolling does not change it.
     input_at: Option<(i32, Column)>,
+}
+
+impl Block {
+    /// How long the command took, or has been running so far. `None` when its
+    /// start is not known.
+    fn duration(&self) -> Option<Duration> {
+        match (self.started, self.ended) {
+            (Some(start), Some(end)) => Some(end.saturating_duration_since(start)),
+            (Some(start), None) if self.phase == Phase::Running => Some(start.elapsed()),
+            _ => None,
+        }
+    }
 }
 
 /// The prompt the shell is showing right now.
@@ -154,14 +172,26 @@ pub struct Span {
     pub command: String,
 }
 
+impl Span {
+    /// Whether this is a command's block (not a waiting prompt) with grid line
+    /// `line` in it.
+    pub fn holds(&self, line: Line) -> bool {
+        self.phase != Phase::Prompt && self.top <= line && line <= self.end
+    }
+}
+
 /// Blocks of one terminal.
 #[derive(Debug, Default)]
 pub struct Blocks {
+    /// Oldest first.
     list: VecDeque<Block>,
+    /// Where the markers are, as of the last [`Self::sync`].
     markers: Vec<Marker>,
+    /// Id of the newest block.
     next_id: u64,
     /// Any OSC 133 / 633 mark arrived (the shell is integrated already).
     seen: bool,
+    /// Waiting for [`Self::take_finished`] and [`Self::take_properties`].
     finished: Vec<Finished>,
     properties: Vec<(String, String)>,
     /// A resize reflowed the grid: find every marker again.
@@ -181,6 +211,7 @@ pub struct Blocks {
     nested: bool,
 }
 
+/// Where the cursor is in the grid.
 fn cursor_point<T>(term: &Term<T>) -> Point {
     term.grid().cursor.point
 }
@@ -188,14 +219,21 @@ fn cursor_point<T>(term: &Term<T>) -> Point {
 /// A cell with content (not blank, not the second half of a wide char).
 fn written<T>(term: &Term<T>, p: Point) -> bool {
     let cell = &term.grid()[p];
-    !matches!(cell.c, ' ' | '\t' | '\0')
-        && !cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    !matches!(cell.c, ' ' | '\t' | '\0') && !is_spacer(cell.flags)
 }
 
+/// Whether `p` still exists. The history may have been cleared or the window
+/// made smaller since the point was stored.
 fn in_grid<T>(term: &Term<T>, p: Point) -> bool {
     p.line >= term.topmost_line() && p.line <= term.bottommost_line() && p.column.0 < term.columns()
+}
+
+/// The cell before `p` in reading order, not above row `top`.
+fn cell_before<T>(term: &Term<T>, p: Point, top: Line) -> Option<Point> {
+    if p.column.0 > 0 {
+        return Some(Point::new(p.line, p.column - 1));
+    }
+    (p.line > top).then(|| Point::new(p.line - 1, term.last_column()))
 }
 
 /// The last written cell before the cursor (the cursor's own cell when it
@@ -204,14 +242,7 @@ fn last_written<T>(term: &Term<T>, rows: i32, after: Option<Point>) -> Option<Po
     let cursor = term.grid().cursor.clone();
     let mut p = cursor.point;
     if !cursor.input_needs_wrap {
-        if p.column.0 == 0 {
-            if p.line <= term.topmost_line() {
-                return None;
-            }
-            p = Point::new(p.line - 1, term.last_column());
-        } else {
-            p.column -= 1;
-        }
+        p = cell_before(term, p, term.topmost_line())?;
     }
     let stop = (cursor.point.line - rows).max(term.topmost_line());
     loop {
@@ -221,17 +252,11 @@ fn last_written<T>(term: &Term<T>, rows: i32, after: Option<Point>) -> Option<Po
         if in_grid(term, p) && written(term, p) {
             return Some(p);
         }
-        if p.column.0 == 0 {
-            if p.line <= stop {
-                return None;
-            }
-            p = Point::new(p.line - 1, term.last_column());
-        } else {
-            p.column -= 1;
-        }
+        p = cell_before(term, p, stop)?;
     }
 }
 
+/// The marker on cell `p`: block id and kind.
 fn marker_at<T>(term: &Term<T>, p: Point) -> Option<(u64, Kind)> {
     if !in_grid(term, p) {
         return None;
@@ -239,7 +264,9 @@ fn marker_at<T>(term: &Term<T>, p: Point) -> Option<(u64, Kind)> {
     parse_marker(&term.grid()[p])
 }
 
-fn parse_marker(cell: &alacritty_terminal::term::cell::Cell) -> Option<(u64, Kind)> {
+/// The marker a cell carries. Nearly every cell of a grid has no `extra`, so
+/// looking through many of them mostly stops at the first line.
+fn parse_marker(cell: &Cell) -> Option<(u64, Kind)> {
     cell.extra.as_ref()?;
     let link = cell.hyperlink()?;
     if link.id() != LINK_ID {
@@ -321,6 +348,7 @@ impl Blocks {
         self.sync(term);
         match mark {
             Mark::PromptStart => {
+                // The running command is a shell that shows its own prompt.
                 if self.list.back().is_some_and(|b| b.phase == Phase::Running) {
                     self.nested = true;
                 }
@@ -370,6 +398,8 @@ impl Blocks {
         self.list.back_mut().expect("just ensured")
     }
 
+    /// `B`: the prompt is complete, input begins at the cursor. Marks the
+    /// prompt's last character and measures how far up the prompt reaches.
     fn command_start<T: EventListener>(&mut self, term: &mut Term<T>) {
         let id = self.prompt_block().id;
         // A prompt drawn again (completion list, resize) moves the marker.
@@ -384,19 +414,14 @@ impl Blocks {
         let lines = match self.prompt_block().prompt_start {
             // Valid while nothing scrolled between A and B.
             Some((a, h)) if h == hist && a.line <= p.line => {
-                let mut l = logical_start(term, p.line);
-                let mut n = 0;
-                while l > a.line {
-                    l = logical_start(term, l - 1);
-                    n += 1;
-                }
-                n
+                logical_lines_between(term, a.line, p.line)
             }
             _ => 0,
         };
         self.prompt_block().prompt_lines = lines;
     }
 
+    /// `C`: the command was entered, what follows is its output.
     fn output_start<T: EventListener>(&mut self, term: &mut Term<T>) {
         let Some(b) = self.list.back().filter(|b| b.phase == Phase::Prompt) else {
             return;
@@ -416,6 +441,8 @@ impl Blocks {
         self.start_running(id, text);
     }
 
+    /// Block `id` runs now. `text` is its command as read from the grid, used
+    /// when the shell did not report one.
     fn start_running(&mut self, id: u64, text: String) {
         if let Some(b) = self.list.iter_mut().find(|b| b.id == id) {
             b.command = b.reported.take().unwrap_or(text).trim().to_string();
@@ -424,6 +451,7 @@ impl Blocks {
         }
     }
 
+    /// `D`: the command ended with exit code `code`, if the shell says so.
     fn command_end<T: EventListener>(&mut self, code: Option<i32>, term: &mut Term<T>) {
         let Some(b) = self.list.back() else {
             return;
@@ -456,6 +484,8 @@ impl Blocks {
         b.phase = Phase::Done;
         b.exit = code;
         b.ended = Some(Instant::now());
+        // With a nonce only Rift's own snippet counts. Without one (a shell with
+        // marks of its own) at least a shell inside the shell is left out.
         let record = if self.nonce.is_some() {
             b.trusted
         } else {
@@ -491,6 +521,7 @@ impl Blocks {
         })
     }
 
+    /// Puts block `id`'s marker of this `kind` on cell `p`.
     fn mark<T>(&mut self, term: &mut Term<T>, id: u64, kind: Kind, p: Point) {
         let cell = &mut term.grid_mut()[p];
         // Never take over a real link (e.g. `ls --hyperlink`).
@@ -503,6 +534,7 @@ impl Blocks {
         self.markers.push(Marker { id, kind, point: p });
     }
 
+    /// Takes a marker off its cell, if it is still there.
     fn unmark<T>(&mut self, term: &mut Term<T>, id: u64, kind: Kind) {
         let Some(i) = self
             .markers
@@ -517,6 +549,8 @@ impl Blocks {
         }
     }
 
+    /// Cached place of a marker. Searched from the back, where the markers of
+    /// the newest block are.
     fn find(&self, id: u64, kind: Kind) -> Option<Point> {
         self.markers
             .iter()
@@ -544,7 +578,7 @@ impl Blocks {
             .iter()
             .rev()
             .take(2)
-            .find_map(|m| probe(term, m));
+            .find_map(|m| shift_of(term, m));
         let Some(shift) = shift else {
             // Cleared, overwritten or scrolled far: keep what is still in
             // place; the next `spans` scans (rate-limited).
@@ -560,7 +594,8 @@ impl Blocks {
         });
     }
 
-    /// Finds every marker in the grid (after a reflow).
+    /// Finds every marker in the grid (after a reflow). Reads every cell of the
+    /// history, which is why [`Self::spans`] limits how often it happens.
     fn scan<T>(&mut self, term: &Term<T>) {
         self.scans += 1;
         self.stale = false;
@@ -612,21 +647,17 @@ impl Blocks {
             .filter_map(|b| {
                 let p = *at.get(&(b.id, Kind::Prompt))?;
                 let c = at.get(&(b.id, Kind::Command)).copied();
-                let duration = match (b.started, b.ended) {
-                    (Some(s), Some(e)) => Some(e.saturating_duration_since(s)),
-                    (Some(s), None) if b.phase == Phase::Running => Some(s.elapsed()),
-                    _ => None,
-                };
                 Some((
                     Span {
                         id: b.id,
                         top: prompt_top(term, p.line, b.prompt_lines).max(top),
                         command_line: p.line,
+                        // Both need the next block, see below.
                         output: None,
                         end: p.line,
                         phase: b.phase,
                         exit: b.exit,
-                        duration,
+                        duration: b.duration(),
                         command: b.command.clone(),
                     },
                     c,
@@ -641,11 +672,12 @@ impl Blocks {
         out.into_iter()
             .zip(next_tops)
             .map(|((mut s, c), next)| {
+                // A block reaches down to the next one, the last one to the
+                // cursor. After a finished command the cursor's empty row
+                // already belongs to the prompt that comes next.
                 let last = match next {
                     Some(n) => n - 1,
-                    None if s.phase == Phase::Running => cursor.line,
-                    None if s.phase == Phase::Prompt => cursor.line,
-                    None if cursor.column.0 == 0 => cursor.line - 1,
+                    None if s.phase == Phase::Done && cursor.column.0 == 0 => cursor.line - 1,
                     None => cursor.line,
                 };
                 let cmd_end = c.map_or(s.command_line, |c| c.line);
@@ -659,34 +691,35 @@ impl Blocks {
     }
 }
 
-/// First row of the logical (unwrapped) line that row `line` belongs to.
-fn logical_start<T>(term: &Term<T>, mut line: Line) -> Line {
-    let top = term.topmost_line();
-    let last = term.last_column();
-    let grid = term.grid();
-    while line > top && grid[Line(line.0 - 1)][last].flags.contains(Flags::WRAPLINE) {
-        line -= 1;
+/// How many logical lines lie from row `from` down to the one `to` is on.
+fn logical_lines_between<T>(term: &Term<T>, from: Line, to: Line) -> u32 {
+    let mut line = logical_start(term, to, usize::MAX);
+    let mut n = 0;
+    while line > from {
+        line = logical_start(term, line - 1, usize::MAX);
+        n += 1;
     }
-    line
+    n
 }
 
 /// First row of a prompt `lines` logical lines above the one on `line`.
 fn prompt_top<T>(term: &Term<T>, line: Line, lines: u32) -> Line {
-    let mut l = logical_start(term, line);
+    let mut l = logical_start(term, line, usize::MAX);
     for _ in 0..lines {
         if l <= term.topmost_line() {
             break;
         }
-        l = logical_start(term, l - 1);
+        l = logical_start(term, l - 1, usize::MAX);
     }
     l
 }
 
-/// Moves of `m` since its cached place, if it is found in its column.
-fn probe<T>(term: &Term<T>, m: &Marker) -> Option<i32> {
+/// How many rows `m` moved up since its place was cached, if it is found in its
+/// column.
+fn shift_of<T>(term: &Term<T>, m: &Marker) -> Option<i32> {
     let top = term.topmost_line();
     let mut line = m.point.line.min(term.bottommost_line());
-    let stop = (m.point.line - PROBE_ROWS).max(top);
+    let stop = (m.point.line - SHIFT_ROWS).max(top);
     while line >= stop {
         if marker_at(term, Point::new(line, m.point.column)) == Some((m.id, m.kind)) {
             return Some((m.point.line - line).0);
@@ -698,14 +731,7 @@ fn probe<T>(term: &Term<T>, m: &Marker) -> Option<i32> {
 
 /// The last written cell of the logical line `p` is on, after `p`.
 fn line_end<T>(term: &Term<T>, p: Point) -> Option<Point> {
-    let mut line = p.line;
-    while line < term.bottommost_line()
-        && term.grid()[line][term.last_column()]
-            .flags
-            .contains(Flags::WRAPLINE)
-    {
-        line += 1;
-    }
+    let line = logical_end(term, p.line, usize::MAX);
     let mut q = Point::new(line, term.last_column());
     while q > p {
         if written(term, q) {
@@ -789,7 +815,10 @@ impl TermCore {
     /// out.
     pub fn before_cursor(&self) -> String {
         let cursor = cursor_point(&self.term);
-        let start = Point::new(logical_start(&self.term, cursor.line), Column(0));
+        let start = Point::new(
+            logical_start(&self.term, cursor.line, usize::MAX),
+            Column(0),
+        );
         if cursor <= start {
             return String::new();
         }

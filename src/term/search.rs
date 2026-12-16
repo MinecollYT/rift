@@ -12,7 +12,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{BuildError, RegexIter};
 pub use alacritty_terminal::term::search::{Match, RegexSearch};
 
-use super::core::TermCore;
+use super::core::{TermCore, logical_end, logical_start};
 use crate::model::SearchDirection;
 
 /// Most matches one search collects; the count then shows "n+".
@@ -90,6 +90,7 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// A scan for `regex` that has not read anything yet.
     pub fn new(regex: RegexSearch) -> Self {
         Self {
             regex,
@@ -99,6 +100,7 @@ impl Scan {
         }
     }
 
+    /// Whether everything was scanned.
     pub fn done(&self) -> bool {
         self.pos == Pos::Done
     }
@@ -131,8 +133,10 @@ impl Scan {
             self.pos = Pos::Done;
             return true;
         }
+        // A chunk begins at the start of a logical line, so its upper edge cuts
+        // no match in two. The next chunk ends right above it.
         let first = Line(bottom.0 - (CHUNK_LINES as i32 - 1)).max(top);
-        let first = t.logical_start(first, MAX_WRAP_EXTEND);
+        let first = logical_start(term, first, MAX_WRAP_EXTEND);
         let start = Point::new(first, Column(0));
         let end = Point::new(bottom, term.last_column());
         let from = out.len();
@@ -270,45 +274,6 @@ pub fn step_index(current: Option<usize>, len: usize, older: bool) -> Option<usi
 }
 
 impl TermCore {
-    /// First line of the wrapped line `line` belongs to, at most `max`
-    /// lines up.
-    fn logical_start(&self, mut line: Line, max: usize) -> Line {
-        let term = &self.term;
-        let (top, last) = (term.topmost_line(), term.last_column());
-        for _ in 0..max {
-            if line <= top {
-                break;
-            }
-            let above = Line(line.0 - 1);
-            if !term.grid()[Point::new(above, last)]
-                .flags
-                .contains(Flags::WRAPLINE)
-            {
-                break;
-            }
-            line = above;
-        }
-        line
-    }
-
-    /// Last line of the wrapped line `line` belongs to, at most `max` lines
-    /// down.
-    fn logical_end(&self, mut line: Line, max: usize) -> Line {
-        let term = &self.term;
-        let (bottom, last) = (term.bottommost_line(), term.last_column());
-        for _ in 0..max {
-            if line >= bottom
-                || !term.grid()[Point::new(line, last)]
-                    .flags
-                    .contains(Flags::WRAPLINE)
-            {
-                break;
-            }
-            line = Line(line.0 + 1);
-        }
-        line
-    }
-
     /// Whether `m` still lies inside the grid (scrollback may have been
     /// cleared or the terminal resized since it was found).
     pub fn match_in_grid(&self, m: &Match) -> bool {
@@ -327,9 +292,10 @@ impl TermCore {
         let term = &self.term;
         let top = Line(-(self.display_offset() as i32));
         let bottom = Line(top.0 + term.screen_lines() as i32 - 1);
-        let start = Point::new(self.logical_start(top, MAX_WRAP_EXTEND), Column(0));
+        // A match may begin above the view or end below it.
+        let start = Point::new(logical_start(term, top, MAX_WRAP_EXTEND), Column(0));
         let end = Point::new(
-            self.logical_end(bottom, MAX_WRAP_EXTEND),
+            logical_end(term, bottom, MAX_WRAP_EXTEND),
             term.last_column(),
         );
         RegexIter::new(start, end, Direction::Right, term, regex)
@@ -354,6 +320,7 @@ impl TermCore {
         }
         let rows = self.term.screen_lines() as i32;
         let offset = self.display_offset() as i32;
+        // The view shows the lines `-offset` to `rows - offset - 1`.
         let (first, last) = (m.start().line.0, m.end().line.0);
         if first >= -offset && last < rows - offset {
             return;

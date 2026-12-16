@@ -23,8 +23,13 @@ use super::{history, input};
 /// Somebody who presses it earlier cannot have read it, and means completion.
 const READ_TIME: Duration = Duration::from_millis(250);
 
+/// With room for fewer letters than this a correction says nothing and is not
+/// shown.
+const MIN_TEXT: f32 = 8.;
+
 /// How far the current correction is.
 enum Stage {
+    /// Nothing to offer.
     None,
     /// The block with this id failed, a correction is being looked for.
     Looking(u64),
@@ -49,6 +54,7 @@ pub struct Correction {
 }
 
 impl Correction {
+    /// Nothing offered yet. `enabled` is the setting.
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
@@ -169,7 +175,11 @@ impl Correction {
 
 /// The part of `new` that differs from `old`, in whole words, as a byte range
 /// of `new`. Empty when words were only left out.
+///
+/// Leaves out the words both lines share at the start, then those at the end.
+/// What remains of `new` in between is the change.
 pub fn changed(old: &str, new: &str) -> std::ops::Range<usize> {
+    // Byte range of every word.
     let words = |s: &str| -> Vec<(usize, usize)> {
         s.split_whitespace()
             .map(|w| {
@@ -180,6 +190,7 @@ pub fn changed(old: &str, new: &str) -> std::ops::Range<usize> {
     };
     let (a, b) = (words(old), words(new));
     let same = |i: usize, j: usize| old[a[i].0..a[i].1] == new[b[j].0..b[j].1];
+    // The shorter line limits both, so no word counts twice.
     let most = a.len().min(b.len());
     let head = (0..most).take_while(|&i| same(i, i)).count();
     let tail = (0..most - head)
@@ -228,7 +239,7 @@ pub fn place(
     };
     // A pane too narrow for even a few letters shows nothing.
     let room = (cols - extra).floor();
-    if room < 8. {
+    if room < MIN_TEXT {
         return None;
     }
     let text = text.min(room as usize);

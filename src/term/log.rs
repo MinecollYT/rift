@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +27,10 @@ const QUEUE: usize = 1024;
 const IDLE_FLUSH: Duration = Duration::from_secs(1);
 /// Longest connection name part of a file name (characters).
 const MAX_NAME: usize = 64;
+/// Logs of the same connection started in the same second, before giving up.
+const MAX_SAME_STEM: u32 = 999;
+/// Bytes collected before they go to the disk.
+const WRITE_BUFFER: usize = 64 * 1024;
 
 /// Local date and time (from `platform::local_time`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,7 @@ pub fn sanitize_name(name: &str) -> String {
     if trimmed.is_empty() {
         return "session".into();
     }
+    // Windows looks at the part before the first dot only: `NUL.txt` is NUL.
     let stem = trimmed.split('.').next().unwrap_or_default().trim_end();
     let reserved = matches!(
         stem.to_ascii_uppercase().as_str(),
@@ -148,7 +153,7 @@ impl Stripper {
 
 /// Creates `<stem>.log` in `dir`, or `<stem>_2.log`, ... if it exists.
 fn create_unique(dir: &Path, stem: &str) -> io::Result<(File, PathBuf)> {
-    for n in 1..=999u32 {
+    for n in 1..=MAX_SAME_STEM {
         let name = if n == 1 {
             format!("{stem}.log")
         } else {
@@ -167,10 +172,41 @@ fn create_unique(dir: &Path, stem: &str) -> io::Result<(File, PathBuf)> {
     ))
 }
 
+/// The writer's loop: writes what arrives until the log is dropped. `lost`
+/// counts bytes that did not fit into the queue.
+fn write_chunks(
+    file: File,
+    format: LogFormat,
+    rx: &Receiver<Vec<u8>>,
+    lost: &AtomicU64,
+) -> io::Result<()> {
+    let mut out = BufWriter::with_capacity(WRITE_BUFFER, file);
+    let mut strip = (format == LogFormat::Plain).then(Stripper::default);
+    loop {
+        match rx.recv_timeout(IDLE_FLUSH) {
+            Ok(chunk) => {
+                let n = lost.swap(0, Ordering::Relaxed);
+                if n > 0 {
+                    write!(out, "\r\n[rift: {n} bytes not logged]\r\n")?;
+                }
+                match strip.as_mut() {
+                    Some(s) => out.write_all(s.feed(&chunk))?,
+                    None => out.write_all(&chunk)?,
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => out.flush()?,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out.flush()
+}
+
 /// A running session log. Dropping it closes the file (the writer drains
 /// what is queued, flushes and ends on its own; nothing waits for it).
 pub struct SessionLog {
+    /// Output on its way to the writer.
     tx: SyncSender<Vec<u8>>,
+    /// Bytes that did not fit into the queue since the last note in the file.
     dropped: Arc<AtomicU64>,
     /// The log file, once the writer has created it.
     path: Arc<OnceLock<PathBuf>>,
@@ -193,33 +229,14 @@ impl SessionLog {
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
-        let lost = dropped.clone();
         let path = Arc::new(OnceLock::new());
-        let created = path.clone();
         let stem = file_stem(name, &time);
+        let (lost, created) = (dropped.clone(), path.clone());
         let run = move || -> io::Result<()> {
             fs::create_dir_all(&dir)?;
             let (file, file_path) = create_unique(&dir, &stem)?;
             let _ = created.set(file_path);
-            let mut out = BufWriter::with_capacity(64 * 1024, file);
-            let mut strip = (format == LogFormat::Plain).then(Stripper::default);
-            loop {
-                match rx.recv_timeout(IDLE_FLUSH) {
-                    Ok(chunk) => {
-                        let n = lost.swap(0, Ordering::Relaxed);
-                        if n > 0 {
-                            write!(out, "\r\n[rift: {n} bytes not logged]\r\n")?;
-                        }
-                        match strip.as_mut() {
-                            Some(s) => out.write_all(s.feed(&chunk))?,
-                            None => out.write_all(&chunk)?,
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => out.flush()?,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            out.flush()
+            write_chunks(file, format, &rx, &lost)
         };
         let writer = std::thread::Builder::new()
             .name("rift-session-log".into())

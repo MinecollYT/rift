@@ -1,4 +1,10 @@
-//! Wraps `alacritty_terminal::Term` plus its VT parser.
+//! One session's terminal: `alacritty_terminal`'s screen and scrollback plus its
+//! VT parser. This is the only place where output goes in ([`TermCore::feed`]).
+//! What the parser does not handle itself, i.e. OSC 7 and the shell integration
+//! marks, is picked out of the same bytes on the way.
+//!
+//! Other modules of `term` add their part of `TermCore` next to their own code:
+//! `blocks`, `search` and `snapshot` each have an `impl TermCore`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,15 +12,19 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{
     Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode, viewport_to_point,
 };
 use alacritty_terminal::vte::ansi::Processor;
-#[cfg(test)]
-use alacritty_terminal::{index::Line, term::cell::Flags};
+
+use super::blocks::Blocks;
+use super::osc7::{self, CwdSignal};
+use super::osc133::{self, Mark};
+use crate::shell_integration::{READY, ready_token};
 
 /// Collects replies the terminal wants to send back to the remote side
 /// (device attribute and cursor position queries, ...) and rings of the bell.
@@ -55,11 +65,13 @@ pub struct TermCore {
     /// Bumped whenever the grid content may have moved (output, resize).
     generation: u64,
     /// Watches the output for OSC 7 (current folder, see `osc7`).
-    osc7: super::osc7::Scanner,
-    cwd: super::osc7::CwdSignal,
+    osc7: osc7::Scanner,
+    /// The folder it reported last.
+    cwd: CwdSignal,
     /// Watches the output for shell integration marks (OSC 133 / 633).
-    osc133: super::osc133::Scanner,
-    pub(super) blocks: super::blocks::Blocks,
+    osc133: osc133::Scanner,
+    /// The command blocks made from those marks.
+    pub(super) blocks: Blocks,
     /// Rows of an injected integration line to wipe when the shell reports
     /// it is ready (see `shell_integration`), and the probe token that
     /// report must carry. Never logged.
@@ -74,7 +86,49 @@ fn size(cols: u16, rows: u16) -> TermSize {
     )
 }
 
+/// Second cell of a wide character, or the filler at the end of a row that was
+/// too short for one. Neither holds a character of its own.
+#[inline]
+pub(super) fn is_spacer(flags: Flags) -> bool {
+    flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+}
+
+/// Whether row `line` goes on in the next row. alacritty flags the last cell of
+/// a row that was wrapped.
+fn wraps<T>(term: &Term<T>, line: Line) -> bool {
+    term.grid()[line][term.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE)
+}
+
+/// First row of the logical (unwrapped) line that row `line` belongs to, at most
+/// `max` rows up.
+pub(super) fn logical_start<T>(term: &Term<T>, mut line: Line, max: usize) -> Line {
+    let top = term.topmost_line();
+    for _ in 0..max {
+        if line <= top || !wraps(term, line - 1) {
+            break;
+        }
+        line -= 1;
+    }
+    line
+}
+
+/// Last row of the logical line that row `line` belongs to, at most `max` rows
+/// down.
+pub(super) fn logical_end<T>(term: &Term<T>, mut line: Line, max: usize) -> Line {
+    let bottom = term.bottommost_line();
+    for _ in 0..max {
+        if line >= bottom || !wraps(term, line) {
+            break;
+        }
+        line += 1;
+    }
+    line
+}
+
 impl TermCore {
+    /// An empty terminal that keeps up to `scrollback` lines of history.
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
         let config = Config {
             scrolling_history: scrollback,
@@ -87,41 +141,30 @@ impl TermCore {
             parser: Processor::new(),
             replies,
             generation: 0,
-            osc7: super::osc7::Scanner::default(),
-            cwd: super::osc7::CwdSignal::default(),
-            osc133: super::osc133::Scanner::default(),
-            blocks: super::blocks::Blocks::default(),
+            osc7: osc7::Scanner::default(),
+            cwd: CwdSignal::default(),
+            osc133: osc133::Scanner::default(),
+            blocks: Blocks::default(),
             erase_on_ready: None,
         }
     }
 
     /// Feeds raw bytes from the remote side through the VT parser.
+    ///
+    /// A shell mark says something about the cell the cursor is on at that very
+    /// moment, so the chunk is parsed in pieces that end right behind a mark.
     pub fn feed(&mut self, bytes: &[u8]) {
         let marks = self.osc133.feed(bytes);
         let mut done = 0;
         for found in marks {
-            // Parse up to the mark, so the cursor is where the shell put it.
             self.parser.advance(&mut self.term, &bytes[done..found.end]);
             done = found.end;
             // A synchronized update would hold that output back; draw it
             // now so the mark lands on the right cell.
-            if self.parser.sync_timeout().sync_timeout().is_some() {
+            if self.sync_deadline().is_some() {
                 self.parser.stop_sync(&mut self.term);
             }
-            if let super::osc133::Mark::Property(key, value) = &found.mark
-                && key == crate::shell_integration::READY
-                && let Some((rows, token)) = &self.erase_on_ready
-                && crate::shell_integration::ready_token(value) == Some(token.as_str())
-            {
-                // Only the probe's own report: a `RiftReady` printed by the
-                // server (or `cat` of a file) must not wipe anything.
-                let rows = *rows;
-                self.erase_on_ready = None;
-                // Wipe the echoed setup line locally (the prompt it was
-                // typed at goes too; the shell draws a new one).
-                let wipe = format!("\r\x1b[{rows}A\x1b[J");
-                self.parser.advance(&mut self.term, wipe.as_bytes());
-            }
+            self.wipe_probe_echo(&found.mark);
             self.blocks.on_mark(found.mark, &mut self.term);
         }
         self.parser.advance(&mut self.term, &bytes[done..]);
@@ -133,9 +176,29 @@ impl TermCore {
         }
     }
 
+    /// Removes the echo of the probe line once its report arrives (see
+    /// [`Self::arm_erase`]). Only the probe's own report counts: a `RiftReady`
+    /// printed by the server (or `cat` of a file) must not wipe anything.
+    fn wipe_probe_echo(&mut self, mark: &Mark) {
+        let Mark::Property(key, value) = mark else {
+            return;
+        };
+        let Some((rows, token)) = &self.erase_on_ready else {
+            return;
+        };
+        if key != READY || ready_token(value) != Some(token.as_str()) {
+            return;
+        }
+        // Up to the first row of the echo, then clear to the end of the screen.
+        // The prompt it was typed at goes too; the shell draws a new one.
+        let wipe = format!("\r\x1b[{rows}A\x1b[J");
+        self.erase_on_ready = None;
+        self.parser.advance(&mut self.term, wipe.as_bytes());
+    }
+
     /// Folder last reported by the shell through OSC 7. Shared so the file
     /// panel can read it without locking the terminal.
-    pub fn cwd_signal(&self) -> super::osc7::CwdSignal {
+    pub fn cwd_signal(&self) -> CwdSignal {
         self.cwd.clone()
     }
 
@@ -153,12 +216,14 @@ impl TermCore {
         self.parser.sync_timeout().sync_timeout()
     }
 
-    /// Applies the output of an open synchronized update now.
+    /// Applies the output of an open synchronized update now, without its end.
     pub fn end_sync(&mut self) {
         self.parser.stop_sync(&mut self.term);
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Changes the size of the screen. Lines wrap anew, so every grid position
+    /// seen before is void.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(size(cols, rows));
         self.blocks.resized();
@@ -197,10 +262,7 @@ impl TermCore {
                 let line = Line(row as i32 - grid.display_offset() as i32);
                 let mut text: String = (0..grid.columns())
                     .map(|col| &grid[Point::new(line, Column(col))])
-                    .filter(|c| {
-                        !c.flags
-                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                    })
+                    .filter(|c| !is_spacer(c.flags))
                     .map(|c| c.c)
                     .collect();
                 text.truncate(text.trim_end().len());
@@ -261,7 +323,8 @@ impl TermCore {
     }
 
     /// Starts a mouse selection at a visible cell. `right_half` is true when
-    /// the pointer is on the right half of the cell.
+    /// the pointer is on the right half of the cell: the selection then begins
+    /// behind that cell.
     pub fn start_selection(&mut self, col: usize, row: usize, right_half: bool, kind: SelectKind) {
         let ty = match kind {
             SelectKind::Cell => SelectionType::Simple,
@@ -281,6 +344,7 @@ impl TermCore {
         }
     }
 
+    /// Drops the selection.
     pub fn clear_selection(&mut self) {
         self.term.selection = None;
     }
@@ -290,6 +354,7 @@ impl TermCore {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// The shell wants pasted text in markers, see `input::paste_bytes`.
     pub fn bracketed_paste(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
@@ -301,10 +366,7 @@ impl TermCore {
         let mut out = Vec::new();
         for col in 0..grid.columns() {
             let cell = &grid[Point::new(Line(line), Column(col))];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if is_spacer(cell.flags) {
                 continue;
             }
             let width = if cell.flags.contains(Flags::WIDE_CHAR) {

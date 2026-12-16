@@ -38,6 +38,7 @@ pub enum Shell {
 }
 
 impl Shell {
+    /// In the order the probe reports their versions.
     pub const ALL: [Shell; 3] = [Shell::Bash, Shell::Zsh, Shell::Fish];
 
     /// The shell of a login shell path (`/bin/bash`, `/usr/bin/zsh`).
@@ -70,6 +71,7 @@ impl Shell {
         }
     }
 
+    /// The shell's own name, as its program is called.
     pub fn name(self) -> &'static str {
         match self {
             Shell::Bash => "bash",
@@ -113,16 +115,19 @@ impl Shell {
     /// when bash or zsh start another shell. `token` comes back first in the
     /// report; only an alphanumeric one is put into the line.
     fn probe_line(self, token: &str) -> String {
-        assert!(
-            !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric()),
-            "probe token must be alphanumeric"
-        );
+        assert!(is_plain(token), "probe token must be alphanumeric");
         let (head, tail) = match self {
             Shell::Bash | Shell::Zsh => PROBE_POSIX,
             Shell::Fish => PROBE_FISH,
         };
         format!("{head}{token}{tail}")
     }
+}
+
+/// Whether `value` may go into a line Rift types: alphanumeric, so every shell
+/// reads it as one word. All the rest of such a line is constant.
+fn is_plain(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Probe for bash and zsh (and any POSIX shell they hand over to), split
@@ -200,7 +205,7 @@ pub fn answer(payload: &str, nonce: &str) -> String {
     let Some(shell) = Shell::from_ready(payload) else {
         return "\n".to_string();
     };
-    if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if !is_plain(nonce) {
         return shell.inject_line();
     }
     let set = match shell {
@@ -215,6 +220,19 @@ pub fn new_nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+// The snippets. What bash, zsh and fish have in common:
+//
+// - A and B go around the prompt, C is sent when a command was entered and D
+//   with the exit code when it ended. OSC 7 reports the folder, and
+//   `633;P;RiftNonce` shows that the next prompt comes from this snippet.
+// - The exit code is saved first and handed on, so the user's own prompt still
+//   shows the code of the command.
+// - They are typed as one line (`Shell::inject_line`), and a terminal in line
+//   mode takes 4095 bytes at most.
+
+/// bash: `PROMPT_COMMAND` (a string, or an array since 5.1) for D and the prompt,
+/// `PS0` (since 4.4) for C. `PS1` is checked at every prompt, because themes set
+/// it anew. The command line is not reported, Rift reads it from the screen.
 const BASH: &str = r#"if [ -z "${__rift_si-}" ]; then
 __rift_si=1;
 __rift_prompt() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$PWD" "${__rift_nonce-}"; return $s; };
@@ -223,6 +241,9 @@ if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMP
 PS0="${PS0-}"'\033]133;C\007';
 fi"#;
 
+/// zsh: `precmd` and `preexec` hooks. `__rift_esc` escapes the command line for
+/// `633;E` the way VS Code does (`osc133::decode_command` is the other side).
+/// `__rift_run` keeps an empty line from reporting an end.
 const ZSH: &str = r#"if [[ -z "${__rift_si-}" ]]; then
 __rift_si=1;
 __rift_esc() { local s="${1//\\/\\\\}"; s="${s//;/\\x3b}"; s="${s//$'\n'/\\x0a}"; s="${s//$'\e'/\\x1b}"; s="${s//$'\a'/\\x07}"; print -rn -- "$s"; };
@@ -233,6 +254,8 @@ precmd_functions=(__rift_precmd ${precmd_functions[@]} __rift_ps1);
 preexec_functions+=(__rift_preexec);
 fi"#;
 
+/// fish: its events for C and D, and a wrapper around `fish_prompt`.
+/// `__rift_st` gives `$status` back its value before the user's prompt runs.
 const FISH: &str = r#"if not set -q __rift_si
 set -g __rift_si 1
 function __rift_st; return $argv[1]; end
@@ -275,6 +298,7 @@ pub const POWERSHELL: &str = r#"if (-not $global:__rift_si) {
 }"#;
 
 /// Arguments that start PowerShell with the integration (after `-NoLogo`).
+/// `-EncodedCommand` takes Base64 of UTF-16, which avoids all quoting.
 pub fn powershell_args() -> Vec<String> {
     use base64::Engine as _;
     let utf16: Vec<u8> = POWERSHELL

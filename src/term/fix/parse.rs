@@ -6,6 +6,7 @@
 /// One word of the line.
 #[derive(Clone)]
 pub struct Word {
+    /// Byte range in the line, quotes included.
     pub start: usize,
     pub end: usize,
     /// The word without its quotes and escapes.
@@ -18,12 +19,14 @@ pub struct Word {
 /// A simple command: everything between two operators.
 #[derive(Clone)]
 pub struct Part {
+    /// Never empty. Redirections and their targets are left out.
     pub words: Vec<Word>,
     /// The command itself, after assignments and `sudo`, `time` and the like.
     pub cmd: usize,
     /// Index of `sudo` or `doas`.
     pub sudo: Option<usize>,
-    /// Target of `>` or `>>` (`true`), and where the operator starts.
+    /// Standard output into a file: where the operator starts, the target, and
+    /// whether it appends (`>>`).
     pub redirect: Option<(usize, Word, bool)>,
     /// Number of redirections of any kind.
     pub redirects: usize,
@@ -37,6 +40,9 @@ pub struct Part {
 /// command position is refused.
 const KEYWORDS: &str =
     " if then else elif fi for while until do done case esac function select [[ { } ! ";
+
+/// Operators, the longer ones first. `(` is here because it is refused.
+const OPERATORS: &[&str] = &["&&", "||", "|&", "&>>", "&>", ";", "|", "&", ">", "<", "("];
 
 /// `NAME=value` in front of a command.
 fn is_assignment(word: &str) -> bool {
@@ -125,7 +131,8 @@ pub fn parse(line: &str, windows: bool) -> Option<Vec<Part>> {
     let mut words: Vec<Word> = Vec::new();
     let mut redirect = None;
     let mut redirects = 0;
-    // The next word is the target of this redirection (start, append, keep).
+    // The next word is the target of this redirection: where it starts, whether
+    // it appends, and whether it is the standard output, which rules care about.
     let mut target: Option<(usize, bool, bool)> = None;
     let (mut piped, mut after_or) = (false, false);
     let mut i = 0;
@@ -137,11 +144,13 @@ pub fn parse(line: &str, windows: bool) -> Option<Vec<Part>> {
             ""
         } else {
             let rest = &line[i..];
-            ["&&", "||", "|&", "&>>", "&>", ";", "|", "&", ">", "<", "("]
-                .into_iter()
+            OPERATORS
+                .iter()
+                .copied()
                 .find(|op| rest.starts_with(op))
                 .unwrap_or("word")
         };
+        // "" is the end of the line, "word" anything that is no operator.
         match op {
             "(" => return None,
             ">" | "<" | "&>" | "&>>" => {
@@ -178,6 +187,7 @@ pub fn parse(line: &str, windows: bool) -> Option<Vec<Part>> {
                     None => words.push(word),
                 }
             }
+            // An operator between commands, or the end: this part is complete.
             _ => {
                 if target.is_some() {
                     return None;

@@ -5,6 +5,7 @@
 //! When it shows is decided in `crate::term::correction`. This part looks the
 //! correction up in the background, asks the terminal for the prompt and draws.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use gpui::{
@@ -15,7 +16,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon, IconName, StyledExt as _};
 use rust_i18n::t;
 
-use super::TerminalView;
+use super::{PAD_X, PAD_Y, TerminalView};
 use crate::local::ShellId;
 use crate::term::blocks::{Finished, OpenPrompt};
 use crate::term::correction::{changed, place};
@@ -27,9 +28,6 @@ use crate::ui::{menu, style};
 const OUTPUT_ROWS: i32 = 400;
 /// Characters per line in the tooltip with the whole command.
 const TIP_WIDTH: usize = 80;
-/// The terminal's padding (`px_2`, `py_1p5`), where the grid begins.
-const PAD_X: f32 = 8.;
-const PAD_Y: f32 = 6.;
 /// Distance from the cursor.
 const GAP: f32 = 10.;
 /// Width around the text: borders and padding, and the same for the key cap.
@@ -38,6 +36,9 @@ const FRAME: f32 = 34.;
 const WARNING: f32 = 20.;
 /// Average width of a letter in the key cap.
 const CAP_LETTER: f32 = 7.;
+/// Contrast of the text with its background (WCAG AA), and of the border.
+const TEXT_CONTRAST: f32 = 4.5;
+const BORDER_CONTRAST: f32 = 3.;
 
 /// `text` in lines of at most [`TIP_WIDTH`] characters.
 fn wrapped(text: &str) -> String {
@@ -47,6 +48,34 @@ fn wrapped(text: &str) -> String {
         .map(|c| c.iter().collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The start of `command` that fits into `cells`, with an ellipsis if that is not
+/// all of it, and `mark` cut the same way.
+fn fitted(command: &str, mark: Range<usize>, cells: usize) -> (String, Range<usize>) {
+    if cells >= command.chars().count() {
+        return (command.to_string(), mark);
+    }
+    // One cell is for the ellipsis.
+    let cut = command.char_indices().nth(cells - 1);
+    let end = cut.map_or(command.len(), |(i, _)| i);
+    let shown = format!("{}\u{2026}", &command[..end]);
+    (shown, mark.start.min(end)..mark.end.min(end))
+}
+
+/// The tooltip has what does not fit: the warning, the whole command if it is
+/// `cut`, and what the keys do. `tab` is the label of the Tab key.
+fn tooltip(fix: &fix::Fix, cut: bool, tab: &str) -> String {
+    let mut tip = Vec::new();
+    if fix.risky {
+        tip.push(t!("shell.fix.risky").to_string());
+    }
+    if cut {
+        tip.push(wrapped(&fix.command));
+    }
+    let esc = menu::binding_label("escape");
+    tip.push(t!("shell.fix.keys", tab = tab, esc = esc).to_string());
+    tip.join("\n")
 }
 
 impl TerminalView {
@@ -96,7 +125,8 @@ impl TerminalView {
         }));
     }
 
-    /// The shell's open prompt, if the view is at it.
+    /// The shell's open prompt, if the view is at it. Scrolled back nobody sees
+    /// the correction, so no key may take it.
     fn prompt_in_view(&self) -> Option<OpenPrompt> {
         let mut t = self.term.ui();
         (t.display_offset() == 0).then(|| t.open_prompt()).flatten()
@@ -140,6 +170,7 @@ impl TerminalView {
         self.type_correction(typed, cx);
     }
 
+    /// Types an accepted correction. False when there was none after all.
     fn type_correction(&mut self, bytes: Option<Vec<u8>>, cx: &mut Context<Self>) -> bool {
         match bytes {
             Some(bytes) => {
@@ -157,6 +188,7 @@ impl TerminalView {
         }
         let g = self.geometry.get()?;
         let prompt = self.prompt_in_view()?;
+        // The failed command is the block right before the prompt.
         let old = self.shell.spans.iter().find(|s| s.id + 1 == prompt.id);
         let old = old.map(|s| s.command.clone()).unwrap_or_default();
         let fix = self
@@ -179,44 +211,18 @@ impl TerminalView {
             px(around) / g.cell_w,
             px(GAP) / g.cell_w,
         )?;
-        let mark = changed(&old, &fix.command);
-        let (text, mark) = if at.text < length {
-            // Cut at the end, with the mark inside what is left.
-            let cut = fix.command.char_indices().nth(at.text - 1);
-            let end = cut.map_or(fix.command.len(), |(i, _)| i);
-            let shown = format!("{}\u{2026}", &fix.command[..end]);
-            (shown, mark.start.min(end)..mark.end.min(end))
-        } else {
-            (fix.command.clone(), mark)
-        };
-
-        // The tooltip has what does not fit: the warning, the whole command and
-        // what the keys do.
-        let mut tip = Vec::new();
-        if fix.risky {
-            tip.push(t!("shell.fix.risky").to_string());
-        }
-        if at.text < length {
-            tip.push(wrapped(&fix.command));
-        }
-        tip.push(
-            t!(
-                "shell.fix.keys",
-                tab = cap.clone(),
-                esc = menu::binding_label("escape")
-            )
-            .to_string(),
-        );
+        let (text, mark) = fitted(&fix.command, changed(&old, &fix.command), at.text);
+        let tip = tooltip(&fix, at.text < length, &cap);
 
         let theme = cx.theme();
         let bg = Hsla {
             a: 1.,
             ..theme.popover
         };
-        let accent = style::with_contrast(theme.primary, bg, 4.5);
-        let warning = style::with_contrast(theme.warning, bg, 4.5);
-        let muted = style::with_contrast(theme.muted_foreground, bg, 4.5);
-        let border = style::with_contrast(theme.border, bg, 3.);
+        let accent = style::with_contrast(theme.primary, bg, TEXT_CONTRAST);
+        let warning = style::with_contrast(theme.warning, bg, TEXT_CONTRAST);
+        let muted = style::with_contrast(theme.muted_foreground, bg, TEXT_CONTRAST);
+        let border = style::with_contrast(theme.border, bg, BORDER_CONTRAST);
         let marked = HighlightStyle {
             color: Some(accent),
             ..Default::default()
@@ -269,7 +275,7 @@ impl TerminalView {
                         .text_color(muted)
                         .child(cap),
                 )
-                .tooltip(menu::tip(tip.join("\n")))
+                .tooltip(menu::tip(tip))
                 // Not a click into the grid below, which would select text.
                 .on_mouse_down(
                     MouseButton::Left,

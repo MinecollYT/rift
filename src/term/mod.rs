@@ -1,5 +1,14 @@
-//! Terminal glue: `alacritty_terminal` state, keyboard input mapping and
-//! clipboard behaviour. The GPUI renderer builds on top of this.
+//! Everything about the terminal of a tab.
+//!
+//! - `core`: one session's screen and scrollback (`alacritty_terminal`) with its
+//!   VT parser. `snapshot` turns it into what one frame draws, `highlight` adds
+//!   the colors of the highlighting rules, `search` finds text in it.
+//! - `osc7`, `osc133`: read the shell's reports from the output (current folder,
+//!   command marks). `blocks` builds command blocks from the marks.
+//! - `setup`: installs the shell integration after login. `history`, `fix` and
+//!   `correction` use the commands that were seen that way.
+//! - `input`: keys and clipboard to bytes. `log`: the session log file.
+//! - `view`: the GPUI view that connects all of this with a session.
 
 pub mod blocks;
 pub mod core;
@@ -15,3 +24,13 @@ pub mod search;
 pub mod setup;
 pub mod snapshot;
 pub mod view;
+
+// Control characters that begin, end or abort an escape sequence, for the two
+// OSC scanners.
+/// Ends an OSC (the short form of `ESC \`).
+const BEL: u8 = 0x07;
+/// CAN and SUB abort a sequence, whatever state it is in.
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+/// Begins every sequence, and the terminator `ESC \`.
+const ESC: u8 = 0x1b;

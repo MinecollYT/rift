@@ -12,9 +12,14 @@
 //! Everything here is untrusted server output: the payload is capped and the
 //! command text loses its control characters.
 
+use super::{BEL, CAN, ESC, SUB};
+
 /// Longest OSC payload looked at; longer ones are dropped. Room for a long
 /// command line in `633;E`.
 const MAX_PAYLOAD: usize = 8192;
+/// What the payload of a mark begins with: FinalTerm's number and VS Code's.
+const FINALTERM: &[u8] = b"133;";
+const VSCODE: &[u8] = b"633;";
 
 /// One semantic mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,7 @@ pub struct Found {
     pub mark: Mark,
 }
 
+/// Where the scanner is in the byte stream. The same steps as in `osc7`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum State {
     #[default]
@@ -54,7 +60,9 @@ enum State {
 #[derive(Debug, Default)]
 pub struct Scanner {
     state: State,
+    /// Payload so far.
     buf: Vec<u8>,
+    /// The payload is too long or no mark, and is dropped at its end.
     overflow: bool,
 }
 
@@ -64,17 +72,17 @@ impl Scanner {
         let mut found = Vec::new();
         for (i, &b) in bytes.iter().enumerate() {
             self.state = match (self.state, b) {
-                (State::Ground, 0x1b) => State::Esc,
+                (State::Ground, ESC) => State::Esc,
                 (State::Ground, _) => State::Ground,
                 (State::Esc, b']') => self.start(),
-                (State::Esc, 0x1b) => State::Esc,
+                (State::Esc, ESC) => State::Esc,
                 (State::Esc, _) => State::Ground,
-                (State::Osc, 0x07) => {
+                (State::Osc, BEL) => {
                     self.finish(i + 1, &mut found);
                     State::Ground
                 }
-                (State::Osc, 0x1b) => State::OscEsc,
-                (State::Osc, 0x18 | 0x1a) => State::Ground,
+                (State::Osc, ESC) => State::OscEsc,
+                (State::Osc, CAN | SUB) => State::Ground,
                 (State::Osc, _) => {
                     self.push(b);
                     State::Osc
@@ -84,27 +92,29 @@ impl Scanner {
                     State::Ground
                 }
                 (State::OscEsc, b']') => self.start(),
-                (State::OscEsc, 0x1b) => State::Esc,
+                (State::OscEsc, ESC) => State::Esc,
                 (State::OscEsc, _) => State::Ground,
             };
         }
         found
     }
 
+    /// An OSC begins.
     fn start(&mut self) -> State {
         self.buf.clear();
         self.overflow = false;
         State::Osc
     }
 
+    /// Collects one payload byte.
     fn push(&mut self, b: u8) {
         if self.overflow {
             return;
         }
         // Only 133/633 payloads are kept; others are skipped cheaply.
-        if self.buf.len() < 4 {
+        if self.buf.len() < FINALTERM.len() {
             self.buf.push(b);
-            if !(b"133;".starts_with(&self.buf) || b"633;".starts_with(&self.buf)) {
+            if !(FINALTERM.starts_with(&self.buf) || VSCODE.starts_with(&self.buf)) {
                 self.overflow = true;
             }
         } else if self.buf.len() < MAX_PAYLOAD {
@@ -114,6 +124,7 @@ impl Scanner {
         }
     }
 
+    /// The OSC ended properly right before offset `end`.
     fn finish(&mut self, end: usize, found: &mut Vec<Found>) {
         let payload = std::mem::take(&mut self.buf);
         if std::mem::take(&mut self.overflow) {
@@ -127,10 +138,10 @@ impl Scanner {
 
 /// Parses an OSC payload (`133;A`, `633;D;1`, ...).
 pub fn parse(payload: &[u8]) -> Option<Mark> {
-    let vscode = payload.starts_with(b"633;");
+    let vscode = payload.starts_with(VSCODE);
     let rest = payload
-        .strip_prefix(b"133;")
-        .or_else(|| payload.strip_prefix(b"633;"))?;
+        .strip_prefix(FINALTERM)
+        .or_else(|| payload.strip_prefix(VSCODE))?;
     let text = String::from_utf8_lossy(rest);
     let mut parts = text.splitn(2, ';');
     let kind = parts.next()?;
@@ -196,10 +207,12 @@ pub fn decode_command(s: &str) -> String {
     clean_keep_lines(&String::from_utf8_lossy(&out))
 }
 
+/// `s` without control characters.
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// `s` without control characters other than line breaks and tabs.
 fn clean_keep_lines(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
