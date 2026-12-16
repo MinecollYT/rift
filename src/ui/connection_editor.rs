@@ -1,10 +1,18 @@
 //! Connection editor: one dialog for creating and editing a connection.
 //!
-//! Entry point: [`ConnectionEditor::open`]. The editor never persists the
-//! profile itself; it hands the finished `Connection` to `on_save`. Only after
-//! `on_save` succeeds do the secrets of its own credentials go to `secrets`
-//! (Credential Manager, see `auth_editor`), so a failed profile save never
-//! orphans a secret.
+//! Entry point: [`ConnectionEditor::open`]. What happens on Save: `save` reads
+//! the form ([`ConnectionEditor::collect`]), checks it ([`validate`],
+//! [`validate_jump`]) and shows problems next to their fields; `on_save` stores
+//! the result; `after_profile_saved` takes care of the secrets.
+//!
+//! Which fields show depends on the protocol ([`sections`]). Values of hidden
+//! fields stay in the form, so switching the protocol back and forth loses
+//! nothing; `collect` drops those the saved protocol cannot use.
+//!
+//! The editor never persists the profile itself; it hands the finished
+//! `Connection` to `on_save`. Only after `on_save` succeeds do the secrets of
+//! its own credentials go to `secrets` (Credential Manager, see `auth_editor`),
+//! so a failed profile save never orphans a secret.
 
 use std::rc::Rc;
 
@@ -96,6 +104,7 @@ pub struct Sections {
     pub terminal: bool,
 }
 
+/// The optional parts protocol `p` has a use for.
 pub fn sections(p: Protocol) -> Sections {
     Sections {
         jump: p.can_jump(),
@@ -128,6 +137,7 @@ impl<V: Clone + PartialEq> SearchableListItem for Choice<V> {
     }
 }
 
+/// State of a dropdown over [`Choice`]s.
 pub type ChoiceSelect<V> = Entity<SelectState<Vec<Choice<V>>>>;
 
 /// A credentials option: own credentials or an identity. Identities FTP
@@ -211,6 +221,7 @@ fn picked<V: Clone + PartialEq + 'static>(select: &ChoiceSelect<V>, cx: &App) ->
     select.read(cx).selected_value().cloned()
 }
 
+/// Tag colors in the order the color menus list them.
 pub const TAG_COLORS: [TagColor; 9] = [
     TagColor::Red,
     TagColor::Orange,
@@ -238,6 +249,7 @@ pub const LOG_MODES: [(LogMode, &str); 3] = [
     (LogMode::Off, "log.mode.off"),
 ];
 
+/// Protocols in the order of the dropdown: plain FTP, the least secure, last.
 pub const PROTOCOLS: [Protocol; 6] = [
     Protocol::Ssh,
     Protocol::Sftp,
@@ -247,6 +259,7 @@ pub const PROTOCOLS: [Protocol; 6] = [
     Protocol::Ftp,
 ];
 
+/// `t!()` key of a protocol's name.
 pub fn protocol_key(p: Protocol) -> &'static str {
     match p {
         Protocol::Ssh => "transfer.protocol.ssh",
@@ -330,6 +343,7 @@ pub fn port_after_switch(port_text: &str, old: Protocol, new: Protocol) -> Optio
         .then_some(new.default_port())
 }
 
+/// `t!()` key of a tag color's name.
 pub fn color_key(c: TagColor) -> &'static str {
     match c {
         TagColor::Red => "editor.color.red",
@@ -348,9 +362,13 @@ pub fn color_key(c: TagColor) -> &'static str {
 /// error the dialog stays open and Save may call it again for the same id.
 type OnSave = Rc<dyn Fn(Connection, &mut Window, &mut App) -> anyhow::Result<()>>;
 
+/// The form of the dialog. Text fields and dropdowns keep their own state; the
+/// rest of the fields hold what buttons and checkboxes change.
 pub struct ConnectionEditor {
     /// Scroll position of the form (for its scrollbar and edge dividers).
     scroll: gpui::ScrollHandle,
+    /// The connection as last saved. Keeps the id and everything the form has
+    /// no field for.
     original: Connection,
     name: Entity<InputState>,
     host: Entity<InputState>,
@@ -366,6 +384,7 @@ pub struct ConnectionEditor {
     credentials: Entity<SelectState<Vec<CredChoice>>>,
     /// The profile's identities (credentials choices, FTP check, user names).
     identities: Vec<Identity>,
+    /// Login form of the own credentials, hidden while an identity is used.
     auth: Entity<AuthEditor>,
     folder: ChoiceSelect<Option<Uuid>>,
     color: ChoiceSelect<Option<TagColor>>,
@@ -392,6 +411,7 @@ pub struct ConnectionEditor {
     rdp_size: ChoiceSelect<(u16, u16)>,
     rdp_depth: ChoiceSelect<u8>,
     rdp_clipboard: bool,
+    /// What the last Save found wrong.
     errors: Vec<FieldError>,
     /// Move the focus to the first invalid field on the next render.
     focus_error: bool,
@@ -453,6 +473,7 @@ impl ConnectionEditor {
             if first.replace(false) {
                 focus.update(cx, |s, cx| s.focus(window, cx));
             }
+            // This closure runs again on every render of the dialog.
             let save_editor = editor.clone();
             let on_save = on_save.clone();
             dialog
@@ -496,6 +517,7 @@ impl ConnectionEditor {
         }
     }
 
+    /// The form filled with `conn`; the parameters are those of [`Self::open`].
     pub fn new(
         conn: Connection,
         secrets_of: Option<Uuid>,
@@ -765,6 +787,7 @@ impl ConnectionEditor {
         }
     }
 
+    /// The RDP fields as they are saved.
     fn rdp_options(&self, cx: &App) -> RdpOptions {
         let (width, height) = picked(&self.rdp_size, cx).unwrap_or_default();
         RdpOptions {
@@ -776,6 +799,7 @@ impl ConnectionEditor {
         }
     }
 
+    /// The protocol picked at the moment.
     fn protocol(&self, cx: &App) -> Protocol {
         picked(&self.protocol, cx).unwrap_or_default()
     }
@@ -910,10 +934,12 @@ impl ConnectionEditor {
         }
     }
 
+    /// Whether the last Save complained about `field`.
     fn invalid(&self, field: Field) -> bool {
         self.errors.iter().any(|e| e.field == field)
     }
 
+    /// The message shown below `field`.
     fn error(&self, field: Field) -> Option<String> {
         self.errors
             .iter()
@@ -925,6 +951,7 @@ impl ConnectionEditor {
 /// The sections of the form. Those that consist of several fields take the form
 /// and return it with the fields added.
 impl ConnectionEditor {
+    /// Puts the cursor into the first invalid text field.
     fn focus_first_error(&self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.errors.iter().find_map(|e| self.field_input(e.field));
         if let Some(input) = input {
@@ -947,6 +974,7 @@ impl ConnectionEditor {
         })
     }
 
+    /// Protocol dropdown with a line about the picked one.
     fn protocol_field(&self, protocol: Protocol) -> FormField {
         let hint = match protocol {
             Protocol::Ssh => "transfer.protocol.hint_ssh",
@@ -984,6 +1012,7 @@ impl ConnectionEditor {
             )
     }
 
+    /// Dropdown "own credentials or an identity".
     fn credentials_field(&self, protocol: Protocol) -> FormField {
         // One hint for password-only protocols: which identities
         // work and where the password goes.
@@ -1040,6 +1069,7 @@ impl ConnectionEditor {
             )
     }
 
+    /// Domain, desktop size, color depth and shared clipboard.
     fn rdp_fields(&self, form: Div, cx: &mut Context<Self>) -> Div {
         form.child(
             field()
@@ -1090,6 +1120,8 @@ impl ConnectionEditor {
             ))
     }
 
+    /// Jump host dropdown. A broken chain is reported as soon as it is picked, not
+    /// only on Save.
     fn jump_field(&self, cx: &App) -> FormField {
         let problem = self
             .jump_problem(cx)
@@ -1140,6 +1172,7 @@ impl ConnectionEditor {
         )
     }
 
+    /// Seconds between keepalives, with a stepper.
     fn keepalive_field(&self, cx: &App) -> FormField {
         field()
             .label(tr("editor.keepalive"))
@@ -1201,10 +1234,12 @@ fn column(content: impl IntoElement) -> Div {
     div().min_w_0().child(content)
 }
 
+/// The text of `key` in the UI language.
 fn tr(key: &str) -> String {
     t!(key).to_string()
 }
 
+/// What a text field contains.
 fn text_of(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
