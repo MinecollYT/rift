@@ -19,7 +19,7 @@ struct Demo {
 
 impl Tour {
     /// Takes all README images. The order matters: the scenes from
-    /// `readme_hero` to `readme_import` work with the tabs that are already
+    /// `readme_hero` to `readme_fix` work with the tabs that are already
     /// open.
     pub(super) async fn readme(&self, cx: &mut Cx) {
         self.wait(cx, 1500).await;
@@ -33,10 +33,10 @@ impl Tour {
         self.readme_palette(cx).await;
         self.readme_docking(cx).await;
         self.readme_shell(cx, &ids).await;
-        self.readme_fix(cx).await;
         self.readme_macro(cx).await;
         self.readme_editor(cx, &ids).await;
         self.readme_import(cx).await;
+        self.readme_fix(cx).await;
         self.readme_files(cx, &ids).await;
         self.readme_rdp(cx, &ids).await;
         self.readme_tools(cx).await;
@@ -144,15 +144,18 @@ impl Tour {
         }
     }
 
-    /// The correction of a mistyped command, in the tab of `readme_shell`.
+    /// The correction of a mistyped command, in the tab of `readme_shell`,
+    /// then all tabs are closed.
+    /// The README shows the part from (252, 36), 720 x 240, so it stays legible.
     async fn readme_fix(&self, cx: &mut Cx) {
         self.send(cx, b"clear\r");
         self.wait(cx, 400).await;
-        for c in ["uptime", "gti pull"] {
+        for c in ["df -h", "gti pull"] {
             self.send(cx, format!("{c}\r").as_bytes());
             self.wait(cx, 400).await;
         }
         self.shot(cx, "command-fix").await;
+        self.close_tabs(cx);
     }
 
     /// Confirmation before a macro runs on two sessions.
@@ -180,7 +183,7 @@ impl Tour {
         self.reset(cx).await;
     }
 
-    /// Preview of a MobaXterm import, then all tabs are closed.
+    /// Preview of a MobaXterm import.
     async fn readme_import(&self, cx: &mut Cx) {
         if let Some(fx) = self.fixtures.clone() {
             let home = platform::home_dir();
@@ -195,7 +198,6 @@ impl Tour {
                 self.reset(cx).await;
             }
         }
-        self.close_tabs(cx);
     }
 
     /// An SFTP tab and its permissions dialog.
