@@ -2,8 +2,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use gpui::{Window, WindowBackgroundAppearance};
+use windows_sys::Win32::Foundation::HWND;
 
 /// Registry key (under HKCU) that holds Rift's per-user settings pointer.
 pub(super) const REGISTRY_KEY: &str = r"Software\Rift";
@@ -13,6 +15,7 @@ pub(super) const CONFIG_DIR_VALUE: &str = "ConfigDir";
 /// Puts the chosen Windows 11 material behind the window (or none).
 pub fn apply_backdrop(window: &mut Window, backdrop: crate::model::Backdrop) {
     use crate::model::Backdrop;
+    use windows_sys::Win32::Graphics::Dwm::{DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE};
     match backdrop {
         Backdrop::Solid => {
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
@@ -22,56 +25,49 @@ pub fn apply_backdrop(window: &mut Window, backdrop: crate::model::Backdrop) {
         }
         Backdrop::Acrylic => {
             // GPUI sets up the DWM frame for Mica; swap the material for
-            // Acrylic (DWMSBT_TRANSIENTWINDOW) on top of that.
+            // Acrylic on top of that.
             window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
-            set_dwm_backdrop_type(window, 3);
+            set_dwm_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
         }
-    }
-}
-
-/// `DWMWA_SYSTEMBACKDROP_TYPE`: 2 = Mica, 3 = Acrylic, 4 = Mica Alt.
-fn set_dwm_backdrop_type(window: &Window, kind: i32) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: valid HWND of our own window; the attribute is a DWORD read
-    // from a pointer that lives for the call.
-    unsafe {
-        DwmSetWindowAttribute(
-            h.hwnd.get() as _,
-            DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            (&kind as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
     }
 }
 
 /// Light or dark Mica tint and title bar. GPUI only follows the Windows
 /// setting; Rift's Light/Dark theme setting can differ from it.
 pub fn set_dark_backdrop(window: &Window, dark: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    use windows_sys::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE;
+    set_dwm_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, dark.into());
+}
+
+/// Sets a window attribute that takes a 32-bit value (an enum or a BOOL). A
+/// Windows version that does not know the attribute ignores it.
+fn set_dwm_attribute(
+    window: &Window,
+    attribute: windows_sys::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
+    value: i32,
+) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let Some(hwnd) = hwnd_of(window) else {
         return;
     };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else {
-        return;
-    };
-    let value: i32 = dark.into();
-    // SAFETY: valid HWND of our own window; the attribute is a BOOL read
-    // from a pointer that lives for the call.
+    // SAFETY: `window` is borrowed, so its handle is valid during the call.
+    // The call reads the given size from the pointer, which is all of `value`.
     unsafe {
         DwmSetWindowAttribute(
-            h.hwnd.get() as _,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&value as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
+            hwnd,
+            attribute as u32,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as u32,
         );
+    }
+}
+
+/// The Win32 handle of `window`. Valid as long as the window is open.
+fn hwnd_of(window: &Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+        _ => None,
     }
 }
 
@@ -198,20 +194,27 @@ pub(super) fn home_dir() -> PathBuf {
 /// PuTTY's saved sessions under HKCU.
 pub(super) const PUTTY_SESSIONS_KEY: &str = r"Software\SimonTatham\PuTTY\Sessions";
 
-/// Reads the import-relevant values of every session under `HKCU\<key>`.
-/// Only the named values are read, never secrets like `ProxyPassword`.
-/// A missing key means no sessions.
-pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::PuttySession>> {
+/// The subkeys of `HKCU\<key>` with their names, one per saved session. A
+/// missing key means no sessions; a subkey that cannot be opened is left out.
+fn session_keys(key: &str) -> io::Result<Vec<(String, windows_registry::Key)>> {
     let Ok(root) = windows_registry::CURRENT_USER.open(key) else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
-    for name in root.keys()? {
-        let Ok(k) = root.open(&name) else {
-            continue;
-        };
+    let names = root.keys()?;
+    Ok(names
+        .filter_map(|name| {
+            let session = root.open(&name).ok()?;
+            Some((name, session))
+        })
+        .collect())
+}
+
+/// Reads the import-relevant values of every session under `HKCU\<key>`.
+/// Only the named values are read, never secrets like `ProxyPassword`.
+pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::PuttySession>> {
+    let sessions = session_keys(key)?.into_iter().map(|(name, k)| {
         let s = |v: &str| k.get_string(v).ok();
-        out.push(crate::import::PuttySession {
+        crate::import::PuttySession {
             host: s("HostName"),
             port: k.get_u32("PortNumber").ok(),
             user: s("UserName"),
@@ -219,9 +222,9 @@ pub(super) fn read_putty_sessions(key: &str) -> io::Result<Vec<crate::import::Pu
             key_file: s("PublicKeyFile"),
             agent_fwd: k.get_u32("AgentFwd").ok(),
             key: name,
-        });
-    }
-    Ok(out)
+        }
+    });
+    Ok(sessions.collect())
 }
 
 /// MobaXterm's settings key (only `LastIniPath` is read).
@@ -232,18 +235,10 @@ pub(super) const WINSCP_SESSIONS_KEY: &str = r"Software\Martin Prikryl\WinSCP 2\
 
 /// Reads the import-relevant values of every WinSCP session under
 /// `HKCU\<key>`: only [`WinscpSession::NAMES`](crate::import::WinscpSession::NAMES),
-/// never `Password` or the tunnel/proxy passwords. A missing key means no
-/// sessions.
+/// never `Password` or the tunnel/proxy passwords.
 pub(super) fn read_winscp_sessions(key: &str) -> io::Result<Vec<crate::import::WinscpSession>> {
     use crate::import::{WinscpSession, WinscpValue as Value};
-    let Ok(root) = windows_registry::CURRENT_USER.open(key) else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for name in root.keys()? {
-        let Ok(k) = root.open(&name) else {
-            continue;
-        };
+    let sessions = session_keys(key)?.into_iter().map(|(name, k)| {
         let mut s = WinscpSession {
             key: name,
             ..Default::default()
@@ -255,25 +250,24 @@ pub(super) fn read_winscp_sessions(key: &str) -> io::Result<Vec<crate::import::W
                 s.set(v, Value::Str(t));
             }
         }
-        out.push(s);
-    }
-    Ok(out)
+        s
+    });
+    Ok(sessions.collect())
 }
 
 /// Win32 handle of `window` as an integer (0 if it has none), for system
 /// dialogs that need an owner window.
 pub fn window_handle(window: &Window) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    }
+    hwnd_of(window).map_or(0, |hwnd| hwnd as isize)
 }
 
 /// Window whose cursor is hidden over the client area (0 = none): the RDP
 /// desktop draws the server's cursor itself. One at a time is enough, the
 /// mouse is over one window.
-static HIDE_CURSOR_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static HIDE_CURSOR_IN: AtomicIsize = AtomicIsize::new(0);
+
+/// Tells Rift's subclass from others on the same window ("RIFT" in ASCII).
+const CURSOR_SUBCLASS_ID: usize = 0x5249_4654;
 
 /// Hides the mouse cursor over `hwnd` until the mouse moves again: call it
 /// from every mouse move over the area that should hide it. GPUI has no
@@ -283,7 +277,6 @@ static HIDE_CURSOR_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// Moves to the same position are repaints under the mouse: GPUI drops them,
 /// so they must not clear the flag.
 pub fn hide_cursor(hwnd: isize) {
-    use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::SetCursor;
     if hwnd == 0 {
@@ -291,29 +284,28 @@ pub fn hide_cursor(hwnd: isize) {
     }
     // SAFETY: `hwnd` is a live Rift window; the same proc/id pair is only
     // replaced by itself, so installing it on every move is harmless.
-    unsafe { SetWindowSubclass(hwnd as _, Some(cursor_subclass), 0x5249_4654, 0) };
+    unsafe { SetWindowSubclass(hwnd as _, Some(cursor_subclass), CURSOR_SUBCLASS_ID, 0) };
     HIDE_CURSOR_IN.store(hwnd, Ordering::Relaxed);
     // SAFETY: a null cursor hides it until the next WM_SETCURSOR.
     unsafe { SetCursor(std::ptr::null_mut()) };
 }
 
 unsafe extern "system" fn cursor_subclass(
-    hwnd: windows_sys::Win32::Foundation::HWND,
+    hwnd: HWND,
     msg: u32,
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
     _id: usize,
     _data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use std::sync::atomic::Ordering;
-    /// `WM_MOUSELEAVE` (winuser.h); not exported by windows-sys 0.101.
-    const WM_MOUSELEAVE: u32 = 0x02A3;
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HTCLIENT, SetCursor, WM_MOUSEMOVE, WM_SETCURSOR,
     };
+    /// `WM_MOUSELEAVE` (winuser.h); not exported by windows-sys 0.101.
+    const WM_MOUSELEAVE: u32 = 0x02A3;
     /// Position (`lparam`) of the last `WM_MOUSEMOVE`.
-    static LAST_MOVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+    static LAST_MOVE: AtomicIsize = AtomicIsize::new(-1);
     let moved = msg == WM_MOUSEMOVE && LAST_MOVE.swap(lparam, Ordering::Relaxed) != lparam;
     if moved || msg == WM_MOUSELEAVE {
         let _ =
@@ -328,6 +320,7 @@ unsafe extern "system" fn cursor_subclass(
     // SAFETY: forwards the message unchanged to the next window procedure.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
+
 /// Whether Windows Hello (face, fingerprint or PIN) is set up for this
 /// user. `Err` says why not. Blocking WinRT call: never on the UI thread.
 pub fn hello_available() -> Result<(), String> {
@@ -600,7 +593,6 @@ mod tests {
 #[cfg(test)]
 mod cursor_tests {
     use super::*;
-    use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SendMessageW, WM_MOUSEMOVE,
     };
