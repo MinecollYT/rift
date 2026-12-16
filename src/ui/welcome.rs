@@ -14,10 +14,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, App, AsyncWindowContext, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
@@ -28,6 +28,7 @@ use rust_i18n::t;
 
 use super::icons::RiftIcon;
 use super::menu::{DropdownMenuExt as _, MenuItem};
+use super::number::FONT_SIZE;
 use super::style;
 use crate::import::Source;
 use crate::model::{
@@ -35,7 +36,7 @@ use crate::model::{
     ShellIntegration, Theme,
 };
 use crate::onboarding::{Change, KeyPick, Origin, WelcomeState, discover_keys, pick_from_pub};
-use crate::{platform, ssh};
+use crate::{i18n, platform, ssh};
 
 /// What the user chose.
 pub enum WelcomeOutcome {
@@ -70,8 +71,6 @@ const FONTS: [&str; 3] = ["Cascadia Mono", "Consolas", "Courier New"];
 const CONTENT_W: f32 = 640.;
 /// Widest the centered texts above and below the cards get.
 const TEXT_W: f32 = 520.;
-/// Smallest and largest terminal font size offered here.
-const FONT_SIZE: (f32, f32) = (8., 32.);
 /// Colors of the font preview. Always dark: it shows the font, not the theme.
 const PREVIEW_BG: u32 = 0x1e1e2e;
 const PREVIEW_TEXT: u32 = 0xcdd6f4;
@@ -114,22 +113,15 @@ impl WelcomeView {
         window.focus(&focus, cx);
         Self::scan_keys(window, cx);
         let state = WelcomeState::new(settings);
-        let (min, max) = FONT_SIZE;
-        let font_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(state.font_size.to_string())
-                .min(min.into())
-                .max(max.into())
-                .step(1.)
-        });
+        let font_input = super::number::state(state.font_size.into(), FONT_SIZE, window, cx);
         let _font_sub = cx.subscribe_in(
             &font_input,
             window,
             move |this, input, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change)
-                    && let Ok(v) = input.read(cx).value().trim().parse::<f32>()
+                    && let Some(v) = FONT_SIZE.parse(&input.read(cx).value())
                 {
-                    let v = v.clamp(min, max);
+                    let v = v as f32;
                     if v != this.state.font_size {
                         this.state.font_size = v;
                         this.look_changed(window, cx);
@@ -969,11 +961,14 @@ fn describe(c: &Change, accent: Option<Rgba>) -> Described {
                 )
             }
         }
-        Change::Font(f, size) => described(
-            RiftIcon::Type,
-            "welcome.change.font",
-            t!("welcome.value.font", name = f, size = size).to_string(),
-        ),
+        Change::Font(f, size) => {
+            let size = size.to_string().replace('.', i18n::decimal_sep());
+            described(
+                RiftIcon::Type,
+                "welcome.change.font",
+                t!("welcome.value.font", name = f, size = size).to_string(),
+            )
+        }
         Change::Identities(n) => described(
             RiftIcon::KeyRound,
             "welcome.change.identities",

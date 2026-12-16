@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::menu::{DropdownMenuExt as _, MenuItem};
+use super::number::FONT_SIZE;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter,
     Focusable as _, Hsla, InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions,
@@ -1960,7 +1961,7 @@ fn font_section() -> Section {
                 IconName::ALargeSmall,
                 "settings.font_size",
                 Control::Number {
-                    range: (6., 72., 1.),
+                    range: (FONT_SIZE.min, FONT_SIZE.max, FONT_SIZE.step),
                     get: |s| s.font_size as f64,
                     set: |s, v| s.font_size = v as f32,
                 },

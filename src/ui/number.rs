@@ -36,6 +36,10 @@ impl Spec {
     }
 }
 
+/// Terminal font size, in the settings and on the welcome page. The step also
+/// gives the decimals: with whole steps "12,5" would be read as 125.
+pub const FONT_SIZE: Spec = Spec::new(6., 72., 0.5);
+
 /// A number field state showing `value`. The stepper buttons and arrow keys
 /// step in `spec` and emit [`InputEvent::Change`] like typing does; on blur
 /// the text is clamped and reformatted.
@@ -83,4 +87,19 @@ pub fn state(value: f64, spec: Spec, window: &mut Window, cx: &mut App) -> Entit
         })
         .detach();
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_size_takes_both_separators_and_stays_in_range() {
+        assert_eq!(FONT_SIZE.parse("12,5"), Some(12.5));
+        assert_eq!(FONT_SIZE.parse("12.5"), Some(12.5));
+        assert_eq!(FONT_SIZE.parse("13"), Some(13.));
+        assert_eq!(FONT_SIZE.parse("2"), Some(6.));
+        assert_eq!(FONT_SIZE.parse("100"), Some(72.));
+        assert_eq!(FONT_SIZE.parse("x"), None);
+    }
 }
