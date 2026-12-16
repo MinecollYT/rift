@@ -1,0 +1,976 @@
+### bash (debian)
+$ dokcer ps
+? 127
+=> typo docker ps
+bash: dokcer: command not found
+### bash (debian)
+$ gti status
+? 127
+=> typo git status
+bash: gti: command not found
+### zsh (debian)
+$ gti status
+? 127
+=> typo git status
+zsh:1: command not found: gti
+### zsh (debian)
+$ dokcer ps
+? 127
+=> typo docker ps
+zsh:1: command not found: dokcer
+### zsh (debian)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+zsh:1: permission denied: ./run.sh
+### zsh (debian)
+$ cd /vra/log
+? 1
+=> path cd /var/log
+zsh:cd:1: no such file or directory: /vra/log
+### zsh (debian)
+$ cat /ect/hosts
+? 1
+=> path cat /etc/hosts
+cat: /ect/hosts: No such file or directory
+### fish (debian)
+$ gti log
+? 127
+=> typo git log
+fish: Unknown command: gti
+fish:
+gti log
+^~^
+### fish (debian)
+$ sytemctl status nginx
+? 127
+=> typo systemctl status nginx
+fish: Unknown command: sytemctl
+fish:
+sytemctl status nginx
+^~~~~~~^
+### fish (debian)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+fish: Unknown command. './run.sh' exists but is not an executable file.
+./run.sh
+^~~~~~~^
+### fish (debian)
+$ cd /ect
+? 1
+=> path cd /etc
+cd: The directory '/ect' does not exist
+/usr/share/fish/functions/cd.fish (line 33):
+    builtin cd $argv
+    ^
+in function 'cd' with arguments '/ect'
+### dash (debian)
+$ gerp foo bar
+? 127
+=> typo grep foo bar
+dash: 1: gerp: not found
+### bash (debian)
+$ ./run.sh --fast
+? 126
+=> executable chmod +x run.sh && ./run.sh --fast
+bash: ./run.sh: Permission denied
+### bash (debian)
+$ cd /ect
+? 1
+=> path cd /etc
+bash: cd: /ect: No such file or directory
+### bash (debian)
+$ cd etc
+? 1
+bash: cd: etc: No such file or directory
+### bash (debian)
+$ sudo atp update
+? 1
+=> typo! sudo apt update
+sudo: atp: command not found
+### bash (debian)
+$ apt instal nginx
+? 100
+=> subcommand apt install nginx
+Error: Invalid operation instal
+### bash (debian)
+$ apt isntall nginx
+? 100
+=> subcommand apt install nginx
+Error: Invalid operation isntall
+### bash (debian)
+$ apt-get isntall vim
+? 100
+=> subcommand apt-get install vim
+E: Invalid operation isntall
+### bash (debian)
+$ apt install ngnix
+? 100
+=> package apt install nginx
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Error: Unable to locate package ngnix
+### bash (debian)
+$ systemctl restrat nginx
+? 1
+=> subcommand systemctl restart nginx
+Unknown command verb 'restrat', did you mean 'restart'?
+### bash (debian)
+$ systemctl nginx restart
+? 1
+=> argument_order systemctl restart nginx
+Unknown command verb 'nginx', did you mean 'link'?
+### bash (debian)
+$ systemctl staus nginx
+? 1
+=> subcommand systemctl status nginx
+Unknown command verb 'staus', did you mean 'status'?
+### bash (debian)
+$ service restart nginx
+? 1
+=> argument_order service nginx restart
+grep: /etc/init.d/restart: No such file or directory
+restart: unrecognized service
+### bash (debian)
+$ ln data link
+? 1
+=> option ln -s data link
+ln: data: hard link not allowed for directory
+### bash (debian)
+$ cp data x
+? 1
+=> recursive cp -r data x
+cp: -r not specified; omitting directory 'data'
+### bash (debian)
+$ grep foo src
+? 2
+=> recursive grep -r foo src
+grep: src: Is a directory
+### bash (debian)
+$ cp a.txt x/y/a.txt
+? 1
+=> mkdir mkdir -p x/y && cp a.txt x/y/a.txt
+cp: cannot create regular file 'x/y/a.txt': No such file or directory
+### bash (debian)
+$ cat data
+? 1
+=> directory ls data
+cat: data: Is a directory
+### bash (debian)
+$ ls /vra/log
+? 2
+=> path ls /var/log
+ls: cannot access '/vra/log': No such file or directory
+### bash (debian)
+$ tail -n1 /var/lgo/apt/history.log
+? 1
+=> path tail -n1 /var/log/apt/history.log
+tail: cannot open '/var/lgo/apt/history.log' for reading: No such file or directory
+### bash (debian)
+$ ip adr
+? 1
+=> subcommand ip addr
+Object "adr" is unknown, try "ip help".
+### bash (debian)
+$ ip addr show eht0
+? 1
+=> name ip addr show eth0
+Device "eht0" does not exist.
+### bash (debian)
+$ make isntall
+? 2
+=> task make install
+make: *** No rule to make target 'isntall'.  Stop.
+### bash (debian)
+$ man rsync
+? 16
+=> help rsync --help
+No manual entry for rsync
+### bash (debian)
+$ git stauts
+? 1
+=> subcommand git status
+git: 'stauts' is not a git command. See 'git --help'.
+The most similar command is
+	status
+### bash (debian)
+$ docker-compose up -d
+? 127
+=> other_name docker compose up -d
+bash: docker-compose: command not found
+### bash (debian)
+$ python app.py
+? 127
+=> other_name python3 app.py
+bash: python: command not found
+### bash (debian)
+$ ll /var
+? 127
+=> other_name ls -l /var
+bash: ll: command not found
+### bash (debian)
+$ ssh nosuch.invalid
+? 255
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+ssh: Could not resolve hostname nosuch.invalid: Name or service not known
+### bash (debian)
+$ ping nosuch.invalid
+? 2
+ping: nosuch.invalid: Name or service not known
+### bash (debian)
+$ pip3 install requests
+? 1
+error: externally-managed-environment
+× This environment is externally managed
+╰─> To install Python packages system-wide, try apt install
+    python3-xyz, where xyz is the package you are trying to
+    install.
+
+    If you wish to install a non-Debian-packaged Python package,
+    create a virtual environment using python3 -m venv path/to/venv.
+    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make
+    sure you have python3-full installed.
+
+    If you wish to install a non-Debian packaged Python application,
+### user (debian)
+$ cat /etc/shadow
+? 1
+=> sudo! sudo cat /etc/shadow
+cat: /etc/shadow: Permission denied
+### user (debian)
+$ apt install htop
+? 100
+=> sudo! sudo apt install htop
+Error: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)
+Error: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?
+### user (debian)
+$ apt-get update
+? 100
+=> sudo! sudo apt-get update
+Reading package lists...
+E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)
+E: Unable to lock directory /var/lib/apt/lists/
+### user (debian)
+$ touch /etc/foo
+? 1
+=> sudo! sudo touch /etc/foo
+touch: cannot touch '/etc/foo': Permission denied
+### user (debian)
+$ echo x > /etc/foo
+? 1
+=> sudo! echo x | sudo tee /etc/foo > /dev/null
+bash: /etc/foo: Permission denied
+### user (debian)
+$ cat /w/nope
+? 1
+cat: /w/nope: No such file or directory
+### user (debian)
+$ mkdir /srv/app
+? 1
+=> sudo! sudo mkdir /srv/app
+mkdir: cannot create directory '/srv/app': Permission denied
+### user (debian)
+$ chown root /w/a.txt
+? 1
+=> sudo! sudo chown root /w/a.txt
+chown: changing ownership of '/w/a.txt': Operation not permitted
+### bash (debian-de)
+$ dokcer ps
+? 127
+=> typo docker ps
+bash: dokcer: Kommando nicht gefunden.
+### bash (debian-de)
+$ gti status
+? 127
+=> typo git status
+bash: gti: Kommando nicht gefunden.
+### zsh (debian-de)
+$ gti status
+? 127
+=> typo git status
+zsh:1: command not found: gti
+### zsh (debian-de)
+$ dokcer ps
+? 127
+=> typo docker ps
+zsh:1: command not found: dokcer
+### zsh (debian-de)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+zsh:1: keine Berechtigung: ./run.sh
+### zsh (debian-de)
+$ cd /vra/log
+? 1
+=> path cd /var/log
+zsh:cd:1: datei oder Verzeichnis nicht gefunden: /vra/log
+### zsh (debian-de)
+$ cat /ect/hosts
+? 1
+=> path cat /etc/hosts
+cat: /ect/hosts: Datei oder Verzeichnis nicht gefunden
+### fish (debian-de)
+$ gti log
+? 127
+=> typo git log
+fish: Unknown command: gti
+fish:
+gti log
+^~^
+### fish (debian-de)
+$ sytemctl status nginx
+? 127
+=> typo systemctl status nginx
+fish: Unknown command: sytemctl
+fish:
+sytemctl status nginx
+^~~~~~~^
+### fish (debian-de)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+fish: Befehl nicht gefunden. './run.sh' existiert, ist aber keine ausführbare Datei.
+./run.sh
+^~~~~~~^
+### fish (debian-de)
+$ cd /ect
+? 1
+=> path cd /etc
+cd: The directory '/ect' does not exist
+/usr/share/fish/functions/cd.fish (Zeile 33):
+    builtin cd $argv
+    ^
+in der Funktion 'cd'mit den Parametern '/ect'
+### dash (debian-de)
+$ gerp foo bar
+? 127
+=> typo grep foo bar
+dash: 1: gerp: not found
+### bash (debian-de)
+$ ./run.sh --fast
+? 126
+=> executable chmod +x run.sh && ./run.sh --fast
+bash: ./run.sh: Keine Berechtigung
+### bash (debian-de)
+$ cd /ect
+? 1
+=> path cd /etc
+bash: cd: /ect: Datei oder Verzeichnis nicht gefunden
+### bash (debian-de)
+$ cd etc
+? 1
+bash: cd: etc: Datei oder Verzeichnis nicht gefunden
+### bash (debian-de)
+$ sudo atp update
+? 1
+=> typo! sudo apt update
+sudo: atp: Befehl nicht gefunden
+### bash (debian-de)
+$ apt instal nginx
+? 100
+=> subcommand apt install nginx
+Fehler: Ungültige Operation instal
+### bash (debian-de)
+$ apt isntall nginx
+? 100
+=> subcommand apt install nginx
+Fehler: Ungültige Operation isntall
+### bash (debian-de)
+$ apt-get isntall vim
+? 100
+=> subcommand apt-get install vim
+E: Ungültige Operation isntall
+### bash (debian-de)
+$ apt install ngnix
+? 100
+=> package apt install nginx
+Paketlisten werden gelesen…
+Abhängigkeitsbaum wird aufgebaut…
+Statusinformationen werden eingelesen…
+Fehler: Paket ngnix kann nicht gefunden werden.
+### bash (debian-de)
+$ systemctl restrat nginx
+? 1
+=> subcommand systemctl restart nginx
+Unknown command verb 'restrat', did you mean 'restart'?
+### bash (debian-de)
+$ systemctl nginx restart
+? 1
+=> argument_order systemctl restart nginx
+Unknown command verb 'nginx', did you mean 'link'?
+### bash (debian-de)
+$ systemctl staus nginx
+? 1
+=> subcommand systemctl status nginx
+Unknown command verb 'staus', did you mean 'status'?
+### bash (debian-de)
+$ service restart nginx
+? 1
+=> argument_order service nginx restart
+grep: /etc/init.d/restart: Datei oder Verzeichnis nicht gefunden
+restart: unrecognized service
+### bash (debian-de)
+$ ln data link
+? 1
+=> option ln -s data link
+ln: data: harte Verknüpfung für Verzeichnisse ist nicht erlaubt
+### bash (debian-de)
+$ cp data x
+? 1
+=> recursive cp -r data x
+cp: -r wurde nicht angegeben, daher wird das Verzeichnis 'data' ausgelassen
+### bash (debian-de)
+$ grep foo src
+? 2
+=> recursive grep -r foo src
+grep: src: Ist ein Verzeichnis
+### bash (debian-de)
+$ cp a.txt x/y/a.txt
+? 1
+=> mkdir mkdir -p x/y && cp a.txt x/y/a.txt
+cp: reguläre Datei 'x/y/a.txt' kann nicht angelegt werden: Datei oder Verzeichnis nicht gefunden
+### bash (debian-de)
+$ cat data
+? 1
+=> directory ls data
+cat: data: Ist ein Verzeichnis
+### bash (debian-de)
+$ ls /vra/log
+? 2
+=> path ls /var/log
+ls: Zugriff auf '/vra/log' nicht möglich: Datei oder Verzeichnis nicht gefunden
+### bash (debian-de)
+$ tail -n1 /var/lgo/apt/history.log
+? 1
+=> path tail -n1 /var/log/apt/history.log
+tail: '/var/lgo/apt/history.log' kann nicht zum Lesen geöffnet werden: Datei oder Verzeichnis nicht gefunden
+### bash (debian-de)
+$ ip adr
+? 1
+=> subcommand ip addr
+Object "adr" is unknown, try "ip help".
+### bash (debian-de)
+$ ip addr show eht0
+? 1
+=> name ip addr show eth0
+Device "eht0" does not exist.
+### bash (debian-de)
+$ make isntall
+? 2
+=> task make install
+make: *** Keine Regel, um „isntall“ zu erstellen.  Schluss.
+### bash (debian-de)
+$ man rsync
+? 16
+=> help rsync --help
+Kein Handbucheintrag für rsync vorhanden
+### bash (debian-de)
+$ git stauts
+? 1
+=> subcommand git status
+git: 'stauts' ist kein Git-Befehl. Siehe 'git --help'.
+Der ähnlichste Befehl ist
+	status
+### bash (debian-de)
+$ docker-compose up -d
+? 127
+=> other_name docker compose up -d
+bash: docker-compose: Kommando nicht gefunden.
+### bash (debian-de)
+$ python app.py
+? 127
+=> other_name python3 app.py
+bash: python: Kommando nicht gefunden.
+### bash (debian-de)
+$ ll /var
+? 127
+=> other_name ls -l /var
+bash: ll: Kommando nicht gefunden.
+### bash (debian-de)
+$ ssh nosuch.invalid
+? 255
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+ssh: Could not resolve hostname nosuch.invalid: Name or service not known
+### bash (debian-de)
+$ ping nosuch.invalid
+? 2
+ping: nosuch.invalid: Der Name oder der Dienst ist nicht bekannt
+### bash (debian-de)
+$ pip3 install requests
+? 1
+error: externally-managed-environment
+× This environment is externally managed
+╰─> To install Python packages system-wide, try apt install
+    python3-xyz, where xyz is the package you are trying to
+    install.
+
+    If you wish to install a non-Debian-packaged Python package,
+    create a virtual environment using python3 -m venv path/to/venv.
+    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make
+    sure you have python3-full installed.
+### user (debian-de)
+$ cat /etc/shadow
+? 1
+=> sudo! sudo cat /etc/shadow
+cat: /etc/shadow: Keine Berechtigung
+### user (debian-de)
+$ apt install htop
+? 100
+=> sudo! sudo apt install htop
+Fehler: Sperrdatei /var/lib/dpkg/lock-frontend konnte nicht geöffnet werden. - open (13: Keine Berechtigung)
+Fehler: Erlangen der Sperre für die Dpkg-Oberfläche (/var/lib/dpkg/lock-frontend) nicht möglich; sind Sie root?
+### user (debian-de)
+$ apt-get update
+? 100
+=> sudo! sudo apt-get update
+Paketlisten werden gelesen…
+E: Sperrdatei /var/lib/apt/lists/lock konnte nicht geöffnet werden. - open (13: Keine Berechtigung)
+E: Das Verzeichnis /var/lib/apt/lists/ kann nicht gesperrt werden.
+### user (debian-de)
+$ touch /etc/foo
+? 1
+=> sudo! sudo touch /etc/foo
+touch: '/etc/foo' kann nicht berührt werden: Keine Berechtigung
+### user (debian-de)
+$ echo x > /etc/foo
+? 1
+=> sudo! echo x | sudo tee /etc/foo > /dev/null
+bash: /etc/foo: Keine Berechtigung
+### user (debian-de)
+$ cat /w/nope
+? 1
+cat: /w/nope: Datei oder Verzeichnis nicht gefunden
+### user (debian-de)
+$ mkdir /srv/app
+? 1
+=> sudo! sudo mkdir /srv/app
+mkdir: cannot create directory ‘/srv/app’: Keine Berechtigung
+### user (debian-de)
+$ chown root /w/a.txt
+? 1
+=> sudo! sudo chown root /w/a.txt
+chown: der Eigentümer von '/w/a.txt' wird geändert: Die Operation ist nicht erlaubt
+### bash (ubuntu)
+$ dokcer ps
+? 127
+=> typo docker ps
+Command 'dokcer' not found, did you mean:
+  command 'docker' from deb docker.io (29.1.3-0ubuntu3~24.04.2)
+  command 'docker' from deb podman-docker (4.9.3+ds1-1ubuntu0.2)
+Try: apt install <deb name>
+### bash (ubuntu)
+$ gti status
+? 127
+=> typo git status
+Command 'gti' not found, did you mean:
+  command 'gsi' from deb gambc (4.9.3-1.2)
+  command 'gt5' from deb gt5 (1.5.0~20111220+bzr29-4)
+  command 'bti' from deb bti (034-6)
+  command 'gmi' from deb lieer (1.6-2)
+  command 'git' from deb git (1:2.43.0-1ubuntu7.3)
+  command 'ti' from deb ticgit (1.0.2.17-2.1)
+  command 'gri' from deb gri (2.12.27-1.1)
+  command 'gt' from deb genometools (1.6.5+ds-2)
+  command 'gth' from deb genomethreader (1.7.3+dfsg-8)
+  command 'gtf' from deb xserver-xorg-core (2:21.1.12-1ubuntu1.6)
+  command 'gtg' from deb gtg (0.6-5)
+### zsh (ubuntu)
+$ gti status
+? 127
+=> typo git status
+zsh:1: command not found: gti
+### zsh (ubuntu)
+$ dokcer ps
+? 127
+=> typo docker ps
+zsh:1: command not found: dokcer
+### zsh (ubuntu)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+zsh:1: permission denied: ./run.sh
+### zsh (ubuntu)
+$ cd /vra/log
+? 1
+=> path cd /var/log
+zsh:cd:1: no such file or directory: /vra/log
+### zsh (ubuntu)
+$ cat /ect/hosts
+? 1
+=> path cat /etc/hosts
+cat: /ect/hosts: No such file or directory
+### fish (ubuntu)
+$ gti log
+? 127
+=> typo git log
+Command 'gti' not found, did you mean:
+  command 'git' from deb git (1:2.43.0-1ubuntu7.3)
+  command 'gt' from deb genometools (1.6.5+ds-2)
+  command 'gth' from deb genomethreader (1.7.3+dfsg-8)
+  command 'bti' from deb bti (034-6)
+  command 'gmi' from deb lieer (1.6-2)
+  command 'gtg' from deb gtg (0.6-5)
+  command 'gsi' from deb gambc (4.9.3-1.2)
+  command 'gt5' from deb gt5 (1.5.0~20111220+bzr29-4)
+### fish (ubuntu)
+$ sytemctl status nginx
+? 127
+=> typo systemctl status nginx
+Command 'sytemctl' not found, did you mean:
+  command 'systemctl' from deb systemd (255.4-1ubuntu8.16)
+  command 'systemctl' from deb systemctl (1.4.4181-1.1)
+Try: apt install <deb name>
+fish:
+sytemctl status nginx
+^~~~~~~^
+### fish (ubuntu)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+fish: Unknown command. './run.sh' exists but is not an executable file.
+./run.sh
+^~~~~~~^
+### fish (ubuntu)
+$ cd /ect
+? 1
+=> path cd /etc
+cd: The directory '/ect' does not exist
+/usr/share/fish/functions/cd.fish (line 30):
+    builtin cd $argv
+    ^
+in function 'cd' with arguments '/ect'
+### dash (ubuntu)
+$ gerp foo bar
+? 127
+=> typo grep foo bar
+dash: 1: gerp: not found
+### bash (ubuntu)
+$ ./run.sh --fast
+? 126
+=> executable chmod +x run.sh && ./run.sh --fast
+bash: ./run.sh: Permission denied
+### bash (ubuntu)
+$ cd /ect
+? 1
+=> path cd /etc
+bash: cd: /ect: No such file or directory
+### bash (ubuntu)
+$ cd etc
+? 1
+bash: cd: etc: No such file or directory
+### bash (ubuntu)
+$ sudo atp update
+? 1
+=> typo! sudo apt update
+sudo: atp: command not found
+### bash (ubuntu)
+$ apt instal nginx
+? 100
+=> subcommand apt install nginx
+E: Invalid operation instal
+### bash (ubuntu)
+$ apt isntall nginx
+? 100
+=> subcommand apt install nginx
+E: Invalid operation isntall
+### bash (ubuntu)
+$ apt-get isntall vim
+? 100
+=> subcommand apt-get install vim
+E: Invalid operation isntall
+### bash (ubuntu)
+$ apt install ngnix
+? 100
+=> package apt install nginx
+Reading package lists...
+Building dependency tree...
+Reading state information...
+E: Unable to locate package ngnix
+### bash (ubuntu)
+$ systemctl restrat nginx
+? 1
+=> subcommand systemctl restart nginx
+Unknown command verb 'restrat', did you mean 'restart'?
+### bash (ubuntu)
+$ systemctl nginx restart
+? 1
+=> argument_order systemctl restart nginx
+Unknown command verb 'nginx', did you mean 'link'?
+### bash (ubuntu)
+$ systemctl staus nginx
+? 1
+=> subcommand systemctl status nginx
+Unknown command verb 'staus', did you mean 'status'?
+### bash (ubuntu)
+$ service restart nginx
+? 1
+=> argument_order service nginx restart
+restart: unrecognized service
+### bash (ubuntu)
+$ ln data link
+? 1
+=> option ln -s data link
+ln: data: hard link not allowed for directory
+### bash (ubuntu)
+$ cp data x
+? 1
+=> recursive cp -r data x
+cp: -r not specified; omitting directory 'data'
+### bash (ubuntu)
+$ grep foo src
+? 2
+=> recursive grep -r foo src
+grep: src: Is a directory
+### bash (ubuntu)
+$ cp a.txt x/y/a.txt
+? 1
+=> mkdir mkdir -p x/y && cp a.txt x/y/a.txt
+cp: cannot create regular file 'x/y/a.txt': No such file or directory
+### bash (ubuntu)
+$ cat data
+? 1
+=> directory ls data
+cat: data: Is a directory
+### bash (ubuntu)
+$ ls /vra/log
+? 2
+=> path ls /var/log
+ls: cannot access '/vra/log': No such file or directory
+### bash (ubuntu)
+$ tail -n1 /var/lgo/apt/history.log
+? 1
+=> path tail -n1 /var/log/apt/history.log
+tail: cannot open '/var/lgo/apt/history.log' for reading: No such file or directory
+### bash (ubuntu)
+$ ip adr
+? 1
+=> subcommand ip addr
+Object "adr" is unknown, try "ip help".
+### bash (ubuntu)
+$ ip addr show eht0
+? 1
+=> name ip addr show eth0
+Device "eht0" does not exist.
+### bash (ubuntu)
+$ make isntall
+? 2
+=> task make install
+make: *** No rule to make target 'isntall'.  Stop.
+### bash (ubuntu)
+$ git stauts
+? 1
+=> subcommand git status
+git: 'stauts' is not a git command. See 'git --help'.
+The most similar command is
+	status
+### bash (ubuntu)
+$ docker-compose up -d
+? 127
+=> other_name docker compose up -d
+=> install! sudo apt install docker-compose && docker-compose up -d
+Command 'docker-compose' not found, but can be installed with:
+apt install docker-compose
+### bash (ubuntu)
+$ python app.py
+? 127
+=> other_name python3 app.py
+Command 'python' not found, did you mean:
+  command 'python3' from deb python3
+  command 'python' from deb python-is-python3
+### bash (ubuntu)
+$ ssh nosuch.invalid
+? 255
+Pseudo-terminal will not be allocated because stdin is not a terminal.
+ssh: Could not resolve hostname nosuch.invalid: Name or service not known
+### bash (ubuntu)
+$ ping nosuch.invalid
+? 2
+ping: nosuch.invalid: Name or service not known
+### bash (ubuntu)
+$ pip3 install requests
+? 1
+error: externally-managed-environment
+× This environment is externally managed
+╰─> To install Python packages system-wide, try apt install
+    python3-xyz, where xyz is the package you are trying to
+    install.
+
+    If you wish to install a non-Debian-packaged Python package,
+    create a virtual environment using python3 -m venv path/to/venv.
+    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make
+    sure you have python3-full installed.
+
+    If you wish to install a non-Debian packaged Python application,
+### user (ubuntu)
+$ cat /etc/shadow
+? 1
+=> sudo! sudo cat /etc/shadow
+cat: /etc/shadow: Permission denied
+### user (ubuntu)
+$ apt install htop
+? 100
+=> sudo! sudo apt install htop
+E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)
+E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?
+### user (ubuntu)
+$ apt-get update
+? 100
+=> sudo! sudo apt-get update
+Reading package lists...
+E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)
+E: Unable to lock directory /var/lib/apt/lists/
+### user (ubuntu)
+$ touch /etc/foo
+? 1
+=> sudo! sudo touch /etc/foo
+touch: cannot touch '/etc/foo': Permission denied
+### user (ubuntu)
+$ echo x > /etc/foo
+? 1
+=> sudo! echo x | sudo tee /etc/foo > /dev/null
+bash: /etc/foo: Permission denied
+### user (ubuntu)
+$ cat /w/nope
+? 1
+cat: /w/nope: No such file or directory
+### user (ubuntu)
+$ mkdir /srv/app
+? 1
+=> sudo! sudo mkdir /srv/app
+mkdir: cannot create directory ‘/srv/app’: Permission denied
+### user (ubuntu)
+$ chown root /w/a.txt
+? 1
+=> sudo! sudo chown root /w/a.txt
+chown: changing ownership of '/w/a.txt': Operation not permitted
+### ash (alpine)
+$ gti status
+? 127
+=> typo git status
+ash: gti: not found
+### ash (alpine)
+$ gerp foo bar
+? 127
+=> typo grep foo bar
+ash: gerp: not found
+### ash (alpine)
+$ apk install htop
+? 1
+=> subcommand apk add htop
+ERROR: 'install' is not an apk command. See 'apk --help'.
+### ash (alpine)
+$ apk ad htop
+? 1
+=> subcommand apk add htop
+ERROR: 'ad' is not an apk command. See 'apk --help'.
+### ash (alpine)
+$ apk add htpo
+? 1
+=> package apk add htop
+ERROR: unable to select packages:
+  htpo (no such package):
+    required by: world[htpo]
+### ash (alpine)
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+ash: ./run.sh: Permission denied
+### ash (alpine)
+$ cd /ect
+? 2
+=> path cd /etc
+ash: cd: can't cd to /ect: No such file or directory
+### ash (alpine)
+$ cat /ect/hosts
+? 1
+=> path cat /etc/hosts
+cat: can't open '/ect/hosts': No such file or directory
+### ash (alpine)
+$ ls --recursiv /w
+? 1
+ls: unrecognized option: recursiv
+BusyBox v1.38.0 (2026-12-01 09:52:13 UTC) multi-call binary.
+Usage: ls [-1AaCxdLHRFplinshrSXvctu] [-w WIDTH] [FILE]...
+List directory contents
+	-1	One column output
+	-a	Include names starting with .
+	-A	Like -a, but exclude . and ..
+	-x	List by lines
+	-d	List directory names, not contents
+	-L	Follow symlinks
+	-H	Follow symlinks on command line
+### ash (alpine)
+$ cp data x
+? 1
+=> recursive cp -r data x
+cp: omitting directory 'data'
+### ash (alpine)
+$ ln data link
+? 1
+ln: link: Operation not permitted
+### ash (alpine)
+$ grep foo src
+? 1
+
+### ash (alpine)
+$ cp a.txt x/y/a.txt
+? 1
+=> mkdir mkdir -p x/y && cp a.txt x/y/a.txt
+cp: can't create 'x/y/a.txt': No such file or directory
+### ash (alpine)
+$ ip adr
+? 1
+BusyBox v1.38.0 (2026-12-01 09:52:13 UTC) multi-call binary.
+Usage: ip [OPTIONS] address|route|link|tunnel|neigh|rule [ARGS]
+OPTIONS := -f[amily] inet|inet6|link | -o[neline]
+ip addr add|del IFADDR dev IFACE | show|flush [dev IFACE] [to PREFIX]
+ip route list|flush|add|del|change|append|replace|test ROUTE
+ip link set IFACE [up|down] [arp on|off] [multicast on|off]
+	[promisc on|off] [mtu NUM] [name NAME] [qlen NUM] [address MAC]
+	[master IFACE | nomaster] [netns PID]
+ip tunnel add|change|del|show [NAME]
+	[mode ipip|gre|sit] [remote ADDR] [local ADDR] [ttl TTL]
+ip neigh show|flush [to PREFIX] [dev DEV] [nud STATE]
+### ash (alpine)
+$ sudo apk update
+? 127
+=> unsudo apk update
+ash: sudo: not found
+### bash (fedora)
+$ gti status
+? 127
+=> typo git status
+bash: gti: command not found
+### bash (fedora)
+$ dnf isntall htop
+? 2
+=> subcommand dnf install htop
+Unknown argument "isntall" for command "dnf5". Add "--help" for more information about the arguments.
+It could be a command provided by a plugin, try: dnf5 install 'dnf5-command(isntall)'
+### bash (fedora)
+$ dnf instal htop
+? 2
+=> subcommand dnf install htop
+Unknown argument "instal" for command "dnf5". Add "--help" for more information about the arguments.
+It could be a command provided by a plugin, try: dnf5 install 'dnf5-command(instal)'
+### bash (fedora)
+$ dnf install htpo
+? 1
+=> package dnf install htop
+Updating and loading repositories:
+ Fedora 45 - x86_64 - Updates           100% |   5.3 MiB/s |   7.8 MiB |  00m01s
+ Fedora 45 openh264 (From Cisco) - x86_ 100% |   3.5 KiB/s |   5.3 KiB |  00m01s
+ Fedora 45 - x86_64                     100% |   5.3 MiB/s |  37.9 MiB |  00m07s
+Repositories loaded.
+Failed to resolve the transaction:
+No match for argument: htpo
+You can try to add to command line:
+  --skip-unavailable to skip unavailable packages
+### bash (fedora)
+$ yum isntall htop
+? 2
+=> subcommand yum install htop
+Unknown argument "isntall" for command "dnf5". Add "--help" for more information about the arguments.
+It could be a command provided by a plugin, try: dnf5 install 'dnf5-command(isntall)'

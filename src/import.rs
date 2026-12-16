@@ -418,7 +418,20 @@ fn collect(
                     continue;
                 }
                 for arg in &args {
-                    for file in include_files(arg, home) {
+                    let path = include_path(arg, home);
+                    if include_refused(&path, home) {
+                        p.skip(path.display().to_string(), network_path());
+                        continue;
+                    }
+                    for file in include_files(&path) {
+                        // A link in a local folder can still lead to a share.
+                        if include_refused(&file, home) {
+                            p.skip(file.display().to_string(), network_path());
+                            continue;
+                        }
+                        if !file.is_file() {
+                            continue;
+                        }
                         match std::fs::read_to_string(&file) {
                             Ok(t) => collect(&t, &conds, depth + 1, home, c, p),
                             Err(e) => p.skip(
@@ -674,25 +687,40 @@ fn glob(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
-/// Files an `Include` argument names, sorted. Wildcards are honoured in the
-/// file name part; a missing file is no error (OpenSSH ignores it too).
-fn include_files(arg: &str, home: &Path) -> Vec<PathBuf> {
+/// The path an `Include` argument names; a relative one starts in
+/// `home/.ssh`.
+fn include_path(arg: &str, home: &Path) -> PathBuf {
     let path = expand_tilde(arg, home);
-    let path = if path.is_absolute() {
+    if path.is_absolute() {
         path
     } else {
         home.join(".ssh").join(path)
-    };
+    }
+}
+
+/// Whether an included file must not be opened because it is on another
+/// computer: Windows would send the user's NTLM credentials there, for a
+/// mere preview. A home folder that is itself on a network drive stays
+/// usable; Windows is logged in to that server anyway.
+fn include_refused(path: &Path, home: &Path) -> bool {
+    use crate::platform::netpath::reaches_network;
+    reaches_network(path) && !(path.starts_with(home) && reaches_network(home))
+}
+
+fn network_path() -> Reason {
+    Reason::Unreadable("network path".into())
+}
+
+/// Paths an `Include` names, sorted. Wildcards are honoured in the file name
+/// part. The caller checks each path before it opens it and leaves out what
+/// is not a file; a missing file is no error (OpenSSH ignores it too).
+fn include_files(path: &Path) -> Vec<PathBuf> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if !name.contains(['*', '?']) {
-        return if path.is_file() {
-            vec![path]
-        } else {
-            Vec::new()
-        };
+        return vec![path.to_path_buf()];
     }
     let Some(dir) = path.parent() else {
         return Vec::new();
@@ -705,7 +733,6 @@ fn include_files(arg: &str, home: &Path) -> Vec<PathBuf> {
         .filter_map(Result::ok)
         .filter(|e| glob(&pat, &e.file_name().to_string_lossy().to_lowercase()))
         .map(|e| e.path())
-        .filter(|p| p.is_file())
         .collect();
     files.sort();
     files
@@ -1846,6 +1873,23 @@ HOST=\"my host\" plain
         let cfg = write(h.path(), "config", "Include ~/.ssh/extra\n");
         let p = ssh_config(&cfg, h.path()).unwrap();
         assert_eq!(p.items.len(), 1);
+    }
+
+    /// Opening a share would send the user's NTLM credentials to it.
+    #[cfg(windows)]
+    #[test]
+    fn include_on_a_network_share_is_not_opened() {
+        // `\\` is an escaped backslash in this file format.
+        for path in [
+            r"\\\\rift-test.invalid\share\extra",
+            r"\\\\rift-test.invalid\share\*.conf",
+            "//rift-test.invalid/share/extra",
+        ] {
+            let (p, _h) = parse(&format!("Include '{path}'\nHost a\n"));
+            assert_eq!(p.items.len(), 1, "{path}");
+            assert_eq!(p.skipped.len(), 1, "{path}");
+            assert_eq!(p.skipped[0].reason, network_path(), "{path}");
+        }
     }
 
     #[test]

@@ -19,13 +19,14 @@ use std::time::Duration;
 use super::super::tools::ToolPage;
 use gpui::{
     AsyncWindowContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, WeakEntity, point, px, size,
+    MouseUpEvent, PlatformInput, WeakEntity, point, px, size,
 };
 use uuid::Uuid;
 
 use super::*;
 use crate::model::{Credentials, Folder, Forward, ForwardKind, Login, Protocol, TagColor};
 
+/// The tour is one long async function on the UI thread; this is its context.
 type Cx = AsyncWindowContext;
 
 /// Starts the tour if `RIFT_TOUR_OUT` is set.
@@ -54,37 +55,83 @@ pub(super) fn maybe_start(window: &mut Window, cx: &mut Context<RiftApp>) {
     .detach();
 }
 
+/// The running tour. Its methods are small steps (click, type, capture) and the
+/// scenes built from them.
 struct Tour {
+    /// The main window's view.
     this: WeakEntity<RiftApp>,
+    /// Folder for the PNG files.
     out: PathBuf,
+    /// Name prefixes from `RIFT_TOUR_ONLY`; empty means everything.
     only: Vec<String>,
+    /// Folder with the fake import sources, if given.
     fixtures: Option<PathBuf>,
 }
 
 /// Demo profile ids the steps refer to.
 struct Ids {
+    /// SSH with a jump host and forwards, cannot be reached.
     db: Uuid,
+    /// SFTP over a jump host, cannot be reached.
     sftp: Uuid,
+    /// Plain FTP, shows the warning about the missing encryption.
     ftp: Uuid,
     ftps: Uuid,
+    /// RDP to a closed local port.
     rdp: Uuid,
+    /// The local echo SSH server.
     echo: Uuid,
+    /// SSH server whose host key differs from the known one.
     mismatch: Uuid,
+    /// The local FTP server.
     local_ftp: Uuid,
+    /// The echo server again, for a login that gets cancelled.
     cancel: Uuid,
 }
 
+/// Mouse events for `Window::dispatch_event`, at a position in logical pixels.
+/// They only exist inside the app, the real pointer does not move.
+fn mouse_move((x, y): (f32, f32), pressed_button: Option<MouseButton>) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position: point(px(x), px(y)),
+        pressed_button,
+        modifiers: Modifiers::default(),
+    })
+}
+
+fn mouse_down(button: MouseButton, (x, y): (f32, f32)) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        button,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    })
+}
+
+fn mouse_up(button: MouseButton, (x, y): (f32, f32)) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        button,
+        position: point(px(x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    })
+}
+
 impl Tour {
+    /// Whether the capture `name` was asked for, see `RIFT_TOUR_ONLY`.
     fn wanted(&self, name: &str) -> bool {
         self.only.is_empty() || self.only.iter().any(|p| name.starts_with(p.as_str()))
     }
 
+    /// Lets the app go on for `ms` milliseconds.
     async fn wait(&self, cx: &mut Cx, ms: u64) {
         cx.background_executor()
             .timer(Duration::from_millis(ms))
             .await;
     }
 
+    /// Runs `f` on the main view. `None` if the window is gone.
     fn app<R>(
         &self,
         cx: &mut Cx,
@@ -93,6 +140,8 @@ impl Tour {
         self.this.update_in(cx, f).ok()
     }
 
+    /// Runs `f` on the window without borrowing the main view, which event
+    /// handlers may need for themselves. `None` if the window is gone.
     fn win<R>(&self, cx: &mut Cx, f: impl FnOnce(&mut Window, &mut App) -> R) -> Option<R> {
         cx.update(f).ok()
     }
@@ -125,6 +174,7 @@ impl Tour {
         self.wait(cx, 250).await;
     }
 
+    /// Presses a key, written as in the keymap ("alt-enter").
     fn key(&self, cx: &mut Cx, k: &'static str) {
         let ks = Keystroke::parse(k).ok();
         self.win(cx, move |window, cx| {
@@ -156,6 +206,7 @@ impl Tour {
         self.type_text(cx, text).await;
         self.click(cx, ok.0, ok.1, MouseButton::Left).await;
     }
+
     /// A virtual key (`VK_RETURN` = 0x0D, `VK_ESCAPE` = 0x1B) through the
     /// window's message queue.
     async fn vk(&self, cx: &mut Cx, vk: u16) {
@@ -209,45 +260,10 @@ impl Tour {
     /// Drags from `from` to `to` with the left button and captures while
     /// hovering, then drops.
     async fn drag(&self, cx: &mut Cx, from: (f32, f32), to: (f32, f32), name: &str) {
-        let ev = |pos: (f32, f32), pressed: Option<MouseButton>| {
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position: point(px(pos.0), px(pos.1)),
-                pressed_button: pressed,
-                modifiers: Modifiers::default(),
-            })
-        };
-        self.hover(cx, from.0, from.1).await;
-        self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: point(px(from.0), px(from.1)),
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-        });
-        for i in 1..=10 {
-            let f = i as f32 / 10.;
-            let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
-            self.win(cx, |window, cx| {
-                window.dispatch_event(ev(p, Some(MouseButton::Left)), cx);
-            });
-            self.wait(cx, 40).await;
-        }
+        self.drag_to(cx, from, to).await;
         self.shot(cx, name).await;
         self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: point(px(to.0), px(to.1)),
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }),
-                cx,
-            );
+            window.dispatch_event(mouse_up(MouseButton::Left, to), cx);
         });
         self.wait(cx, 300).await;
     }
@@ -257,97 +273,49 @@ impl Tour {
     /// indicator without changing the demo profile.
     async fn drag_preview(&self, cx: &mut Cx, from: (f32, f32), to: (f32, f32), name: &str) {
         let away = (900., 600.);
-        let ev = |pos: (f32, f32)| {
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position: point(px(pos.0), px(pos.1)),
-                pressed_button: Some(MouseButton::Left),
-                modifiers: Modifiers::default(),
-            })
-        };
-        self.hover(cx, from.0, from.1).await;
-        self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: point(px(from.0), px(from.1)),
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-        });
-        for i in 1..=10 {
-            let f = i as f32 / 10.;
-            let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
-            self.win(cx, |window, cx| window.dispatch_event(ev(p), cx));
-            self.wait(cx, 40).await;
-        }
+        self.drag_to(cx, from, to).await;
         self.shot(cx, name).await;
         self.win(cx, |window, cx| {
-            window.dispatch_event(ev(away), cx);
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: point(px(away.0), px(away.1)),
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }),
-                cx,
-            );
+            window.dispatch_event(mouse_move(away, Some(MouseButton::Left)), cx);
+            window.dispatch_event(mouse_up(MouseButton::Left, away), cx);
         });
         self.wait(cx, 300).await;
     }
 
+    /// Presses the left button at `from` and moves to `to` in ten steps,
+    /// the button stays down.
+    async fn drag_to(&self, cx: &mut Cx, from: (f32, f32), to: (f32, f32)) {
+        self.hover(cx, from.0, from.1).await;
+        self.win(cx, |window, cx| {
+            window.dispatch_event(mouse_down(MouseButton::Left, from), cx);
+        });
+        for i in 1..=10 {
+            let f = i as f32 / 10.;
+            let p = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            self.win(cx, |window, cx| {
+                window.dispatch_event(mouse_move(p, Some(MouseButton::Left)), cx);
+            });
+            self.wait(cx, 40).await;
+        }
+    }
+
     /// A synthetic click at window position `(x, y)` (logical pixels).
     async fn click(&self, cx: &mut Cx, x: f32, y: f32, button: MouseButton) {
-        let position: Point<Pixels> = point(px(x), px(y));
         self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers: Modifiers::default(),
-                }),
-                cx,
-            );
+            window.dispatch_event(mouse_move((x, y), None), cx);
         });
         self.wait(cx, 80).await;
         self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }),
-                cx,
-            );
+            window.dispatch_event(mouse_down(button, (x, y)), cx);
+            window.dispatch_event(mouse_up(button, (x, y)), cx);
         });
         self.wait(cx, 150).await;
     }
 
+    /// Moves the mouse to `(x, y)`.
     async fn hover(&self, cx: &mut Cx, x: f32, y: f32) {
-        let position: Point<Pixels> = point(px(x), px(y));
         self.win(cx, |window, cx| {
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers: Modifiers::default(),
-                }),
-                cx,
-            );
+            window.dispatch_event(mouse_move((x, y), None), cx);
         });
         self.wait(cx, 150).await;
     }
@@ -370,10 +338,12 @@ impl Tour {
         });
     }
 
+    /// Sets the size of the window in logical pixels.
     fn resize(&self, cx: &mut Cx, w: f32, h: f32) {
         self.win(cx, |window, _| window.resize(size(px(w), px(h))));
     }
 
+    /// Opens a connection in a new tab, like a double-click in the sidebar.
     fn open_conn(&self, cx: &mut Cx, id: Uuid) {
         self.app(cx, |app, window, cx| {
             if let Some(t) = app.workspace.read(cx).target(id) {
@@ -382,6 +352,7 @@ impl Tour {
         });
     }
 
+    /// Opens the editor for a connection.
     fn edit_conn(&self, cx: &mut Cx, id: Uuid) {
         self.app(cx, |app, window, cx| {
             if let Some(conn) = app.connection(id, cx) {
@@ -390,6 +361,22 @@ impl Tour {
         });
     }
 
+    /// The window's settings page, while its tab is open.
+    fn settings_view(app: &RiftApp) -> Option<Entity<SettingsView>> {
+        app.settings.as_ref().and_then(WeakEntity::upgrade)
+    }
+
+    /// Opens the settings tab, or switches it, to `page`.
+    fn show_settings(&self, cx: &mut Cx, page: SettingsPage) {
+        self.app(cx, |app, window, cx| {
+            app.open_settings(Some(page), window, cx);
+            if let Some(v) = Self::settings_view(app) {
+                v.update(cx, |v, cx| v.show_page(page, window, cx));
+            }
+        });
+    }
+
+    /// Closes all tabs.
     fn close_tabs(&self, cx: &mut Cx) {
         self.app(cx, |app, _, cx| {
             app.tabs.update(cx, |t, cx| {
@@ -419,6 +406,7 @@ impl Tour {
         false
     }
 
+    /// Answers the prompt in the focused terminal; `None` cancels it.
     fn answer(&self, cx: &mut Cx, text: Option<&str>) {
         if let Some(t) = self.term(cx) {
             let text = text.map(str::to_string);
@@ -428,6 +416,7 @@ impl Tour {
         }
     }
 
+    /// Sends `bytes` to the focused terminal as if a macro had run.
     fn send(&self, cx: &mut Cx, bytes: &[u8]) {
         if let Some(t) = self.term(cx) {
             let b = bytes.to_vec();
@@ -435,6 +424,8 @@ impl Tour {
         }
     }
 
+    /// The whole tour. The scenes build on each other: each one leaves the
+    /// window without dialogs, and most of them without tabs.
     async fn run(&self, cx: &mut Cx) {
         self.wait(cx, 1500).await;
         self.resize(cx, 1280., 820.);
@@ -450,7 +441,20 @@ impl Tour {
             self.wait(cx, 250).await;
         }
 
-        // ---- main window, sidebar and tab bar menus ----
+        self.main_window(cx).await;
+        self.sidebar_drag(cx).await;
+        self.settings_pages(cx).await;
+        self.tools_pages(cx).await;
+        self.palette_and_quick_connect(cx).await;
+        self.connection_editors(cx, &ids).await;
+        self.dialogs(cx, &ids).await;
+        self.welcome(cx).await;
+        self.sessions(cx, &ids).await;
+        self.narrow_window(cx, &ids).await;
+    }
+
+    /// Main window, the menus of sidebar and tab bar, a tooltip and toasts.
+    async fn main_window(&self, cx: &mut Cx) {
         self.shot(cx, "01_main_window").await;
         self.menu_at(cx, 130., 210., "02_menu_sidebar_connection")
             .await;
@@ -484,8 +488,11 @@ impl Tour {
         self.shot(cx, "05_update_ready_toast").await;
         self.app(cx, |_, window, cx| window.clear_notifications(cx));
         self.reset(cx).await;
+    }
 
-        // ---- sidebar drag and drop (released outside: nothing moves) ----
+    /// Dragging in the sidebar. The previews are released outside, so nothing
+    /// moves.
+    async fn sidebar_drag(&self, cx: &mut Cx) {
         // Rows by name: Lab/ (165), broken-jump (210), files-sftp (254),
         // legacy-ftp (298). Insertion line above files-sftp, then the Lab
         // folder highlighted as the target.
@@ -518,16 +525,14 @@ impl Tour {
             self.win(cx, |window, cx| window.clear_notifications(cx));
         }
         self.reset(cx).await;
+    }
 
-        // ---- settings, every page, scrolled through ----
+    /// Every settings page from top to bottom, plus the shortcut recorder and
+    /// the editors of the identities page.
+    async fn settings_pages(&self, cx: &mut Cx) {
         for (i, page) in SettingsPage::ALL.iter().enumerate() {
             let page = *page;
-            self.app(cx, |app, window, cx| {
-                app.open_settings(Some(page), window, cx);
-                if let Some(v) = app.settings.as_ref().and_then(WeakEntity::upgrade) {
-                    v.update(cx, |v, cx| v.show_page(page, window, cx));
-                }
-            });
+            self.show_settings(cx, page);
             let name = format!("10_settings_{:02}_{page:?}", i + 1).to_lowercase();
             self.shot(cx, &name).await;
             for s in 1..=3 {
@@ -541,11 +546,8 @@ impl Tour {
                     self.scroll(cx, 0.7, 0.6, 5000.);
                     self.wait(cx, 300).await;
                     self.app(cx, |app, window, cx| {
-                        let rec = app
-                            .settings
-                            .as_ref()
-                            .and_then(WeakEntity::upgrade)
-                            .and_then(|v| v.read(cx).tour_first_recorder());
+                        let rec =
+                            Self::settings_view(app).and_then(|v| v.read(cx).tour_first_recorder());
                         if let Some(rec) = rec {
                             rec.update(cx, |r, cx| r.tour_start(window, cx));
                         }
@@ -555,10 +557,7 @@ impl Tour {
                 }
                 SettingsPage::Identities => {
                     let ident = self.app(cx, |app, _, cx| {
-                        app.settings
-                            .as_ref()
-                            .and_then(WeakEntity::upgrade)
-                            .map(|v| v.read(cx).tour_identities())
+                        Self::settings_view(app).map(|v| v.read(cx).tour_identities())
                     });
                     if let Some(ident) = ident.flatten() {
                         // The key list loads in the background.
@@ -580,9 +579,12 @@ impl Tour {
                 _ => {}
             }
         }
+        // Opening a page again reuses the tab, so it is only closed at the end.
         self.close_tabs(cx);
+    }
 
-        // ---- tools ----
+    /// Every tool, empty and with a result.
+    async fn tools_pages(&self, cx: &mut Cx) {
         let tools = self.app(cx, |app, window, cx| app.open_tools(window, cx));
         if let Some(tools) = tools {
             for (name, page) in [
@@ -611,8 +613,10 @@ impl Tour {
             });
         }
         self.close_tabs(cx);
+    }
 
-        // ---- palette, quick connect, run macro ----
+    /// Command palette, quick connect with history, `ssh://` confirmation.
+    async fn palette_and_quick_connect(&self, cx: &mut Cx) {
         self.win(cx, |window, cx| {
             window.dispatch_action(Box::new(cmd::CommandPalette), cx)
         });
@@ -626,14 +630,13 @@ impl Tour {
         });
         self.type_text(cx, "deploy@192.0.2.5:2200").await;
         self.shot(cx, "32_quick_connect").await;
-        self.app(cx, |app, window, cx| {
+        self.app(cx, |app, _, cx| {
             app.workspace.update(cx, |ws, _| {
                 ws.config.quick_connect_history = vec![
                     "root@192.0.2.7".into(),
                     "admin@router.example.com:2222".into(),
                 ];
             });
-            let _ = window;
             app.quick.update(cx, |_, cx| cx.notify());
         });
         self.reset(cx).await;
@@ -648,8 +651,10 @@ impl Tour {
         });
         self.shot(cx, "34_ssh_link_confirm").await;
         self.reset(cx).await;
+    }
 
-        // ---- connection editors ----
+    /// The connection editor for every protocol, a new one and its errors.
+    async fn connection_editors(&self, cx: &mut Cx, ids: &Ids) {
         for (name, id) in [
             ("40_editor_ssh_jump_forwards", ids.db),
             ("41_editor_sftp", ids.sftp),
@@ -674,11 +679,10 @@ impl Tour {
         self.click(cx, 862., 771., MouseButton::Left).await;
         self.shot(cx, "45_editor_validation").await;
         self.reset(cx).await;
+    }
 
-        // ---- dialogs ----
-        self.dialogs(cx, &ids).await;
-
-        // ---- welcome ----
+    /// The welcome page, folded and with all choices open.
+    async fn welcome(&self, cx: &mut Cx) {
         self.app(cx, |app, window, cx| app.open_welcome(false, window, cx));
         self.shot(cx, "60_welcome_top").await;
         self.click(cx, 720., 583., MouseButton::Left).await;
@@ -693,11 +697,10 @@ impl Tour {
             cx.notify();
         });
         self.wait(cx, 300).await;
+    }
 
-        // ---- sessions ----
-        self.sessions(cx, &ids).await;
-
-        // ---- narrow window ----
+    /// The same views at 800 px and at the minimum window size.
+    async fn narrow_window(&self, cx: &mut Cx, ids: &Ids) {
         self.close_tabs(cx);
         self.resize(cx, 800., 700.);
         self.wait(cx, 500).await;
@@ -712,7 +715,7 @@ impl Tour {
         });
         self.shot(cx, "91_narrow_settings_identities").await;
         self.close_tabs(cx);
-        let _ = self.app(cx, |app, window, cx| app.open_tools(window, cx));
+        self.app(cx, |app, window, cx| app.open_tools(window, cx));
         self.shot(cx, "92_narrow_tools").await;
         self.close_tabs(cx);
         self.edit_conn(cx, ids.db);
@@ -754,6 +757,8 @@ impl Tour {
         self.wait(cx, 300).await;
     }
 
+    /// All dialogs that need no session: imports, macros, profile sharing, keys
+    /// and confirmations.
     async fn dialogs(&self, cx: &mut Cx, ids: &Ids) {
         // Import previews with fake data.
         if let Some(fx) = self.fixtures.clone() {
@@ -905,8 +910,7 @@ impl Tour {
         }
 
         // Generic confirm, plain FTP warning, shell help.
-        self.app(cx, |app, window, cx| {
-            let _ = app;
+        self.win(cx, |window, cx| {
             dialogs::confirm(
                 window,
                 cx,
@@ -933,6 +937,8 @@ impl Tour {
         self.reset(cx).await;
     }
 
+    /// Terminals, file panel and RDP, in every state that can be reached with
+    /// the local test servers.
     async fn sessions(&self, cx: &mut Cx, ids: &Ids) {
         // Unknown host key, password prompt, connected terminal.
         self.open_conn(cx, ids.echo);
@@ -1040,7 +1046,7 @@ impl Tour {
         self.shot(cx, "78_term_files_panel_no_sftp_failed").await;
         self.app(cx, |app, window, cx| app.toggle_files(window, cx));
         // The echo server never answers the widget reads: the tour sets the
-        // "answered without data" state, the sidebar widgets show "—".
+        // "answered without data" state, in which the widgets show a dash.
         if let Some(t) = self.term(cx) {
             self.win(cx, |window, cx| {
                 window.focus(&t.read(cx).focus_handle().clone(), cx)
@@ -1138,10 +1144,11 @@ impl Tour {
         self.wait(cx, 3000).await;
         self.shot(cx, "89_sftp_failed").await;
         self.close_tabs(cx);
-        let _ = (ids.ftps, Path::new(""));
     }
 }
 
+/// Made-up PuTTY sessions. The real ones would come from the registry of this
+/// computer.
 fn fake_putty() -> Vec<crate::import::PuttySession> {
     let s =
         |key: &str, host: &str, port: u32, user: &str, proto: &str| crate::import::PuttySession {
@@ -1171,7 +1178,7 @@ fn fake_putty() -> Vec<crate::import::PuttySession> {
 /// Demo profile: folders, every protocol, a broken jump host, a long name,
 /// macros, an identity; plus local test servers (echo SSH on 2222/2223,
 /// FTP on 2121). Only written into an empty profile.
-fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
+fn seed(app: &mut RiftApp, _: &mut Window, cx: &mut Context<RiftApp>) -> Ids {
     let ws = app.workspace.read(cx);
     let existing = ws.profile.connections.clone();
     let find = |name: &str| existing.iter().find(|c| c.name == name).map(|c| c.id);
@@ -1196,6 +1203,7 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
         find("ftp (local)"),
         find("echo cancel"),
     ) {
+        // The profile was filled by an earlier run.
         return Ids {
             db,
             sftp,
@@ -1249,6 +1257,7 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             public_key: None,
         },
     };
+    // Login with its own user name and a password that is not saved.
     let own = |user: &str| {
         Credentials::Own(Login {
             username: user.into(),
@@ -1335,6 +1344,7 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             Some(web.id),
         )
     };
+    // Shows what happens to a name that is too long for the sidebar.
     let long = Connection {
         credentials: own("administrator-with-a-long-name"),
         ..c(
@@ -1345,6 +1355,7 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             Some(web.id),
         )
     };
+    // The jump host does not exist.
     let broken = Connection {
         jump_host: Some(Uuid::new_v4()),
         credentials: own("root"),
@@ -1428,6 +1439,7 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
             Some(test.id),
         )
     };
+    // Without a name, user and folder.
     let loose = Connection {
         credentials: own(""),
         ..c("", "192.0.2.99", 22, Protocol::Ssh, None)
@@ -1443,7 +1455,6 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
         local_ftp: local_ftp.id,
         cancel: cancel.id,
     };
-    let _ = window;
     let r = app.workspace.update(cx, |ws, cx| {
         let r = ws.edit_profile(|p| {
             p.folders = vec![prod, web, lab, test];
@@ -1483,7 +1494,9 @@ fn seed(app: &mut RiftApp, window: &mut Window, cx: &mut Context<RiftApp>) -> Id
     ids
 }
 
-/// Saves the client area of `hwnd` as a PNG.
+/// Saves the client area of `hwnd` as a PNG. The window draws itself into a
+/// bitmap (`PrintWindow`), so it may be covered by others. If that gives only
+/// black, the same area is copied from the screen instead.
 fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -1522,6 +1535,7 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
             let mut bi: BITMAPINFO = std::mem::zeroed();
             bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bi.bmiHeader.biWidth = w;
+            // A negative height asks for the rows from top to bottom.
             bi.bmiHeader.biHeight = -h;
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 32;
@@ -1559,6 +1573,8 @@ fn capture(hwnd: isize, path: &Path) -> anyhow::Result<()> {
             buf = grab(true);
         }
         for p in buf.as_chunks_mut::<4>().0 {
+            // Windows delivers BGRA, the PNG needs RGBA. The alpha value is not
+            // set by GDI.
             p.swap(0, 2);
             p[3] = 255;
         }

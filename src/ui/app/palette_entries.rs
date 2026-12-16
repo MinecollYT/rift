@@ -1,8 +1,13 @@
-//! Entries of the command palette (`ui::palette`). Every entry calls a
-//! handler that already exists (window methods, sidebar, profile sharing,
-//! the GPUI action of a shortcut); nothing here decides what a command does.
+//! The entries of the command palette. The palette itself (list, search,
+//! keyboard) is `ui::palette`; this file only says what is in it.
 //!
-//! To add a command, add it in [`RiftApp::palette_commands`].
+//! Every entry calls a handler that already exists: a window method, the
+//! sidebar, profile sharing or the GPUI action of a shortcut. Nothing here
+//! decides what a command does. To add one, add it in
+//! [`RiftApp::palette_commands`].
+//!
+//! The first argument of [`PaletteCommand::new`] is a key that stays the same
+//! in every language. The "recently used" order is kept by it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,6 +16,7 @@ use gpui::{App, Context, FocusHandle, Global, WeakEntity, Window};
 use gpui_component::{ActiveTheme as _, WindowExt as _};
 use rust_i18n::t;
 
+use super::local_tabs::split_of;
 use super::{RiftApp, macros_ui, origin_label};
 use crate::i18n;
 use crate::import::Source;
@@ -27,8 +33,9 @@ use crate::ui::settings::{self, SettingsPage};
 use crate::ui::sidebar::display_name;
 use crate::ui::tabs::Place;
 
-/// Shortcut actions offered in the palette, in this order. Tab numbers,
-/// pane focus/resize and page scrolling are left out (shortcut-only).
+/// Shortcut actions offered in the palette, in this order. Tab numbers, pane
+/// focus and resizing, and page scrolling are left out, they only make sense as
+/// shortcuts.
 const ACTIONS: &[Action] = &[
     Action::NewTab,
     Action::DuplicateTab,
@@ -91,8 +98,59 @@ fn on_app(
     }
 }
 
+/// "Open tools" as a tab, split to the right or split below.
+fn tools_commands(cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>) {
+    for place in PLACES {
+        let (key, label) = match place {
+            Place::Tab => ("tools", t!("palette.open_tools")),
+            Place::Split(Axis::Horizontal) => ("tools-split", t!("palette.tools_split")),
+            Place::Split(Axis::Vertical) => ("tools-split-down", t!("palette.tools_split_down")),
+        };
+        cmds.add(
+            PaletteCommand::new(
+                key,
+                label,
+                on_app(this, move |app, window, cx| {
+                    app.open_tools_at(place, window, cx);
+                }),
+            )
+            .icon(gpui_component::IconName::Settings2),
+        );
+    }
+}
+
+/// "Quick connect: user@host" for the typed text, if it looks like a target.
+/// Only with an `@` or a `ssh://` or `sftp://` prefix: almost any word is a
+/// valid host name, and plain words should keep matching commands.
+fn quick_connect_command(query: &str, this: &WeakEntity<RiftApp>) -> Option<PaletteCommand> {
+    let query = query.trim();
+    if !(query.contains('@') || query.starts_with("ssh://") || query.starts_with("sftp://")) {
+        return None;
+    }
+    let spec = crate::link::parse(query).ok()?;
+    let shown = spec.canonical();
+    Some(
+        PaletteCommand::new(
+            format!("quick:{shown}"),
+            t!("palette.quick_connect", target = shown),
+            on_app(this, move |app, window, cx| {
+                app.quick_connect(&spec, window, cx)
+            }),
+        )
+        .icon(RiftIcon::Columns2),
+    )
+}
+
+/// Toast for a settings change that could not be written to config.toml.
+fn notify_save_failed(error: std::io::Error, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        t!("settings.error_save", error = error.to_string()).to_string(),
+        cx,
+    );
+}
+
 impl RiftApp {
-    /// Ctrl+Shift+P.
+    /// Opens the palette (Ctrl+Shift+P by default).
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Shortcut actions go to the element that had the focus, like the
         // shortcut itself would (the sidebar list if nothing had it).
@@ -104,10 +162,10 @@ impl RiftApp {
         palette::open(cmds, recent, window, cx);
     }
 
-    /// Every palette entry, built fresh on each opening. **Hook:** new
-    /// commands go here, via `cmds.add(...)` (fixed entries, matched against
-    /// the query) or `cmds.add_for_query(...)` (entries made from the typed
-    /// text, e.g. quick connect `user@host`).
+    /// Builds every palette entry, fresh on each opening. New commands go here:
+    /// `cmds.add(...)` for a fixed entry that is matched against the query,
+    /// `cmds.add_for_query(...)` for entries made from the typed text, such as
+    /// quick connect.
     fn palette_commands(&self, focus: FocusHandle, cx: &mut Context<Self>) -> PaletteCommands {
         let mut cmds = PaletteCommands::default();
         let this = cx.weak_entity();
@@ -118,25 +176,7 @@ impl RiftApp {
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
-        for place in PLACES {
-            let (key, label) = match place {
-                Place::Tab => ("tools", t!("palette.open_tools")),
-                Place::Split(Axis::Horizontal) => ("tools-split", t!("palette.tools_split")),
-                Place::Split(Axis::Vertical) => {
-                    ("tools-split-down", t!("palette.tools_split_down"))
-                }
-            };
-            cmds.add(
-                PaletteCommand::new(
-                    key,
-                    label,
-                    on_app(&this, move |app, window, cx| {
-                        app.open_tools_at(place, window, cx);
-                    }),
-                )
-                .icon(gpui_component::IconName::Settings2),
-            );
-        }
+        tools_commands(&mut cmds, &this);
         self.local_commands(&mut cmds, &this, cx);
         self.pane_commands(&mut cmds, cx);
         let tabs = self.tabs.downgrade();
@@ -150,29 +190,7 @@ impl RiftApp {
             )
             .icon(gpui_component::IconName::ExternalLink),
         );
-        // Quick connect from the typed text; only with `@`, `ssh://` or `sftp://` so
-        // plain words keep matching commands.
-        let quick = this.clone();
-        cmds.add_for_query(move |q| {
-            let q = q.trim();
-            if !(q.contains('@') || q.starts_with("ssh://") || q.starts_with("sftp://")) {
-                return Vec::new();
-            }
-            let Ok(spec) = crate::link::parse(q) else {
-                return Vec::new();
-            };
-            let shown = spec.canonical();
-            vec![
-                PaletteCommand::new(
-                    format!("quick:{shown}"),
-                    t!("palette.quick_connect", target = shown),
-                    on_app(&quick, move |app, window, cx| {
-                        app.quick_connect(&spec, window, cx)
-                    }),
-                )
-                .icon(RiftIcon::Columns2),
-            ]
-        });
+        cmds.add_for_query(move |q| quick_connect_command(q, &this).into_iter().collect());
         cmds
     }
 
@@ -204,8 +222,8 @@ impl RiftApp {
         );
     }
 
-    /// "Connect: name" per saved connection, "Connect in split: name" for
-    /// terminal (SSH) ones.
+    /// Opens each saved connection as a tab, split to the right or split below.
+    /// All tab entries come first, then the splits.
     fn connection_commands(
         &self,
         cmds: &mut PaletteCommands,
@@ -245,6 +263,9 @@ impl RiftApp {
                         key,
                         label,
                         on_app(this, move |app, window, cx| {
+                            // Looked up when the entry runs: the connection may
+                            // have been changed or deleted since the palette
+                            // opened.
                             if let Some(target) = app.workspace.read(cx).target(id) {
                                 app.open(target, place, window, cx);
                             }
@@ -257,8 +278,9 @@ impl RiftApp {
         }
     }
 
-    /// Detected local shells: new tab, split right, split down. Nothing
-    /// before detection finished (never started from here: startup budget).
+    /// The detected local shells as a tab, split to the right or split below.
+    /// There are none before detection has finished. It is not started from
+    /// here, because of the startup budget.
     fn local_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
         let Some(found) = crate::local::detected(cx) else {
             return;
@@ -277,10 +299,7 @@ impl RiftApp {
                         t!("palette.local_shell_split_down", name = name),
                     ),
                 };
-                let split = match place {
-                    Place::Tab => None,
-                    Place::Split(axis) => Some(axis),
-                };
+                let split = split_of(place);
                 let key = format!("{key}:{id}");
                 cmds.add(
                     PaletteCommand::new(
@@ -344,9 +363,7 @@ impl RiftApp {
     /// The focused session's macros (or the global ones), run like Enter in
     /// the "Run macro" list.
     fn macro_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
-        let conn = self
-            .focused_terminal(cx)
-            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let conn = self.focused_target(cx).map(|t| t.conn.id);
         let p = &self.workspace.read(cx).profile;
         for (scope, m) in macros::for_connection(p, conn) {
             let name = macros_ui::label(m);
@@ -524,8 +541,9 @@ impl RiftApp {
         );
     }
 
-    /// Changes a setting like the settings page does: saves config.toml off
-    /// the UI thread, switches the language, re-applies the settings.
+    /// Changes a setting the way the settings page does: writes config.toml off
+    /// the UI thread, switches the language if needed and applies the settings
+    /// to all windows. Does nothing if `f` changed nothing.
     fn palette_edit_settings(
         &mut self,
         f: impl FnOnce(&mut Settings),
@@ -551,24 +569,18 @@ impl RiftApp {
                         .spawn(async move { write.run() })
                         .await;
                     if let Err(e) = r {
-                        cx.update(|window, cx| {
-                            window.push_notification(
-                                t!("settings.error_save", error = e.to_string()).to_string(),
-                                cx,
-                            )
-                        })
-                        .ok();
+                        cx.update(|window, cx| notify_save_failed(e, window, cx))
+                            .ok();
                     }
                 })
                 .detach(),
-            Err(e) => window.push_notification(
-                t!("settings.error_save", error = e.to_string()).to_string(),
-                cx,
-            ),
+            Err(e) => notify_save_failed(e, window, cx),
         }
         let s = self.workspace.read(cx).config.settings.clone();
         if s.language != language {
             i18n::init(i18n::code_for(s.language));
+            // Texts are looked up while drawing, so every window has to draw
+            // again.
             cx.refresh_windows();
         }
         self.apply_settings(&s, window, cx);

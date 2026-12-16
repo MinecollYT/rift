@@ -278,8 +278,10 @@ static HIDE_CURSOR_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// Hides the mouse cursor over `hwnd` until the mouse moves again: call it
 /// from every mouse move over the area that should hide it. GPUI has no
 /// hidden cursor style, so a window subclass answers `WM_SETCURSOR`; each
-/// `WM_MOUSEMOVE` clears the flag before GPUI dispatches the move, so the
-/// cursor comes back as soon as the next move is not over that area.
+/// real `WM_MOUSEMOVE` clears the flag before GPUI dispatches the move, so
+/// the cursor comes back as soon as the next move is not over that area.
+/// Moves to the same position are repaints under the mouse: GPUI drops them,
+/// so they must not clear the flag.
 pub fn hide_cursor(hwnd: isize) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
@@ -310,7 +312,10 @@ unsafe extern "system" fn cursor_subclass(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HTCLIENT, SetCursor, WM_MOUSEMOVE, WM_SETCURSOR,
     };
-    if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
+    /// Position (`lparam`) of the last `WM_MOUSEMOVE`.
+    static LAST_MOVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+    let moved = msg == WM_MOUSEMOVE && LAST_MOVE.swap(lparam, Ordering::Relaxed) != lparam;
+    if moved || msg == WM_MOUSELEAVE {
         let _ =
             HIDE_CURSOR_IN.compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
@@ -589,5 +594,53 @@ mod tests {
             "{skipped:?}"
         );
         assert!(!format!("{p:?}").contains("never-read"));
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, WM_MOUSEMOVE,
+    };
+
+    /// Windows sends `WM_MOUSEMOVE` with an unchanged position whenever the
+    /// window repaints under the mouse (every RDP frame). GPUI drops those,
+    /// so nothing would hide the cursor again.
+    #[test]
+    fn repaint_moves_keep_the_cursor_hidden() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a window that is never shown, used and destroyed on this thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let hidden = || HIDE_CURSOR_IN.load(Ordering::Relaxed) == hwnd as isize;
+            hide_cursor(hwnd as isize);
+            // A real move shows it again; the RDP view hides it anew.
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0x0005_0005);
+            assert!(!hidden());
+            hide_cursor(hwnd as isize);
+            // Same position: only a repaint.
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0x0005_0005);
+            assert!(hidden());
+            // Off the desktop: visible again.
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0x0005_0006);
+            assert!(!hidden());
+            DestroyWindow(hwnd);
+        }
     }
 }

@@ -1,0 +1,633 @@
+### zsh
+$ dokcer ps
+? 127
+=> typo docker ps
+zsh: command not found: dokcer
+### fish
+$ sytemctl status nginx
+? 127
+=> typo systemctl status nginx
+fish: Unknown command: sytemctl
+sytemctl status nginx
+^~~~~~~~^
+### fish (3.0)
+$ gti log
+? 127
+=> typo git log
+fish: Unknown command 'gti'
+### fish de
+$ gti log
+? 127
+=> typo git log
+fish: Befehl nicht gefunden: gti
+### busybox ash
+$ gerp foo bar
+? 127
+=> typo grep foo bar
+-ash: gerp: not found
+### bash de
+$ sudo atp update
+? 1
+=> typo! sudo apt update
+sudo: atp: Befehl nicht gefunden
+### bash de
+$ gti status
+? 127
+=> typo git status
+-bash: gti: Kommando nicht gefunden.
+### debian hook
+$ htop -d 5
+? 127
+=> install! sudo apt install htop && htop -d 5
+Command 'htop' not found, but can be installed with:
+sudo apt install htop
+### debian hook
+$ gti status
+? 127
+=> typo git status
+Command 'gti' not found, did you mean:
+  command 'git' from deb git (1:2.43.0-1ubuntu7)
+  command 'gt' from deb genometools (1.6.2+ds-3)
+Try: sudo apt install <deb name>
+### fedora hook
+$ htop
+? 127
+=> install! sudo dnf install htop && htop
+bash: htop: command not found...
+Install package 'htop' to provide command 'htop'? [N/y] n
+### arch hook
+$ htop
+? 127
+=> install! sudo pacman -S htop && htop
+htop may be found in the following packages:
+  extra/htop 3.3.0-3	/usr/bin/htop
+zsh: command not found: htop
+### minimal root container
+$ sudo apt update
+? 127
+=> unsudo apt update
+bash: sudo: command not found
+### sudo as another user
+$ sudo -u www-data php occ status
+? 127
+bash: sudo: command not found
+### bash
+$ python app.py
+? 127
+=> other_name python3 app.py
+bash: python: command not found
+### bash
+$ docker-compose up -d
+? 127
+=> other_name docker compose up -d
+bash: docker-compose: command not found
+### old docker
+$ docker compose up -d
+? 1
+=> compose docker-compose up -d
+docker: 'compose' is not a docker command.
+See 'docker --help'
+### bash
+$ ll /var
+? 127
+=> other_name ls -l /var
+sh: 1: ll: not found
+### bash
+$ GIT status
+? 127
+=> case git status
+bash: GIT: command not found
+### bash
+$ git-status
+? 127
+=> space git status
+bash: git-status: command not found
+### bash
+$ sudoapt update
+? 127
+=> space! sudo apt update
+bash: sudoapt: command not found
+### bash
+$ cd/etc
+? 127
+=> space cd /etc
+bash: cd/etc: No such file or directory
+### bash
+$ пше ыефегы
+? 127
+=> layout git status
+bash: пше: command not found
+### bash, unknown program
+$ frobnicate --all
+? 127
+bash: frobnicate: command not found
+### bash, short and unknown
+$ foo
+? 127
+bash: foo: command not found
+### bash, known but not installed
+$ ncdu /var
+? 127
+bash: ncdu: command not found
+### bash, same typo twice
+$ gti add . && gti commit
+? 127
+bash: gti: command not found
+### bash, a script's own error
+$ ./deploy.sh
+? 127
+./deploy.sh: line 4: gti: command not found
+### bash, loop
+$ for i in 1 2; do gti status; done
+? 127
+bash: gti: command not found
+### bash
+% mytool sync
+$ mytoll sync
+? 127
+=> typo mytool sync
+bash: mytoll: command not found
+### bash
+% mytool sync
+$ sudo mytool sync
+? 1
+=> sudo! sudo env "PATH=$PATH" mytool sync
+sudo: mytool: command not found
+### bash
+% ./gradlew build
+$ gradle build
+? 127
+=> other_name ./gradlew build
+bash: gradle: command not found
+### no exit code
+$ gti status
+? none
+=> typo git status
+bash: gti: command not found
+### no exit code, other error
+$ cat /ect/hosts
+? none
+cat: /ect/hosts: No such file or directory
+### systemd 25x
+$ systemctl restrat nginx
+? 1
+=> subcommand systemctl restart nginx
+Unknown command verb 'restrat', did you mean 'restart'?
+### systemd 25x
+$ systemctl nginx restart
+? 1
+=> argument_order systemctl restart nginx
+Unknown command verb 'nginx'.
+### systemd
+$ systemctl restart ngnix
+? 5
+=> name systemctl restart nginx
+Failed to restart ngnix.service: Unit ngnix.service not found.
+### systemd
+$ systemctl status mysqll
+? 4
+=> name systemctl status mysql
+Unit mysqll.service could not be found.
+### systemd, unit is spelled right
+$ systemctl restart nginx
+? 5
+Failed to restart nginx.service: Unit nginx.service not found.
+### systemd, not root
+$ systemctl restart nginx
+? 1
+=> sudo! sudo systemctl restart nginx
+Failed to restart nginx.service: Interactive authentication required.
+See system logs and 'systemctl status nginx.service' for details.
+### systemd, service failed
+$ systemctl restart nginx
+? 1
+Job for nginx.service failed because the control process exited with error code.
+See "systemctl status nginx.service" and "journalctl -xeu nginx.service" for details.
+### systemd, stopped
+$ systemctl status nginx
+? 3
+○ nginx.service - A high performance web server and a reverse proxy server
+     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)
+     Active: inactive (dead)
+### service
+$ service restart nginx
+? 1
+=> argument_order service nginx restart
+restart: unrecognized service
+### apt, not root
+$ apt install htop
+? 100
+=> sudo! sudo apt install htop
+E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)
+E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?
+### apt de, not root
+$ apt install htop
+? 100
+=> sudo! sudo apt install htop
+E: Sperrdatei /var/lib/dpkg/lock-frontend konnte nicht geöffnet werden. - open (13: Keine Berechtigung)
+E: Erlangen der Sperre für die Dpkg-Oberfläche (/var/lib/dpkg/lock-frontend) nicht möglich; sind Sie root?
+### apt, locked by another run
+$ sudo apt install htop
+? 100
+E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1234 (apt)
+### apt
+$ sudo apt install ngnix
+? 100
+=> package! sudo apt install nginx
+Reading package lists...
+E: Unable to locate package ngnix
+### apt, stale lists
+$ apt install nginx
+? 100
+=> update_index! sudo apt update && apt install nginx
+E: Unable to locate package nginx
+### apt de
+$ apt instal nginx
+? 100
+=> subcommand apt install nginx
+E: Ungültige Operation instal
+### dpkg
+$ apt install htop
+? 100
+=> dpkg_configure! sudo dpkg --configure -a && apt install htop
+E: dpkg was interrupted, you must manually run 'sudo dpkg --configure -a' to correct the problem.
+### dnf5
+$ dnf isntall htop
+? 2
+=> subcommand dnf install htop
+Unknown argument "isntall" for command "dnf5". Add "--help" for more information about the arguments.
+### apk
+$ apk install htop
+? 1
+=> subcommand apk add htop
+ERROR: 'install' is not an apk command. See 'apk --help'.
+### sudo
+$ cat /etc/shadow
+? 1
+=> sudo! sudo cat /etc/shadow
+cat: /etc/shadow: Permission denied
+### sudo de
+$ cat /etc/shadow
+? 1
+=> sudo! sudo cat /etc/shadow
+cat: /etc/shadow: Keine Berechtigung
+### sudo in a list
+$ cd /etc && cat shadow
+? 1
+=> sudo! cd /etc && sudo cat shadow
+cat: shadow: Permission denied
+### sudo, redirect
+$ echo "nameserver 1.1.1.1" > /etc/resolv.conf
+? 1
+=> sudo! echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.conf > /dev/null
+bash: /etc/resolv.conf: Permission denied
+### sudo, redirect that appends
+$ echo "10.0.0.2 nas" >> /etc/hosts
+? 1
+=> sudo! echo "10.0.0.2 nas" | sudo tee -a /etc/hosts > /dev/null
+bash: /etc/hosts: Permission denied
+### sudo is no help for cd
+$ cd /root
+? 1
+bash: cd: /root: Permission denied
+### never with more rights
+$ rm -rf /var/lib/data
+? 1
+rm: cannot remove '/var/lib/data': Permission denied
+### ssh login
+$ ssh root@web1
+? 255
+root@web1: Permission denied (publickey).
+### docker socket
+$ docker ps
+? 1
+=> sudo! sudo docker ps
+permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock
+### not as root
+$ sudo brew install jq
+? 1
+=> unsudo brew install jq
+Error: Running Homebrew as root is extremely dangerous and no longer supported.
+### script without x
+$ ./run.sh --fast
+? 126
+=> executable chmod +x run.sh && ./run.sh --fast
+bash: ./run.sh: Permission denied
+### script without x, zsh
+$ ./run.sh
+? 126
+=> executable chmod +x run.sh && ./run.sh
+zsh: permission denied: ./run.sh
+### pip
+$ pip install requests
+? 1
+=> option pip install --user requests
+ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied: '/usr/lib/python3'
+Consider using the `--user` option or check the permissions.
+### cp de
+$ cp -v data backup
+? 1
+=> recursive cp -r -v data backup
+cp: -r wurde nicht angegeben, daher wird das Verzeichnis „data“ ausgelassen
+### scp
+$ scp data web1:/srv/
+? 1
+=> recursive scp -r data web1:/srv/
+scp: data: not a regular file
+### cp de, no folder
+$ cp a.txt x/y/a.txt
+? 1
+=> mkdir mkdir -p x/y && cp a.txt x/y/a.txt
+cp: reguläre Datei 'x/y/a.txt' kann nicht angelegt werden: Datei oder Verzeichnis nicht gefunden
+### ln de
+$ ln data link
+? 1
+=> option ln -s data link
+ln: data: harte Verknüpfung für Verzeichnisse ist nicht erlaubt
+### grep de
+$ grep foo src
+? 2
+=> recursive grep -r foo src
+grep: src: Ist ein Verzeichnis
+### rm, risky target
+$ rm /etc
+? 1
+rm: cannot remove '/etc': Is a directory
+### rm, wildcard
+$ rm *
+? 1
+rm: cannot remove 'data': Is a directory
+### rm, typo in the path stays
+$ rm /ect/nginx/old.conf
+? 1
+rm: cannot remove '/ect/nginx/old.conf': No such file or directory
+### path from before
+% ls /srv/projekte
+$ cd /srv/porjekte
+? 1
+=> path cd /srv/projekte
+bash: cd: /srv/porjekte: No such file or directory
+### path from before, name only
+% ls /etc/nginx/sites-enabled
+$ cd sites-enabled
+? 1
+=> path cd /etc/nginx/sites-enabled
+bash: cd: sites-enabled: No such file or directory
+### path, slash missing
+$ cd etc/nginx
+? 1
+=> path cd /etc/nginx
+bash: cd: etc/nginx: No such file or directory
+### path, zsh
+$ cd /vra/log
+? 1
+=> path cd /var/log
+cd: no such file or directory: /vra/log
+### path, fish
+$ cd /ect
+? 1
+=> path cd /etc
+cd: The directory '/ect' does not exist
+### path, unknown
+$ cd /srv/nothing
+? 1
+bash: cd: /srv/nothing: No such file or directory
+### path, deeper
+$ tail -f /var/lgo/nginx/error.log
+? 1
+=> path tail -f /var/log/nginx/error.log
+tail: cannot open '/var/lgo/nginx/error.log' for reading: No such file or directory
+### container from before
+% docker logs webserver
+$ docker logs websrever
+? 1
+=> name docker logs webserver
+Error response from daemon: No such container: websrever
+### host from before
+% ssh admin@fileserver
+$ ssh admin@filesrever
+? 255
+=> name ssh admin@fileserver
+ssh: Could not resolve hostname filesrever: Name or service not known
+### host, unknown
+$ ping nosuch.invalid
+? 2
+ping: nosuch.invalid: Name or service not known
+### host only
+$ ping https://example.com/
+? 2
+=> host_only ping example.com
+ping: https://example.com/: Name or service not known
+### ip
+$ ip adr
+? 1
+=> subcommand ip addr
+Object "adr" is unknown, try "ip help".
+### ip
+$ ip addr show eht0
+? 1
+=> name ip addr show eth0
+Device "eht0" does not exist.
+### make
+$ make isntall
+? 2
+=> task make install
+make: *** No rule to make target 'isntall'.  Stop.
+### make de
+$ make isntall
+? 2
+=> task make install
+make: *** Keine Regel, um „isntall“ zu erstellen.  Schluss.
+### kubectl
+$ kubectl get pdos
+? 1
+=> name kubectl get pods
+error: the server doesn't have a resource type "pdos"
+### git de
+$ git comit -m x
+? 1
+=> subcommand git commit -m x
+git: 'comit' ist kein Git-Befehl. Siehe 'git --help'.
+
+Der ähnlichste Befehl ist
+	commit
+### git de
+$ git push
+? 128
+=> git_upstream! git push --set-upstream origin feature
+fatal: Der aktuelle Branch feature hat keinen Upstream-Branch.
+Um den aktuellen Branch zu versenden und den Remote-Branch
+als Upstream-Branch zu setzen, benutzen Sie
+
+    git push --set-upstream origin feature
+### git de
+$ git checkout feature
+? 1
+=> git_stash git stash && git checkout feature
+error: Ihre lokalen Änderungen in den folgenden Dateien würden beim Auschecken
+überschrieben werden:
+	a
+Bitte committen oder stashen Sie Ihre Änderungen, bevor Sie Branches
+wechseln.
+### git de
+$ git commit -amend
+? 129
+=> flag git commit --amend
+error: Meinten Sie `--amend` (mit zwei Strichen)?
+### git, push with an argument
+$ git push -v origin
+? 128
+=> git_upstream! git push --set-upstream origin feature -v
+fatal: The current branch feature has no upstream branch.
+To push the current branch and set the remote as upstream, use
+
+    git push --set-upstream origin feature
+
+### git, pushed over
+$ git push --force
+? 1
+ ! [rejected]        main -> main (stale info)
+error: failed to push some refs to 'origin'
+### git, branch not merged stays
+$ git branch -d feature
+? 1
+error: The branch 'feature' is not fully merged.
+If you are sure you want to delete it, run 'git branch -D feature'.
+### git, other owner
+$ git status
+? 128
+=> git_safe_directory! git config --global --add safe.directory /srv/app && git status
+fatal: detected dubious ownership in repository at '/srv/app'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /srv/app
+### git, ssh refused
+$ git push
+? 128
+git@github.com: Permission denied (publickey).
+fatal: Could not read from remote repository.
+### git, branch from before
+% git switch feature/login
+$ git switch feature/lgoin
+? 128
+=> name git switch feature/login
+=> git_branch_new git switch -c feature/lgoin
+fatal: invalid reference: feature/lgoin
+### git in a folder
+$ git -C /srv/app stauts
+? 1
+=> subcommand git -C /srv/app status
+git: 'stauts' is not a git command. See 'git --help'.
+### git in a list
+$ cd /srv/app && git stauts | head
+? 1
+=> subcommand cd /srv/app && git status | head
+git: 'stauts' is not a git command. See 'git --help'.
+### yz keyboard
+$ szstemctl status nginx
+? 127
+=> typo systemctl status nginx
+bash: szstemctl: command not found
+### copied quotes
+$ echo “hello world
+? 127
+bash: $'\302\240echo': command not found
+### help
+$ mytool -h
+? 2
+=> help mytool --help
+mytool: unknown option -h
+Try 'mytool --help' for more information.
+### usage error
+$ ls --foo
+? 2
+ls: unrecognized option '--foo'
+Try 'ls --help' for more information.
+### gnu option
+$ ls --recursiv /srv
+? 2
+=> flag ls --recursive /srv
+ls: unrecognized option '--recursiv'
+Try 'ls --help' for more information.
+### argparse
+$ ansible-galaxy collection isntall x
+? 2
+=> subcommand! ansible-galaxy collection install x
+ansible-galaxy collection: error: argument COLLECTION_ACTION: invalid choice: 'isntall' (choose from 'download', 'init', 'build', 'publish', 'install', 'list', 'verify')
+### click
+$ flask rnu
+? 2
+Error: No such command 'rnu'.
+### no match is no error
+$ grep foo bar.txt
+? 1
+
+### test
+$ test -f /etc/foo
+? 1
+
+### false
+$ false
+? 1
+
+### diff
+$ diff a b
+? 1
+1c1
+< Permission denied
+---
+> git: 'stats' is not a git command
+### curl
+$ curl http://localhost:8080
+? 7
+curl: (7) Failed to connect to localhost port 8080 after 0 ms: Couldn't connect to server
+### curl
+% curl https://example.com/api
+$ curl https://exmaple.com/api
+? 6
+curl: (6) Could not resolve host: exmaple.com
+### curl option
+$ curl --haeder x http://localhost
+? 2
+curl: option --haeder: is unknown
+curl: try 'curl --help' or 'curl --manual' for more information
+### tests failed
+$ cargo test
+? 101
+test result: FAILED. 3 passed; 1 failed; 0 ignored
+error: test failed, to rerun pass `--lib`
+### make failed
+$ make
+? 2
+gcc -o app main.c
+main.c:3:5: error: unknown type name 'itn'
+make: *** [Makefile:2: app] Error 1
+### npm install without rights
+$ npm install -g pm2
+? 243
+npm error code EACCES
+npm error Error: EACCES: permission denied, mkdir '/usr/lib/node_modules/pm2'
+### ctrl+c
+$ gti status
+? 130
+bash: gti: command not found
+### worked
+$ gti status
+? 0
+bash: gti: command not found
+### substitution
+$ echo $(gti status)
+? 127
+bash: gti: command not found
+### cmd en
+$ gti status
+? 1
+=> typo git status
+'gti' is not recognized as an internal or external command,
+operable program or batch file.
+### pwsh en
+$ gti status
+? none
+=> typo git status
+gti: The term 'gti' is not recognized as a name of a cmdlet, function, script file, or executable program.
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.

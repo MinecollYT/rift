@@ -1,12 +1,16 @@
-//! Quick connect field at the top of the sidebar (`user@host:port`, Enter
-//! connects without saving) with its history menu, and the confirm dialog
-//! for `ssh://` links. Parsing lives in `crate::link`.
+//! The quick connect field at the top of the sidebar, its history menu, and the
+//! question Rift asks before it follows an `ssh://` link.
+//!
+//! The field takes `user@host:port` and Enter connects without saving anything.
+//! The view only reports the text as a [`QuickConnectEvent`]; the window
+//! (`app.rs`) parses it with `crate::link`, shows errors and keeps the history.
 
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, IntoElement, ParentElement,
-    Render, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, IntoElement,
+    ParentElement, Render, Styled, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -24,9 +28,11 @@ use super::menu::{DropdownMenuExt as _, MenuItem};
 pub enum QuickConnectEvent {
     /// Connect to this text (parsed by the window, which reports errors).
     Connect(String),
+    /// Forget all entries of the history menu.
     ClearHistory,
 }
 
+/// The field with the history button next to it.
 pub struct QuickConnectView {
     workspace: Entity<Workspace>,
     input: Entity<InputState>,
@@ -42,6 +48,7 @@ impl QuickConnectView {
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("quick.placeholder").to_string()));
         let subs = vec![
+            // Enter hands the text over and empties the field for the next one.
             cx.subscribe_in(&input, window, |_, input, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_string();
@@ -52,6 +59,8 @@ impl QuickConnectView {
                     cx.emit(QuickConnectEvent::Connect(text));
                 }
             }),
+            // The history lives in the workspace and may change in another
+            // window.
             cx.observe(&workspace, |_, _, cx| cx.notify()),
         ];
         Self {
@@ -62,6 +71,7 @@ impl QuickConnectView {
         }
     }
 
+    /// Puts the keyboard focus into the field.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -69,6 +79,8 @@ impl QuickConnectView {
 
 impl Render for QuickConnectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The input keeps its placeholder as plain text, so it has to be set
+        // again after the language changed.
         if *rust_i18n::locale() != *self.locale {
             self.locale = rust_i18n::locale().to_string();
             let placeholder = t!("quick.placeholder").to_string();
@@ -77,7 +89,6 @@ impl Render for QuickConnectView {
         }
         let muted = cx.theme().muted_foreground;
         let history = self.workspace.read(cx).config.quick_connect_history.clone();
-        let this = cx.entity().downgrade();
         div()
             .px_2()
             .h_flex()
@@ -90,69 +101,63 @@ impl Render for QuickConnectView {
                         .prefix(Icon::new(RiftIcon::Zap).small().text_color(muted)),
                 ),
             )
-            // The slot is always there (disabled without history), so the
-            // field does not jump when the first entry arrives.
-            .when(history.is_empty(), |d| {
-                d.child(
-                    Button::new("quick-history")
-                        .ghost()
-                        .small()
-                        .icon(RiftIcon::Clock)
-                        .disabled(true)
-                        .tooltip(t!("quick.history_empty").to_string())
-                        .accessibility_label(t!("quick.history").to_string()),
-                )
-            })
-            .when(!history.is_empty(), |d| {
-                let history = Rc::new(history);
-                d.child(
-                    Button::new("quick-history")
-                        .ghost()
-                        .small()
-                        .icon(RiftIcon::Clock)
-                        .tooltip(t!("quick.history").to_string())
-                        .accessibility_label(t!("quick.history").to_string())
-                        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
-                            let mut menu =
-                                menu.min_w(px(220.)).label(t!("quick.history").to_string());
-                            for entry in history.iter() {
-                                let (this, entry) = (this.clone(), entry.clone());
-                                menu = menu.item(MenuItem::new(entry.clone()).on_click(
-                                    move |_, cx| {
-                                        let entry = entry.clone();
-                                        this.update(cx, |_, cx| {
-                                            cx.emit(QuickConnectEvent::Connect(entry))
-                                        })
-                                        .ok();
-                                    },
-                                ));
-                            }
-                            let this = this.clone();
-                            menu.separator().item(
-                                MenuItem::new(t!("quick.clear_history").to_string())
-                                    .icon(RiftIcon::Trash)
-                                    .on_click(move |_, cx| {
-                                        this.update(cx, |_, cx| {
-                                            cx.emit(QuickConnectEvent::ClearHistory)
-                                        })
-                                        .ok();
-                                    }),
-                            )
-                        }),
-                )
-            })
+            .child(history_button(history, cx.entity().downgrade()))
     }
 }
 
-/// A saved connection a link matches.
+/// The clock button with the last targets and "Clear history". It is always
+/// there, only disabled without history, so the field does not change its width
+/// when the first entry arrives.
+fn history_button(history: Vec<String>, this: WeakEntity<QuickConnectView>) -> AnyElement {
+    let button = Button::new("quick-history")
+        .ghost()
+        .small()
+        .icon(RiftIcon::Clock)
+        .accessibility_label(t!("quick.history").to_string());
+    if history.is_empty() {
+        return button
+            .disabled(true)
+            .tooltip(t!("quick.history_empty").to_string())
+            .into_any_element();
+    }
+    button
+        .tooltip(t!("quick.history").to_string())
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+            let mut menu = menu.min_w(px(220.)).label(t!("quick.history").to_string());
+            for entry in &history {
+                let (this, entry) = (this.clone(), entry.clone());
+                menu = menu.item(MenuItem::new(entry.clone()).on_click(move |_, cx| {
+                    let entry = entry.clone();
+                    this.update(cx, |_, cx| cx.emit(QuickConnectEvent::Connect(entry)))
+                        .ok();
+                }));
+            }
+            let this = this.clone();
+            menu.separator().item(
+                MenuItem::new(t!("quick.clear_history").to_string())
+                    .icon(RiftIcon::Trash)
+                    .on_click(move |_, cx| {
+                        this.update(cx, |_, cx| cx.emit(QuickConnectEvent::ClearHistory))
+                            .ok();
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+/// A saved connection that a link points to.
 pub struct SavedMatch {
     pub id: Uuid,
     pub name: String,
 }
 
-/// "Connect to user@host:port?" for an `ssh://` link: nothing connects
-/// without a click here. With a matching saved connection, using that one
-/// is the first choice. `on_quick` / `on_saved` run on the chosen button.
+/// Asks "Connect to user@host:port?" for an `ssh://` link. Any website can open
+/// such a link, so nothing connects without a click here.
+///
+/// `target` is the text shown for the link. If a saved connection matches,
+/// using it is the primary button. `on_quick` runs for a plain connection,
+/// `on_saved` with the id of the saved one; both run after the dialog is
+/// closed.
 pub fn confirm_link(
     window: &mut Window,
     cx: &mut App,
@@ -161,6 +166,8 @@ pub fn confirm_link(
     on_quick: impl Fn(&mut Window, &mut App) + 'static,
     on_saved: impl Fn(Uuid, &mut Window, &mut App) + 'static,
 ) {
+    // The dialog is built again on every redraw, so its buttons need handlers
+    // that can be cloned.
     let (on_quick, on_saved) = (Rc::new(on_quick), Rc::new(on_saved));
     let saved = saved.map(Rc::new);
     window.open_dialog(cx, move |dialog, _, cx| {

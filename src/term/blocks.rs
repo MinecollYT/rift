@@ -105,6 +105,21 @@ struct Block {
     nested: bool,
     /// Where `A` was seen and the history size then.
     prompt_start: Option<(Point, usize)>,
+    /// Where the cursor stood at `B`, i.e. where input begins: rows below the
+    /// P marker and the column. Relative, so scrolling does not change it.
+    input_at: Option<(i32, Column)>,
+}
+
+/// The prompt the shell is showing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPrompt {
+    /// Id of its block. The command before it has the id below that.
+    pub id: u64,
+    /// The cursor is where the input begins and nothing was entered yet.
+    pub untouched: bool,
+    /// The cursor's column, and its row on a screen that is not scrolled back.
+    pub col: usize,
+    pub row: usize,
 }
 
 /// A command that just finished (for notifications and the history).
@@ -113,6 +128,8 @@ pub struct Finished {
     pub id: u64,
     pub command: String,
     pub exit: Option<i32>,
+    /// When it started, `None` if the shell does not say.
+    pub started: Option<Instant>,
     pub duration: Option<Duration>,
     /// Belongs in this connection's command history: from Rift's own
     /// snippet (nonce) or, without one, not from a nested shell.
@@ -244,6 +261,20 @@ impl Blocks {
         self.seen
     }
 
+    /// A new session uses this terminal: its shell has not sent marks yet, and
+    /// the nonce of the old one counts no more. A command the old session left
+    /// running will never report its end. The blocks on screen stay.
+    fn new_session(&mut self) {
+        self.seen = false;
+        self.nonce = None;
+        self.pending_trust = false;
+        self.nested = false;
+        if let Some(b) = self.list.back_mut().filter(|b| b.phase == Phase::Running) {
+            b.phase = Phase::Done;
+            b.ended = Some(Instant::now());
+        }
+    }
+
     /// Commands that finished since the last call.
     pub fn take_finished(&mut self) -> Vec<Finished> {
         std::mem::take(&mut self.finished)
@@ -328,6 +359,7 @@ impl Blocks {
                 trusted,
                 nested: self.nested,
                 prompt_start: None,
+                input_at: None,
             });
             if self.list.len() > MAX_BLOCKS
                 && let Some(old) = self.list.pop_front()
@@ -346,6 +378,8 @@ impl Blocks {
             return;
         };
         self.mark(term, id, Kind::Prompt, p);
+        let cursor = cursor_point(term);
+        self.prompt_block().input_at = Some(((cursor.line - p.line).0, cursor.column));
         let hist = term.grid().history_size();
         let lines = match self.prompt_block().prompt_start {
             // Valid while nothing scrolled between A and B.
@@ -431,9 +465,30 @@ impl Blocks {
             id: b.id,
             command: b.command.clone(),
             exit: code,
+            started: b.started,
             duration: b.started.map(|s| s.elapsed()),
             record,
         });
+    }
+
+    /// The prompt that waits for input, `None` while a command runs, on the
+    /// alternate screen, or when the prompt's place on screen is not known.
+    fn open_prompt<T>(&mut self, term: &Term<T>) -> Option<OpenPrompt> {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        self.sync(term);
+        let b = self.list.back().filter(|b| b.phase == Phase::Prompt)?;
+        let (rows, column) = b.input_at?;
+        let marker = self.find(b.id, Kind::Prompt)?;
+        let start = Point::new(marker.line + rows, column);
+        let cursor = cursor_point(term);
+        Some(OpenPrompt {
+            id: b.id,
+            untouched: cursor == start,
+            col: cursor.column.0,
+            row: cursor.line.0.max(0) as usize,
+        })
     }
 
     fn mark<T>(&mut self, term: &mut Term<T>, id: u64, kind: Kind, p: Point) {
@@ -676,9 +731,20 @@ impl TermCore {
         self.blocks.spans(&self.term)
     }
 
+    /// The terminal goes on with a new session (reconnect), screen and
+    /// scrollback stay.
+    pub fn new_session(&mut self) {
+        self.blocks.new_session();
+    }
+
     /// Whether the shell sends integration marks.
     pub fn integrated(&self) -> bool {
         self.blocks.seen()
+    }
+
+    /// The prompt that waits for input, if there is one (see [`OpenPrompt`]).
+    pub fn open_prompt(&mut self) -> Option<OpenPrompt> {
+        self.blocks.open_prompt(&self.term)
     }
 
     /// Nonce of the snippet Rift just sent into this session.
@@ -715,6 +781,20 @@ impl TermCore {
         if delta != 0 {
             self.term.scroll_display(Scroll::Delta(delta));
         }
+    }
+
+    /// Text between the start of the cursor's line and the cursor: what the
+    /// shell or program printed last, usually its prompt. Wrapped rows count as
+    /// one line. Anything right of the cursor (a clock in the prompt) is left
+    /// out.
+    pub fn before_cursor(&self) -> String {
+        let cursor = cursor_point(&self.term);
+        let start = Point::new(logical_start(&self.term, cursor.line), Column(0));
+        if cursor <= start {
+            return String::new();
+        }
+        let last = cursor.sub(&self.term, Boundary::Grid, 1);
+        self.term.bounds_to_string(start, last)
     }
 
     /// Text of grid rows `from..=to`, wrapped rows joined, trailing blanks off.

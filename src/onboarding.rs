@@ -310,13 +310,24 @@ mod tests {
     #[test]
     fn shell_integration_pick_is_applied() {
         let mut w = WelcomeState::new(Settings::default());
-        // Off preselected: nothing typed into servers without opting in.
-        assert_eq!(w.shell_integration, ShellIntegration::Off);
-        w.shell_integration = ShellIntegration::Automatic;
-        assert_eq!(w.settings().shell_integration, ShellIntegration::Automatic);
+        // Automatic is preselected, and skipping the page keeps the defaults,
+        // which is the same.
+        assert_eq!(w.shell_integration, ShellIntegration::Automatic);
+        assert_eq!(
+            Settings::default().shell_integration,
+            ShellIntegration::Automatic
+        );
+        w.shell_integration = ShellIntegration::Off;
+        assert_eq!(w.settings().shell_integration, ShellIntegration::Off);
         assert!(
             w.changes()
-                .contains(&Change::ShellIntegration(ShellIntegration::Automatic))
+                .contains(&Change::ShellIntegration(ShellIntegration::Off))
+        );
+        // Opened again later, the page starts from the stored choice.
+        let stored = w.settings();
+        assert_eq!(
+            WelcomeState::new(stored).shell_integration,
+            ShellIntegration::Off
         );
     }
 

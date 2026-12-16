@@ -91,7 +91,7 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - **Terminal**: tabs and splits, truecolor, scrollback search, highlighting rules, session logs, and
   local shells (PowerShell, cmd, WSL).
 - **Shell integration**: command blocks via OSC 133, jump between prompts, a notification when a long
-  command finishes. Off by default.
+  command finishes.
 - **Files**: SFTP, FTP and FTPS panels with a transfer queue, safe uploads, permissions, edit in your
   own editor, follow the shell's folder.
 - **Remote desktop**: RDP with TLS and NLA, fit to the tab, full keyboard, text clipboard both ways.
@@ -185,13 +185,16 @@ the output into command blocks:
 - Ctrl+Up / Ctrl+Down jumps between prompts. Copy a command or its output from the right-click menu,
   the palette or a key.
 - Command history picker (Ctrl+Shift+R): Enter inserts, Shift+Enter runs. Kept in memory only.
+- Corrections for failed commands: after `gti status` a small `git status` appears next to the cursor.
+  Tab or a click inserts it, Esc or typing on hides it; it never runs by itself. Worked out on your
+  PC from built-in rules (inspired by [thefuck](https://github.com/nvbn/thefuck)), can be switched off.
 - A notification when a long command (default 10 s) finishes while its tab is out of view; a click
   focuses the pane.
-- Setup per connection: Off (default), Automatic (Rift sends a small one-line script into the
+- Setup, globally and per connection: Automatic (default; Rift sends a small one-line script into the
   session after login for bash, zsh and fish; nothing is written on the server, it also turns on
-  follow-folder) or Manual (lines to copy into `.bashrc`, `.zshrc`, `config.fish`). Shells that
-  already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs can turn it on
-  too; cmd is not supported.
+  follow-folder), Off, or Manual (lines to copy into `.bashrc`, `.zshrc`, `config.fish`). Shells that
+  already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs have it too,
+  with a switch of their own; cmd is not supported.
 
 </details>
 
@@ -374,8 +377,8 @@ the output into command blocks:
 - Customize language, theme, accent color, font and size with a live preview, tick existing keys from
   `%USERPROFILE%\.ssh` and the running SSH agent to turn them into identities, choose the config
   folder.
-- Asks once whether to turn on shell integration (Off preselected, with what it does and that it
-  sends a small script into the session).
+- Asks once about shell integration (Automatic preselected, with what it does and that it sends a
+  small script into the session).
 - Everything is preselected: Enter applies, Esc skips. It can be reopened in Settings > About.
 
 </details>
@@ -449,9 +452,15 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   "Restart now" or "Install and restart", never with admin rights.
 - **Shell integration types only a fixed script.** In Automatic mode Rift sends one fixed line from
   the binary (no user data or server output interpolated) into SSH terminal sessions only (never SFTP,
-  FTP or RDP), only after the login shell reported itself as bash, zsh or fish, only before you typed
-  anything, never when a startup command is set and never when the shell already sends OSC 133 marks.
-  Nothing is written on the server. Off is the default. Command lines seen through it are kept in
+  FTP or RDP), only after the login shell reported itself as bash, zsh or fish, never when a startup
+  command is set and never when the shell already sends OSC 133 marks. What you type during those
+  first moments is held in memory (at most 64 KiB, never logged) and follows unchanged once the shell
+  is ready, so it cannot mix with the script. If that does not work out, your input goes out after a
+  few seconds without a setup; Ctrl+C skips the wait. A login that asks for a password or anything
+  else gets no script. If the screen shows no prompt after a failed setup, only the first line of your
+  input is sent, without Enter, and Rift says so.
+  Nothing is written on the server. Automatic is the default; you can turn it off on the welcome page,
+  in the settings and per connection. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;
   reported command lines and history entries need it, so server output or a nested shell cannot
   plant commands in the history. History entries are single-line, without control or invisible
@@ -542,7 +551,8 @@ separate written agreement with the author.
 Rift is young. Covered by automated tests: config handling, host key logic, the SSH client against an
 in-process server, SFTP and FTP/FTPS against local test servers, terminal emulation and command
 blocks, imports, profile sharing, signed update verification. Opt-in integration tests run SSH,
-SFTP, FTP/FTPS, RDP, key and import paths against real OpenSSH, vsftpd, xrdp and puttygen in Docker. Every view was checked in three
+SFTP, FTP/FTPS, RDP, key and import paths against real OpenSSH, vsftpd, xrdp and puttygen in Docker,
+and the shell integration in real bash, zsh and fish. Every view was checked in three
 screenshot audit rounds (English and German, light and dark).
 
 Limits:
@@ -555,8 +565,9 @@ Limits:
 - RDP: not yet tested by hand against a Windows host with NLA. No audio, drive redirection, RD
   Gateway or Kerberos; text clipboard only. Against xrdp (no NLA) a wrong password ends on xrdp's
   own login screen, so Rift cannot show it as an auth error (with Windows and NLA it does).
-- Shell integration: zsh and fish snippets are untested against real shells (bash and PowerShell were
-  run). A command's mark is dropped when narrowing the window cuts off the marked cell.
+- Shell integration: a command's mark is dropped when narrowing the window cuts off the marked cell.
+  bash does not report the command line itself, so Rift reads it from the screen; with a wrong locale
+  on the server a wrapped line can come out cut off.
 - File panel: no folder upload or download yet.
 - Splits and tabs to the same server open their own SSH connection each.
 - Import from Royal TS and mRemoteNG: not yet (they need export files). No cloud sync (by design).

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::model::TagColor;
 
 /// The local shell part of `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalShellSettings {
     /// The shell a new local tab starts, as the text form of a [`ShellId`]. If
@@ -20,9 +20,19 @@ pub struct LocalShellSettings {
     /// The user's own shells, in menu order.
     pub profiles: Vec<LocalProfile>,
     /// Whether PowerShell tabs start with Rift's shell integration, which marks
-    /// where commands begin and end. Off by default.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// where commands begin and end. On by default. Always written, so that
+    /// turning it off is remembered.
     pub powershell_integration: bool,
+}
+
+impl Default for LocalShellSettings {
+    fn default() -> Self {
+        Self {
+            default: String::new(),
+            profiles: Vec::new(),
+            powershell_integration: true,
+        }
+    }
 }
 
 /// A local shell the user set up. Program and arguments are the user's own
@@ -241,8 +251,9 @@ mod tests {
                 color: Some(TagColor::Green),
                 ..LocalProfile::default()
             }],
-            powershell_integration: true,
+            powershell_integration: false,
         };
+        assert!(old.powershell_integration);
         let text = toml::to_string(&s).unwrap();
         assert_eq!(toml::from_str::<LocalShellSettings>(&text).unwrap(), s);
     }

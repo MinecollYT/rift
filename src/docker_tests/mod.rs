@@ -1,5 +1,5 @@
 //! Integration tests against real server software in Docker: OpenSSH
-//! (also as jump host), vsftpd, xrdp. Opt-in: every test is `#[ignore]`
+//! (also as jump host, and with several login shells), vsftpd, xrdp. Opt-in: every test is `#[ignore]`
 //! and named `docker_*`; `scripts/docker-tests.ps1` starts the containers
 //! (`scripts/docker-tests/compose.yaml`), runs `cargo test -- --ignored
 //! docker_` and removes everything again. Normal `cargo test` never needs
@@ -13,6 +13,7 @@ mod import;
 mod keys;
 mod rdp;
 mod sftp;
+mod shells;
 mod ssh;
 
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ use crate::ssh::session::{ConnectOptions, SessionEvent, SessionHandle, connect};
 pub const SSH_PORT: u16 = 22201;
 /// Same container, key only, RSA only as rsa-sha2-256.
 pub const SSH_KEYONLY_PORT: u16 = 22203;
+/// OpenSSH with one user per login shell (`bash`, `zsh`, `fish`, `dash`).
+pub const SHELLS_PORT: u16 = 22204;
 /// Name of the jump target on the internal network (only `sshd` reaches it).
 pub const TARGET_HOST: &str = "target";
 pub const USER: &str = "tester";

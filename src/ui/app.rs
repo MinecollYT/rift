@@ -1,6 +1,19 @@
-//! Main window root: title bar, load-error banners, connection sidebar on
-//! the left, tabs on the right. Window-wide shortcuts are handled here so
-//! they work wherever focus is (sidebar, search box, terminal).
+//! The root view of a Rift window ([`RiftApp`]) and the data all windows share
+//! ([`Workspace`]).
+//!
+//! `RiftApp` draws the title bar, banners for files that could not be loaded,
+//! the sidebar on the left and the tabs with the status bar on the right. It
+//! owns no sessions itself. It connects the parts: the sidebar asks for a
+//! connection to be opened, `RiftApp` builds the matching view and puts it into
+//! a pane. Shortcuts for the whole window are handled here too, so they work
+//! wherever the focus is (sidebar, search box, terminal).
+//!
+//! `Workspace` is config.toml plus the active profile in memory. Every change
+//! goes through it, because it knows whether a file may be written at all, see
+//! [`Issue`].
+//!
+//! Submodules: `local_tabs` opens local shells, `palette_entries` fills the
+//! command palette, `tour` drives the app for screenshots (development only).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Entity,
+    Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Div, Entity,
     FocusHandle, Focusable as _, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement, Render, RenderImage, Styled, StyledImage as _, Subscription, Task, WeakEntity,
     Window, canvas, div, img, prelude::FluentBuilder as _, px,
@@ -72,6 +85,7 @@ pub enum Issue {
 }
 
 impl Issue {
+    /// The banner for the result of loading `file`, if it needs one.
     fn of<T>(r: &LoadResult<T>, file: &Path) -> Option<Issue> {
         match r {
             LoadResult::Ok(_) | LoadResult::Missing(_) => None,
@@ -89,6 +103,8 @@ impl Issue {
         }
     }
 
+    /// Whether the file must not be written, because it still holds data that
+    /// Rift could not read.
     fn blocks_saving(&self) -> bool {
         matches!(self, Issue::ReadOnly { .. })
     }
@@ -123,15 +139,39 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or_default()
 }
 
+/// Toast for something the welcome page could not save.
 fn welcome_error(e: String, window: &mut Window, cx: &mut App) {
     window.push_notification(t!("app.welcome_save_failed", error = e).to_string(), cx);
 }
 
+/// The error for every refused write to a file with [`Issue::ReadOnly`].
 fn read_only_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         t!("app.read_only_error").to_string(),
     )
+}
+
+/// The error for a profile name that cannot be a file name.
+fn invalid_name_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        t!("app.invalid_profile_name").to_string(),
+    )
+}
+
+/// Runs `f` for every item even if one fails; the last error is returned.
+fn try_all<T>(
+    items: impl IntoIterator<Item = T>,
+    mut f: impl FnMut(T) -> anyhow::Result<()>,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    for item in items {
+        if let Err(e) = f(item) {
+            result = Err(format!("{e:#}"));
+        }
+    }
+    result
 }
 
 /// Stores `conn` in the profile: replaces the connection with the same id,
@@ -147,7 +187,8 @@ pub fn upsert_connection(p: &mut Profile, conn: Connection, after: Option<Uuid>)
     }
 }
 
-/// Same key: same key file, or the same public key.
+/// Whether two identities use the same key: the same key file, or the same
+/// public key.
 fn same_key(a: &Identity, b: &Identity) -> bool {
     let file = |i: &Identity| match &i.login.auth {
         Auth::Key {
@@ -181,15 +222,20 @@ pub fn merge_identities(existing: &mut Vec<Identity>, new: Vec<Identity>) -> usi
 /// not usable. All saving goes through here so a file that could not be
 /// read is never overwritten with defaults.
 pub struct Workspace {
+    /// The config folder: config.toml and the profiles.
     pub dir: PathBuf,
     pub config: Config,
+    /// Set while config.toml has a problem to show.
     config_issue: Option<Issue>,
+    /// Name of the active profile (its file name without extension).
     pub profile_name: String,
     pub profile: Profile,
+    /// Set while the active profile's file has a problem to show.
     profile_issue: Option<Issue>,
     /// Update install, shared by the update banner and Settings > Updates
     /// so only one install runs at a time.
     pub install: Option<Install>,
+    /// Writes config.toml off the UI thread, see [`Self::edit_settings`].
     config_writer: Arc<ConfigWriter>,
 }
 
@@ -198,25 +244,32 @@ pub struct Workspace {
 /// last queued settings whichever thread gets there first.
 #[derive(Default)]
 struct ConfigWriter {
+    /// File and text that still have to be written.
     pending: Mutex<Option<(PathBuf, String)>>,
+    /// Held during a write, so that two writes never run at the same time.
     writing: Mutex<()>,
 }
 
 impl ConfigWriter {
+    /// Replaces whatever was waiting; the new text contains it anyway.
     fn queue(&self, path: PathBuf, text: String) {
         *lock(&self.pending) = Some((path, text));
     }
 
+    /// Takes the waiting text out, so nobody writes it any more.
     fn take(&self) -> Option<(PathBuf, String)> {
         lock(&self.pending).take()
     }
 
+    /// Waits for a running write and keeps others out until the guard drops.
     fn lock_writes(&self) -> MutexGuard<'_, ()> {
         lock(&self.writing)
     }
 
     /// Writes the queued text, if any is left.
     fn flush(&self) -> io::Result<()> {
+        // The lock comes before taking the text. The other way round, a newer
+        // text could be written first and then be replaced by this older one.
         let _order = self.lock_writes();
         match self.take() {
             Some((path, text)) => store::save_text(&path, &text),
@@ -247,6 +300,7 @@ impl ConfigWrite {
 pub enum Install {
     /// Downloading and verifying; Rift exits once the installer runs.
     Running,
+    /// The reason, shown next to the install button.
     Failed(String),
 }
 
@@ -326,6 +380,31 @@ impl Workspace {
         }
     }
 
+    /// Whether an install that the user started is running.
+    fn installing(&self) -> bool {
+        matches!(self.install, Some(Install::Running))
+    }
+
+    /// Notes that an install starts. False if one is already running, then no
+    /// second one may be started.
+    fn begin_install(&mut self) -> bool {
+        if self.installing() {
+            return false;
+        }
+        self.install = Some(Install::Running);
+        true
+    }
+
+    /// The download after the automatic check failed. It runs independently of
+    /// an install the user has started meanwhile; that one keeps its state and
+    /// reports its own result.
+    fn auto_update_failed(&mut self, reason: String) {
+        if !self.installing() {
+            self.install = Some(Install::Failed(reason));
+        }
+    }
+
+    /// Whether changes to the profile can be saved at the moment.
     pub fn profile_writable(&self) -> bool {
         !self
             .profile_issue
@@ -333,6 +412,7 @@ impl Workspace {
             .is_some_and(Issue::blocks_saving)
     }
 
+    /// Whether changes to config.toml can be saved at the moment.
     pub fn config_writable(&self) -> bool {
         !self.config_issue.as_ref().is_some_and(Issue::blocks_saving)
     }
@@ -345,7 +425,12 @@ impl Workspace {
         }
         let _order = self.config_writer.lock_writes();
         self.config_writer.take();
-        store::save(&self.dir.join("config.toml"), &self.config)
+        store::save(&self.config_path(), &self.config)
+    }
+
+    /// Path of config.toml.
+    fn config_path(&self) -> PathBuf {
+        self.dir.join("config.toml")
     }
 
     /// Applies `f` to the settings and queues config.toml for writing; run
@@ -362,12 +447,14 @@ impl Workspace {
         (self.config.settings != before).then(|| self.queue_config())
     }
 
+    /// Queues the current config for [`ConfigWrite::run`]. The text is made
+    /// here on the UI thread, only the disk access is left for later.
     fn queue_config(&self) -> io::Result<ConfigWrite> {
         if !self.config_writable() {
             return Err(read_only_error());
         }
         let text = store::to_text(&self.config)?;
-        self.config_writer.queue(self.dir.join("config.toml"), text);
+        self.config_writer.queue(self.config_path(), text);
         Ok(ConfigWrite(self.config_writer.clone()))
     }
 
@@ -434,17 +521,7 @@ impl Workspace {
             self.save_profile()?;
         }
         let owners = store::duplicate_profile(&self.dir, from, to)?;
-        // Every secret is tried; the last error is reported.
-        let mut failed = None;
-        for (old, new) in owners {
-            if let Err(e) = crate::secrets::copy(old, new) {
-                failed = Some(e);
-            }
-        }
-        match failed {
-            Some(e) => Err(io::Error::other(format!("{e:#}"))),
-            None => Ok(()),
-        }
+        try_all(owners, |(old, new)| crate::secrets::copy(old, new)).map_err(io::Error::other)
     }
 
     /// Deletes a profile file and the secrets of its connections and
@@ -453,16 +530,7 @@ impl Workspace {
     pub fn delete_profile(&mut self, name: &str) -> io::Result<()> {
         let owners = store::exclusive_secret_owners(&self.dir, name, &self.profile);
         store::delete_profile(&self.dir, name, &self.profile_name)?;
-        let mut failed = None;
-        for id in owners {
-            if let Err(e) = crate::secrets::delete_all(id) {
-                failed = Some(e);
-            }
-        }
-        match failed {
-            Some(e) => Err(io::Error::other(format!("{e:#}"))),
-            None => Ok(()),
-        }
+        try_all(owners, crate::secrets::delete_all).map_err(io::Error::other)
     }
 
     /// Profile `name` as an export starts from: the active one from memory
@@ -488,15 +556,11 @@ impl Workspace {
     ) -> io::Result<Option<String>> {
         self.refuse_active_name(name)?;
         store::create_profile_with(&self.dir, name, profile)?;
-        let mut failed = None;
-        for s in secrets {
-            if let Err(e) = crate::secrets::put(s.owner, s.kind, &s.value) {
-                failed = Some(format!("{e:#}"));
-            }
-        }
-        Ok(failed)
+        let stored = try_all(secrets, |s| crate::secrets::put(s.owner, s.kind, &s.value));
+        Ok(stored.err())
     }
 
+    /// Writes the active profile now. Refused while it is read-only.
     fn save_profile(&self) -> io::Result<()> {
         if !self.profile_writable() {
             return Err(read_only_error());
@@ -542,25 +606,26 @@ impl Workspace {
         names
     }
 
-    /// Saves the current profile, loads `name` and makes it the active one.
-    /// If the current profile cannot be saved, nothing switches.
+    /// Saves the current profile, loads `name` and makes it the active one. If
+    /// the current profile cannot be saved, nothing switches. If only
+    /// config.toml cannot be saved, the switch stays and the error is returned.
     pub fn switch_profile(&mut self, name: &str) -> io::Result<()> {
         if !store::validate_profile_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t!("app.invalid_profile_name").to_string(),
-            ));
+            return Err(invalid_name_error());
         }
         if name == self.profile_name {
             return Ok(());
         }
+        // A read-only profile has nothing to save: no edit was accepted.
         if self.profile_writable() {
             self.save_profile()?;
         }
         self.load_profile(name);
         self.config.active_profile = self.profile_name.clone();
+        // Written now and not queued. This also drops a settings change that
+        // still waits in the queue with the old profile name in its text.
         if self.config_writable() {
-            store::save(&self.dir.join("config.toml"), &self.config)?;
+            self.save_config()?;
         }
         Ok(())
     }
@@ -568,10 +633,7 @@ impl Workspace {
     /// Creates an empty profile and switches to it.
     pub fn create_profile(&mut self, name: &str) -> io::Result<()> {
         if !store::validate_profile_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t!("app.invalid_profile_name").to_string(),
-            ));
+            return Err(invalid_name_error());
         }
         // Save the current profile first: if that fails, no orphan file is
         // left behind and nothing switches.
@@ -588,7 +650,7 @@ impl Workspace {
     /// copied. Memory is always current, every edit saves from it.
     pub fn moved_to(&mut self, dir: PathBuf) -> io::Result<()> {
         self.dir = dir;
-        if self.config_writable() && self.dir.join("config.toml").exists() {
+        if self.config_writable() && self.config_path().exists() {
             self.save_config()?;
         }
         if self.profile_writable() && store::profile_path(&self.dir, &self.profile_name).exists() {
@@ -601,7 +663,7 @@ impl Workspace {
     /// that is not ours (reinstall, second PC on a synced folder): the target
     /// has one and the current folder has none. Checked before the move.
     pub fn target_has_foreign_config(&self, dir: &Path) -> bool {
-        dir.join("config.toml").exists() && !self.dir.join("config.toml").exists()
+        dir.join("config.toml").exists() && !self.config_path().exists()
     }
 
     /// Saves what the welcome page collected. The config folder is always
@@ -647,8 +709,9 @@ impl Workspace {
     /// Reads config and profile again (the "Retry" button of a read-only
     /// banner). Settings that are already applied (language, keys) stay.
     pub fn reload(&mut self) {
-        let loaded = store::load::<Config>(&self.dir.join("config.toml"));
-        self.config_issue = Issue::of(&loaded, &self.dir.join("config.toml"));
+        let path = self.config_path();
+        let loaded = store::load::<Config>(&path);
+        self.config_issue = Issue::of(&loaded, &path);
         self.config = loaded.into_value();
         let name = self.config.active_profile.clone();
         self.load_profile(&name);
@@ -743,8 +806,8 @@ impl Workspace {
 /// Entries kept in the quick connect history.
 pub const QUICK_HISTORY_LEN: usize = 10;
 
-/// Runs a queued config.toml write off the UI thread; failures are logged
-/// (the value stays in memory for this session).
+/// Runs a queued config.toml write off the UI thread. A failure is only logged;
+/// the value stays in memory until Rift quits.
 fn write_config_later(write: Option<io::Result<ConfigWrite>>, cx: &App) {
     if let Some(Ok(write)) = write {
         cx.background_executor()
@@ -776,18 +839,27 @@ pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
         .count()
 }
 
+/// The terminal in the focused pane of `tabs`, if it shows one.
+fn focused_terminal_of(tabs: &Entity<TabsView>, cx: &App) -> Option<Entity<TerminalView>> {
+    let view = tabs.read(cx).focused_view()?.clone();
+    view.downcast::<TerminalView>().ok()
+}
+
 /// Pane title, color and icon of a connection.
 fn conn_meta(conn: &Connection, kind: PaneKind) -> PaneMeta {
     PaneMeta::new(display_name(conn).to_string(), kind).look(conn.color, conn.icon.clone())
 }
 
-/// Backdrop and dark tint last set on each window.
+/// Backdrop and dark mode as last set on each window, see
+/// [`apply_window_theme`].
 #[derive(Default)]
 struct AppliedBackdrop(HashMap<gpui::WindowId, (Backdrop, bool)>);
 
 impl gpui::Global for AppliedBackdrop {}
 
-/// Theme setting and accent, Mica tint to match, then Rift's translucency.
+/// Applies theme, accent and backdrop of `settings` to `window`. The order
+/// matters: the theme decides between light and dark, the Mica tint follows it,
+/// and the translucent colors are derived from the theme at the end.
 pub fn apply_window_theme(settings: &Settings, window: &mut Window, cx: &mut App) {
     settings::apply_theme(settings, Some(window), cx);
     // The DWM backdrop only when it changed: re-applying it on every setting
@@ -823,7 +895,7 @@ pub fn request_install(
     cx: &mut App,
 ) {
     let ws = workspace.read(cx);
-    if matches!(ws.install, Some(Install::Running)) {
+    if ws.installing() {
         return;
     }
     if dialogs::should_confirm_close(&ws.config.settings, open_sessions) {
@@ -836,16 +908,14 @@ pub fn request_install(
     }
 }
 
+/// Downloads and verifies `rel` in the background, then quits Rift. The
+/// installer itself starts while quitting.
 fn start_install(workspace: &Entity<Workspace>, rel: update::Release, cx: &mut App) {
     // Checked again here: the other entry point may have started one while
     // the confirm dialog was open.
     let started = workspace.update(cx, |ws, cx| {
-        if matches!(ws.install, Some(Install::Running)) {
-            return false;
-        }
-        ws.install = Some(Install::Running);
         cx.notify();
-        true
+        ws.begin_install()
     });
     if !started {
         return;
@@ -898,11 +968,15 @@ pub fn request_restart(
     }
 }
 
-/// Result of the startup update check, for the UI thread.
+/// What the update check after the start found.
 enum UpdateFound {
+    /// Up to date, switched off, or the check failed.
     Nothing,
+    /// A newer release that the user has to install.
     Offer(update::Release),
+    /// A newer release, already downloaded and verified.
     Ready(update::Ready),
+    /// The download failed, with the reason.
     Failed(String),
 }
 
@@ -910,20 +984,25 @@ enum UpdateFound {
 #[derive(Clone)]
 pub(super) enum UpdateToast {
     Offer(update::Release),
+    /// Already downloaded; the version.
     Ready(String),
 }
 
-/// Root view of the main window.
+/// Root view of a Rift window. Every window has its own sidebar, tabs and
+/// widgets; the workspace is shared.
 pub struct RiftApp {
     workspace: Entity<Workspace>,
     sidebar: Entity<SidebarView>,
+    /// Tab bar and panes.
     tabs: Entity<TabsView>,
     /// Server widgets of the active terminal; the sidebar holds the
     /// sidebar area, `status_bar` is drawn under the tabs.
     widgets: Entity<WidgetHub>,
     status_bar: Entity<WidgetArea>,
-    /// The settings tab, while it is open.
+    /// The settings tab, while it is open. Weak, so that closing the tab drops
+    /// the view.
     settings: Option<WeakEntity<SettingsView>>,
+    /// Listens to the open settings tab.
     _settings_sub: Option<Subscription>,
     /// The tools tab, while it is open.
     tools: Option<WeakEntity<ToolsView>>,
@@ -933,6 +1012,7 @@ pub struct RiftApp {
     update_toasted: Option<String>,
     /// Set once the first frame was painted (startup log).
     painted: Rc<Cell<bool>>,
+    /// The background picture, if one is set.
     background: Background,
     /// Terminal font family the open terminals draw with. A newly typed
     /// family is resolved off the UI thread first (see [`Self::sync_term_font`]).
@@ -973,6 +1053,25 @@ fn needs_plain_warning(
 /// so typing a name does not look up every partial name.
 const FONT_SETTLE: Duration = Duration::from_millis(150);
 
+/// Waits this long after a change of the background settings before the picture
+/// is built again. The steps of a slider come quickly, in particular from the
+/// keyboard.
+const BLUR_SETTLE: Duration = Duration::from_millis(120);
+
+/// How long the background picture takes to fade in when it appears.
+const BACKGROUND_FADE: Duration = Duration::from_millis(250);
+
+/// The update check waits this long after the start, so it does not slow the
+/// start down.
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+/// Distance of the toasts from the bottom of the window in px.
+const TOAST_MARGIN: f32 = 16.;
+
+/// Resize steps that move the divider of a new file panel from the middle to
+/// the right. Each step is 5 % of the width, so the terminal ends up with 65 %.
+const FILE_PANEL_RESIZE_STEPS: usize = 3;
+
 /// Loads the installed `family` in the variants the terminal grid draws
 /// (regular, bold, italic, bold italic) into GPUI's font cache, so the next
 /// paint finds them. Never call it with a family that is not installed: GPUI
@@ -994,6 +1093,7 @@ fn resolve_term_font(text_system: &gpui::TextSystem, family: &str) {
 struct Background {
     /// Copy name and blur the picture is (being) made for; `None` = no picture.
     key: Option<(String, u8)>,
+    /// The finished picture. The old one stays until a new one is ready.
     image: Option<Arc<RenderImage>>,
     /// Bumped on every change; a load that finishes late is dropped.
     generation: u64,
@@ -1002,7 +1102,22 @@ struct Background {
     fade: u64,
 }
 
+/// Fallback when no window entity is left at quit: settings from disk.
+/// Must be registered after [`RiftApp::finish_on_quit`], which takes the
+/// update first.
+fn install_update_on_quit(config: PathBuf, cx: &App) {
+    cx.on_app_quit(move |_| {
+        let config = config.clone();
+        async move {
+            let p = update::prefs(&config);
+            update::run_pending(p.check && p.auto_install);
+        }
+    })
+    .detach();
+}
+
 impl RiftApp {
+    /// Root of the first window. `config` was already loaded in main.
     pub fn new(
         dir: PathBuf,
         config: LoadResult<Config>,
@@ -1025,6 +1140,8 @@ impl RiftApp {
         Self::build(workspace, false, false, window, cx)
     }
 
+    /// Creates the parts of the window and connects them. `first_window`: also
+    /// do what Rift does once per run (update check, pipe for links).
     fn build(
         workspace: Entity<Workspace>,
         first_run: bool,
@@ -1044,8 +1161,10 @@ impl RiftApp {
         let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));
         let quick = cx.new(|cx| QuickConnectView::new(workspace.clone(), window, cx));
         sidebar.update(cx, |s, cx| s.set_quick(quick.clone().into(), cx));
+        sync_macro_keys(&workspace, cx);
         let subs = vec![
             cx.subscribe_in(&quick, window, Self::on_quick),
+            cx.subscribe_in(&tabs, window, Self::on_tabs),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe(&workspace, |_, ws, cx| {
                 sync_macro_keys(&ws, cx);
@@ -1060,18 +1179,68 @@ impl RiftApp {
             ),
             // The widgets follow the terminal of the active tab's focused pane.
             cx.observe(&tabs, |this, tabs, cx| {
-                let term = tabs
-                    .read(cx)
-                    .focused_view()
-                    .and_then(|v| v.clone().downcast::<TerminalView>().ok());
+                let term = focused_terminal_of(&tabs, cx);
                 this.widgets
                     .update(cx, |hub, cx| hub.set_terminal(term, cx));
             }),
         ];
-        sync_macro_keys(&workspace, cx);
-        let mut subs = subs;
-        subs.push(cx.subscribe_in(&tabs, window, Self::on_tabs));
         super::tab_window::register(window, cx.weak_entity(), &tabs, cx);
+        Self::finish_on_quit(cx);
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |app, cx| app.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        if first_window {
+            install_update_on_quit(workspace.read(cx).config_path(), cx);
+            Self::check_for_update(window, cx);
+        }
+        // ponytail: only the first window owns the single-instance pipe.
+        let link_task = if first_window {
+            Self::listen_for_links(window, cx)
+        } else {
+            Task::ready(())
+        };
+        let settings = workspace.read(cx).config.settings.clone();
+        let mut app = Self {
+            workspace,
+            sidebar,
+            tabs,
+            widgets,
+            status_bar,
+            settings: None,
+            _settings_sub: None,
+            tools: None,
+            welcome: None,
+            update_toasted: None,
+            painted: Rc::new(Cell::new(false)),
+            background: Background::default(),
+            term_font: settings.font_family.clone(),
+            _term_font_task: None,
+            plain_ftp_confirmed: HashSet::new(),
+            quick,
+            pending_link: None,
+            link_handler: settings.ssh_link_handler,
+            _link_task: link_task,
+            _subs: subs,
+        };
+        crate::hello::start(&settings, window, cx);
+        app.sync_background(&settings, true, window, cx);
+        app.init_local_shells(cx);
+        if first_run {
+            app.open_welcome(true, window, cx);
+        }
+        #[cfg(feature = "audit-tour")]
+        if first_window {
+            tour::maybe_start(window, cx);
+        }
+        app
+    }
+
+    /// Registers the work that has to happen when Rift quits: delete the local
+    /// copies of edited remote files, write settings that are still queued, and
+    /// start the installer of a downloaded update.
+    fn finish_on_quit(cx: &mut Context<Self>) {
         // A settings change right before quitting may still be queued.
         cx.on_app_quit(|app, cx| {
             let ws = app.workspace.read(cx);
@@ -1088,68 +1257,6 @@ impl RiftApp {
             }
         })
         .detach();
-        let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |app, cx| app.should_close(window, cx))
-                .unwrap_or(true)
-        });
-        if first_window {
-            // Fallback when no window entity is left at quit: settings from
-            // disk. Runs after the handler above, which takes the update first.
-            let config = workspace.read(cx).dir.join("config.toml");
-            let app: &App = cx;
-            app.on_app_quit(move |_| {
-                let config = config.clone();
-                async move {
-                    let p = update::prefs(&config);
-                    update::run_pending(p.check && p.auto_install);
-                }
-            })
-            .detach();
-            Self::check_for_update(window, cx);
-        }
-        // ponytail: only the first window owns the single-instance pipe.
-        let link_task = if first_window {
-            Self::listen_for_links(window, cx)
-        } else {
-            Task::ready(())
-        };
-        let link_handler = workspace.read(cx).config.settings.ssh_link_handler;
-        let mut app = Self {
-            workspace,
-            sidebar,
-            tabs,
-            widgets,
-            status_bar,
-            settings: None,
-            _settings_sub: None,
-            tools: None,
-            welcome: None,
-            update_toasted: None,
-            painted: Rc::new(Cell::new(false)),
-            background: Background::default(),
-            term_font: String::new(),
-            _term_font_task: None,
-            plain_ftp_confirmed: HashSet::new(),
-            quick,
-            pending_link: None,
-            link_handler,
-            _link_task: link_task,
-            _subs: subs,
-        };
-        app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
-        let settings = app.workspace.read(cx).config.settings.clone();
-        crate::hello::start(&settings, window, cx);
-        app.sync_background(&settings, true, window, cx);
-        app.init_local_shells(cx);
-        if first_run {
-            app.open_welcome(true, window, cx);
-        }
-        #[cfg(feature = "audit-tour")]
-        if first_window {
-            tour::maybe_start(window, cx);
-        }
-        app
     }
 
     /// The tab bar of this window.
@@ -1164,6 +1271,7 @@ impl RiftApp {
             .is_some_and(|s| s.upgrade().is_some())
     }
 
+    /// Requests of the tab bar.
     fn on_tabs(
         &mut self,
         tabs: &Entity<TabsView>,
@@ -1213,6 +1321,7 @@ impl RiftApp {
         })
     }
 
+    /// Requests of the quick connect field.
     fn on_quick(
         &mut self,
         _: &Entity<QuickConnectView>,
@@ -1316,6 +1425,7 @@ impl RiftApp {
         }
     }
 
+    /// Requests of the sidebar, mostly from its context menu.
     fn on_sidebar(
         &mut self,
         _: &Entity<SidebarView>,
@@ -1325,6 +1435,7 @@ impl RiftApp {
     ) {
         match ev {
             SidebarEvent::Open { ids, place } => {
+                // All of them are resolved first, then opened.
                 let targets: Vec<Target> = {
                     let ws = self.workspace.read(cx);
                     ids.iter().filter_map(|id| ws.target(*id)).collect()
@@ -1357,11 +1468,13 @@ impl RiftApp {
         }
     }
 
+    /// A copy of the saved connection `id`.
     fn connection(&self, id: Uuid, cx: &App) -> Option<Connection> {
         let ws = self.workspace.read(cx);
         ws.profile.connections.iter().find(|c| c.id == id).cloned()
     }
 
+    /// Opens the editor with an empty connection that goes into `folder`.
     fn new_connection(
         &mut self,
         folder: Option<Uuid>,
@@ -1414,8 +1527,8 @@ impl RiftApp {
         );
     }
 
-    /// Opens the settings tab (or switches to it if it is open; `page` then
-    /// does not change the page shown).
+    /// Opens the settings tab, or switches to it if it is already open, also in
+    /// another window. With `page` it also switches to that page.
     pub(super) fn open_settings(
         &mut self,
         page: Option<SettingsPage>,
@@ -1435,6 +1548,8 @@ impl RiftApp {
                 .ok();
             return;
         }
+        // Already open here: show it. If no pane has it any more, the tab was
+        // just closed and a new one is made below.
         if let Some(view) = self.settings.as_ref().and_then(WeakEntity::upgrade) {
             let any: AnyView = view.clone().into();
             if self
@@ -1521,6 +1636,8 @@ impl RiftApp {
             .update(cx, |tabs, cx| tabs.open(content, place, cx));
     }
 
+    /// Something was changed on the settings page. It is already saved, only
+    /// the effect is missing.
     fn on_settings(
         &mut self,
         _: &Entity<SettingsView>,
@@ -1534,8 +1651,9 @@ impl RiftApp {
         }
     }
 
-    /// Re-applies changed settings: theme and accent, key bindings, and the
-    /// look of open terminals, in every window.
+    /// Makes changed settings take effect: what belongs to the process first
+    /// (unlocked keys, Windows Hello, `ssh://` links, shortcuts), then the look
+    /// of every window.
     fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         crate::ssh::key_cache::apply_setting(s.remember_unlocked_keys);
         crate::hello::apply(s);
@@ -1575,17 +1693,21 @@ impl RiftApp {
         }
     }
 
+    /// Hands the settings to all open terminals of this window.
     fn apply_terminal_settings(&self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.terminal_settings(s);
-        let terminals: Vec<Entity<TerminalView>> = self
-            .tabs
+        for t in self.terminal_views(cx) {
+            t.update(cx, |t, cx| t.apply_settings(&s, window, cx));
+        }
+    }
+
+    /// The terminals in all panes of this window.
+    fn terminal_views(&self, cx: &App) -> Vec<Entity<TerminalView>> {
+        self.tabs
             .read(cx)
             .views()
             .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
-            .collect();
-        for t in terminals {
-            t.update(cx, |t, cx| t.apply_settings(&s, window, cx));
-        }
+            .collect()
     }
 
     /// A new terminal font family reaches the terminals only once it is known
@@ -1648,6 +1770,7 @@ impl RiftApp {
         }
         self.background.key = want.clone();
         self.background.generation += 1;
+        // Anything that finishes with an older generation is thrown away.
         let generation = self.background.generation;
         let Some((name, blur)) = want else {
             if let Some(old) = self.background.image.take() {
@@ -1661,9 +1784,7 @@ impl RiftApp {
         cx.spawn_in(window, async move |this, cx| {
             if !startup {
                 // Debounce: slider steps from the keyboard come quickly.
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
+                cx.background_executor().timer(BLUR_SETTLE).await;
                 let current = this
                     .read_with(cx, |app, _| app.background.generation == generation)
                     .unwrap_or(false);
@@ -1674,6 +1795,8 @@ impl RiftApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // The cached picture already has the right blur and size,
+                    // see `background::build_cache`.
                     match startup
                         .then(|| background::load_cache(&dir, &name))
                         .flatten()
@@ -1689,6 +1812,9 @@ impl RiftApp {
                 }
                 match result {
                     Ok(img) => {
+                        // The old texture has to be freed by hand. Only a
+                        // picture that appears on an empty background fades in,
+                        // a changed blur just replaces it.
                         match app.background.image.replace(img) {
                             Some(old) => cx.drop_image(old, Some(window)),
                             None => app.background.fade = generation,
@@ -1725,7 +1851,7 @@ impl RiftApp {
                 .child(div().absolute().inset_0().bg(veil))
                 .with_animation(
                     ("background-fade", self.background.fade),
-                    Animation::new(Duration::from_millis(250)),
+                    Animation::new(BACKGROUND_FADE),
                     |d, t| d.opacity(t),
                 ),
         )
@@ -1758,6 +1884,8 @@ impl RiftApp {
         cx.notify();
     }
 
+    /// The welcome page is done: saves or skips what it collected and shows the
+    /// normal window.
     fn finish_welcome(
         &mut self,
         outcome: WelcomeOutcome,
@@ -1775,26 +1903,7 @@ impl RiftApp {
             WelcomeOutcome::Finished(f) => {
                 let mut f = *f;
                 match f.config_dir.take() {
-                    // Copying the files can be slow (network folder): off the
-                    // UI thread, like Settings > Storage > Move.
-                    Some(dir) => {
-                        let foreign = self.workspace.read(cx).target_has_foreign_config(&dir);
-                        cx.spawn_in(window, async move |this, cx| {
-                            let moved = cx
-                                .background_executor()
-                                .spawn({
-                                    let dir = dir.clone();
-                                    async move { platform::set_config_dir(&dir) }
-                                })
-                                .await
-                                .map(|()| dir);
-                            this.update_in(cx, |app, window, cx| {
-                                app.apply_welcome(f, Some(moved), foreign, window, cx)
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    }
+                    Some(dir) => self.move_then_apply_welcome(f, dir, window, cx),
                     None => self.apply_welcome(f, None, false, window, cx),
                 }
             }
@@ -1802,6 +1911,34 @@ impl RiftApp {
         let focus = self.sidebar.read(cx).list_focus().clone();
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Moves the config folder to `dir` first, then saves the choices there.
+    /// Copying the files can be slow (network folder): off the UI thread,
+    /// like Settings > Storage > Move.
+    fn move_then_apply_welcome(
+        &mut self,
+        f: Finished,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let foreign = self.workspace.read(cx).target_has_foreign_config(&dir);
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = cx
+                .background_executor()
+                .spawn({
+                    let dir = dir.clone();
+                    async move { platform::set_config_dir(&dir) }
+                })
+                .await
+                .map(|()| dir);
+            this.update_in(cx, |app, window, cx| {
+                app.apply_welcome(f, Some(moved), foreign, window, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Saves what the welcome page collected: into the new config folder if
@@ -1856,12 +1993,8 @@ impl RiftApp {
     /// quit; otherwise a toast offers the one-click install.
     fn check_for_update(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(5))
-                .await;
-            let Ok(config) =
-                this.update(cx, |app, cx| app.workspace.read(cx).dir.join("config.toml"))
-            else {
+            cx.background_executor().timer(UPDATE_CHECK_DELAY).await;
+            let Ok(config) = this.update(cx, |app, cx| app.workspace.read(cx).config_path()) else {
                 return;
             };
             let outcome = cx
@@ -1877,7 +2010,7 @@ impl RiftApp {
     }
 
     /// Background half of [`Self::check_for_update`] (network and disk).
-    async fn find_update(config: &std::path::Path) -> UpdateFound {
+    async fn find_update(config: &Path) -> UpdateFound {
         let prefs = update::prefs(config);
         if !prefs.check {
             return UpdateFound::Nothing;
@@ -1913,6 +2046,7 @@ impl RiftApp {
         }
     }
 
+    /// UI half of [`Self::check_for_update`].
     fn on_update_found(&mut self, found: UpdateFound, window: &mut Window, cx: &mut Context<Self>) {
         match found {
             UpdateFound::Nothing => {}
@@ -1925,14 +2059,14 @@ impl RiftApp {
             }
             // Quiet: Settings > Updates shows it, no popup.
             UpdateFound::Failed(e) => self.workspace.update(cx, |ws, cx| {
-                ws.install = Some(Install::Failed(e));
+                ws.auto_update_failed(e);
                 cx.notify();
             }),
         }
     }
 
-    /// The update toast, at most once per version and run. It stays until
-    /// dismissed (it has a button).
+    /// Shows the update toast, at most once per version and run. Toasts with a
+    /// button do not hide by themselves, so it stays until it is dismissed.
     pub(super) fn update_toast(
         &mut self,
         toast: UpdateToast,
@@ -1991,10 +2125,10 @@ impl RiftApp {
     /// the tab and title bar; at the bottom they slide out of the window.
     fn place_notifications(&self, cx: &mut Context<Self>) {
         let n = &cx.theme().notification;
-        if n.placement != gpui::Anchor::BottomRight || n.margins.bottom != px(16.) {
+        if n.placement != gpui::Anchor::BottomRight || n.margins.bottom != px(TOAST_MARGIN) {
             let n = &mut gpui_component::Theme::global_mut(cx).notification;
             n.placement = gpui::Anchor::BottomRight;
-            n.margins.bottom = px(16.);
+            n.margins.bottom = px(TOAST_MARGIN);
         }
     }
 
@@ -2066,21 +2200,7 @@ impl RiftApp {
                     ok_label: t!("transfer.plain_dialog_ok").to_string(),
                 },
                 move |skip, window, cx| {
-                    let saved = this.update(cx, |app, cx| {
-                        app.plain_ftp_confirmed.insert(id);
-                        if !skip {
-                            return Ok(());
-                        }
-                        app.workspace.update(cx, |ws, cx| {
-                            let r = ws.edit_profile(|p| {
-                                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
-                                    c.skip_plain_warning = true;
-                                }
-                            });
-                            cx.notify();
-                            r
-                        })
-                    });
+                    let saved = this.update(cx, |app, cx| app.accept_plain_ftp(id, skip, cx));
                     if let Ok(Err(e)) = saved {
                         window.push_notification(e.to_string(), cx);
                     }
@@ -2091,6 +2211,25 @@ impl RiftApp {
             return;
         }
         self.open_ftp_pane(conn.id, place, window, cx);
+    }
+
+    /// The user accepted the cleartext warning of connection `id`: not asked
+    /// again in this run, and never again if `skip` is set (saved on the
+    /// connection).
+    fn accept_plain_ftp(&mut self, id: Uuid, skip: bool, cx: &mut Context<Self>) -> io::Result<()> {
+        self.plain_ftp_confirmed.insert(id);
+        if !skip {
+            return Ok(());
+        }
+        self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_profile(|p| {
+                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                    c.skip_plain_warning = true;
+                }
+            });
+            cx.notify();
+            r
+        })
     }
 
     /// The file panel of an FTP connection at `place`.
@@ -2120,14 +2259,9 @@ impl RiftApp {
         };
         if let Ok(panel) = focused.clone().downcast::<FilePanelView>() {
             // An FTP tab is the panel itself; only side panels toggle.
-            if panel.read(cx).terminal_id().is_none() {
-                return;
+            if panel.read(cx).terminal_id().is_some() {
+                self.close_view(&focused, cx);
             }
-            self.tabs.update(cx, |tabs, cx| {
-                if tabs.activate_view(&focused, cx) {
-                    tabs.close_focused_pane(cx);
-                }
-            });
             return;
         }
         let Ok(term) = focused.downcast::<TerminalView>() else {
@@ -2137,21 +2271,35 @@ impl RiftApp {
             let panel = v.clone().downcast::<FilePanelView>().ok()?;
             (panel.read(cx).terminal_id() == Some(term.entity_id())).then(|| v.clone())
         });
-        if let Some(panel) = open {
-            self.tabs.update(cx, |tabs, cx| {
-                if tabs.activate_view(&panel, cx) {
-                    tabs.close_focused_pane(cx);
-                }
-            });
-            return;
+        match open {
+            Some(panel) => self.close_view(&panel, cx),
+            None => self.open_side_panel(&term, window, cx),
         }
+    }
+
+    /// Closes the pane that shows `view`.
+    fn close_view(&mut self, view: &AnyView, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |tabs, cx| {
+            if tabs.activate_view(view, cx) {
+                tabs.close_focused_pane(cx);
+            }
+        });
+    }
+
+    /// Opens the file panel of `term` in a split to its right.
+    fn open_side_panel(
+        &mut self,
+        term: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The panel shows the connection's name and color with a folder.
         let meta = match term.read(cx).target() {
             Some(t) => conn_meta(&t.conn, PaneKind::Files).look(t.conn.color, None),
             None => PaneMeta::new(t!("files.toggle").to_string(), PaneKind::Files),
         };
         let workspace = self.workspace.clone();
-        let panel = cx.new(|cx| FilePanelView::for_terminal(&term, workspace, window, cx));
+        let panel = cx.new(|cx| FilePanelView::for_terminal(term, workspace, window, cx));
         let focus = panel.read(cx).focus_handle().clone();
         let content = PaneContent {
             meta,
@@ -2161,17 +2309,15 @@ impl RiftApp {
         self.tabs.update(cx, |tabs, cx| {
             tabs.open(content, Place::Split(Axis::Horizontal), cx);
             // Terminal 65 %, panel 35 %.
-            for _ in 0..3 {
+            for _ in 0..FILE_PANEL_RESIZE_STEPS {
                 tabs.resize(Direction::Right, cx);
             }
         });
     }
 
     /// Target of the terminal in the focused pane, if any.
-    fn focused_target(&self, cx: &gpui::App) -> Option<Target> {
-        let view = self.tabs.read(cx).focused_view()?.clone();
-        let term = view.downcast::<TerminalView>().ok()?;
-        term.read(cx).target().cloned()
+    fn focused_target(&self, cx: &App) -> Option<Target> {
+        self.focused_terminal(cx)?.read(cx).target().cloned()
     }
 
     /// New tab: the connection selected in the sidebar, otherwise the
@@ -2184,6 +2330,8 @@ impl RiftApp {
         }
     }
 
+    /// Opens the focused shell or connection once more in a new tab. Nothing
+    /// happens for other panes.
     fn duplicate_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(launch) = self.focused_local(cx) {
             self.open_local(launch, None, window, cx);
@@ -2208,6 +2356,7 @@ impl RiftApp {
         self.open(target, Place::Split(axis), window, cx);
     }
 
+    /// Puts the keyboard focus into the search box of the sidebar.
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
@@ -2215,16 +2364,13 @@ impl RiftApp {
 
     /// The terminal in the focused pane, if any.
     fn focused_terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
-        let view = self.tabs.read(cx).focused_view()?.clone();
-        view.downcast::<TerminalView>().ok()
+        focused_terminal_of(&self.tabs, cx)
     }
 
     /// "Run macro...": the macros of the focused session (or the global
     /// ones without a terminal) in a list with search.
     fn run_macro_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conn = self
-            .focused_terminal(cx)
-            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let conn = self.focused_target(cx).map(|t| t.conn.id);
         let p = &self.workspace.read(cx).profile;
         let items: Vec<RunItem> = macros::for_connection(p, conn)
             .into_iter()
@@ -2277,13 +2423,8 @@ impl RiftApp {
             deliver(vec![t], mac, refocus, window, cx);
             return;
         }
-        let sessions: Vec<Entity<TerminalView>> = self
-            .tabs
-            .read(cx)
-            .views()
-            .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
-            .filter(|t| t.read(cx).is_connected())
-            .collect();
+        let mut sessions = self.terminal_views(cx);
+        sessions.retain(|t| t.read(cx).is_connected());
         if sessions.is_empty() {
             window.push_notification(t!("macros.no_session").to_string(), cx);
             return;
@@ -2330,6 +2471,7 @@ impl RiftApp {
                 .active_tab()
                 .map(|m| (m.title.clone(), m.kind))
         };
+        // The settings page has its search field up here, next to the title.
         let search = match &active {
             Some((_, PaneKind::Settings)) => self
                 .settings
@@ -2379,6 +2521,8 @@ impl RiftApp {
             .child(div().flex_1())
     }
 
+    /// The bar for files that could not be loaded. If one of them is read-only
+    /// it has a "Retry" button, otherwise the bar can just be closed.
     fn render_banners(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ws = self.workspace.read(cx);
         let issues: Vec<(String, bool)> = ws
@@ -2420,72 +2564,16 @@ impl RiftApp {
                         .children(issues.into_iter().map(|(m, _)| div().child(m))),
                 )
                 .child(if any_read_only {
-                    Button::new("banner-retry")
-                        .small()
-                        .label(t!("app.banner.retry").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.workspace.update(cx, |ws, cx| {
-                                ws.reload();
-                                cx.notify();
-                            });
-                        }))
+                    Self::banner_retry(cx)
                 } else {
-                    Button::new("banner-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip(t!("app.banner.dismiss").to_string())
-                        .accessibility_label(t!("app.banner.dismiss").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.workspace.update(cx, |ws, cx| {
-                                ws.dismiss_moved();
-                                cx.notify();
-                            });
-                        }))
+                    Self::banner_dismiss(cx)
                 }),
         )
     }
-}
 
-/// Logs the time from process start to the first painted frame.
-fn log_first_frame() {
-    let age = crate::platform::process_age().unwrap_or(Duration::ZERO);
-    eprintln!("first frame after {} ms", age.as_millis());
-}
-
-impl Render for RiftApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(url) = self.pending_link.take() {
-            cx.defer_in(window, move |this, window, cx| {
-                this.handle_link(&url, window, cx)
-            });
-        }
-        let probe = first_frame_probe(self.painted.clone());
-        if let Some(welcome) = self.welcome.clone() {
-            // No window shortcuts while the welcome page is up.
-            return div()
-                .relative()
-                .v_flex()
-                .size_full()
-                .child(super::menu::layer(window, cx))
-                .children(self.render_background(cx))
-                .child(self.render_title_bar(cx))
-                .child(div().flex_1().min_h_0().child(welcome))
-                .child(probe)
-                .into_any_element();
-        }
-        let tabs = self.tabs.clone();
-        self.place_notifications(cx);
-        // No background on the root so the Mica material (or the background
-        // picture, drawn first) shows through.
-        div()
-            .relative()
-            .v_flex()
-            .size_full()
-            .child(super::menu::layer(window, cx))
-            .children(self.render_background(cx))
-            .key_context("Rift")
-            .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
+    /// Window-wide commands that the app itself handles.
+    fn window_actions(root: Div, cx: &mut Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
                 cx.listener(|this, _: &cmd::DuplicateTab, window, cx| {
                     this.duplicate_tab(window, cx)
@@ -2554,68 +2642,80 @@ impl Render for RiftApp {
             .on_action(
                 cx.listener(|_, _: &cmd::ToggleFullscreen, window, _| window.toggle_fullscreen()),
             )
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::CloseTab| {
-                t.close_active_tab(cx)
+    }
+
+    /// Reads the files again, for problems the user fixes outside Rift.
+    fn banner_retry(cx: &mut Context<Self>) -> Button {
+        Button::new("banner-retry")
+            .small()
+            .label(t!("app.banner.retry").to_string())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.workspace.update(cx, |ws, cx| {
+                    ws.reload();
+                    cx.notify();
+                });
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ClosePane| {
-                t.close_focused_pane(cx)
+    }
+
+    /// Closes the banners of files that were moved away.
+    fn banner_dismiss(cx: &mut Context<Self>) -> Button {
+        Button::new("banner-dismiss")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .tooltip(t!("app.banner.dismiss").to_string())
+            .accessibility_label(t!("app.banner.dismiss").to_string())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.workspace.update(cx, |ws, cx| {
+                    ws.dismiss_moved();
+                    cx.notify();
+                });
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::NextTab| t.cycle(1, cx)))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::PrevTab| t.cycle(-1, cx)))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab1| {
-                t.activate(0, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab2| {
-                t.activate(1, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab3| {
-                t.activate(2, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab4| {
-                t.activate(3, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab5| {
-                t.activate(4, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab6| {
-                t.activate(5, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab7| {
-                t.activate(6, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab8| {
-                t.activate(7, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab9| {
-                t.activate(8, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusLeft| {
-                t.focus_dir(Direction::Left, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusRight| {
-                t.focus_dir(Direction::Right, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusUp| {
-                t.focus_dir(Direction::Up, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusDown| {
-                t.focus_dir(Direction::Down, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneLeft| {
-                t.resize(Direction::Left, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneRight| {
-                t.resize(Direction::Right, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneUp| {
-                t.resize(Direction::Up, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
-                t.resize(Direction::Down, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::TogglePaneZoom| {
-                t.toggle_zoom(cx)
-            }))
+    }
+}
+
+/// Logs the time from process start to the first painted frame.
+fn log_first_frame() {
+    let age = crate::platform::process_age().unwrap_or(Duration::ZERO);
+    eprintln!("first frame after {} ms", age.as_millis());
+}
+
+impl Render for RiftApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // From the command line. The dialog needs the window's root view, which
+        // exists after this first render.
+        if let Some(url) = self.pending_link.take() {
+            cx.defer_in(window, move |this, window, cx| {
+                this.handle_link(&url, window, cx)
+            });
+        }
+        let probe = first_frame_probe(self.painted.clone());
+        if let Some(welcome) = self.welcome.clone() {
+            // No window shortcuts while the welcome page is up.
+            return div()
+                .relative()
+                .v_flex()
+                .size_full()
+                .child(super::menu::layer(window, cx))
+                .children(self.render_background(cx))
+                .child(self.render_title_bar(cx))
+                .child(div().flex_1().min_h_0().child(welcome))
+                .child(probe)
+                .into_any_element();
+        }
+        self.place_notifications(cx);
+        // No background on the root so the Mica material (or the background
+        // picture, drawn first) shows through.
+        div()
+            .relative()
+            .v_flex()
+            .size_full()
+            .child(super::menu::layer(window, cx))
+            .children(self.render_background(cx))
+            .key_context("Rift")
+            .map(|root| Self::window_actions(root, cx))
+            .map(|root| tab_actions(root, &self.tabs))
+            .map(|root| pane_actions(root, &self.tabs))
             .child(self.render_title_bar(cx))
             .children(self.render_banners(cx))
             .child(
@@ -2762,6 +2862,76 @@ fn deliver(
     macros_ui::ask_inputs(window, cx, title, labels, run);
 }
 
+/// Commands for whole tabs: close, cycle, go to tab 1 to 9.
+fn tab_actions(root: Div, tabs: &Entity<TabsView>) -> Div {
+    root.on_action(tab_action(tabs, |t, cx, _: &cmd::CloseTab| {
+        t.close_active_tab(cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::ClosePane| {
+        t.close_focused_pane(cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::NextTab| t.cycle(1, cx)))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::PrevTab| t.cycle(-1, cx)))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab1| {
+        t.activate(0, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab2| {
+        t.activate(1, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab3| {
+        t.activate(2, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab4| {
+        t.activate(3, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab5| {
+        t.activate(4, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab6| {
+        t.activate(5, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab7| {
+        t.activate(6, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab8| {
+        t.activate(7, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab9| {
+        t.activate(8, cx)
+    }))
+}
+
+/// Commands for the panes of the active tab: focus, resize, maximize.
+fn pane_actions(root: Div, tabs: &Entity<TabsView>) -> Div {
+    root.on_action(pane_action(tabs, |t, cx, _: &cmd::FocusLeft| {
+        t.focus_dir(Direction::Left, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusRight| {
+        t.focus_dir(Direction::Right, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusUp| {
+        t.focus_dir(Direction::Up, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusDown| {
+        t.focus_dir(Direction::Down, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneLeft| {
+        t.resize(Direction::Left, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneRight| {
+        t.resize(Direction::Right, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneUp| {
+        t.resize(Direction::Up, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneDown| {
+        t.resize(Direction::Down, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::TogglePaneZoom| {
+        t.toggle_zoom(cx)
+    }))
+}
+
 /// Action listener that forwards to the tabs view.
 fn tab_action<A: gpui::Action>(
     tabs: &Entity<TabsView>,
@@ -2815,6 +2985,21 @@ mod tests {
         ws.edit_profile(|p| p.connections.push(conn("a"))).unwrap();
         let saved = store::load::<Profile>(&store::profile_path(d.path(), "default"));
         assert_eq!(saved.value().connections.len(), 1);
+    }
+
+    #[test]
+    fn failed_auto_update_leaves_a_running_install_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        assert!(ws.begin_install());
+        ws.auto_update_failed("offline".into());
+        assert!(ws.installing());
+        assert!(!ws.begin_install());
+        // Without a running install the reason is shown, and a new try works.
+        ws.install = None;
+        ws.auto_update_failed("offline".into());
+        assert!(matches!(&ws.install, Some(Install::Failed(e)) if e == "offline"));
+        assert!(ws.begin_install());
     }
 
     #[test]
@@ -3271,6 +3456,19 @@ identity = "{shared}"
         assert_eq!(size(&path), 20.0);
         // Quit: nothing left to write is fine.
         ws.pending_config_write().run().unwrap();
+    }
+
+    #[test]
+    fn profile_switch_is_not_undone_by_an_older_queued_write() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        // Queued while "default" is active, written only after the switch.
+        let stale = ws.edit_settings(|s| s.font_size = 17.0).unwrap().unwrap();
+        ws.switch_profile("other").unwrap();
+        stale.run().unwrap();
+        let saved = store::load::<Config>(&d.path().join("config.toml"));
+        assert_eq!(saved.value().active_profile, "other");
+        assert_eq!(saved.value().settings.font_size, 17.0);
     }
 
     #[test]
