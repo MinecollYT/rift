@@ -156,7 +156,7 @@ pub fn export(ws: Entity<Workspace>, name: String, window: &mut Window, cx: &mut
         repeat: cx.new(|cx| InputState::new(window, cx).masked(true)),
         error: None,
     });
-    let title = t!("share.export_title", name = name).to_string();
+    let title = t!("share.export_title", name = store::profile_label(&name)).to_string();
     let start = Rc::new(
         move |choice: ExportChoice, window: &mut Window, cx: &mut App| {
             save_export(ws.clone(), name.clone(), choice, window, cx)
@@ -228,7 +228,11 @@ fn save_export(
                 .await;
             cx.update(|window, cx| {
                 let text = match result {
-                    Ok(()) => t!("share.exported", name = name, path = shown),
+                    Ok(()) => t!(
+                        "share.exported",
+                        name = store::profile_label(&name),
+                        path = shown
+                    ),
                     Err(e) => t!("share.export_failed", error = e),
                 };
                 notify(window, cx, text.to_string());

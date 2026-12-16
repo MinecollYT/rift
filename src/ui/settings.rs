@@ -2630,7 +2630,11 @@ fn delete_profile(m: &Entity<SettingsModel>, name: &str, window: &mut Window, cx
         window,
         cx,
         t!("settings.profiles.delete_title").to_string(),
-        t!("settings.profiles.delete_body", name = name).to_string(),
+        t!(
+            "settings.profiles.delete_body",
+            name = store::profile_label(&name)
+        )
+        .to_string(),
         t!("common.delete").to_string(),
         move |_, cx| profile_op(&m, cx, |ws| ws.delete_profile(&name)),
     );
