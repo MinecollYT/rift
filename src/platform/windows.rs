@@ -1,4 +1,11 @@
-//! Windows 11 specifics: Mica backdrop, registry, well-known folders.
+//! Everything that talks to Windows itself: window materials, fonts, sounds,
+//! the registry, well-known folders, hiding the mouse cursor, Windows Hello and
+//! the state of the session.
+//!
+//! Most calls go through `windows-sys`; `windows` is only used where COM or
+//! WinRT objects are involved (DirectWrite, Windows Hello) or where it has the
+//! nicer types. Calls that can block say so, and must not run on the UI
+//! thread.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +27,7 @@ pub fn apply_backdrop(window: &mut Window, backdrop: crate::model::Backdrop) {
         Backdrop::Solid => {
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         }
+        // The picture is drawn by Rift and covers the material.
         Backdrop::Mica | Backdrop::Image => {
             window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
         }
@@ -109,7 +117,7 @@ pub fn animations_enabled() -> bool {
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
     let mut on: i32 = 1;
-    // SAFETY: the out pointer is a valid BOOL for the duration of the call.
+    // SAFETY: this query writes one BOOL, and `on` outlives the call.
     let ok =
         unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
     ok == 0 || on != 0
@@ -125,7 +133,8 @@ pub fn beep() {
     }
 }
 
-/// Time since this process was created, including loader time before `main`.
+/// Time since this process was created, including loader time before `main`
+/// (for the startup measurements).
 pub fn process_age() -> Option<std::time::Duration> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -135,7 +144,8 @@ pub fn process_age() -> Option<std::time::Duration> {
         dwHighDateTime: 0,
     };
     let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
-    // SAFETY: all out pointers are valid FILETIMEs; the pseudo handle needs no closing.
+    // SAFETY: all out pointers are FILETIMEs that outlive the calls.
+    // `GetCurrentProcess` returns a pseudo handle that must not be closed.
     unsafe {
         if GetProcessTimes(
             GetCurrentProcess(),
@@ -272,8 +282,9 @@ const CURSOR_SUBCLASS_ID: usize = 0x5249_4654;
 /// Hides the mouse cursor over `hwnd` until the mouse moves again: call it
 /// from every mouse move over the area that should hide it. GPUI has no
 /// hidden cursor style, so a window subclass answers `WM_SETCURSOR`; each
-/// real `WM_MOUSEMOVE` clears the flag before GPUI dispatches the move, so
-/// the cursor comes back as soon as the next move is not over that area.
+/// real `WM_MOUSEMOVE` clears [`HIDE_CURSOR_IN`] before GPUI dispatches the
+/// move, so the cursor comes back as soon as the next move is not over that
+/// area.
 /// Moves to the same position are repaints under the mouse: GPUI drops them,
 /// so they must not clear the flag.
 pub fn hide_cursor(hwnd: isize) {
@@ -282,14 +293,21 @@ pub fn hide_cursor(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    // SAFETY: `hwnd` is a live Rift window; the same proc/id pair is only
-    // replaced by itself, so installing it on every move is harmless.
+    // SAFETY: the handle is only passed on, and the call fails for a window
+    // that is gone. `cursor_subclass` has the signature of a subclass proc and,
+    // as a function, lives as long as the program. The same proc and id replace
+    // each other, so installing them on every move is harmless; Windows removes
+    // them with the window.
     unsafe { SetWindowSubclass(hwnd as _, Some(cursor_subclass), CURSOR_SUBCLASS_ID, 0) };
     HIDE_CURSOR_IN.store(hwnd, Ordering::Relaxed);
     // SAFETY: a null cursor hides it until the next WM_SETCURSOR.
     unsafe { SetCursor(std::ptr::null_mut()) };
 }
 
+/// Sees the messages of a window before GPUI does. Keeps the cursor hidden
+/// while [`HIDE_CURSOR_IN`] names this window and passes everything on.
+///
+/// Called by Windows on the thread of the window.
 unsafe extern "system" fn cursor_subclass(
     hwnd: HWND,
     msg: u32,
@@ -308,16 +326,21 @@ unsafe extern "system" fn cursor_subclass(
     static LAST_MOVE: AtomicIsize = AtomicIsize::new(-1);
     let moved = msg == WM_MOUSEMOVE && LAST_MOVE.swap(lparam, Ordering::Relaxed) != lparam;
     if moved || msg == WM_MOUSELEAVE {
+        // Only if it is this window's: another one may hide the cursor by now.
         let _ =
             HIDE_CURSOR_IN.compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
     let hidden = HIDE_CURSOR_IN.load(Ordering::Relaxed) == hwnd as isize;
+    // The low word says which part of the window the mouse is over. Borders
+    // and title bar keep their cursor.
     if msg == WM_SETCURSOR && hidden && (lparam & 0xffff) as u32 == HTCLIENT {
-        // SAFETY: plain Win32 call on the UI thread.
+        // SAFETY: a null cursor is allowed and hides it.
         unsafe { SetCursor(std::ptr::null_mut()) };
+        // Handled: nobody sets another cursor.
         return 1;
     }
-    // SAFETY: forwards the message unchanged to the next window procedure.
+    // SAFETY: called from inside the subclass proc with the arguments Windows
+    // passed to it, which is what `DefSubclassProc` requires.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
@@ -356,8 +379,8 @@ pub fn hello_verify(owner: isize, message: &str) -> crate::hello::Verdict {
         let op: IAsyncOperation<R> = if owner != 0 {
             let interop =
                 ::windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-            // SAFETY: `owner` is the HWND of Rift's own main window, which
-            // lives as long as the app.
+            // SAFETY: `owner` is the handle of one of Rift's windows. It is
+            // only passed on; if the window was closed, the call fails.
             unsafe { interop.RequestVerificationForWindowAsync(HWND(owner as _), &message)? }
         } else {
             UserConsentVerifier::RequestVerificationAsync(&message)?
@@ -406,7 +429,10 @@ pub fn session_locked() -> bool {
     use ::windows::core::PWSTR;
     let mut buf = PWSTR::null();
     let mut len = 0u32;
-    // SAFETY: out pointers are valid; the buffer is freed with WTSFreeMemory.
+    // SAFETY: the out pointers outlive the call. On success Windows hands over
+    // a heap buffer of `len` bytes, aligned for any structure. It is only read as
+    // a WTSINFOEXW if it is at least that long, the level says which member of
+    // the union is set, and it is freed once, after the last access.
     unsafe {
         if WTSQuerySessionInformationW(
             Some(WTS_CURRENT_SERVER_HANDLE),

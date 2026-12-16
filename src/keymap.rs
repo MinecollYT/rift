@@ -1,10 +1,20 @@
-//! Keyboard shortcut presets, user overrides and GPUI key binding setup.
+//! Keyboard shortcuts: the presets, the user's changes to them, and the key
+//! bindings GPUI gets from both.
 //!
-//! Preset data comes from each origin app's official docs (see
-//! `.superpowers/sdd/PLAN/keymap-data.md`); undocumented actions stay unbound.
-//! Binding strings use GPUI keystroke syntax, multi-key sequences separated by
-//! spaces. `plus` / `minus` name the physical `=`/`+` and `-` keys (Windows
-//! Terminal naming) and are translated for GPUI in [`to_gpui`].
+//! A preset takes over the shortcuts of another program as its official docs
+//! list them. What the docs do not mention stays unbound; only some of Rift's
+//! own actions are bound in every preset.
+//!
+//! Shortcuts are written in GPUI's keystroke syntax (`ctrl-shift-t`), and
+//! several keystrokes one after the other are separated by spaces
+//! (`ctrl-b c`). The only addition are the names `plus` and `minus` for the
+//! physical `=`/`+` and `-` keys, as in Windows Terminal; [`to_gpui`]
+//! translates them. The settings store shortcuts in this form, so the syntax
+//! is part of the file format.
+//!
+//! What the user types or presses in the settings goes through
+//! [`normalize_input`] or [`binding_from_keystroke`] first. At startup [`bind`]
+//! registers the shortcuts, [`rebind`] does after every change.
 
 use std::collections::BTreeMap;
 
@@ -92,7 +102,8 @@ pub mod cmd {
     }
 }
 
-/// Columns: WindowsTerminal, MobaXterm, RoyalTs, Putty, Tmux. "" = unbound.
+/// The shortcuts of all presets. Columns: WindowsTerminal, MobaXterm, RoyalTs,
+/// Putty, Tmux (see [`preset`]). "" = unbound.
 const TABLE: &[(Action, [&str; 5])] = &[
     (
         Action::NewTab,
@@ -359,6 +370,7 @@ pub fn clashes_with(map: &BTreeMap<Action, Option<String>>, action: Action) -> V
     out
 }
 
+/// The keystrokes of a binding in lower case, the form they are compared in.
 fn normalized_strokes(keys: &str) -> Vec<String> {
     keys.split_whitespace().map(str::to_lowercase).collect()
 }
@@ -438,9 +450,13 @@ pub fn is_valid_binding(binding: &str) -> bool {
 /// its key. A trailing `-` is the minus key itself (`ctrl--`).
 pub(crate) fn split_stroke(stroke: &str) -> (&str, &str) {
     match stroke.rfind('-') {
+        // "ctrl-d"
         Some(i) if i + 1 < stroke.len() => stroke.split_at(i + 1),
+        // "ctrl--"
         Some(i) if i > 0 && stroke[..i].ends_with('-') => stroke.split_at(i),
+        // "-"
         Some(0) if stroke.len() == 1 => ("", stroke),
+        // "ctrl-": no key
         Some(i) => (&stroke[..=i], ""),
         None => ("", stroke),
     }
@@ -490,6 +506,7 @@ pub fn normalize_input(text: &str) -> String {
         .join(" ")
 }
 
+/// One keystroke for [`normalize_input`]; kept as typed if it makes no sense.
 fn normalize_stroke(stroke: &str) -> String {
     rewrite_stroke(stroke).unwrap_or_else(|| stroke.to_string())
 }
@@ -692,6 +709,7 @@ fn virtual_key(
     (scan != -1).then_some((scan as u16 & 0xff) as u32)
 }
 
+/// Other systems have no AltGr that counts as Ctrl+Alt.
 #[cfg(not(windows))]
 pub fn layout_altgr_char(_key: &str, _shift: bool) -> Option<char> {
     None
@@ -842,6 +860,8 @@ pub(crate) fn terminal_bindings() -> [KeyBinding; 2] {
     ]
 }
 
+/// Registers the shortcuts of `settings` and the macros on top of whatever is
+/// bound already.
 fn bind_all(settings: &Settings, macro_keys: &[String], cx: &mut App) {
     if !cx.has_global::<BaseBindings>() {
         let base = cx.key_bindings().borrow().bindings().cloned().collect();
