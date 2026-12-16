@@ -1,20 +1,27 @@
 //! What the renderer needs from one frame of the terminal: per visible row a
 //! few batched text runs and background spans, colors already resolved.
 //! Pure data, no GPUI types, so batching and color logic are unit-testable.
+//!
+//! This runs for every frame while the terminal lock is held, i.e. the output
+//! waits for it. Keep it free of work and allocations per cell.
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::point_to_viewport;
+use alacritty_terminal::term::{RenderableContent, point_to_viewport};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 pub use alacritty_terminal::vte::ansi::Rgb;
 
-use super::core::TermCore;
+use super::core::{TermCore, is_spacer};
 use super::highlight::{self, Highlighter};
 
-const fn rgb(hex: u32) -> Rgb {
+/// How far dim text (SGR 2) is mixed into its background.
+const DIM: f32 = 0.33;
+
+/// The color `0xRRGGBB`.
+pub(super) const fn rgb(hex: u32) -> Rgb {
     Rgb {
         r: (hex >> 16) as u8,
         g: (hex >> 8) as u8,
@@ -69,6 +76,11 @@ impl Palette {
         }
     }
 
+    /// Whether the background is dark, for choosing readable rule colors.
+    fn is_dark(&self) -> bool {
+        u32::from(self.bg.r) + u32::from(self.bg.g) + u32::from(self.bg.b) < 3 * 128
+    }
+
     /// xterm 256-color palette: 16 ANSI colors, 6x6x6 cube, 24 grays.
     pub fn indexed(&self, i: u8) -> Rgb {
         match i {
@@ -103,14 +115,15 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
 /// Resolves a cell color. `None` means "default background".
 fn resolve(color: Color, colors: &Colors, pal: &Palette) -> Option<Rgb> {
     let named = |n: NamedColor| -> Option<Rgb> {
+        // Set by the program (OSC 4, 10, 11).
         if let Some(c) = colors[n as usize] {
             return Some(c);
         }
-        let dim = |base: NamedColor| mix(pal.ansi[base as usize], pal.bg, 0.33);
+        let dim = |base: NamedColor| mix(pal.ansi[base as usize], pal.bg, DIM);
         Some(match n {
             NamedColor::Background => return None,
             NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => pal.fg,
-            NamedColor::DimForeground => mix(pal.fg, pal.bg, 0.33),
+            NamedColor::DimForeground => mix(pal.fg, pal.bg, DIM),
             NamedColor::DimBlack => dim(NamedColor::Black),
             NamedColor::DimRed => dim(NamedColor::Red),
             NamedColor::DimGreen => dim(NamedColor::Green),
@@ -175,6 +188,7 @@ pub struct Snapshot {
     pub cursor: Option<Cursor>,
 }
 
+/// What cells must have in common to be drawn as one run.
 #[derive(Clone, Copy, PartialEq)]
 struct Style {
     fg: Rgb,
@@ -182,6 +196,35 @@ struct Style {
     italic: bool,
     underline: bool,
     strike: bool,
+}
+
+impl Style {
+    /// The style of a cell with `flags`, in its final color.
+    #[inline]
+    fn new(fg: Rgb, flags: Flags) -> Self {
+        Self {
+            fg,
+            bold: flags.intersects(Flags::BOLD),
+            italic: flags.intersects(Flags::ITALIC),
+            underline: flags.intersects(Flags::ALL_UNDERLINES),
+            strike: flags.contains(Flags::STRIKEOUT),
+        }
+    }
+}
+
+/// Writes what a cell shows to `text`: its character with the combining ones, or
+/// a blank for concealed text (SGR 8) and empty cells.
+#[inline]
+fn cell_text(cell: &Cell, text: &mut String) {
+    text.clear();
+    if cell.flags.contains(Flags::HIDDEN) || cell.c == '\0' {
+        text.push(' ');
+        return;
+    }
+    text.push(cell.c);
+    if let Some(zw) = cell.zerowidth() {
+        text.extend(zw);
+    }
 }
 
 /// Builds the runs of one row.
@@ -195,6 +238,7 @@ struct RowBuilder {
 }
 
 impl RowBuilder {
+    /// Ends the open run. Blanks after it are dropped, they draw nothing.
     fn close(&mut self) {
         if let Some((run, _)) = self.open.take() {
             self.row.runs.push(run);
@@ -202,6 +246,7 @@ impl RowBuilder {
         self.blanks = 0;
     }
 
+    /// Adds a background, joined with the one before if it goes on there.
     fn push_bg(&mut self, col: usize, cells: usize, color: Option<Rgb>) {
         let Some(color) = color else { return };
         if let Some(last) = self.row.bgs.last_mut()
@@ -214,6 +259,7 @@ impl RowBuilder {
         self.row.bgs.push(BgSpan { col, cells, color });
     }
 
+    /// Adds the text of one cell (two with `wide`) at column `col`.
     fn push_text(&mut self, col: usize, wide: bool, text: &str, style: Style) {
         let blank = text == " " && !style.underline && !style.strike;
         if blank {
@@ -270,7 +316,8 @@ impl TermCore {
         let offset = grid.display_offset() as i32;
         let mut out: Vec<Option<Rgb>> = Vec::new();
         let mut text = String::with_capacity(cols);
-        // Byte offset in `text` and column of every character.
+        // Byte offset in `text` and column of every character, and whether it
+        // is a wide one.
         let mut starts: Vec<(usize, usize, bool)> = Vec::with_capacity(cols);
         for row in 0..rows {
             let line = Line(row as i32 - offset);
@@ -278,10 +325,7 @@ impl TermCore {
             starts.clear();
             for col in 0..cols {
                 let cell = &grid[Point::new(line, Column(col))];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
+                if is_spacer(cell.flags) {
                     continue;
                 }
                 starts.push((text.len(), col, cell.flags.contains(Flags::WIDE_CHAR)));
@@ -294,6 +338,7 @@ impl TermCore {
             if out.is_empty() {
                 out = vec![None; rows * cols];
             }
+            // Spans and characters are both sorted, so one pass is enough.
             let mut ix = 0;
             for span in spans.iter() {
                 let rgb = highlight::color(span.color, dark);
@@ -314,6 +359,22 @@ impl TermCore {
         out
     }
 
+    /// Where the cursor is in a view of `lines` rows, if it is visible.
+    fn view_cursor(&self, content: &RenderableContent, lines: usize) -> Option<Cursor> {
+        if content.cursor.shape == CursorShape::Hidden {
+            return None;
+        }
+        point_to_viewport(content.display_offset, content.cursor.point)
+            .filter(|p| p.line < lines)
+            .map(|p| Cursor {
+                col: p.column.0,
+                row: p.line,
+                wide: self.term.grid()[content.cursor.point]
+                    .flags
+                    .contains(Flags::WIDE_CHAR),
+            })
+    }
+
     /// Like `snapshot`, with the text of matching cells recolored by the
     /// highlighting rules (display only).
     pub fn snapshot_with(
@@ -322,9 +383,8 @@ impl TermCore {
         block_cursor: bool,
         hl: Option<&Highlighter>,
     ) -> Snapshot {
-        let dark = u32::from(pal.bg.r) + u32::from(pal.bg.g) + u32::from(pal.bg.b) < 3 * 128;
         let marked = match hl {
-            Some(hl) if !hl.is_empty() => self.highlight_colors(hl, dark),
+            Some(hl) if !hl.is_empty() => self.highlight_colors(hl, pal.is_dark()),
             _ => Vec::new(),
         };
         let term = &self.term;
@@ -334,27 +394,14 @@ impl TermCore {
         let offset = content.display_offset;
         let colors = content.colors;
         let selection = content.selection;
-
-        let cursor = (content.cursor.shape != CursorShape::Hidden)
-            .then(|| point_to_viewport(offset, content.cursor.point))
-            .flatten()
-            .filter(|p| p.line < lines)
-            .map(|p| Cursor {
-                col: p.column.0,
-                row: p.line,
-                wide: term.grid()[content.cursor.point]
-                    .flags
-                    .contains(Flags::WIDE_CHAR),
-            });
+        let cursor = self.view_cursor(&content, lines);
 
         let mut rows: Vec<RowBuilder> = (0..lines).map(|_| RowBuilder::default()).collect();
+        // One buffer for all cells.
         let mut text = String::new();
         for item in content.display_iter {
             let cell = item.cell;
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if is_spacer(cell.flags) {
                 continue;
             }
             let Some(vp) = point_to_viewport(offset, item.point) else {
@@ -367,14 +414,17 @@ impl TermCore {
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
             let flags = cell.flags;
 
+            // Later steps win: inverse and dim, rule colors, selection, cursor.
             let mut fg = resolve(cell.fg, colors, pal).unwrap_or(pal.fg);
             let mut bg = resolve(cell.bg, colors, pal);
             if flags.contains(Flags::INVERSE) {
                 (fg, bg) = (bg.unwrap_or(pal.bg), Some(fg));
             }
             if flags.intersects(Flags::DIM) {
-                fg = mix(fg, bg.unwrap_or(pal.bg), 0.33);
+                fg = mix(fg, bg.unwrap_or(pal.bg), DIM);
             }
+            // Inverse text keeps its colors: the rule colors are only chosen to
+            // be readable on the default background.
             if !flags.contains(Flags::INVERSE)
                 && let Some(Some(c)) = marked.get(vp.line * cols + col)
             {
@@ -388,23 +438,8 @@ impl TermCore {
             }
             b.push_bg(col, if wide { 2 } else { 1 }, bg);
 
-            text.clear();
-            if flags.contains(Flags::HIDDEN) || cell.c == '\0' {
-                text.push(' ');
-            } else {
-                text.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    text.extend(zw);
-                }
-            }
-            let style = Style {
-                fg,
-                bold: flags.intersects(Flags::BOLD),
-                italic: flags.intersects(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
-                strike: flags.contains(Flags::STRIKEOUT),
-            };
-            b.push_text(col, wide, &text, style);
+            cell_text(cell, &mut text);
+            b.push_text(col, wide, &text, Style::new(fg, flags));
         }
         Snapshot {
             cols,

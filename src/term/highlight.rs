@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use regex::{Regex, RegexBuilder};
 
-use super::snapshot::Rgb;
+use super::snapshot::{Rgb, rgb};
 use crate::model::{HighlightRule, HlColor};
 
 /// Longest pattern a rule may have (characters).
@@ -40,8 +40,11 @@ pub struct Span {
     pub color: HlColor,
 }
 
+/// A rule ready to use.
 struct Compiled {
     re: Regex,
+    /// Checked on each match ([`word_bounded`]). `\b` in the pattern would fail
+    /// for rules that begin or end with a sign, such as `[ok]`.
     whole_word: bool,
     color: HlColor,
 }
@@ -106,17 +109,14 @@ pub fn color(c: HlColor, dark: bool) -> Rgb {
         (HlColor::Pink, false) => 0xbe185d,
         (HlColor::Gray, false) => 0x4b5563,
     };
-    Rgb {
-        r: (hex >> 16) as u8,
-        g: (hex >> 8) as u8,
-        b: hex as u8,
-    }
+    rgb(hex)
 }
 
 /// The compiled rules of the settings plus a per-row cache.
 #[derive(Default)]
 pub struct Highlighter {
     rules: Vec<Compiled>,
+    /// Row text to its colors.
     cache: RefCell<HashMap<String, Rc<[Span]>>>,
 }
 
@@ -141,6 +141,7 @@ impl Highlighter {
         }
     }
 
+    /// Whether there is no usable rule.
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
@@ -166,6 +167,7 @@ impl Highlighter {
         if text.trim().is_empty() {
             return Vec::new();
         }
+        // Color per byte; stays empty (no allocation) without any match.
         let mut owner: Vec<Option<HlColor>> = Vec::new();
         for rule in &self.rules {
             let mut pos = 0;
@@ -190,20 +192,25 @@ impl Highlighter {
                 pos = end;
             }
         }
-        let mut spans: Vec<Span> = Vec::new();
-        for (i, c) in owner.iter().enumerate() {
-            let Some(color) = *c else { continue };
-            match spans.last_mut() {
-                Some(s) if s.end == i && s.color == color => s.end = i + 1,
-                _ => spans.push(Span {
-                    start: i,
-                    end: i + 1,
-                    color,
-                }),
-            }
-        }
-        spans
+        joined(&owner)
     }
+}
+
+/// Neighbouring bytes of the same color as one span each.
+fn joined(colors: &[Option<HlColor>]) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, c) in colors.iter().enumerate() {
+        let Some(color) = *c else { continue };
+        match spans.last_mut() {
+            Some(s) if s.end == i && s.color == color => s.end = i + 1,
+            _ => spans.push(Span {
+                start: i,
+                end: i + 1,
+                color,
+            }),
+        }
+    }
+    spans
 }
 
 #[cfg(test)]
