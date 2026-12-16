@@ -11,6 +11,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::model::{Connection, Identity, Profile, Settings};
+use crate::term::hex_byte;
 
 /// Longest accepted input in bytes. The single-instance pipe uses the same
 /// limit.
@@ -263,8 +264,7 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            out.push(hex_byte(b.get(i + 1..i + 3)?)?);
             i += 3;
         } else {
             out.push(b[i]);
@@ -495,6 +495,9 @@ mod tests {
             ("ssh://u%0A@h", BadUser),
             ("ssh://u%00@h", BadUser),
             ("ssh://u%ZZ@h", BadUser),
+            ("ssh://u%+1@h", BadUser),
+            ("ssh://u%-0@h", BadUser),
+            ("ssh://u%4@h", BadUser),
             ("ssh://u%C3@h", BadUser),
             ("user:pass@host", Password),
             ("ssh://user:pass@host", Password),

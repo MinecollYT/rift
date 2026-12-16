@@ -22,6 +22,7 @@ use crate::model::{
     Auth, Connection, Credentials, Folder, Forward, ForwardKind, KeySource, Login, Profile,
     Protocol, TagColor,
 };
+use crate::term::hex_byte;
 
 mod mobaxterm;
 mod winscp;
@@ -952,10 +953,7 @@ fn url_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let Some(v) = b.get(i + 1..i + 3).and_then(hex_byte)
         {
             out.push(v);
             i += 3;
@@ -2142,6 +2140,7 @@ HOST=\"my host\" plain
         assert_eq!(url_decode("a%2"), "a%2");
         assert_eq!(url_decode("100%"), "100%");
         assert_eq!(url_decode("x%zzy"), "x%zzy");
+        assert_eq!(url_decode("a%+1b%-0"), "a%+1b%-0");
         assert_eq!(url_decode("%2A%3F"), "*?");
     }
 
