@@ -4,7 +4,6 @@
 //! scaled to the pane. Keys come from a low-level hook (`rdp::keys::hook`)
 //! while the view has the focus; mouse and wheel from GPUI.
 
-use crate::ui::notice::{self, Tone};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -13,11 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corners, Entity,
-    FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, ParentElement, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollEvent, Size, Styled, Subscription, Task, Window, canvas, div, point,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
+    Corners, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Size, Styled, Subscription, Task, Window, canvas, div,
+    point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -35,6 +34,7 @@ use crate::rdp::frame::{self, TILE};
 use crate::rdp::keys::{self, Keyboard, RawKey};
 use crate::rdp::{self, CertProblem, Closed, Command, Event, Handle};
 use crate::secrets::{self, SecretKind};
+use crate::ui::notice::{self, Tone};
 
 /// Wait after the last pane size change before asking for a new desktop size.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -224,14 +224,7 @@ impl RdpView {
         let focus = cx.focus_handle();
         let host = Rc::new(Cell::new(window.window_handle()));
         let (keys_tx, keys_rx) = mpsc::unbounded_channel();
-        let subs = vec![
-            cx.on_focus(&focus, window, |v, w, cx| {
-                v.sync_capture(w, cx);
-                v.focus_login(w, cx);
-            }),
-            cx.on_blur(&focus, window, |v, w, cx| v.sync_capture(w, cx)),
-            cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
-        ];
+        let subs = Self::focus_subscriptions(&focus, window, cx);
         cx.on_release(|v: &mut Self, cx| {
             keys_release(v.owner);
             if let Some(h) = v.handle() {
@@ -242,7 +235,7 @@ impl RdpView {
             }
         })
         .detach();
-        let keys = Self::pump_keys(keys_rx, host.clone(), cx);
+        let keys = Self::pump(keys_rx, host.clone(), Self::on_key, cx);
         let title = format!("{}:{}", conn.host.trim(), conn.port);
         let mut v = Self {
             conn,
@@ -299,15 +292,25 @@ impl RdpView {
         for img in self.tiles.borrow_mut().take_all() {
             cx.drop_image(img, None);
         }
-        self._subs = vec![
-            cx.on_focus(&self.focus, window, |v, w, cx| {
+        self._subs = Self::focus_subscriptions(&self.focus, window, cx);
+        cx.notify();
+    }
+
+    /// Follows the focus of the view and of `window`. Bound to that window,
+    /// so a move to another one needs new subscriptions.
+    fn focus_subscriptions(
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.on_focus(focus, window, |v, w, cx| {
                 v.sync_capture(w, cx);
                 v.focus_login(w, cx);
             }),
-            cx.on_blur(&self.focus, window, |v, w, cx| v.sync_capture(w, cx)),
+            cx.on_blur(focus, window, |v, w, cx| v.sync_capture(w, cx)),
             cx.observe_window_activation(window, |v, w, cx| v.sync_capture(w, cx)),
-        ];
-        cx.notify();
+        ]
     }
 
     /// Saved password (off the UI thread, Windows Hello gated) or the login
@@ -453,36 +456,20 @@ impl RdpView {
         self.asked = (u32::from(size.0), u32::from(size.1));
         self.resizable = true;
         self.state = State::Connecting(handle);
-        self._pump = Some(Self::pump(events, self.host.clone(), cx));
+        self._pump = Some(Self::pump(events, self.host.clone(), Self::on_event, cx));
         cx.notify();
     }
 
-    fn pump(
-        mut events: mpsc::UnboundedReceiver<Event>,
+    fn pump<T: 'static>(
+        mut items: mpsc::UnboundedReceiver<T>,
         host: Rc<Cell<AnyWindowHandle>>,
+        handle: fn(&mut Self, T, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = events.recv().await {
+            while let Some(item) = items.recv().await {
                 let alive = cx.update_window(host.get(), |_, window, cx| {
-                    this.update(cx, |v, cx| v.on_event(ev, window, cx)).is_ok()
-                });
-                if !matches!(alive, Ok(true)) {
-                    break;
-                }
-            }
-        })
-    }
-
-    fn pump_keys(
-        mut keys: mpsc::UnboundedReceiver<RawKey>,
-        host: Rc<Cell<AnyWindowHandle>>,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        cx.spawn(async move |this, cx| {
-            while let Some(k) = keys.recv().await {
-                let alive = cx.update_window(host.get(), |_, window, cx| {
-                    this.update(cx, |v, cx| v.on_key(k, window, cx)).is_ok()
+                    this.update(cx, |v, cx| handle(v, item, window, cx)).is_ok()
                 });
                 if !matches!(alive, Ok(true)) {
                     break;
@@ -662,6 +649,27 @@ impl RdpView {
         }
     }
 
+    fn mouse_moved(&mut self, e: &MouseMoveEvent, window: &Window) {
+        // The server cursor is drawn into the picture; hide ours.
+        if matches!(self.state, State::Connected(_)) {
+            crate::platform::hide_cursor(crate::platform::window_handle(window));
+        }
+        let p = to_desktop(e.position, self.placement);
+        let mut ops = vec![Operation::MouseMove(p)];
+        // Released outside the desktop: let go there too.
+        if e.pressed_button.is_none() {
+            use ironrdp_input::MouseButton as B;
+            let db = self.keyboard.database();
+            ops.extend(
+                [B::Left, B::Right, B::Middle]
+                    .into_iter()
+                    .filter(|b| db.is_mouse_button_pressed(*b))
+                    .map(Operation::MouseButtonReleased),
+            );
+        }
+        self.mouse(ops);
+    }
+
     fn render_desktop(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.handle().map(|h| (h.frame().clone(), h.clone()));
         let tiles = self.tiles.clone();
@@ -711,61 +719,90 @@ impl RdpView {
         .size_full()
     }
 
-    fn render_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let muted = cx.theme().muted_foreground;
-        let mono = |text: String| div().font_family("Consolas").text_sm().child(text);
-        // Same look as the terminal's notices.
-        let title = |text: String, tone: Tone| div().child(notice::message(text, None, tone, cx));
-        let body = |text: String| div().text_sm().text_color(muted).child(text);
-        let el = match &self.state {
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = match &self.state {
             State::Connected(_) => return None,
             State::Loading | State::Ready(_) | State::Connecting(_) => div()
                 .h_flex()
                 .gap_2()
                 .text_sm()
-                .text_color(muted)
+                .text_color(cx.theme().muted_foreground)
                 .child(Spinner::new().small())
                 .child(t!("rdp.connecting", host = self.title).to_string())
                 .into_any_element(),
-            // The terminal's login prompt with two labeled fields.
-            State::Login { user, pass, .. } => notice::card(None, cx)
-                .min_w(px(320.))
-                .child(notice::prompt_label(
-                    t!("rdp.login_body", host = self.title).to_string(),
-                ))
-                .child(notice::field(
-                    t!("editor.user").to_string(),
-                    Input::new(user).aria_label(t!("editor.user").to_string()),
-                ))
-                .child(notice::field(
-                    t!("editor.password").to_string(),
-                    Input::new(pass)
-                        .mask_toggle()
-                        .aria_label(t!("editor.password").to_string()),
-                ))
-                .child(
-                    notice::actions()
-                        .child(
-                            Button::new("rdp-login-cancel")
-                                .label(t!("terminal.cancel").to_string())
-                                .on_click(
-                                    cx.listener(|v, _: &ClickEvent, w, cx| v.cancel_login(w, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("rdp-login")
-                                .primary()
-                                .label(t!("rdp.connect").to_string())
-                                .on_click(
-                                    cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
-                                ),
-                        ),
-                )
+            State::Login { user, pass, .. } => self.render_login(user, pass, cx),
+            State::Certificate(problem) => self.render_certificate(problem, cx),
+            State::Closed(how) => self.render_closed(how, cx),
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(card)
                 .into_any_element(),
-            State::Certificate(CertProblem::Unknown {
+        )
+    }
+
+    /// The terminal's login prompt with two labeled fields.
+    fn render_login(
+        &self,
+        user: &Entity<InputState>,
+        pass: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        notice::card(None, cx)
+            .min_w(px(320.))
+            .child(notice::prompt_label(
+                t!("rdp.login_body", host = self.title).to_string(),
+            ))
+            .child(notice::field(
+                t!("editor.user").to_string(),
+                Input::new(user).aria_label(t!("editor.user").to_string()),
+            ))
+            .child(notice::field(
+                t!("editor.password").to_string(),
+                Input::new(pass)
+                    .mask_toggle()
+                    .aria_label(t!("editor.password").to_string()),
+            ))
+            .child(
+                notice::actions()
+                    .child(
+                        Button::new("rdp-login-cancel")
+                            .label(t!("terminal.cancel").to_string())
+                            .on_click(
+                                cx.listener(|v, _: &ClickEvent, w, cx| v.cancel_login(w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("rdp-login")
+                            .primary()
+                            .label(t!("rdp.connect").to_string())
+                            .on_click(
+                                cx.listener(|v, _: &ClickEvent, w, cx| v.submit_login(w, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The certificate failed the check. An unknown one can be trusted; a
+    /// changed one blocks, only the connection editor can clear the pin.
+    fn render_certificate(&self, problem: &CertProblem, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = |text: String| div().font_family("Consolas").text_sm().child(text);
+        // Same look as the terminal's notices.
+        let title = |text: String, tone: Tone| div().child(notice::message(text, None, tone, cx));
+        let body = |text: String| div().text_sm().text_color(muted).child(text);
+        match problem {
+            CertProblem::Unknown {
                 fingerprint,
                 reason,
-            }) => {
+            } => {
                 let fp = fingerprint.clone();
                 notice::card(None, cx)
                     .child(title(
@@ -803,87 +840,74 @@ impl RdpView {
                     )
                     .into_any_element()
             }
-            State::Certificate(CertProblem::Changed { pinned, presented }) => {
-                notice::card(None, cx)
-                    .child(title(
-                        t!("rdp.cert.changed_title").to_string(),
-                        Tone::Danger,
-                    ))
-                    .child(body(
-                        t!("rdp.cert.changed_body", host = self.title).to_string(),
-                    ))
-                    .child(body(t!("rdp.cert.pinned").to_string()))
-                    .child(mono(pinned.clone()))
-                    .child(body(t!("rdp.cert.presented").to_string()))
-                    .child(mono(presented.clone()))
-                    .child(div().h_flex().justify_end().child(self.edit_button()))
-                    .into_any_element()
-            }
-            State::Closed(how) => {
-                let (headline, details, tone) = match how {
-                    Closed::User => (t!("rdp.closed.user").to_string(), None, Tone::Info),
-                    Closed::Server(reason) => (
-                        t!("rdp.closed.server").to_string(),
-                        Some(reason.clone()),
-                        Tone::Info,
-                    ),
-                    Closed::Failed { key, details } => {
-                        (t!(*key).to_string(), Some(details.clone()), Tone::Danger)
-                    }
-                };
-                let failed = tone == Tone::Danger;
-                let hint = match how {
-                    Closed::Failed { key, .. } => rdp_hint(key).map(|k| t!(k).to_string()),
-                    _ => None,
-                };
-                let open = self.details_open;
-                let this = cx.entity().downgrade();
-                notice::card(failed.then_some(Tone::Danger), cx)
-                    .min_w(px(320.))
-                    .child(notice::message(headline, hint, tone, cx))
-                    .when_some(details.filter(|d| !d.is_empty()), |c, d| {
-                        c.child(crate::ui::notice::details(
-                            "rdp",
-                            d.clone(),
-                            d,
-                            open,
-                            "Consolas".into(),
-                            move |_, cx| {
-                                let _ = this.update(cx, |v, cx| {
-                                    v.details_open = !v.details_open;
-                                    cx.notify();
-                                });
-                            },
-                            cx,
-                        ))
-                    })
-                    .child(
-                        notice::actions()
-                            .when(failed, |d| d.child(notice::close_button("rdp-close")))
-                            .child(self.edit_button())
-                            .child(
-                                Button::new("rdp-reconnect")
-                                    .primary()
-                                    .label(t!("terminal.reconnect").to_string())
-                                    .on_click(
-                                        cx.listener(|v, _: &ClickEvent, w, cx| v.reconnect(w, cx)),
-                                    ),
-                            ),
-                    )
-                    .into_any_element()
+            CertProblem::Changed { pinned, presented } => notice::card(None, cx)
+                .child(title(
+                    t!("rdp.cert.changed_title").to_string(),
+                    Tone::Danger,
+                ))
+                .child(body(
+                    t!("rdp.cert.changed_body", host = self.title).to_string(),
+                ))
+                .child(body(t!("rdp.cert.pinned").to_string()))
+                .child(mono(pinned.clone()))
+                .child(body(t!("rdp.cert.presented").to_string()))
+                .child(mono(presented.clone()))
+                .child(div().h_flex().justify_end().child(self.edit_button()))
+                .into_any_element(),
+        }
+    }
+
+    /// Why the session ended, with Edit and Reconnect.
+    fn render_closed(&self, how: &Closed, cx: &mut Context<Self>) -> AnyElement {
+        let (headline, details, tone) = match how {
+            Closed::User => (t!("rdp.closed.user").to_string(), None, Tone::Info),
+            Closed::Server(reason) => (
+                t!("rdp.closed.server").to_string(),
+                Some(reason.clone()),
+                Tone::Info,
+            ),
+            Closed::Failed { key, details } => {
+                (t!(*key).to_string(), Some(details.clone()), Tone::Danger)
             }
         };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(el)
-                .into_any_element(),
-        )
+        let failed = tone == Tone::Danger;
+        let hint = match how {
+            Closed::Failed { key, .. } => rdp_hint(key).map(|k| t!(k).to_string()),
+            _ => None,
+        };
+        let open = self.details_open;
+        let this = cx.entity().downgrade();
+        notice::card(failed.then_some(Tone::Danger), cx)
+            .min_w(px(320.))
+            .child(notice::message(headline, hint, tone, cx))
+            .when_some(details.filter(|d| !d.is_empty()), |c, d| {
+                c.child(notice::details(
+                    "rdp",
+                    d.clone(),
+                    d,
+                    open,
+                    "Consolas".into(),
+                    move |_, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            v.details_open = !v.details_open;
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                ))
+            })
+            .child(
+                notice::actions()
+                    .when(failed, |d| d.child(notice::close_button("rdp-close")))
+                    .child(self.edit_button())
+                    .child(
+                        Button::new("rdp-reconnect")
+                            .primary()
+                            .label(t!("terminal.reconnect").to_string())
+                            .on_click(cx.listener(|v, _: &ClickEvent, w, cx| v.reconnect(w, cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn edit_button(&self) -> Button {
@@ -988,7 +1012,6 @@ impl Render for RdpView {
             let (pane, scale) = self.pane.get();
             self.placement = place(pane, scale.max(0.1), desktop);
         }
-        let _ = window;
         let overlay = self.render_overlay(cx);
         div()
             .v_flex()
@@ -1004,26 +1027,7 @@ impl Render for RdpView {
                     .track_focus(&self.focus)
                     .child(self.render_desktop(cx))
                     .children(overlay)
-                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, _| {
-                        // The server cursor is drawn into the picture; hide ours.
-                        if matches!(v.state, State::Connected(_)) {
-                            crate::platform::hide_cursor(crate::platform::window_handle(w));
-                        }
-                        let p = to_desktop(e.position, v.placement);
-                        let mut ops = vec![Operation::MouseMove(p)];
-                        // Released outside the desktop: let go there too.
-                        if e.pressed_button.is_none() {
-                            use ironrdp_input::MouseButton as B;
-                            let db = v.keyboard.database();
-                            ops.extend(
-                                [B::Left, B::Right, B::Middle]
-                                    .into_iter()
-                                    .filter(|b| db.is_mouse_button_pressed(*b))
-                                    .map(Operation::MouseButtonReleased),
-                            );
-                        }
-                        v.mouse(ops);
-                    }))
+                    .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, _| v.mouse_moved(e, w)))
                     .on_any_mouse_down(cx.listener(|v, e: &MouseDownEvent, w, cx| {
                         if !matches!(v.state, State::Connected(_)) {
                             return;

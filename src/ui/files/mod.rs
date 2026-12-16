@@ -56,6 +56,16 @@ use crate::transfer::{Entry, EntryKind, FileTransfer as _, TransferError, path};
 use crate::ui::notice::{self, Tone};
 
 const ROW_H: f32 = 26.;
+/// Rows Page up and Page down move the cursor by.
+const PAGE_ROWS: isize = 10;
+/// Column widths, shared by the header, the rows and [`columns_for`].
+const SIZE_W: f32 = 70.;
+const MODIFIED_W: f32 = 120.;
+const PERMS_W: f32 = 84.;
+/// Owner and group each.
+const OWNER_W: f32 = 80.;
+/// Gap between two columns (`gap_2`).
+const COL_GAP: f32 = 8.;
 /// How often the queue's progress is redrawn while a job runs.
 const TICK: Duration = Duration::from_millis(250);
 /// Password prompts before an FTP login gives up.
@@ -74,6 +84,14 @@ fn on_runtime<T: Send + 'static>(
         let _ = tx.send(fut.await);
     });
     rx
+}
+
+/// Opens a connection and asks for the login folder ("/" if the server
+/// does not tell).
+async fn open_home(opener: Opener) -> Result<(Remote, String), TransferError> {
+    let mut remote = opener.open().await?;
+    let home = remote.home().await.unwrap_or_else(|_| "/".into());
+    Ok((remote, home))
 }
 
 /// Where the panel's files come from.
@@ -189,14 +207,7 @@ impl FilePanelView {
             .unwrap_or_default();
         let signal = terminal.read(cx).cwd_signal();
         let subs = vec![
-            cx.subscribe_in(
-                terminal,
-                window,
-                |this, _, _: &SessionChanged, window, cx| {
-                    this.reset_connection();
-                    this.connect(window, cx);
-                },
-            ),
+            Self::reconnect_with(terminal, window, cx),
             // Every redraw of the terminal: cheap check of the OSC 7 slot.
             cx.observe(terminal, |this, _, cx| this.check_follow(cx)),
         ];
@@ -256,14 +267,7 @@ impl FilePanelView {
             cx.new(|cx| TerminalView::files_only(target, focus, &settings, window, cx))
         };
         let subs = vec![
-            cx.subscribe_in(
-                &session,
-                window,
-                |this, _, _: &SessionChanged, window, cx| {
-                    this.reset_connection();
-                    this.connect(window, cx);
-                },
-            ),
+            Self::reconnect_with(&session, window, cx),
             // Prompts and notices of the session are drawn by this panel.
             cx.observe(&session, |_, _, cx| cx.notify()),
         ];
@@ -278,6 +282,23 @@ impl FilePanelView {
         );
         this.connect(window, cx);
         this
+    }
+
+    /// Starts over whenever the SSH session behind the panel changes state
+    /// (connected, closed, reconnected).
+    fn reconnect_with(
+        session: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            session,
+            window,
+            |this, _, _: &SessionChanged, window, cx| {
+                this.reset_connection();
+                this.connect(window, cx);
+            },
+        )
     }
 
     /// The session of an SFTP panel while it is connecting or connected:
@@ -388,8 +409,6 @@ impl FilePanelView {
     fn attached(&self) -> bool {
         matches!(self.source, Source::Ssh(_))
     }
-
-    // ---- connecting -------------------------------------------------
 
     /// Drops both connections (running jobs keep theirs until they end).
     fn reset_connection(&mut self) {
@@ -553,14 +572,7 @@ impl FilePanelView {
         self.phase = Phase::Connecting;
         cx.notify();
         let opener = Opener::Ftp { target, password };
-        let rx = {
-            let opener = opener.clone();
-            on_runtime(async move {
-                let mut r = opener.open().await?;
-                let home = r.home().await.unwrap_or_else(|_| "/".into());
-                Ok::<_, TransferError>((r, home))
-            })
-        };
+        let rx = on_runtime(open_home(opener.clone()));
         cx.spawn_in(window, async move |this, cx| {
             let result = rx.await.unwrap_or(Err(TransferError::Cancelled));
             this.update_in(cx, |this, window, cx| match result {
@@ -574,23 +586,19 @@ impl FilePanelView {
                     fingerprint,
                     reason,
                 }) => this.ask_trust(conn, login, fingerprint, reason, window, cx),
-                Err(e @ TransferError::CertMismatch { .. }) => {
-                    let TransferError::CertMismatch { pinned, presented } = &e else {
-                        return;
-                    };
-                    this.phase = Phase::Blocked(
-                        t!(
-                            "files.cert_blocked",
-                            error = e.message(),
-                            pinned = pinned,
-                            presented = presented
-                        )
-                        .to_string(),
-                    );
-                    cx.notify();
-                }
                 Err(e) => {
-                    this.phase = Phase::Failed(e.message());
+                    this.phase = match &e {
+                        TransferError::CertMismatch { pinned, presented } => Phase::Blocked(
+                            t!(
+                                "files.cert_blocked",
+                                error = e.message(),
+                                pinned = pinned,
+                                presented = presented
+                            )
+                            .to_string(),
+                        ),
+                        _ => Phase::Failed(e.message()),
+                    };
                     cx.notify();
                 }
             })
@@ -635,28 +643,41 @@ impl FilePanelView {
             move |window, cx| {
                 let (mut conn, login, fp) = (conn.clone(), login.clone(), fingerprint.clone());
                 this.update(cx, |this, cx| {
-                    let id = conn.id;
-                    let saved = this.workspace.update(cx, |ws, cx| {
-                        let r = ws.edit_profile(|p| {
-                            if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
-                                c.tls_pin = Some(fp.clone());
-                            }
-                        });
-                        cx.notify();
-                        r
-                    });
-                    if let Err(e) = saved {
-                        window.push_notification(e.to_string(), cx);
-                    }
-                    conn.tls_pin = Some(fp);
-                    if let Source::Ftp { conn: c, .. } = &mut this.source {
-                        c.tls_pin = conn.tls_pin.clone();
-                    }
+                    this.pin_certificate(&mut conn, fp, window, cx);
                     this.ftp_login(conn, login, window, cx);
                 })
                 .ok();
             },
         );
+    }
+
+    /// Stores the trusted fingerprint on the connection: in the profile, in
+    /// `conn` and in the panel's own copy. If the profile cannot be saved,
+    /// the pin still holds as long as this panel is open.
+    fn pin_certificate(
+        &mut self,
+        conn: &mut Connection,
+        fingerprint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = conn.id;
+        let saved = self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_profile(|p| {
+                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                    c.tls_pin = Some(fingerprint.clone());
+                }
+            });
+            cx.notify();
+            r
+        });
+        if let Err(e) = saved {
+            window.push_notification(e.to_string(), cx);
+        }
+        conn.tls_pin = Some(fingerprint);
+        if let Source::Ftp { conn: own, .. } = &mut self.source {
+            own.tls_pin = conn.tls_pin.clone();
+        }
     }
 
     /// SFTP over a terminal's session. A server without a working SFTP
@@ -665,12 +686,8 @@ impl FilePanelView {
         let rx = {
             let opener = opener.clone();
             on_runtime(async move {
-                let open = async {
-                    let mut r = opener.open().await?;
-                    let home = r.home().await.unwrap_or_else(|_| "/".into());
-                    Ok::<_, TransferError>((r, home))
-                };
-                tokio::time::timeout(crate::ssh::session::EXEC_TIMEOUT * 2, open)
+                let limit = crate::ssh::session::EXEC_TIMEOUT * 2;
+                tokio::time::timeout(limit, open_home(opener))
                     .await
                     .unwrap_or(Err(TransferError::SftpUnavailable))
             })
@@ -772,8 +789,6 @@ impl FilePanelView {
             .iter()
             .any(|e| e.uid.is_some() || e.owner.is_some())
     }
-
-    // ---- listing ----------------------------------------------------
 
     /// Runs `f` with the browse connection on the runtime.
     fn browse<T, Fut>(
@@ -893,8 +908,6 @@ impl FilePanelView {
         cx.notify();
     }
 
-    // ---- selection and keyboard ---------------------------------------
-
     fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
@@ -964,8 +977,8 @@ impl FilePanelView {
             "up" => self.move_cursor(-1, m.shift, cx),
             "home" => self.move_cursor(isize::MIN / 2, m.shift, cx),
             "end" => self.move_cursor(isize::MAX / 2, m.shift, cx),
-            "pagedown" => self.move_cursor(10, m.shift, cx),
-            "pageup" => self.move_cursor(-10, m.shift, cx),
+            "pagedown" => self.move_cursor(PAGE_ROWS, m.shift, cx),
+            "pageup" => self.move_cursor(-PAGE_ROWS, m.shift, cx),
             "space" => {
                 if let Some(c) = self.cursor {
                     self.select_to(c, false, true, cx);
@@ -986,8 +999,6 @@ impl FilePanelView {
         }
         cx.stop_propagation();
     }
-
-    // ---- actions ----------------------------------------------------
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
         if let Some(parent) = path::remote_parent(&self.cwd) {
@@ -1192,20 +1203,7 @@ impl FilePanelView {
             return;
         }
         let sftp = self.opener.as_ref().is_some_and(Opener::is_sftp);
-        let same = |texts: Vec<String>| -> Option<String> {
-            let first = texts.first()?.clone();
-            (!first.is_empty() && texts.iter().all(|t| *t == first)).then_some(first)
-        };
-        let owners: Vec<(String, String)> = sel.iter().map(|e| self.owner_texts(e)).collect();
-        let target = perms_dialog::PermsTarget {
-            state: PermState::merge(sel.iter().filter_map(|e| e.perms)),
-            owner: same(owners.iter().map(|o| o.0.clone()).collect()),
-            group: same(owners.iter().map(|o| o.1.clone()).collect()),
-            can_owner: sftp,
-            can_recurse: sftp && sel.iter().any(|e| e.kind == EntryKind::Dir),
-            has_link: sel.iter().any(|e| e.kind == EntryKind::Symlink),
-            unknown: sel.iter().all(|e| e.perms.is_none()),
-        };
+        let target = self.perms_target(&sel, sftp);
         let title = match sel.as_slice() {
             [one] => t!("files.perms.title_one", name = one.name).to_string(),
             many => t!("files.perms.title_many", count = many.len()).to_string(),
@@ -1246,58 +1244,57 @@ impl FilePanelView {
             }
             let (items, keep) = (items.clone(), keep.clone());
             panel
-                .update(cx, |this, cx| {
-                    this.change(
-                        keep,
-                        move |b| async move {
-                            let mut r = b.lock().await;
-                            let mut skipped = 0;
-                            for (p, e) in &items {
-                                skipped += r.apply_attrs(p, e, &change).await?.skipped;
-                            }
-                            if skipped > 0 {
-                                return Err(TransferError::Remote(
-                                    t!("files.perms.skipped", count = skipped).into(),
-                                ));
-                            }
-                            Ok(())
-                        },
-                        cx,
-                    );
-                })
+                .update(cx, |this, cx| this.apply_perms(items, change, keep, cx))
                 .ok();
             true
         });
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let ok = apply.clone();
-            dialog
-                .title(title.clone())
-                .w(px(520.))
-                // The theme background is cleared for Mica.
-                .bg(cx.theme().popover)
-                .children(view.upgrade())
-                .footer(
-                    div()
-                        .h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("perms-cancel")
-                                .label(t!("common.cancel").to_string())
-                                .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("perms-apply")
-                                .primary()
-                                .label(t!("files.apply").to_string())
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    if ok(cx) {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                )
-        });
+        perms_dialog::open(title, view, apply, window, cx);
+    }
+
+    /// What the permissions dialog starts from: values all of `sel` share
+    /// are filled in, the others stay open.
+    fn perms_target(&self, sel: &[Entry], sftp: bool) -> perms_dialog::PermsTarget {
+        let same = |texts: Vec<String>| -> Option<String> {
+            let first = texts.first()?.clone();
+            (!first.is_empty() && texts.iter().all(|t| *t == first)).then_some(first)
+        };
+        let (owners, groups) = sel.iter().map(|e| self.owner_texts(e)).unzip();
+        perms_dialog::PermsTarget {
+            state: PermState::merge(sel.iter().filter_map(|e| e.perms)),
+            owner: same(owners),
+            group: same(groups),
+            can_owner: sftp,
+            can_recurse: sftp && sel.iter().any(|e| e.kind == EntryKind::Dir),
+            has_link: sel.iter().any(|e| e.kind == EntryKind::Symlink),
+            unknown: sel.iter().all(|e| e.perms.is_none()),
+        }
+    }
+
+    /// Applies `change` to every item in turn and stops at the first error.
+    fn apply_perms(
+        &mut self,
+        items: Vec<(String, Entry)>,
+        change: AttrChange,
+        keep: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change(
+            keep,
+            move |b| async move {
+                let mut r = b.lock().await;
+                let mut skipped = 0;
+                for (p, e) in &items {
+                    skipped += r.apply_attrs(p, e, &change).await?.skipped;
+                }
+                if skipped > 0 {
+                    return Err(TransferError::Remote(
+                        t!("files.perms.skipped", count = skipped).into(),
+                    ));
+                }
+                Ok(())
+            },
+            cx,
+        );
     }
 
     fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -1305,8 +1302,6 @@ impl FilePanelView {
             cx.write_to_clipboard(ClipboardItem::new_string(p));
         }
     }
-
-    // ---- uploads and downloads -------------------------------------------
 
     fn pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.phase != Phase::Ready {
@@ -1383,12 +1378,7 @@ impl FilePanelView {
         }
         let current = self.download_dir.clone().or_else(downloads_dir);
         match current {
-            Some(dir) if !choose => {
-                for remote in files {
-                    let dir = dir.clone();
-                    self.enqueue(JobKind::Download { remote, dir }, window, cx);
-                }
-            }
+            Some(dir) if !choose => self.enqueue_downloads(files, &dir, window, cx),
             _ => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
@@ -1404,11 +1394,8 @@ impl FilePanelView {
                         return;
                     };
                     this.update_in(cx, |this, window, cx| {
-                        this.download_dir = Some(dir.clone());
-                        for remote in files {
-                            let dir = dir.clone();
-                            this.enqueue(JobKind::Download { remote, dir }, window, cx);
-                        }
+                        this.enqueue_downloads(files, &dir, window, cx);
+                        this.download_dir = Some(dir);
                     })
                     .ok();
                 })
@@ -1417,7 +1404,18 @@ impl FilePanelView {
         }
     }
 
-    // ---- editing ----------------------------------------------------
+    fn enqueue_downloads(
+        &mut self,
+        files: Vec<String>,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for remote in files {
+            let dir = dir.to_path_buf();
+            self.enqueue(JobKind::Download { remote, dir }, window, cx);
+        }
+    }
 
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.cursor_entry().cloned()
@@ -1518,8 +1516,6 @@ impl FilePanelView {
             self.enqueue(kind, window, cx);
         }
     }
-
-    // ---- queue ------------------------------------------------------
 
     fn enqueue(&mut self, kind: JobKind, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_id;
@@ -1729,8 +1725,6 @@ impl FilePanelView {
         }));
     }
 
-    // ---- questions --------------------------------------------------
-
     fn ask_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asking {
             return;
@@ -1740,20 +1734,19 @@ impl FilePanelView {
         };
         self.asking = true;
         let this = cx.entity().downgrade();
-        let (title, body, yes, kind) = match q {
+        let (title, body, kind) = match q {
             Question::Overwrite(kind) => (
                 t!("files.overwrite_title").to_string(),
                 t!("files.overwrite_body", name = kind.name()).to_string(),
-                t!("files.overwrite").to_string(),
                 kind,
             ),
             Question::Conflict(kind) => (
                 t!("files.conflict_title").to_string(),
                 t!("files.conflict_body", name = kind.name()).to_string(),
-                t!("files.overwrite").to_string(),
                 kind,
             ),
         };
+        let yes = t!("files.overwrite").to_string();
         let more = !self.questions.is_empty();
         let answer = Rc::new(move |choice: Choice, window: &mut Window, cx: &mut App| {
             let kind = kind.clone();
@@ -1764,11 +1757,8 @@ impl FilePanelView {
                     Choice::YesAll => {
                         this.enqueue(forced(kind), window, cx);
                         for q in std::mem::take(&mut this.questions) {
-                            match q {
-                                Question::Overwrite(k) | Question::Conflict(k) => {
-                                    this.enqueue(forced(k), window, cx)
-                                }
-                            }
+                            let (Question::Overwrite(k) | Question::Conflict(k)) = q;
+                            this.enqueue(forced(k), window, cx);
                         }
                     }
                     Choice::No => this.save_settled(&kind),
@@ -1780,8 +1770,6 @@ impl FilePanelView {
         });
         three_way(window, cx, title, body, yes, more, answer);
     }
-
-    // ---- follow terminal folder ---------------------------------------------
 
     /// The folder the shell reported last, when following is on and it is
     /// from the session's own host.
@@ -1815,10 +1803,6 @@ impl FilePanelView {
         {
             self.load(dir, None, cx);
         }
-    }
-
-    fn show_shell_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        shell_help(window, cx);
     }
 
     /// Side panel of a terminal: following its folder is possible.
@@ -1934,9 +1918,7 @@ impl FilePanelView {
         tools
     }
 
-    // ---- rendering --------------------------------------------------
-
-    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.phase == Phase::Ready;
         let tool = |id: &'static str, icon: Icon, label: String| {
             Button::new(id)
@@ -1950,8 +1932,7 @@ impl FilePanelView {
         let fit = tools_that_fit(f32::from(self.toolbar_w.get()), tools.len());
         let more: Vec<Tool> = tools[fit..].to_vec();
         let width = self.toolbar_w.clone();
-        let this = cx.entity().downgrade();
-        let measured = this.clone();
+        let measured = cx.entity().downgrade();
         div()
             .relative()
             .h_flex()
@@ -1999,7 +1980,7 @@ impl FilePanelView {
                     }
                 })),
             )
-            .child(self.render_path_bar(window, cx))
+            .child(self.render_path_bar(cx))
             .children(tools.into_iter().take(fit).map(|t| {
                 let run = t.run;
                 let tip = match &t.key {
@@ -2015,41 +1996,11 @@ impl FilePanelView {
                     .into_any_element()
             }))
             .when(!more.is_empty(), |d| {
-                let label = t!("files.more").to_string();
-                d.child(
-                    Button::new("files-more")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Ellipsis)
-                        .tooltip(label.clone())
-                        .accessibility_label(label)
-                        .dropdown_menu_with_anchor(
-                            gpui::Anchor::TopRight,
-                            move |mut menu, _, _| {
-                                for t in &more {
-                                    let (this, run) = (this.clone(), t.run);
-                                    let mut item = MenuItem::new(t.label.clone())
-                                        .icon(t.icon.clone())
-                                        .disabled(!t.enabled)
-                                        .on_click(move |window, cx| {
-                                            this.update(cx, |this, cx| run(this, window, cx)).ok();
-                                        });
-                                    if let Some(on) = t.pressed {
-                                        item = item.checked(on);
-                                    }
-                                    if let Some(k) = &t.key {
-                                        item = item.shortcut(k.clone());
-                                    }
-                                    menu = menu.item(item);
-                                }
-                                menu
-                            },
-                        ),
-                )
+                d.child(more_button(more, cx.entity().downgrade()))
             })
     }
 
-    fn render_path_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_path_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         if self.editing_path {
             return div()
@@ -2149,7 +2100,7 @@ impl FilePanelView {
             )
             .child(
                 col("col-size", SortKey::Size, t!("files.col_size").to_string())
-                    .w(px(70.))
+                    .w(px(SIZE_W))
                     .flex_none()
                     .justify_end(),
             )
@@ -2160,7 +2111,7 @@ impl FilePanelView {
                         SortKey::Modified,
                         t!("files.col_modified").to_string(),
                     )
-                    .w(px(120.))
+                    .w(px(MODIFIED_W))
                     .flex_none(),
                 )
             })
@@ -2171,7 +2122,7 @@ impl FilePanelView {
                         SortKey::Perms,
                         t!("files.col_perms").to_string(),
                     )
-                    .w(px(84.))
+                    .w(px(PERMS_W))
                     .flex_none(),
                 )
             })
@@ -2180,14 +2131,14 @@ impl FilePanelView {
                     div()
                         .id("col-owner")
                         .role(Role::ColumnHeader)
-                        .w(px(80.))
+                        .w(px(OWNER_W))
                         .child(t!("files.col_owner").to_string()),
                 )
                 .child(
                     div()
                         .id("col-group")
                         .role(Role::ColumnHeader)
-                        .w(px(80.))
+                        .w(px(OWNER_W))
                         .child(t!("files.col_group").to_string()),
                 )
             })
@@ -2290,7 +2241,7 @@ impl FilePanelView {
             )
             .child(
                 div()
-                    .w(px(70.))
+                    .w(px(SIZE_W))
                     .flex_none()
                     .text_right()
                     .text_color(muted)
@@ -2299,7 +2250,7 @@ impl FilePanelView {
             .when(cols.modified, |d| {
                 d.child(
                     div()
-                        .w(px(120.))
+                        .w(px(MODIFIED_W))
                         .flex_none()
                         .truncate()
                         .text_color(muted)
@@ -2309,7 +2260,7 @@ impl FilePanelView {
             .when(cols.perms, |d| {
                 d.child(
                     div()
-                        .w(px(84.))
+                        .w(px(PERMS_W))
                         .flex_none()
                         .font_family("Cascadia Mono")
                         .text_xs()
@@ -2320,7 +2271,7 @@ impl FilePanelView {
             .when_some(owners.filter(|_| cols.owners), |d, (owner, group)| {
                 let cell = |text: String| {
                     div()
-                        .w(px(80.))
+                        .w(px(OWNER_W))
                         .flex_none()
                         .truncate()
                         .text_xs()
@@ -2470,97 +2421,10 @@ impl FilePanelView {
         if self.jobs.is_empty() {
             return None;
         }
-        let theme = cx.theme();
+        let muted = cx.theme().muted_foreground;
         let surf = super::style::surfaces(cx);
-        let (muted, danger, accent) = (theme.muted_foreground, theme.danger, theme.primary);
         let finished = self.jobs.iter().any(|j| j.state.finished());
-        let rows = self.jobs.iter().map(|job| {
-            let id = job.id;
-            let name = job.kind.name();
-            let (done, total) = job.meter.get();
-            let fraction = job.meter.fraction();
-            let status = match &job.state {
-                JobState::Queued => t!("files.job_queued").to_string(),
-                JobState::Running => match total {
-                    Some(t) => format!(
-                        "{} / {}",
-                        listing::format_size(done),
-                        listing::format_size(t)
-                    ),
-                    None => listing::format_size(done),
-                },
-                JobState::Done => t!("files.job_done").to_string(),
-                JobState::Cancelled => t!("files.job_cancelled").to_string(),
-                JobState::Failed(e) => e.clone(),
-            };
-            let failed = matches!(job.state, JobState::Failed(_));
-            let direction = if job.kind.is_upload() {
-                t!("files.job_upload")
-            } else {
-                t!("files.job_download")
-            };
-            let pct = fraction.unwrap_or(0.0);
-            div()
-                .id(("job", id))
-                .role(Role::ListItem)
-                .aria_label(format!("{direction}: {name}, {status}"))
-                .v_flex()
-                .gap_0p5()
-                .px_2()
-                .py_1()
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            Icon::new(if job.kind.is_upload() {
-                                RiftIcon::CloudUpload
-                            } else {
-                                RiftIcon::Download
-                            })
-                            .xsmall()
-                            .text_color(muted),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .max_w(px(260.))
-                                .truncate()
-                                .text_color(if failed { danger } else { muted })
-                                .child(status.clone()),
-                        )
-                        .when(!job.state.finished(), |d| {
-                            let label = t!("files.cancel_job", name = name.as_str()).to_string();
-                            d.child(
-                                Button::new(("cancel-job", id))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip(label.clone())
-                                    .accessibility_label(label)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.cancel_job(id, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .when(job.state == JobState::Running, |d| {
-                    d.child(
-                        div()
-                            .id(("job-progress", id))
-                            .role(Role::ProgressIndicator)
-                            .aria_label(name.clone())
-                            .aria_numeric_value(f64::from(pct) * 100.0)
-                            .h(px(3.))
-                            .w_full()
-                            .rounded_full()
-                            .bg(surf.divider)
-                            .child(div().h_full().rounded_full().bg(accent).w(relative(pct))),
-                    )
-                })
-        });
+        let rows: Vec<_> = self.jobs.iter().map(|job| render_job(job, cx)).collect();
         Some(
             div()
                 .flex_none()
@@ -2655,10 +2519,145 @@ impl FilePanelView {
     }
 }
 
+/// One transfer in the queue: name, status, cancel button and, while it
+/// runs, a progress bar.
+fn render_job(job: &Job, cx: &mut Context<FilePanelView>) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let surf = super::style::surfaces(cx);
+    let (muted, danger, accent) = (theme.muted_foreground, theme.danger, theme.primary);
+    let id = job.id;
+    let name = job.kind.name();
+    let (done, total) = job.meter.get();
+    let fraction = job.meter.fraction();
+    let status = match &job.state {
+        JobState::Queued => t!("files.job_queued").to_string(),
+        JobState::Running => match total {
+            Some(t) => format!(
+                "{} / {}",
+                listing::format_size(done),
+                listing::format_size(t)
+            ),
+            None => listing::format_size(done),
+        },
+        JobState::Done => t!("files.job_done").to_string(),
+        JobState::Cancelled => t!("files.job_cancelled").to_string(),
+        JobState::Failed(e) => e.clone(),
+    };
+    let failed = matches!(job.state, JobState::Failed(_));
+    let direction = if job.kind.is_upload() {
+        t!("files.job_upload")
+    } else {
+        t!("files.job_download")
+    };
+    let pct = fraction.unwrap_or(0.0);
+    div()
+        .id(("job", id))
+        .role(Role::ListItem)
+        .aria_label(format!("{direction}: {name}, {status}"))
+        .v_flex()
+        .gap_0p5()
+        .px_2()
+        .py_1()
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .text_xs()
+                .child(
+                    Icon::new(if job.kind.is_upload() {
+                        RiftIcon::CloudUpload
+                    } else {
+                        RiftIcon::Download
+                    })
+                    .xsmall()
+                    .text_color(muted),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(260.))
+                        .truncate()
+                        .text_color(if failed { danger } else { muted })
+                        .child(status.clone()),
+                )
+                .when(!job.state.finished(), |d| {
+                    let label = t!("files.cancel_job", name = name.as_str()).to_string();
+                    d.child(
+                        Button::new(("cancel-job", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(label.clone())
+                            .accessibility_label(label)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.cancel_job(id, cx)
+                            })),
+                    )
+                }),
+        )
+        .when(job.state == JobState::Running, |d| {
+            d.child(
+                div()
+                    .id(("job-progress", id))
+                    .role(Role::ProgressIndicator)
+                    .aria_label(name.clone())
+                    .aria_numeric_value(f64::from(pct) * 100.0)
+                    .h(px(3.))
+                    .w_full()
+                    .rounded_full()
+                    .bg(surf.divider)
+                    .child(div().h_full().rounded_full().bg(accent).w(relative(pct))),
+            )
+        })
+}
+
+/// The last error above the list, with a close button.
+fn error_line(error: String, cx: &mut Context<FilePanelView>) -> impl IntoElement + use<> {
+    div()
+        .id("files-error")
+        .role(Role::Alert)
+        .h_flex()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(div().flex_1().child(error))
+        .child(
+            Button::new("files-error-close")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .accessibility_label(t!("files.dismiss").to_string())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                })),
+        )
+}
+
+/// "Waiting for the shell" line with a button to the setup help.
+fn follow_hint_line(cx: &App) -> impl IntoElement + use<> {
+    div()
+        .h_flex()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(div().flex_1().child(t!("files.follow_waiting").to_string()))
+        .child(
+            Button::new("files-follow-help")
+                .ghost()
+                .xsmall()
+                .label(t!("files.shell_help").to_string())
+                .on_click(|_: &ClickEvent, window, cx| shell_help(window, cx)),
+        )
+}
+
 impl Render for FilePanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (danger, muted) = (theme.danger, theme.muted_foreground);
         let surf = super::style::surfaces(cx);
         let follow_hint = follow_hint(
             self.attached(),
@@ -2673,53 +2672,9 @@ impl Render for FilePanelView {
             .size_full()
             .v_flex()
             .when(!self.attached(), |d| d.bg(surf.layer))
-            .child(self.render_toolbar(window, cx))
-            .when_some(self.error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .id("files-error")
-                        .role(Role::Alert)
-                        .h_flex()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(div().flex_1().child(err))
-                        .child(
-                            Button::new("files-error-close")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .accessibility_label(t!("files.dismiss").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(follow_hint, |d| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(div().flex_1().child(t!("files.follow_waiting").to_string()))
-                        .child(
-                            Button::new("files-follow-help")
-                                .ghost()
-                                .xsmall()
-                                .label(t!("files.shell_help").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.show_shell_help(window, cx)
-                                })),
-                        ),
-                )
-            })
+            .child(self.render_toolbar(cx))
+            .when_some(self.error.clone(), |d, err| d.child(error_line(err, cx)))
+            .when(follow_hint, |d| d.child(follow_hint_line(cx)))
             .child(match self.session_notice(cx) {
                 // The pane's focus lives here until the list shows, so the
                 // session's prompts get the keys.
@@ -2773,7 +2728,36 @@ struct Tool {
     run: fn(&mut FilePanelView, &mut Window, &mut Context<FilePanelView>),
 }
 
-/// How many of `n` tools fit next to up, refresh and the path bar in a
+/// The "more" menu with the tools that do not fit the toolbar.
+fn more_button(tools: Vec<Tool>, this: WeakEntity<FilePanelView>) -> impl IntoElement {
+    let label = t!("files.more").to_string();
+    Button::new("files-more")
+        .ghost()
+        .small()
+        .icon(IconName::Ellipsis)
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+            for t in &tools {
+                let (this, run) = (this.clone(), t.run);
+                let mut item = MenuItem::new(t.label.clone())
+                    .icon(t.icon.clone())
+                    .disabled(!t.enabled)
+                    .on_click(move |window, cx| {
+                        this.update(cx, |this, cx| run(this, window, cx)).ok();
+                    });
+                if let Some(on) = t.pressed {
+                    item = item.checked(on);
+                }
+                if let Some(k) = &t.key {
+                    item = item.shortcut(k.clone());
+                }
+                menu = menu.item(item);
+            }
+            menu
+        })
+}
+
 /// Narrowest the name column gets before other columns hide.
 const NAME_MIN_W: f32 = 180.;
 
@@ -2788,13 +2772,13 @@ struct Columns {
 /// Columns for a panel `width` wide (0 = not measured yet: all).
 fn columns_for(width: f32, has_owners: bool) -> Columns {
     // Row padding, scrollbar, name, size; each column adds its width + gap.
-    let mut need = 16. + 12. + NAME_MIN_W + 78.;
+    let mut need = 16. + 12. + NAME_MIN_W + SIZE_W + COL_GAP;
     let fits = |need: f32| width <= 0. || need <= width;
-    need += 128.;
+    need += MODIFIED_W + COL_GAP;
     let modified = fits(need);
-    need += 92.;
+    need += PERMS_W + COL_GAP;
     let perms = modified && fits(need);
-    need += 176.;
+    need += 2. * (OWNER_W + COL_GAP);
     let owners = has_owners && perms && fits(need);
     Columns {
         modified,
@@ -2803,6 +2787,7 @@ fn columns_for(width: f32, has_owners: bool) -> Columns {
     }
 }
 
+/// How many of `n` tools fit next to up, refresh and the path bar in a
 /// toolbar `width` wide; the rest go into the "more" menu (which takes a
 /// slot itself).
 fn tools_that_fit(width: f32, n: usize) -> usize {

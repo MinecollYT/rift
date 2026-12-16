@@ -3,17 +3,20 @@
 //! recursive options. The rules live in `transfer::perms`; this only
 //! draws them and collects an [`AttrChange`].
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, Hsla, IntoElement, ParentElement,
+    Render, Styled, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::select::Select;
-use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+};
 use rust_i18n::t;
 
 use crate::transfer::perms::{self, Accounts, PermState, Recurse, SETGID, SETUID, STICKY, Tri};
@@ -39,7 +42,7 @@ pub struct PermsTarget {
 }
 
 /// Asks the panel to read the account lists again.
-type Refresh = Box<dyn Fn(&mut Window, &mut gpui::App)>;
+type Refresh = Box<dyn Fn(&mut Window, &mut App)>;
 
 pub struct PermsEditor {
     target: PermsTarget,
@@ -78,10 +81,9 @@ const WHAT: [(&str, u32); 3] = [
     ("files.perms.execute", 1),
 ];
 
-fn account_choices(
-    list: Option<&[perms::Account]>,
-    keep: &Option<String>,
-) -> Vec<Choice<Option<u32>>> {
+type AccountChoices = Vec<Choice<Option<u32>>>;
+
+fn account_choices(list: Option<&[perms::Account]>, keep: &Option<String>) -> AccountChoices {
     let keep_label = match keep {
         Some(k) => t!("files.perms.keep", current = k),
         None => t!("files.perms.keep_mixed"),
@@ -97,11 +99,22 @@ fn account_choices(
     out
 }
 
+/// Dropdown entries for owner and group.
+fn owner_choices(
+    accounts: Option<&Accounts>,
+    target: &PermsTarget,
+) -> (AccountChoices, AccountChoices) {
+    (
+        account_choices(accounts.map(|a| a.users.as_slice()), &target.owner),
+        account_choices(accounts.map(|a| a.groups.as_slice()), &target.group),
+    )
+}
+
 impl PermsEditor {
     pub fn new(
         target: PermsTarget,
         accounts: Option<Arc<Accounts>>,
-        on_refresh: impl Fn(&mut Window, &mut gpui::App) + 'static,
+        on_refresh: impl Fn(&mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -134,10 +147,9 @@ impl PermsEditor {
                 cx.notify();
             }),
         ];
-        let users = accounts.as_ref().map(|a| a.users.as_slice());
-        let groups = accounts.as_ref().map(|a| a.groups.as_slice());
-        let owner = choice_select(account_choices(users, &target.owner), &None, window, cx);
-        let group = choice_select(account_choices(groups, &target.group), &None, window, cx);
+        let (users, groups) = owner_choices(accounts.as_deref(), &target);
+        let owner = choice_select(users, &None, window, cx);
+        let group = choice_select(groups, &None, window, cx);
         let num = |window: &mut Window, cx: &mut Context<Self>, hint: String| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
@@ -171,18 +183,13 @@ impl PermsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let users = accounts.as_ref().map(|a| a.users.as_slice());
-        let groups = accounts.as_ref().map(|a| a.groups.as_slice());
-        let (u, g) = (
-            account_choices(users, &self.target.owner),
-            account_choices(groups, &self.target.group),
-        );
+        let (users, groups) = owner_choices(accounts.as_deref(), &self.target);
         self.owner.update(cx, |s, cx| {
-            s.set_items(u, window, cx);
+            s.set_items(users, window, cx);
             s.set_selected_value(&None, window, cx);
         });
         self.group.update(cx, |s, cx| {
-            s.set_items(g, window, cx);
+            s.set_items(groups, window, cx);
             s.set_selected_value(&None, window, cx);
         });
         self.accounts = accounts;
@@ -206,7 +213,7 @@ impl PermsEditor {
     }
 
     /// The change to apply, or why not.
-    pub fn collect(&self, cx: &gpui::App) -> Result<AttrChange, String> {
+    pub fn collect(&self, cx: &App) -> Result<AttrChange, String> {
         if self.octal_bad {
             let text = self.octal.read(cx).value().to_string();
             return Err(t!("files.bad_mode", mode = text).to_string());
@@ -273,10 +280,56 @@ impl PermsEditor {
     }
 }
 
-impl Render for PermsEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+/// Opens the dialog around `editor`. `apply` runs on Apply; the dialog
+/// closes when it returns true.
+pub fn open(
+    title: String,
+    editor: WeakEntity<PermsEditor>,
+    apply: Rc<dyn Fn(&mut App) -> bool>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let apply = apply.clone();
+        dialog
+            .title(title.clone())
+            .w(px(520.))
+            // The theme background is cleared for Mica.
+            .bg(cx.theme().popover)
+            .children(editor.upgrade())
+            .footer(
+                div()
+                    .h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("perms-cancel")
+                            .label(t!("common.cancel").to_string())
+                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("perms-apply")
+                            .primary()
+                            .label(t!("files.apply").to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                if apply(cx) {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    ),
+            )
+    });
+}
+
+/// A line of small text under a control.
+fn note(text: String, color: Hsla) -> Div {
+    div().text_xs().text_color(color).child(text)
+}
+
+impl PermsEditor {
+    /// Read, write and execute for owner, group and others.
+    fn render_grid(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
         let cell = |w: f32| div().w(px(w)).flex_none();
         let mut grid = div().v_flex().gap_1().child(
             div()
@@ -306,7 +359,12 @@ impl Render for PermsEditor {
             }
             grid = grid.child(row);
         }
-        let special = div().h_flex().gap_4().text_sm().children(
+        grid
+    }
+
+    /// The setuid, setgid and sticky checkboxes.
+    fn render_special(&self, cx: &mut Context<Self>) -> Div {
+        div().h_flex().gap_4().text_sm().children(
             [
                 (SETUID, "files.perms.setuid"),
                 (SETGID, "files.perms.setgid"),
@@ -316,9 +374,13 @@ impl Render for PermsEditor {
                 self.checkbox(("perm-special", bit as usize), bit, t!(key).to_string(), cx)
                     .label(t!(key).to_string())
             }),
-        );
+        )
+    }
+
+    /// The octal field with the symbolic form (rwxr-xr-x) next to it.
+    fn render_octal_row(&self, cx: &App) -> Div {
         let symbolic = (!self.unknown).then(|| self.state.symbolic());
-        let octal_row = div()
+        div()
             .h_flex()
             .gap_3()
             .items_center()
@@ -334,9 +396,15 @@ impl Render for PermsEditor {
                 div()
                     .font_family("Cascadia Mono")
                     .text_sm()
-                    .text_color(muted)
+                    .text_color(cx.theme().muted_foreground)
                     .child(symbolic)
-            }));
+            }))
+    }
+
+    /// Adds owner, group and the Refresh button to `body`. Without an
+    /// account list a field for the number replaces the dropdown.
+    fn owner_fields(&self, body: Div, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
         let (no_users, no_groups) = self.lists_empty();
         let owner_field = |label: String,
                            select: &ChoiceSelect<Option<u32>>,
@@ -357,140 +425,126 @@ impl Render for PermsEditor {
                         .into_any_element()
                 })
         };
-        div()
-            .v_flex()
-            .gap_3()
-            .child(octal_row)
-            .when(self.unknown, |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t!("files.perms.unknown_note").to_string()),
-                )
-            })
-            .children(self.octal_bad.then(|| {
-                div()
-                    .text_xs()
-                    .text_color(danger)
-                    .child(t!("files.perms.octal_hint").to_string())
-            }))
-            .child(grid)
-            .child(special)
-            .when(self.target.can_owner, |d| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .items_end()
-                        .child(owner_field(
-                            t!("files.perms.owner_label").to_string(),
-                            &self.owner,
-                            &self.owner_num,
-                            no_users,
-                            "perm-owner",
-                        ))
-                        .child(owner_field(
-                            t!("files.perms.group_label").to_string(),
-                            &self.group,
-                            &self.group_num,
-                            no_groups,
-                            "perm-group",
-                        ))
-                        .child(
-                            Button::new("perm-accounts-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .loading(self.loading_accounts)
-                                .tooltip(t!("files.perms.refresh_accounts").to_string())
-                                .accessibility_label(t!("files.perms.refresh_accounts").to_string())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.loading_accounts = true;
-                                    cx.notify();
-                                    (this.on_refresh)(window, cx);
-                                })),
-                        ),
-                )
-                .child(div().text_xs().text_color(muted).child(
-                    if no_users && no_groups && !self.loading_accounts {
-                        t!("files.perms.no_accounts").to_string()
-                    } else {
-                        t!("files.perms.owner_hint").to_string()
-                    },
+        let hint = if no_users && no_groups && !self.loading_accounts {
+            t!("files.perms.no_accounts")
+        } else {
+            t!("files.perms.owner_hint")
+        };
+        body.child(
+            div()
+                .h_flex()
+                .gap_2()
+                .items_end()
+                .child(owner_field(
+                    t!("files.perms.owner_label").to_string(),
+                    &self.owner,
+                    &self.owner_num,
+                    no_users,
+                    "perm-owner",
                 ))
-            })
-            .when(self.target.can_recurse, |d| {
-                let on = self.recursive;
-                let r = self.recurse;
-                d.child(
-                    Checkbox::new("perm-recursive")
-                        .label(t!("files.perms.recursive").to_string())
-                        .checked(on)
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            this.recursive = *on;
+                .child(owner_field(
+                    t!("files.perms.group_label").to_string(),
+                    &self.group,
+                    &self.group_num,
+                    no_groups,
+                    "perm-group",
+                ))
+                .child(
+                    Button::new("perm-accounts-refresh")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .loading(self.loading_accounts)
+                        .tooltip(t!("files.perms.refresh_accounts").to_string())
+                        .accessibility_label(t!("files.perms.refresh_accounts").to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.loading_accounts = true;
+                            cx.notify();
+                            (this.on_refresh)(window, cx);
+                        })),
+                ),
+        )
+        .child(note(hint.to_string(), muted))
+    }
+
+    /// Adds "apply to the folder's content" and its options to `body`.
+    fn recurse_options(&self, body: Div, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let on = self.recursive;
+        let r = self.recurse;
+        body.child(
+            Checkbox::new("perm-recursive")
+                .label(t!("files.perms.recursive").to_string())
+                .checked(on)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    this.recursive = *on;
+                    cx.notify();
+                })),
+        )
+        .when(on, |d| {
+            d.child(note(t!("files.perms.race_note").to_string(), muted).pl_6())
+        })
+        .child(
+            div()
+                .pl_6()
+                .v_flex()
+                .gap_1()
+                .text_sm()
+                .child(
+                    Checkbox::new("perm-rec-dirs")
+                        .label(t!("files.perms.rec_dirs").to_string())
+                        .checked(r.dirs)
+                        .disabled(!on)
+                        .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            this.recurse.dirs = *v;
                             cx.notify();
                         })),
                 )
-                .when(on, |d| {
-                    d.child(
-                        div()
-                            .pl_6()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("files.perms.race_note").to_string()),
-                    )
-                })
                 .child(
-                    div()
-                        .pl_6()
-                        .v_flex()
-                        .gap_1()
-                        .text_sm()
-                        .child(
-                            Checkbox::new("perm-rec-dirs")
-                                .label(t!("files.perms.rec_dirs").to_string())
-                                .checked(r.dirs)
-                                .disabled(!on)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                    this.recurse.dirs = *v;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("perm-rec-files")
-                                .label(t!("files.perms.rec_files").to_string())
-                                .checked(r.files)
-                                .disabled(!on)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                    this.recurse.files = *v;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("perm-rec-x")
-                                .label(t!("files.perms.rec_x").to_string())
-                                .checked(r.x_dirs_only)
-                                .disabled(!on || !r.files)
-                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                    this.recurse.x_dirs_only = *v;
-                                    cx.notify();
-                                })),
-                        ),
+                    Checkbox::new("perm-rec-files")
+                        .label(t!("files.perms.rec_files").to_string())
+                        .checked(r.files)
+                        .disabled(!on)
+                        .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            this.recurse.files = *v;
+                            cx.notify();
+                        })),
                 )
+                .child(
+                    Checkbox::new("perm-rec-x")
+                        .label(t!("files.perms.rec_x").to_string())
+                        .checked(r.x_dirs_only)
+                        .disabled(!on || !r.files)
+                        .on_click(cx.listener(|this, v: &bool, _, cx| {
+                            this.recurse.x_dirs_only = *v;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+}
+
+impl Render for PermsEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        div()
+            .v_flex()
+            .gap_3()
+            .child(self.render_octal_row(cx))
+            .when(self.unknown, |d| {
+                d.child(note(t!("files.perms.unknown_note").to_string(), muted))
             })
+            .when(self.octal_bad, |d| {
+                d.child(note(t!("files.perms.octal_hint").to_string(), danger))
+            })
+            .child(self.render_grid(cx))
+            .child(self.render_special(cx))
+            .when(self.target.can_owner, |d| self.owner_fields(d, cx))
+            .when(self.target.can_recurse, |d| self.recurse_options(d, cx))
             .when(self.target.has_link, |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t!("files.perms.links_skipped").to_string()),
-                )
+                d.child(note(t!("files.perms.links_skipped").to_string(), muted))
             })
-            .children(
-                self.error
-                    .clone()
-                    .map(|e| div().text_xs().text_color(danger).child(e)),
-            )
+            .children(self.error.clone().map(|e| note(e, danger)))
     }
 }
