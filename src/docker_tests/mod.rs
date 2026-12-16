@@ -1,12 +1,15 @@
-//! Integration tests against real server software in Docker: OpenSSH
-//! (also as jump host, and with several login shells), vsftpd, xrdp. Opt-in: every test is `#[ignore]`
-//! and named `docker_*`; `scripts/docker-tests.ps1` starts the containers
-//! (`scripts/docker-tests/compose.yaml`), runs `cargo test -- --ignored
-//! docker_` and removes everything again. Normal `cargo test` never needs
-//! Docker.
+//! Integration tests against real server software in Docker: OpenSSH (also as
+//! jump host, and with several login shells), vsftpd, xrdp. Opt-in: every test
+//! is `#[ignore]` and named `docker_*`; `scripts/docker-tests.ps1` starts the
+//! containers (`scripts/docker-tests/compose.yaml`), runs `cargo test --
+//! --ignored docker_` and removes everything again. Normal `cargo test` never
+//! needs Docker.
 //!
 //! The tests drive Rift's own connection code (sessions, SFTP, FTP, RDP,
-//! key manager) exactly as the UI does, only without the UI.
+//! key manager) exactly as the UI does, only without the UI. A [`Script`]
+//! answers the questions a user would get, and [`Seen`] records what the
+//! session reported. Tests run in parallel against the same containers, so
+//! files on the servers get [`unique`] names.
 
 mod ftp;
 mod import;
@@ -20,6 +23,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -37,12 +41,17 @@ pub const SSH_KEYONLY_PORT: u16 = 22203;
 pub const SHELLS_PORT: u16 = 22204;
 /// Name of the jump target on the internal network (only `sshd` reaches it).
 pub const TARGET_HOST: &str = "target";
+/// The user most tests log in as.
 pub const USER: &str = "tester";
 pub const PASSWORD: &str = "test";
 /// TCP echo service inside the `sshd` container (127.0.0.1 there).
 pub const ECHO_PORT: u16 = 7777;
 
+/// Compose project name, the prefix of all container names.
 const PROJECT: &str = "rift-docker-tests";
+
+/// Terminal size (columns, rows) the sessions ask for.
+pub const PTY: (u16, u16) = (80, 24);
 
 /// Container name of a compose service.
 pub fn container(service: &str) -> String {
@@ -115,7 +124,37 @@ pub fn unique(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
 }
 
+/// `type base64` of an OpenSSH public key line (no comment).
+pub fn bare(line: &str) -> String {
+    line.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // ---------------------------------------------------------------- client side
+
+/// A local port nothing listens on at the moment.
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Connects to a forward on this PC. It may start to listen a moment after the
+/// login, so this tries for up to 10 s.
+pub async fn dial(port: u16) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => return s,
+            Err(e) if Instant::now() > deadline => panic!("port {port}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
 
 /// Fresh known_hosts in a temp dir.
 pub struct Env {
@@ -129,6 +168,7 @@ pub fn env() -> Env {
     Env { dir, known_hosts }
 }
 
+/// Connect options with the files of `env` and everything optional off.
 pub fn opts(env: &Env) -> ConnectOptions {
     ConnectOptions {
         connect_timeout: Duration::from_secs(10),
@@ -139,6 +179,7 @@ pub fn opts(env: &Env) -> ConnectOptions {
     }
 }
 
+/// A connection to `port` on this PC, where the containers publish theirs.
 pub fn conn(port: u16) -> Connection {
     Connection {
         host: "127.0.0.1".into(),
@@ -159,6 +200,7 @@ pub fn pw_as(user: &str) -> Resolved {
     }
 }
 
+/// Password login as [`USER`].
 pub fn pw() -> Resolved {
     pw_as(USER)
 }
@@ -185,12 +227,15 @@ pub fn key_file(path: PathBuf) -> Resolved {
 /// Answers the session's prompts.
 #[derive(Default, Clone)]
 pub struct Script {
+    /// Answer to an unknown host key.
     pub trust_host: bool,
+    /// `None` cancels the prompt.
     pub password: Option<&'static str>,
     pub passphrase: Option<&'static str>,
 }
 
 impl Script {
+    /// Trusts the host and knows [`PASSWORD`].
     pub fn password() -> Self {
         Self {
             trust_host: true,
@@ -199,6 +244,7 @@ impl Script {
         }
     }
 
+    /// Trusts the host and knows no password.
     pub fn trusting() -> Self {
         Self {
             trust_host: true,
@@ -211,12 +257,14 @@ impl Script {
 #[derive(Default, Debug)]
 pub struct Seen {
     pub host_key_prompts: usize,
+    /// Host keys that were refused without asking.
     pub blocked: usize,
     pub password_prompts: usize,
     /// Why a key or agent login fell back to the password, as the error
     /// panel shows it.
     pub fallbacks: Vec<ConnectError>,
     pub passphrase_prompts: usize,
+    /// Hosts a connection through jump hosts went to, in order.
     pub hops: Vec<String>,
     pub connected: bool,
     pub output: Vec<u8>,
@@ -230,6 +278,7 @@ impl Seen {
     }
 }
 
+/// Notes an event in `seen` and answers it if it is a question.
 fn answer(ev: SessionEvent, script: &Script, seen: &mut Seen) {
     match ev {
         SessionEvent::HostKey { reply, .. } => {
@@ -288,8 +337,13 @@ impl Live {
     /// Closes the session and waits for `Closed`.
     pub async fn close(mut self) -> Seen {
         self.h.close();
-        pump(&mut self.rx, &self.script, &mut self.seen, |_| false).await;
+        self.until(|_| false).await;
         self.seen
+    }
+
+    /// Handles events until `done` holds or the session closes.
+    pub async fn until(&mut self, done: impl Fn(&Seen) -> bool) {
+        pump(&mut self.rx, &self.script, &mut self.seen, done).await;
     }
 
     /// Runs `cmd` on an exec channel; panics on failure.
@@ -302,24 +356,35 @@ impl Live {
     }
 }
 
-/// Connects `c` with `login`, answering with `script`; must log in.
-pub async fn login(c: Connection, login: Resolved, env: &Env, script: Script) -> Live {
-    let (h, mut rx) = connect(c, login, (80, 24), opts(env)).await;
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
-    assert!(seen.connected, "not connected: {seen:?}");
-    Live {
+/// What `connect` and `connect_via` return.
+type Started = (SessionHandle, mpsc::Receiver<SessionEvent>);
+
+/// Waits for a started session to log in, answering with `script`; it must.
+pub async fn logged_in((h, rx): Started, script: Script) -> Live {
+    let mut live = Live {
         h,
         rx,
-        seen,
+        seen: Seen::default(),
         script,
-    }
+    };
+    live.until(|s| s.connected).await;
+    assert!(live.seen.connected, "not connected: {:?}", live.seen);
+    live
+}
+
+/// Waits for the end of a started session; returns what happened.
+pub async fn ended((_h, mut rx): Started, script: &Script) -> Seen {
+    let mut seen = Seen::default();
+    pump(&mut rx, script, &mut seen, |_| false).await;
+    seen
+}
+
+/// Connects `c` with `login`, answering with `script`; must log in.
+pub async fn login(c: Connection, login: Resolved, env: &Env, script: Script) -> Live {
+    logged_in(connect(c, login, PTY, opts(env)).await, script).await
 }
 
 /// Connects and waits for the end; returns what happened.
 pub async fn closed(c: Connection, login: Resolved, env: &Env, script: &Script) -> Seen {
-    let (_h, mut rx) = connect(c, login, (80, 24), opts(env)).await;
-    let mut seen = Seen::default();
-    pump(&mut rx, script, &mut seen, |_| false).await;
-    seen
+    ended(connect(c, login, PTY, opts(env)).await, script).await
 }

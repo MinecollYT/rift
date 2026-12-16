@@ -21,6 +21,7 @@ async fn sftp_session(env: &Env) -> (Live, Remote, String) {
     (live, r, dir)
 }
 
+/// File names of a listing, sorted.
 fn names(list: &[transfer::Entry]) -> Vec<String> {
     let mut n: Vec<String> = list.iter().map(|e| e.name.clone()).collect();
     n.sort();
@@ -270,11 +271,8 @@ async fn docker_sftp_next_to_the_shell() {
     let home = s.home().await.unwrap();
     assert!(s.list(&home).await.is_ok());
     live.h.write(b"echo side-by-side\n".to_vec());
-    let script = live.script.clone();
-    pump(&mut live.rx, &script, &mut live.seen, |s| {
-        s.output().contains("side-by-side\r\n")
-    })
-    .await;
+    live.until(|s| s.output().contains("side-by-side\r\n"))
+        .await;
     s.close().await;
     live.close().await;
 }

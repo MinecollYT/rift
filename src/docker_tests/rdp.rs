@@ -9,6 +9,10 @@ use super::*;
 
 const PORT: u16 = 33389;
 
+/// So many pixels that are not black make a drawn desktop.
+const DRAWN: usize = 5000;
+
+/// A session as `rdpuser`, trusting only the certificate `pin`.
 fn params(password: &str, pin: Option<String>) -> Params {
     Params {
         host: "127.0.0.1".into(),
@@ -36,6 +40,7 @@ enum Outcome {
     Timeout,
 }
 
+/// Runs a session until it says something the test cares about, at most 40 s.
 fn run(p: Params) -> Outcome {
     let (handle, mut rx) = rdp::start(p);
     let got = crate::ssh::runtime::get().block_on(async {
@@ -56,7 +61,7 @@ fn run(p: Params) -> Outcome {
                         .filter(|p| p[..3] != [0, 0, 0])
                         .count();
                     drop(f);
-                    if lit > 5000 {
+                    if lit > DRAWN {
                         return Outcome::Pixels(lit);
                     }
                     handle.redraw_done();

@@ -13,11 +13,7 @@ use super::*;
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]
 async fn docker_import_ssh_config_jump_and_forward() {
     let home = tempfile::tempdir().unwrap();
-    let local = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let local = free_port();
     let cfg = format!(
         "Host bastion\n  HostName 127.0.0.1\n  Port {SSH_PORT}\n  User {USER}\n\n\
          Host inner\n  HostName {TARGET_HOST}\n  User {USER}\n  ProxyJump bastion\n  \
@@ -52,25 +48,11 @@ async fn docker_import_ssh_config_jump_and_forward() {
     assert_eq!(login.login.username, USER);
 
     let env = env();
-    let (h, mut rx) = connect_via(hops, inner, login, (80, 24), opts(&env)).await;
-    let script = Script::password();
-    let mut seen = Seen::default();
-    pump(&mut rx, &script, &mut seen, |s| s.connected).await;
-    assert!(seen.connected, "{seen:?}");
-    assert_eq!(
-        h.exec("hostname".into()).await.unwrap().unwrap().trim(),
-        TARGET_HOST
-    );
+    let session = connect_via(hops, inner, login, PTY, opts(&env)).await;
+    let live = logged_in(session, Script::password()).await;
+    assert_eq!(live.run("hostname").await.trim(), TARGET_HOST);
 
-    let mut s = None;
-    for _ in 0..100 {
-        if let Ok(c) = tokio::net::TcpStream::connect(("127.0.0.1", local)).await {
-            s = Some(c);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut s = s.expect("LocalForward did not listen");
+    let mut s = dial(local).await;
     s.write_all(b"imported forward").await.unwrap();
     let mut back = [0u8; 16];
     tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut back))
@@ -78,7 +60,6 @@ async fn docker_import_ssh_config_jump_and_forward() {
         .unwrap()
         .unwrap();
     assert_eq!(&back, b"imported forward");
-    assert!(seen.forward_errors.is_empty(), "{seen:?}");
-    h.close();
-    pump(&mut rx, &script, &mut seen, |_| false).await;
+    assert!(live.seen.forward_errors.is_empty(), "{:?}", live.seen);
+    live.close().await;
 }
