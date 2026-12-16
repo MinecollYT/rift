@@ -2,6 +2,13 @@
 //! untrusted: whatever comes from here is either only compared with what the
 //! user typed, or passes [`clean`] before it goes into a suggestion.
 
+/// Longest word of the output that can go into a command, in bytes.
+const MAX_WORD: usize = 128;
+
+/// Score of one edit in [`typo`] and [`offered`]. The kind of edit adds at most
+/// the same again, which puts the likelier slip first.
+const PER_EDIT: usize = 10;
+
 /// The end of `s`, at most `max` bytes.
 pub fn tail(s: &str, max: usize) -> &str {
     let mut at = s.len().saturating_sub(max);
@@ -35,7 +42,7 @@ pub fn normalize(out: &str) -> String {
 /// signs, no option, nothing a shell treats specially.
 pub fn clean(word: &str) -> bool {
     !word.is_empty()
-        && word.len() <= 128
+        && word.len() <= MAX_WORD
         && !word.starts_with(['-', '='])
         && word
             .bytes()
@@ -47,18 +54,22 @@ pub fn clean_flag(word: &str) -> bool {
     clean(word.trim_start_matches('-'))
 }
 
-/// Text in place of `{}` in `pattern`, on one line each (at most 8). An empty
+/// Text in place of `{}` in `pattern`, on one line each (the first few). An empty
 /// side of the pattern means the start or end of the line.
 pub fn grab<'o>(out: &'o str, pattern: &str) -> Vec<&'o str> {
     /// Longest text a hole takes, which also keeps this linear.
     const HOLE: usize = 300;
+    /// Places looked at, and texts returned. Bounds for hostile output.
+    const MAX_PLACES: usize = 64;
+    const MAX_FOUND: usize = 8;
     let Some((pre, post)) = pattern.split_once("{}") else {
         return Vec::new();
     };
     let anchor = if pre.is_empty() { post } else { pre };
     let mut found = Vec::new();
-    for (at, _) in out.match_indices(anchor).take(64) {
+    for (at, _) in out.match_indices(anchor).take(MAX_PLACES) {
         let hit = if pre.is_empty() {
+            // The hole is in front of the anchor: back to the start of the line.
             tail(&out[..at], HOLE).rsplit('\n').next()
         } else {
             let line = head(&out[at + pre.len()..], HOLE).split('\n').next();
@@ -77,7 +88,7 @@ pub fn grab<'o>(out: &'o str, pattern: &str) -> Vec<&'o str> {
         };
         if let Some(hit) = hit.map(bare).filter(|h| !h.is_empty()) {
             found.push(hit);
-            if found.len() == 8 {
+            if found.len() == MAX_FOUND {
                 break;
             }
         }
@@ -102,15 +113,18 @@ pub fn hinted(out: &str) -> Vec<&str> {
         "Meinten Sie",
         "is ambiguous:",
     ];
+    /// How much text after such a mark is read, in bytes and words.
+    const AREA: usize = 4096;
+    const MAX_WORDS: usize = 400;
     let mut words = Vec::new();
     for mark in MARKS {
         for (at, _) in out.match_indices(mark).take(2) {
-            let area = head(&out[at + mark.len()..], 4096);
+            let area = head(&out[at + mark.len()..], AREA);
             words.extend(
                 area.split(|c: char| !(c.is_ascii_alphanumeric() || "._-/:@+=".contains(c)))
                     .map(|w| w.trim_end_matches(['.', ':']))
                     .filter(|w| clean_flag(w))
-                    .take(400),
+                    .take(MAX_WORDS),
             );
         }
     }
@@ -137,10 +151,11 @@ pub fn distance(a: &str, b: &str) -> usize {
         let (now, last, before) = (i % 3, (i + 2) % 3, (i + 1) % 3);
         rows[now][0] = i;
         for j in 1..=b.len() {
-            let same = usize::from(a[i - 1] != b[j - 1]);
+            let replace = usize::from(a[i - 1] != b[j - 1]);
             let mut d = (rows[last][j] + 1)
                 .min(rows[now][j - 1] + 1)
-                .min(rows[last][j - 1] + same);
+                .min(rows[last][j - 1] + replace);
+            // Two neighbours swapped.
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d = d.min(rows[before][j - 2] + 1);
             }
@@ -179,15 +194,15 @@ pub fn typo(typed: &str, right: &str) -> Option<usize> {
     if d > max {
         return None;
     }
+    let other_start = typed.chars().next() != right.chars().next();
     // Same letters in another order means that letters changed places.
-    let first = typed.chars().next() != right.chars().next();
     let mut sorted: (Vec<char>, Vec<char>) = (typed.chars().collect(), right.chars().collect());
     sorted.0.sort_unstable();
     sorted.1.sort_unstable();
     let swap = sorted.0 == sorted.1;
     let replaced = n == m && !swap;
     // With two or three letters almost any command is one edit away.
-    if (n == 2 && !swap) || (n == 3 && replaced && first) {
+    if (n == 2 && !swap) || (n == 3 && replaced && other_start) {
         return None;
     }
     // Swapped letters are the likeliest slip, then one too few or too many.
@@ -196,7 +211,8 @@ pub fn typo(typed: &str, right: &str) -> Option<usize> {
         (_, false) => 4,
         _ => 6,
     };
-    Some(d * 10 + kind + if first && !swap { 4 } else { 0 })
+    // The first letter is rarely the wrong one.
+    Some(d * PER_EDIT + kind + if other_start && !swap { 4 } else { 0 })
 }
 
 /// Like [`typo`], but for subcommands the program itself offered. Those may be
@@ -221,7 +237,7 @@ pub fn offered(typed: &str, right: &str) -> Option<usize> {
         return Some(20);
     }
     let d = distance(typed, right);
-    (n >= 3 && d <= 1 + n / 4).then(|| d * 10 + 5)
+    (n >= 3 && d <= 1 + n / 4).then(|| d * PER_EDIT + 5)
 }
 
 /// Whether `word` from the output can stand in for `typed` without getting
@@ -229,6 +245,7 @@ pub fn offered(typed: &str, right: &str) -> Option<usize> {
 /// already: `:main` and `+main` are refspecs, `nginx-` removes a package for
 /// apt, and `host:path`, `a=b` or `user@host` are more than a name.
 pub fn same_shape(typed: &str, word: &str) -> bool {
+    // A sign at the start, if there is one.
     let first = |w: &str| w.chars().next().filter(|c| !c.is_ascii_alphanumeric());
     clean_flag(word)
         && first(word) == first(typed)

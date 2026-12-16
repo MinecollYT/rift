@@ -87,7 +87,9 @@ struct Cx<'a> {
     windows: bool,
 }
 
-/// Whether `code` is worth a look at all. Ctrl+C and crashes are not typos.
+/// Whether `code` is worth a look at all. Ctrl+C and crashes are not typos: 130
+/// and up is 128 plus the signal that ended the command (INT, QUIT, ABRT, KILL,
+/// SEGV, PIPE, TERM).
 pub fn failed(code: Option<i32>) -> bool {
     /// Ctrl+C on Windows (`STATUS_CONTROL_C_EXIT`).
     const CTRL_C: i32 = 0xC000_013A_u32 as i32;
@@ -140,7 +142,12 @@ pub fn suggest(failed_command: &Failed) -> Vec<Fix> {
         }
         found = fixes;
     }
-    // Last check, the same for every rule: new, complete, safe to type.
+    checked(found, line, windows)
+}
+
+/// The last check, the same for every rule: a correction of `line` has to be
+/// new, complete and safe to type. Adds the warning where one is due.
+fn checked(found: Vec<Fix>, line: &str, windows: bool) -> Vec<Fix> {
     let mut out: Vec<Fix> = Vec::new();
     for mut fix in found {
         let same = fix.command.split_whitespace().eq(line.split_whitespace());

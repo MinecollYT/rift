@@ -1,6 +1,7 @@
 //! Word lists the corrections choose from. Rift cannot look at the server's
-//! `PATH`, so these are the common names, roughly the most used first. Commands that destroy data (`rm`, `dd`, `mkfs`, `shred`, ...) are
-//! left out on purpose: a typo is never turned into one of them.
+//! `PATH`, so these are the common names, roughly the most used first. Commands
+//! that destroy data (`rm`, `dd`, `mkfs`, `shred`, ...) are left out of
+//! [`COMMANDS`] on purpose: a typo is never turned into one of them.
 
 /// Common commands on Linux and macOS servers.
 pub const COMMANDS: &str = "ls cd git docker sudo cat grep ssh vim nano systemctl apt cp mv mkdir \

@@ -99,6 +99,12 @@ fn risky(rule: &'static str, command: String) -> Fix {
     }
 }
 
+/// `command` run before this part, as the only correction. Empty where that is
+/// not possible, see [`Cx::before`].
+fn run_first(cx: &Cx, command: &str, make: fn(String) -> Fix) -> Found {
+    cx.before(command).map(make).into_iter().collect()
+}
+
 /// Whether the space-separated `list` contains `word`.
 fn has(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
@@ -133,7 +139,8 @@ impl Cx<'_> {
 
     /// The line with `edits` (byte range, new text) applied.
     fn edit(&self, mut edits: Vec<(Range<usize>, String)>) -> String {
-        // Back to front, so the ranges still to come stay valid.
+        // Back to front, so the ranges still to come stay valid. Where a removal
+        // begins at the place of an insertion, the removal goes first.
         edits.sort_by_key(|(r, _)| std::cmp::Reverse((r.start, r.end)));
         let mut line = self.line.to_string();
         for (range, text) in edits {
@@ -228,12 +235,16 @@ fn closest(
     )
 }
 
+/// Whether `name` is a command Rift knows for this kind of shell.
+fn is_command(cx: &Cx, name: &str) -> bool {
+    has(COMMANDS, name) || (cx.windows && has(CMDLETS, name))
+}
+
 /// Runs the rules on one part. `exit_known`: without an exit code the command
 /// may have worked, then only a clear "not found" counts.
 pub fn run(cx: &Cx, exit_known: bool) -> Found {
     // The shell never started the command, so no other rule can apply.
-    let missing = missing_command(cx);
-    if let Some(i) = missing {
+    if let Some(i) = missing_command(cx) {
         return not_found(cx, i);
     }
     if !exit_known {
@@ -393,7 +404,7 @@ fn not_found(cx: &Cx, i: usize) -> Found {
         return vec![fix("prompt", cx.edit(vec![(w.start..next, String::new())]))];
     }
     // A pasted repository address. Other addresses are left alone.
-    if word.contains("://") || word.starts_with("git@") {
+    if looks_like_url(word) {
         let repo = word.ends_with(".git")
             || ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"]
                 .iter()
@@ -414,8 +425,6 @@ fn not_found(cx: &Cx, i: usize) -> Found {
     {
         return vec![fix("space", cx.put(i, &format!("cd {rest}")))];
     }
-    let mut found = Vec::new();
-    let known = |c: &str| has(COMMANDS, c) || (cx.windows && has(CMDLETS, c));
     // Commands that worked on this connection, so they do exist there.
     let used: Vec<&str> = cx
         .history
@@ -423,9 +432,10 @@ fn not_found(cx: &Cx, i: usize) -> Found {
         .filter_map(|c| c.split_whitespace().find(|w| *w != "sudo"))
         .filter(|c| clean(c) && *c != word)
         .collect();
+    let known = is_command(cx, word);
     // It ran without sudo before: root's PATH lacks it.
     if part.sudo == Some(i.wrapping_sub(1))
-        && !known(word)
+        && !known
         && cx
             .history
             .iter()
@@ -434,55 +444,10 @@ fn not_found(cx: &Cx, i: usize) -> Found {
         let env = format!("env \"PATH=$PATH\" {word}");
         return vec![risky("sudo", cx.put(i, &env))];
     }
-    let names = if cx.windows {
-        OTHER_NAME_WINDOWS
-    } else {
-        OTHER_NAME
-    };
-    let suggested = packages(cx.out);
-    if let Some((_, other)) = names.iter().find(|(name, _)| *name == word) {
-        found.push(fix("other_name", cx.put(i, other)));
-    } else if matches!(word, "gradle" | "mvn") {
-        // Only where the project's wrapper script was used before.
-        let wrapper = if word == "mvn" { "./mvnw" } else { "./gradlew" };
-        if used.contains(&wrapper) {
-            found.push(fix("other_name", cx.put(i, wrapper)));
-        }
-    } else if !known(word) && !word.contains('/') {
-        let lower = word.to_lowercase();
-        if let Some(split) = missing_space(word) {
-            found.push(fix("space", cx.put(i, &split)));
-        } else if is_script(word) && args == 0 {
-            let dot = if cx.windows { ".\\" } else { "./" };
-            found.push(fix("script", cx.put(i, &format!("{dot}{word}"))));
-        } else if lower != word && known(&lower) {
-            found.push(fix("case", cx.put(i, &lower)));
-        } else if let Some(latin) = other_layout(cx.line).filter(|l| same_structure(cx, l)) {
-            found.push(fix("layout", latin));
-        } else {
-            // What ran here before is the better guess.
-            let mut near: Vec<(usize, &str)> = used
-                .iter()
-                .filter_map(|c| Some((typo(word, c)?.saturating_sub(3), *c)))
-                .collect();
-            let lists = [COMMANDS, if cx.windows { CMDLETS } else { "" }];
-            near.extend(
-                lists
-                    .iter()
-                    .flat_map(|l| l.split_whitespace())
-                    .filter_map(|c| Some((typo(&lower, &c.to_lowercase())?, c))),
-            );
-            found.extend(
-                best(near)
-                    .iter()
-                    .map(|c| fix("typo", cx.put(i, c)))
-                    .collect::<Vec<_>>(),
-            );
-        }
-    }
+    let mut found = other_command(cx, i, &used);
     // An unknown word with a close correction is a typo, not a missing package.
-    if known(word) || found.is_empty() {
-        for (tool, package) in suggested {
+    if known || found.is_empty() {
+        for (tool, package) in packages(cx.out) {
             found.extend(
                 cx.before(&format!("{tool} {package}"))
                     .map(|c| risky("install", c)),
@@ -490,6 +455,66 @@ fn not_found(cx: &Cx, i: usize) -> Found {
         }
     }
     found
+}
+
+/// What the command at word `i` was meant to be: the same thing under another
+/// name, or the same name written correctly. `used` are the commands that worked
+/// here before.
+fn other_command(cx: &Cx, i: usize, used: &[&str]) -> Found {
+    let word = cx.text(i);
+    let put = |rule, text: &str| vec![fix(rule, cx.put(i, text))];
+    let names = if cx.windows {
+        OTHER_NAME_WINDOWS
+    } else {
+        OTHER_NAME
+    };
+    if let Some((_, other)) = names.iter().find(|(name, _)| *name == word) {
+        return put("other_name", other);
+    }
+    if matches!(word, "gradle" | "mvn") {
+        // Only where the project's wrapper script was used before.
+        let wrapper = if word == "mvn" { "./mvnw" } else { "./gradlew" };
+        return if used.contains(&wrapper) {
+            put("other_name", wrapper)
+        } else {
+            Vec::new()
+        };
+    }
+    // Spelled correctly, just not installed, or a path.
+    if is_command(cx, word) || word.contains('/') {
+        return Vec::new();
+    }
+    if let Some(split) = missing_space(word) {
+        return put("space", &split);
+    }
+    let alone = i + 1 == cx.part.words.len();
+    if is_script(word) && alone {
+        let dot = if cx.windows { ".\\" } else { "./" };
+        return put("script", &format!("{dot}{word}"));
+    }
+    let lower = word.to_lowercase();
+    if lower != word && is_command(cx, &lower) {
+        return put("case", &lower);
+    }
+    if let Some(latin) = other_layout(cx.line).filter(|l| same_structure(cx, l)) {
+        return vec![fix("layout", latin)];
+    }
+    // What ran here before is the better guess, so its score gets a bonus.
+    let mut near: Vec<(usize, &str)> = used
+        .iter()
+        .filter_map(|c| Some((typo(word, c)?.saturating_sub(3), *c)))
+        .collect();
+    let lists = [COMMANDS, if cx.windows { CMDLETS } else { "" }];
+    near.extend(
+        lists
+            .iter()
+            .flat_map(|l| l.split_whitespace())
+            .filter_map(|c| Some((typo(&lower, &c.to_lowercase())?, c))),
+    );
+    best(near)
+        .iter()
+        .map(|c| fix("typo", cx.put(i, c)))
+        .collect()
 }
 
 /// Install commands a "command not found" hook offers: tool and package.
@@ -876,22 +901,8 @@ fn unknown(cx: &Cx) -> Found {
             {
                 return vec![fix(row.rule, put(other))];
             }
-            let mut known: Vec<&str> = cx.used_with(match row.rule {
-                "name" | "task" => row.apps,
-                _ => cx.name(),
-            });
-            if cx.part.words[i].start != range.start {
-                // The host of `user@host`.
-                known = known
-                    .iter()
-                    .filter_map(|w| w.split_once('@'))
-                    .map(|w| w.1)
-                    .collect();
-            }
-            known.extend(row.known.split_whitespace());
-            if row.rule == "package" {
-                known.extend(SERVICES.split_whitespace());
-            }
+            let host_only = cx.part.words[i].start != range.start;
+            let known = known_words(cx, row, host_only);
             let found: Found = closest(typed, offers(), &known, typo)
                 .iter()
                 .map(|w| put_word(row.rule, put(w), w, &known))
@@ -910,6 +921,30 @@ fn unknown(cx: &Cx) -> Found {
         return found;
     }
     usage_only(cx)
+}
+
+/// Words an argument may have meant, besides the program's own hints: those used
+/// with the same programs before, and the list of `row`. With `host_only` the
+/// argument was `user@host`, and only hosts of such arguments count.
+fn known_words<'c>(cx: &'c Cx, row: &Unknown, host_only: bool) -> Vec<&'c str> {
+    let apps = match row.rule {
+        "name" | "task" => row.apps,
+        _ => cx.name(),
+    };
+    let mut known = cx.used_with(apps);
+    if host_only {
+        known = known
+            .iter()
+            .filter_map(|w| w.split_once('@'))
+            .map(|(_, host)| host)
+            .collect();
+    }
+    known.extend(row.known.split_whitespace());
+    // Many packages are called like the service in them.
+    if row.rule == "package" {
+        known.extend(SERVICES.split_whitespace());
+    }
+    known
 }
 
 /// Corrects the subcommand at word `i`, e.g. `stats` in `git stats`. `offers`
@@ -1424,12 +1459,9 @@ fn rows(cx: &Cx) -> Found {
             ..fix(row.rule, command)
         }));
     }
-    if found.is_empty()
-        && let Some(i) = (part.words.len() - 1 > part.cmd).then_some(part.words.len() - 1)
-        && cx.text(i) == "-h"
-        && cx.out.contains("--help")
-    {
-        found.push(fix("help", cx.put(i, "--help")));
+    let last = part.words.len() - 1;
+    if found.is_empty() && last > part.cmd && cx.text(last) == "-h" && cx.out.contains("--help") {
+        found.push(fix("help", cx.put(last, "--help")));
     }
     found
 }
@@ -1542,193 +1574,216 @@ fn looks_like_url(word: &str) -> bool {
 /// plain words. Suggestions that would overwrite or drop work on the remote
 /// side (`--force`, `branch -D`, `--no-verify`) are left out on purpose.
 fn git(cx: &Cx) -> Found {
-    let part = cx.part;
-    let Some(sub) = part.sub().filter(|_| cx.name() == "git") else {
+    let Some(sub) = cx.part.sub().filter(|_| cx.name() == "git") else {
         return Vec::new();
     };
+    // `Some` decides, even when it is empty: the message was understood, but
+    // there is nothing good to offer.
+    let decided = match cx.text(sub) {
+        "push" => git_push(cx, sub),
+        "pull" => git_pull(cx, sub),
+        "commit" => git_commit(cx),
+        "checkout" | "switch" => git_checkout(cx, sub),
+        "rebase" => git_rebase(cx, sub),
+        _ => None,
+    };
+    decided.unwrap_or_else(|| git_any(cx, sub))
+}
+
+/// A single correction as a decided answer, see [`git`].
+fn one(fix: Fix) -> Option<Found> {
+    Some(vec![fix])
+}
+
+/// `git push`: without an upstream, with a differently named one, or behind the
+/// remote.
+fn git_push(cx: &Cx, sub: usize) -> Option<Found> {
+    let part = cx.part;
     let operands = part.operands(sub);
-    let one = |f: Fix| vec![f];
-    match cx.text(sub) {
-        "push" => {
-            let advice = grab(cx.out, "git push --set-upstream {}");
-            if let Some((remote, branch)) = advice.first().and_then(|a| a.split_once(' '))
-                && is_remote(remote)
-                && is_branch(branch)
-                // What the user typed stays: the advice may only add to it.
-                && operands.iter().zip([remote, branch]).all(|(&i, w)| cx.text(i) == w)
-                && operands.len() <= 2
-            {
-                // Replace remote and branch, keep the other options.
-                let mut edits: Vec<_> = operands
-                    .iter()
-                    .copied()
-                    .chain(part.arg("-u"))
-                    .chain(part.arg("--set-upstream"))
-                    .map(|i| (cx.without(i), String::new()))
-                    .collect();
-                let end = part.words[sub].end;
-                edits.push((end..end, format!(" --set-upstream {remote} {branch}")));
-                // Where the code goes is what the output says, so show that.
-                return one(risky("git_upstream", edit_after(cx, edits)));
-            }
-            if let Some(remote) = grab(cx.out, "git push {} HEAD:").first()
-                && is_remote(remote)
-                && operands.is_empty()
-            {
-                return one(risky(
-                    "git_push_name",
-                    cx.after(sub, &format!("{remote} HEAD")),
-                ));
-            }
-            let behind = [
-                "Updates were rejected because the tip of your",
-                "Updates were rejected because the remote contains",
-                "Updates were rejected because a pushed branch",
-                "weil die Spitze",
-                "weil das Remote-Repository Commits",
-            ];
-            // The same arguments must also make sense for `git pull`; a refspec
-            // such as `a:b` does not.
-            let simple = operands
-                .iter()
-                .all(|&i| clean(cx.text(i)) && !cx.text(i).contains([':', '+']));
-            if cx.said(&behind) && simple {
-                let mut pull = "git pull".to_string();
-                for &i in &operands {
-                    pull.push(' ');
-                    pull.push_str(cx.text(i));
-                }
-                return cx
-                    .before(&pull)
-                    .map(|c| fix("git_pull_first", c))
-                    .into_iter()
-                    .collect();
-            }
-        }
-        "pull" => {
-            let advice = [
-                "--set-upstream-to={}/<branch>",
-                "--set-upstream-to={}/<Branch>",
-            ]
+    let advice = grab(cx.out, "git push --set-upstream {}");
+    if let Some((remote, branch)) = advice.first().and_then(|a| a.split_once(' '))
+        && is_remote(remote)
+        && is_branch(branch)
+        // What the user typed stays: the advice may only add to it.
+        && operands.iter().zip([remote, branch]).all(|(&i, w)| cx.text(i) == w)
+        && operands.len() <= 2
+    {
+        // Replace remote and branch, keep the other options.
+        let mut edits: Vec<_> = operands
             .iter()
-            .find_map(|p| grab(cx.out, p).first().copied());
-            let branch = ["/<branch> {}", "/<Branch> {}"]
-                .iter()
-                .find_map(|p| grab(cx.out, p).first().copied());
-            if let (Some(remote), Some(branch)) = (advice, branch)
-                && is_remote(remote)
-                && is_branch(branch)
-            {
-                let track = format!("git branch --set-upstream-to={remote}/{branch} {branch}");
-                return cx
-                    .before(&track)
-                    .map(|c| risky("git_upstream", c))
-                    .into_iter()
-                    .collect();
-            }
-            if cx.said(&["ot a git repository", "Kein Git-Repository"])
-                && operands
-                    .first()
-                    .is_some_and(|&i| looks_like_url(cx.text(i)))
-            {
-                return one(fix("git_clone", cx.put(sub, "clone")));
-            }
-            if cx.said(&["ou have unstaged changes", "contains uncommitted changes"])
-                || (cx.said(STASH) && operands.is_empty())
-            {
-                // The line gets a command on both sides, so it must stand alone.
-                if part.redirects > 0 || cx.before("").is_none() {
-                    return Vec::new();
-                }
-                let (start, end) = (part.words[0].start, part.words[part.words.len() - 1].end);
-                let edits = vec![
-                    (start..start, "git stash && ".to_string()),
-                    (end..end, " && git stash pop".to_string()),
-                ];
-                return one(fix("git_stash", cx.edit(edits)));
-            }
-        }
-        "commit" => {
-            // `git commit -m fix the bug`: the message lost its quotes.
-            let m = ["-m", "-am"].iter().find_map(|f| part.arg(f));
-            if let Some(m) = m {
-                let words = &part.words[m + 1..];
-                let lost = grab(cx.out, "pathspec '{}' did not match")
-                    .into_iter()
-                    .chain(grab(cx.out, "Pfadspezifikation '{}' stimmt"))
-                    // git complained about a later word of the message.
-                    .any(|p| words.iter().skip(1).any(|w| w.text == p));
-                let bare = words.iter().all(|w| w.plain && !w.text.starts_with('-'));
-                // A redirection in between would end up inside the quotes.
-                if lost && bare && part.redirects == 0 {
-                    let (from, to) = (words[0].start, words[words.len() - 1].end);
-                    let edits = vec![(from..from, "\"".to_string()), (to..to, "\"".to_string())];
-                    return one(fix("git_message", cx.edit(edits)));
-                }
-            }
-        }
-        "checkout" | "switch" => {
-            let new = if cx.text(sub) == "checkout" {
-                "-b"
-            } else {
-                "-c"
-            };
-            if cx.said(&["already exists", "existiert bereits"])
-                && let Some(i) = part.arg(new)
-            {
-                return one(fix(
-                    "git_branch_exists",
-                    cx.edit(vec![(cx.without(i), String::new())]),
-                ));
-            }
-            let missing = cx.said(&[
-                "did not match any file",
-                "nvalid reference",
-                "stimmt mit keinen",
-                "Ungültige Referenz",
-            ]);
-            if missing && operands.len() == 1 && part.words.len() == sub + 2 {
-                let mut found = unknown(cx);
-                let branch = cx.text(operands[0]);
-                // A dot smells like a file name.
-                if clean(branch) && !branch.contains('.') && !matches!(branch, "main" | "master") {
-                    found.push(fix("git_branch_new", cx.after(sub, new)));
-                }
-                return found;
-            }
-        }
-        "rebase"
-            if cx.said(&[
-                "already a rebase-",
-                "das Verzeichnis rebase-",
-                "'rebase-merge' bereits",
-            ]) =>
-        {
-            let range = part.words[sub].end..part.words[part.words.len() - 1].end;
-            let put = |f: &str| cx.edit(vec![(range.clone(), format!(" {f}"))]);
-            return vec![
-                fix("git_rebase", put("--continue")),
-                risky("git_rebase", put("--abort")),
-            ];
-        }
-        _ => {}
-    }
-    if cx.said(STASH) {
-        return cx
-            .before("git stash")
-            .map(|c| fix("git_stash", c))
-            .into_iter()
+            .copied()
+            .chain(part.arg("-u"))
+            .chain(part.arg("--set-upstream"))
+            .map(|i| (cx.without(i), String::new()))
             .collect();
+        let end = part.words[sub].end;
+        edits.push((end..end, format!(" --set-upstream {remote} {branch}")));
+        // Where the code goes is what the output says, so show that.
+        return one(risky("git_upstream", cx.edit(edits)));
+    }
+    if let Some(remote) = grab(cx.out, "git push {} HEAD:").first()
+        && is_remote(remote)
+        && operands.is_empty()
+    {
+        return one(risky(
+            "git_push_name",
+            cx.after(sub, &format!("{remote} HEAD")),
+        ));
+    }
+    let behind = [
+        "Updates were rejected because the tip of your",
+        "Updates were rejected because the remote contains",
+        "Updates were rejected because a pushed branch",
+        "weil die Spitze",
+        "weil das Remote-Repository Commits",
+    ];
+    // The same arguments must also make sense for `git pull`; a refspec
+    // such as `a:b` does not.
+    let simple = operands
+        .iter()
+        .all(|&i| clean(cx.text(i)) && !cx.text(i).contains([':', '+']));
+    if cx.said(&behind) && simple {
+        let mut pull = "git pull".to_string();
+        for &i in &operands {
+            pull.push(' ');
+            pull.push_str(cx.text(i));
+        }
+        return Some(run_first(cx, &pull, |c| fix("git_pull_first", c)));
+    }
+    None
+}
+
+/// `git pull`: without an upstream, with an address instead of a remote outside
+/// of a repository, or with uncommitted changes.
+fn git_pull(cx: &Cx, sub: usize) -> Option<Found> {
+    let part = cx.part;
+    let operands = part.operands(sub);
+    let advice = [
+        "--set-upstream-to={}/<branch>",
+        "--set-upstream-to={}/<Branch>",
+    ]
+    .iter()
+    .find_map(|p| grab(cx.out, p).first().copied());
+    let branch = ["/<branch> {}", "/<Branch> {}"]
+        .iter()
+        .find_map(|p| grab(cx.out, p).first().copied());
+    if let (Some(remote), Some(branch)) = (advice, branch)
+        && is_remote(remote)
+        && is_branch(branch)
+    {
+        let track = format!("git branch --set-upstream-to={remote}/{branch} {branch}");
+        return Some(run_first(cx, &track, |c| risky("git_upstream", c)));
+    }
+    if cx.said(&["ot a git repository", "Kein Git-Repository"])
+        && operands
+            .first()
+            .is_some_and(|&i| looks_like_url(cx.text(i)))
+    {
+        return one(fix("git_clone", cx.put(sub, "clone")));
+    }
+    if cx.said(&["ou have unstaged changes", "contains uncommitted changes"])
+        || (cx.said(STASH) && operands.is_empty())
+    {
+        // The line gets a command on both sides, so it must stand alone.
+        if part.redirects > 0 || cx.before("").is_none() {
+            return Some(Vec::new());
+        }
+        let (start, end) = (part.words[0].start, part.words[part.words.len() - 1].end);
+        let edits = vec![
+            (start..start, "git stash && ".to_string()),
+            (end..end, " && git stash pop".to_string()),
+        ];
+        return one(fix("git_stash", cx.edit(edits)));
+    }
+    None
+}
+
+/// `git commit -m fix the bug`: the message lost its quotes.
+fn git_commit(cx: &Cx) -> Option<Found> {
+    let part = cx.part;
+    let m = ["-m", "-am"].iter().find_map(|f| part.arg(f))?;
+    let words = &part.words[m + 1..];
+    let lost = grab(cx.out, "pathspec '{}' did not match")
+        .into_iter()
+        .chain(grab(cx.out, "Pfadspezifikation '{}' stimmt"))
+        // git complained about a later word of the message.
+        .any(|p| words.iter().skip(1).any(|w| w.text == p));
+    let bare = words.iter().all(|w| w.plain && !w.text.starts_with('-'));
+    // A redirection in between would end up inside the quotes.
+    if lost && bare && part.redirects == 0 {
+        let (from, to) = (words[0].start, words[words.len() - 1].end);
+        let edits = vec![(from..from, "\"".to_string()), (to..to, "\"".to_string())];
+        return one(fix("git_message", cx.edit(edits)));
+    }
+    None
+}
+
+/// `git checkout` and `git switch`: the branch to create exists already, or the
+/// one to switch to does not.
+fn git_checkout(cx: &Cx, sub: usize) -> Option<Found> {
+    let part = cx.part;
+    let operands = part.operands(sub);
+    let new = if cx.text(sub) == "checkout" {
+        "-b"
+    } else {
+        "-c"
+    };
+    if cx.said(&["already exists", "existiert bereits"])
+        && let Some(i) = part.arg(new)
+    {
+        return one(fix(
+            "git_branch_exists",
+            cx.edit(vec![(cx.without(i), String::new())]),
+        ));
+    }
+    let missing = cx.said(&[
+        "did not match any file",
+        "nvalid reference",
+        "stimmt mit keinen",
+        "Ungültige Referenz",
+    ]);
+    if missing && operands.len() == 1 && part.words.len() == sub + 2 {
+        let mut found = unknown(cx);
+        let branch = cx.text(operands[0]);
+        // A dot smells like a file name.
+        if clean(branch) && !branch.contains('.') && !matches!(branch, "main" | "master") {
+            found.push(fix("git_branch_new", cx.after(sub, new)));
+        }
+        return Some(found);
+    }
+    None
+}
+
+/// `git rebase` while one is under way.
+fn git_rebase(cx: &Cx, sub: usize) -> Option<Found> {
+    let part = cx.part;
+    let running = cx.said(&[
+        "already a rebase-",
+        "das Verzeichnis rebase-",
+        "'rebase-merge' bereits",
+    ]);
+    if !running {
+        return None;
+    }
+    let range = part.words[sub].end..part.words[part.words.len() - 1].end;
+    let put = |f: &str| cx.edit(vec![(range.clone(), format!(" {f}"))]);
+    Some(vec![
+        fix("git_rebase", put("--continue")),
+        risky("git_rebase", put("--abort")),
+    ])
+}
+
+/// Messages that any git command can print.
+fn git_any(cx: &Cx, sub: usize) -> Found {
+    let part = cx.part;
+    if cx.said(STASH) {
+        return run_first(cx, "git stash", |c| fix("git_stash", c));
     }
     if let Some(path) = grab(cx.out, "safe.directory {}").first() {
         let path = path.trim_matches('\'');
         if path.starts_with('/') && same_shape("/", path) {
             let allow = format!("git config --global --add safe.directory {path}");
-            return cx
-                .before(&allow)
-                .map(|c| risky("git_safe_directory", c))
-                .into_iter()
-                .collect();
+            return run_first(cx, &allow, |c| risky("git_safe_directory", c));
         }
     }
     // `git log README.md -p`
@@ -1748,7 +1803,7 @@ fn git(cx: &Cx) -> Found {
             (cx.without(i), String::new()),
             (end..end, format!(" {}", cx.raw(i))),
         ];
-        return one(fix("argument_order", edit_after(cx, edits)));
+        return vec![fix("argument_order", cx.edit(edits))];
     }
     Vec::new()
 }
@@ -1758,18 +1813,6 @@ const STASH: &[&str] = &[
     "commit your changes or stash them",
     "committen oder stashen Sie",
 ];
-
-/// Edits where an insertion may sit right before a removal: the removal goes
-/// first so both keep their place.
-fn edit_after(cx: &Cx, mut edits: Vec<(Range<usize>, String)>) -> String {
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse((r.start, !r.is_empty())));
-    edits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    let mut line = cx.line.to_string();
-    for (range, text) in edits {
-        line.replace_range(range, &text);
-    }
-    line
-}
 
 /// Arguments in the wrong order, for the few programs where the right order is
 /// clear from the message. Also `pacman -syu` and `man 2 crontab`, which fail in a
@@ -1804,12 +1847,14 @@ fn argument_order(cx: &Cx) -> Found {
         }
         // `pacman -syu`
         "pacman" | "yay" | "paru" => {
-            if let Some(&i) = (part.cmd + 1..part.words.len()).collect::<Vec<_>>().first()
-                && cx.text(i).starts_with(['-'])
+            let i = part.cmd + 1;
+            if i < part.words.len()
+                && cx.text(i).starts_with('-')
                 && cx.text(i)[1..].starts_with(['s', 'q', 'u'])
                 && cx.said(&["nvalid option", "no operation specified"])
             {
                 let flag = cx.text(i);
+                // `-u` alone belongs to `-S`, the others are operations.
                 let upper = match &flag[1..2] {
                     "u" => format!("-S{}", &flag[1..]),
                     c => format!("-{}{}", c.to_uppercase(), &flag[2..]),
@@ -1817,33 +1862,40 @@ fn argument_order(cx: &Cx) -> Found {
                 return vec![fix("option", cx.put(i, &upper))];
             }
         }
-        // `man 2 crontab`
-        "man" => {
-            let name = ["No manual entry for {}", "Kein Handbucheintrag für {}"]
-                .iter()
-                .flat_map(|p| grab(cx.out, p))
-                .next();
-            let Some(name) = name.and_then(|n| n.split_whitespace().next()) else {
-                return Vec::new();
-            };
-            let section = operands.first().is_some_and(|&i| {
-                cx.text(i).len() == 1 && cx.text(i).bytes().all(|c| c.is_ascii_digit())
-            });
-            if section && operands.len() == 2 {
-                let edits = vec![(cx.without(operands[0]), String::new())];
-                return vec![fix("option", cx.edit(edits))];
-            }
-            if operands.len() == 1 && cx.text(operands[0]) == name && has(COMMANDS, name) {
-                let range = part.words[part.cmd].start..part.words[operands[0]].end;
-                return vec![fix(
-                    "help",
-                    cx.edit(vec![(range, format!("{name} --help"))]),
-                )];
-            }
-        }
+        "man" => return manual(cx, &operands),
         _ => {}
     }
     Vec::new()
+}
+
+/// `man` without an entry: looks in all sections (`man 2 crontab`), or asks the
+/// program itself with `--help`.
+fn manual(cx: &Cx, operands: &[usize]) -> Found {
+    let part = cx.part;
+    let name = ["No manual entry for {}", "Kein Handbucheintrag für {}"]
+        .iter()
+        .flat_map(|p| grab(cx.out, p))
+        .next();
+    let Some(name) = name.and_then(|n| n.split_whitespace().next()) else {
+        return Vec::new();
+    };
+    match *operands {
+        [section, _] if cx.text(section).len() == 1 && is_number(cx.text(section)) => {
+            let edits = vec![(cx.without(section), String::new())];
+            vec![fix("option", cx.edit(edits))]
+        }
+        [page] if cx.text(page) == name && has(COMMANDS, name) => {
+            let range = part.words[part.cmd].start..part.words[page].end;
+            let help = format!("{name} --help");
+            vec![fix("help", cx.edit(vec![(range, help)]))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `word` has only digits.
+fn is_number(word: &str) -> bool {
+    word.bytes().all(|c| c.is_ascii_digit())
 }
 
 /// `ping https://example.com/`: these want a host name.
@@ -1897,7 +1949,6 @@ fn file_type(cx: &Cx) -> Found {
                 return put(cx.put(last, class));
             }
         }
-        // `tar xzf a.tar.xz`: tar finds out by itself.
         "tar"
             if cx.said(&[
                 "not in gzip format",
@@ -1905,42 +1956,53 @@ fn file_type(cx: &Cx) -> Found {
                 "File format not recognized",
             ]) =>
         {
-            let i = part.cmd + 1;
-            let flags = cx.text(i);
-            let fixed: String = flags.chars().filter(|c| !"zjJ".contains(*c)).collect();
-            let short = !flags.starts_with("--") && flags.len() <= 8;
-            // Not a archive at all ends the same way; the name tells.
-            let other = part.words.iter().any(|w| {
-                [
-                    ".tar.xz", ".txz", ".tar.bz2", ".tbz", ".tbz2", ".tar.zst", ".tar.gz", ".tgz",
-                    ".tar",
-                ]
-                .iter()
-                .any(|e| w.text.ends_with(e))
-            });
-            if short && other && fixed != flags && fixed.contains('x') {
-                return put(cx.put(i, &fixed));
-            }
+            return unpack(cx);
         }
-        "sed" if cx.said(&["unterminated 's' command"]) => {
-            for (i, w) in part.words.iter().enumerate().skip(part.cmd + 1) {
-                let mut chars = w.text.chars();
-                let (Some('s'), Some(d)) = (chars.next(), chars.next()) else {
-                    continue;
-                };
-                let open = !d.is_alphanumeric() && w.text.matches(d).count() == 2;
-                if open && !w.text.contains('\\') && "/|#,:@".contains(d) {
-                    let quoted = cx.raw(i).ends_with(['\'', '"']);
-                    // An unquoted `|` or `#` would mean something else.
-                    if !quoted && !matches!(d, '/' | ',' | ':' | '@') {
-                        continue;
-                    }
-                    let at = w.end - usize::from(quoted);
-                    return put(cx.edit(vec![(at..at, d.to_string())]));
-                }
-            }
-        }
+        "sed" if cx.said(&["unterminated 's' command"]) => return close_sed(cx),
         _ => {}
+    }
+    Vec::new()
+}
+
+/// `tar xzf a.tar.xz`: without `z` tar finds out by itself.
+fn unpack(cx: &Cx) -> Found {
+    /// Endings of archives. tar says the same about a file that is none at all,
+    /// so the name has to tell.
+    const ARCHIVES: &[&str] = &[
+        ".tar.xz", ".txz", ".tar.bz2", ".tbz", ".tbz2", ".tar.zst", ".tar.gz", ".tgz", ".tar",
+    ];
+    let part = cx.part;
+    let i = part.cmd + 1;
+    let flags = cx.text(i);
+    let fixed: String = flags.chars().filter(|c| !"zjJ".contains(*c)).collect();
+    let short = !flags.starts_with("--") && flags.len() <= 8;
+    let archive = part
+        .words
+        .iter()
+        .any(|w| ARCHIVES.iter().any(|e| w.text.ends_with(e)));
+    if short && archive && fixed != flags && fixed.contains('x') {
+        return vec![fix("file_type", cx.put(i, &fixed))];
+    }
+    Vec::new()
+}
+
+/// `sed s/a/b`: adds the last delimiter.
+fn close_sed(cx: &Cx) -> Found {
+    for (i, w) in cx.part.words.iter().enumerate().skip(cx.part.cmd + 1) {
+        let mut chars = w.text.chars();
+        let (Some('s'), Some(d)) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        let open = !d.is_alphanumeric() && w.text.matches(d).count() == 2;
+        if open && !w.text.contains('\\') && "/|#,:@".contains(d) {
+            let quoted = cx.raw(i).ends_with(['\'', '"']);
+            // An unquoted `|` or `#` would mean something else.
+            if !quoted && !matches!(d, '/' | ',' | ':' | '@') {
+                continue;
+            }
+            let at = w.end - usize::from(quoted);
+            return vec![fix("file_type", cx.edit(vec![(at..at, d.to_string())]))];
+        }
     }
     Vec::new()
 }
@@ -2007,67 +2069,17 @@ fn missing_paths<'o>(cx: &Cx<'o>) -> Vec<&'o str> {
 /// instead of printing it, removes a folder with `-r`.
 fn directories(cx: &Cx) -> Found {
     let part = cx.part;
-    let missing = missing_paths(cx);
-    let target = part
-        .redirect
-        .as_ref()
-        .map(|(_, w, _)| w)
-        .filter(|w| missing.contains(&w.text.as_str()));
-    let goes_to = |i: usize| {
-        let w = &part.words[i];
-        missing.contains(&w.text.as_str()).then_some(w)
-    };
-    let word = target.or_else(|| match cx.name() {
-        "touch" | "tee" => (part.cmd + 1..part.words.len()).find_map(goes_to),
-        "cp" | "mv" if part.operands(part.cmd).len() >= 2 => part
-            .operands(part.cmd)
-            .last()
-            .and_then(|&i| goes_to(i))
-            .filter(|_| {
-                cx.said(&[
-                    "cannot create",
-                    "cannot move",
-                    "angelegt werden",
-                    "Verschieben von",
-                    "can't create",
-                    "can't rename",
-                ])
-            }),
-        _ => None,
-    });
-    if let Some(w) = word.filter(|w| w.plain && w.text.contains('/')) {
-        let dir = w.text.trim_end_matches('/');
-        let dir = if dir == w.text {
-            &w.text[..w.text.rfind('/').unwrap_or(0)]
-        } else {
-            dir
-        };
-        // A wrong folder name is more likely than a missing one.
-        if let Some(right) = known_path(cx, &w.text) {
-            return vec![fix("path", cx.edit(vec![(w.start..w.end, right)]))];
-        }
-        if !dir.is_empty() && !dir.starts_with('-') {
-            return cx
-                .before(&format!("mkdir -p {dir}"))
-                .map(|c| fix("mkdir", c))
-                .into_iter()
-                .collect();
-        }
+    let target = missing_target(cx).filter(|w| w.plain && w.text.contains('/'));
+    if let Some(w) = target {
+        return folder_for(cx, w);
+    }
+    let operands = part.operands(part.cmd);
+    let no_options = operands.len() == part.words.len() - part.cmd - 1;
+    let all_dirs = !operands.is_empty() && no_options && operands.iter().all(|&i| is_folder(cx, i));
+    if !all_dirs {
         return Vec::new();
     }
-    let is_dir = |i: usize| {
-        let t = cx.text(i);
-        ["s a directory", "st ein Verzeichnis"].iter().any(|s| {
-            cx.out.contains(&format!("{t}: I{s}")) || cx.out.contains(&format!("{t}': I{s}"))
-        }) || cx.out.contains(&format!(
-            "Entfernen von '{t}' ist nicht möglich: Ist ein Verz"
-        ))
-    };
-    let operands = part.operands(part.cmd);
-    let all_dirs = !operands.is_empty()
-        && operands.len() == part.words.len() - part.cmd - 1
-        && operands.iter().all(|&i| is_dir(i));
-    if cx.name() == "cat" && all_dirs {
+    if cx.name() == "cat" {
         return vec![fix("directory", cx.put(part.cmd, "ls"))];
     }
     // Only folders named in full, never near the top of the file system.
@@ -2080,10 +2092,70 @@ fn directories(cx: &Cx) -> Found {
             && !path.contains("..")
             && (!w.text.starts_with('/') || path.matches('/').count() >= 2)
     });
-    if cx.name() == "rm" && all_dirs && harmless {
+    if cx.name() == "rm" && harmless {
         return vec![risky("recursive", cx.after(part.cmd, "-r"))];
     }
     Vec::new()
+}
+
+/// The file or folder the command wanted to write to, if the output calls it
+/// missing: the target of `>`, a file for `touch` or `tee`, or the last argument
+/// of `cp` and `mv`.
+fn missing_target<'c>(cx: &'c Cx) -> Option<&'c Word> {
+    let part = cx.part;
+    let missing = missing_paths(cx);
+    let is_missing = |w: &&Word| missing.contains(&w.text.as_str());
+    let redirect = part.redirect.as_ref().map(|(_, w, _)| w);
+    redirect.filter(is_missing).or_else(|| match cx.name() {
+        "touch" | "tee" => part.words[part.cmd + 1..].iter().find(is_missing),
+        "cp" | "mv" if part.operands(part.cmd).len() >= 2 => part
+            .operands(part.cmd)
+            .last()
+            .map(|&i| &part.words[i])
+            .filter(is_missing)
+            // Any other message is about a source with the same name.
+            .filter(|_| {
+                cx.said(&[
+                    "cannot create",
+                    "cannot move",
+                    "angelegt werden",
+                    "Verschieben von",
+                    "can't create",
+                    "can't rename",
+                ])
+            }),
+        _ => None,
+    })
+}
+
+/// Corrects the path `w` the command could not write to, or creates its folder.
+fn folder_for(cx: &Cx, w: &Word) -> Found {
+    // A wrong folder name is more likely than a missing one.
+    if let Some(right) = known_path(cx, &w.text) {
+        return vec![fix("path", cx.edit(vec![(w.start..w.end, right)]))];
+    }
+    // With a slash at the end the path itself is the folder.
+    let dir = w.text.trim_end_matches('/');
+    let dir = if dir == w.text {
+        &w.text[..w.text.rfind('/').unwrap_or(0)]
+    } else {
+        dir
+    };
+    if dir.is_empty() || dir.starts_with('-') {
+        return Vec::new();
+    }
+    run_first(cx, &format!("mkdir -p {dir}"), |c| fix("mkdir", c))
+}
+
+/// Whether the output says that word `i` is a folder.
+fn is_folder(cx: &Cx, i: usize) -> bool {
+    let t = cx.text(i);
+    ["Is a directory", "Ist ein Verzeichnis"]
+        .iter()
+        .any(|s| cx.out.contains(&format!("{t}: {s}")) || cx.out.contains(&format!("{t}': {s}")))
+        || cx.out.contains(&format!(
+            "Entfernen von '{t}' ist nicht möglich: Ist ein Verz"
+        ))
 }
 
 /// The path that `typed` most likely means, judged by paths of earlier commands
@@ -2182,21 +2254,27 @@ fn paths(cx: &Cx) -> Found {
 /// Denied by file permissions.
 const DENIED: &[&str] = &["ermission denied", "Keine Berechtigung"];
 
+/// Whether `out` says that access to `path` was denied.
+fn denied(out: &str, path: &str) -> bool {
+    DENIED.iter().any(|d| {
+        // The English text without its first letter, see the module text.
+        out.contains(&format!("{path}: P{d}")) || out.contains(&format!("{path}: {d}"))
+    })
+}
+
 /// `./run.sh` without the execute bit: `chmod +x` first.
 fn executable(cx: &Cx) -> Found {
     let w = &cx.part.words[cx.part.cmd];
-    let denied = DENIED.iter().any(|d| {
-        cx.out.contains(&format!("{}: P{d}", w.text))
-            || cx.out.contains(&format!("{}: {d}", w.text))
-    }) || [
-        format!("permission denied: {}", w.text),
-        format!("keine Berechtigung: {}", w.text),
-        // fish
-        format!("'{}' exists but is not an executable file", w.text),
-        format!("'{}' existiert, ist aber keine ausführbare Datei", w.text),
-    ]
-    .iter()
-    .any(|t| cx.out.contains(t));
+    let denied = denied(cx.out, &w.text)
+        || [
+            format!("permission denied: {}", w.text),
+            format!("keine Berechtigung: {}", w.text),
+            // fish
+            format!("'{}' exists but is not an executable file", w.text),
+            format!("'{}' existiert, ist aber keine ausführbare Datei", w.text),
+        ]
+        .iter()
+        .any(|t| cx.out.contains(t));
     if !w.text.starts_with("./") || !w.plain || !denied || cx.part.sudo.is_some() {
         return Vec::new();
     }
@@ -2204,10 +2282,7 @@ fn executable(cx: &Cx) -> Found {
     if file.starts_with('-') || file.is_empty() {
         return Vec::new();
     }
-    cx.before(&format!("chmod +x {file}"))
-        .map(|c| fix("executable", c))
-        .into_iter()
-        .collect()
+    run_first(cx, &format!("chmod +x {file}"), |c| fix("executable", c))
 }
 
 /// Drops `sudo`, because it is not installed or the program refuses root.
@@ -2223,73 +2298,78 @@ fn unsudo(cx: &Cx) -> Found {
     }
 }
 
+/// Programs that write to whole disks. Never suggested with `sudo`.
+const DISK_TOOLS: &str = "dd shred wipefs fdisk parted";
+
+/// Programs that complain about missing rights without their name in front.
+const SUDO_TOOLS: &str = "systemctl service apt apt-get aptitude dpkg dnf yum pacman zypper apk snap \
+    docker docker-compose podman mount umount reboot shutdown poweroff ufw iptables nft \
+    firewall-cmd useradd usermod userdel adduser hostnamectl timedatectl sysctl modprobe \
+    certbot nginx fail2ban-client update-alternatives a2ensite a2enmod netplan visudo ip nmcli wg wg-quick tcpdump chsh";
+
+/// `sudo` does not help, or hides the real problem.
+const SUDO_NEVER: &str = "cd pushd export source ssh scp sftp rsync ssh-copy-id git npm yarn pnpm npx \
+    ln node pip pip3 python python3 make curl wget mysql psql";
+
+/// Ways to ask for root.
+const NEEDS_ROOT: &[&str] = &[
+    "peration not permitted",
+    "Die Operation ist nicht erlaubt",
+    "Vorgang nicht zulässig",
+    "EACCES",
+    "are you root",
+    "sind Sie root",
+    "must be root",
+    "must be run as root",
+    "must run as root",
+    "to be run as root",
+    "need to be root",
+    "requires root",
+    "root privilege",
+    "superuser privilege",
+    "be superuser",
+    "nly root can",
+    "under the root user",
+    "unless you are root",
+    "nteractive authentication required",
+    "uthentication is required",
+    "Legitimierung ist notwendig",
+    "Access denied",
+    "nsufficient privileges",
+    "on-root users cannot",
+    "ot super-user",
+];
+
+/// The opposite: programs that refuse to run as root.
+const REFUSES_ROOT: &[&str] = &[
+    "perform this operation as root",
+    "as root is not allowed",
+    "as root is extremely dangerous",
+    "Avoid running yay as root",
+    "not be run as root",
+    "not run as root",
+];
+
 /// Runs the command with `sudo` when it failed for lack of rights. Only if the
 /// command itself said so or is known to need root, since the same words in the
 /// output of an unrelated program prove nothing. Never for recursive deletes
 /// and disk tools, where more rights turn a mistake into a disaster.
 fn sudo(cx: &Cx) -> Found {
-    /// Programs that say it without their name in front.
-    const ADMIN: &str = "systemctl service apt apt-get aptitude dpkg dnf yum pacman zypper apk snap \
-        docker docker-compose podman mount umount reboot shutdown poweroff ufw iptables nft \
-        firewall-cmd useradd usermod userdel adduser hostnamectl timedatectl sysctl modprobe \
-        certbot nginx fail2ban-client update-alternatives a2ensite a2enmod netplan visudo ip nmcli wg wg-quick tcpdump chsh";
-    /// `sudo` does not help, or hides the real problem.
-    const NEVER: &str = "cd pushd export source ssh scp sftp rsync ssh-copy-id git npm yarn pnpm npx \
-        ln node pip pip3 python python3 make curl wget mysql psql";
-    /// Ways to ask for root.
-    const ROOT: &[&str] = &[
-        "peration not permitted",
-        "Die Operation ist nicht erlaubt",
-        "Vorgang nicht zulässig",
-        "EACCES",
-        "are you root",
-        "sind Sie root",
-        "must be root",
-        "must be run as root",
-        "must run as root",
-        "to be run as root",
-        "need to be root",
-        "requires root",
-        "root privilege",
-        "superuser privilege",
-        "be superuser",
-        "nly root can",
-        "under the root user",
-        "unless you are root",
-        "nteractive authentication required",
-        "uthentication is required",
-        "Legitimierung ist notwendig",
-        "Access denied",
-        "nsufficient privileges",
-        "on-root users cannot",
-        "ot super-user",
-    ];
-    /// The opposite: programs that refuse to run as root.
-    const AS_ROOT: &[&str] = &[
-        "perform this operation as root",
-        "as root is not allowed",
-        "as root is extremely dangerous",
-        "Avoid running yay as root",
-        "not be run as root",
-        "not run as root",
-    ];
     let part = cx.part;
-    if cx.said(AS_ROOT) {
+    if cx.said(REFUSES_ROOT) {
         return unsudo(cx);
     }
     if part.sudo.is_some() || cx.windows {
         return Vec::new();
     }
+    // The reason a command failed stands at the end.
     let end = tail(cx.out, 2000);
-    let denied = DENIED.iter().any(|t| end.contains(t));
-    if !denied && !ROOT.iter().any(|t| end.contains(t)) {
+    if !DENIED.iter().chain(NEEDS_ROOT).any(|t| end.contains(t)) {
         return Vec::new();
     }
     // The shell opens the file, so `sudo` in front would not reach it.
     if let Some((start, w, append)) = &part.redirect
-        && DENIED.iter().any(|d| {
-            end.contains(&format!("{}: P{d}", w.text)) || end.contains(&format!("{}: {d}", w.text))
-        })
+        && denied(end, &w.text)
     {
         if part.redirects > 1 || part.piped || !w.plain {
             return Vec::new();
@@ -2300,17 +2380,14 @@ fn sudo(cx: &Cx) -> Found {
     }
     let name = cx.name();
     let says_name = end.contains(&format!("{name}: ")) || end.contains(&format!("{name} v"));
-    if has(NEVER, name) || name.starts_with('.') || !(says_name || has(ADMIN, name)) {
+    if has(SUDO_NEVER, name) || name.starts_with('.') || !(says_name || has(SUDO_TOOLS, name)) {
         return Vec::new();
     }
     let recursive = part
         .words
         .iter()
         .any(|w| w.text.starts_with('-') && w.text.contains(['r', 'R']));
-    if (name == "rm" && recursive)
-        || has("dd shred wipefs fdisk parted", name)
-        || name.starts_with("mkfs")
-    {
+    if (name == "rm" && recursive) || has(DISK_TOOLS, name) || name.starts_with("mkfs") {
         return Vec::new();
     }
     // `FOO=1 cmd`: in front of the assignment, where sudo still passes it on.
