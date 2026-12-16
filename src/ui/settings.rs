@@ -1246,14 +1246,14 @@ fn render_section(
         .when_some(section.description, |d, t| {
             d.child(style::section_desc(t, cx))
         })
-        .when(has_rows, |d| d.child(parts::card(surf).children(rows)))
+        .when(has_rows, |d| d.child(style::card(surf).children(rows)))
         .when_some(section.wide, |d, wide| {
             let inner = wide(window, cx);
             if section.bare {
                 d.child(inner)
             } else {
                 d.child(
-                    parts::card(surf)
+                    style::card(surf)
                         .when(has_rows, |d| d.mt_2())
                         .p_4()
                         .child(inner),
@@ -2400,7 +2400,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     let active = ws.profile_name.clone();
     let names = ws.profile_names();
     let surf = style::surfaces(cx);
-    parts::card(&surf)
+    style::card(&surf)
         .w_full()
         .children(names.into_iter().enumerate().map(|(ix, name)| {
             let is_active = name == active;

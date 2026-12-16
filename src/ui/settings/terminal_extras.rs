@@ -254,7 +254,7 @@ fn rule_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
     }
     let surf = style::surfaces(cx);
     let len = list.len();
-    parts::card(&surf)
+    style::card(&surf)
         .w_full()
         .children(list.into_iter().enumerate().map(|(ix, rule)| {
             div()

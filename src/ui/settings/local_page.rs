@@ -156,7 +156,7 @@ fn profile_list(m: &Entity<SettingsModel>, cx: &mut App) -> AnyElement {
         return parts::empty_list("settings.local.no_profiles", cx).into_any_element();
     }
     let surf = style::surfaces(cx);
-    parts::card(&surf)
+    style::card(&surf)
         .w_full()
         .children(list.into_iter().enumerate().map(|(ix, p)| {
             profile_row(m, ix, p, cx).when(ix > 0, |d| d.border_t_1().border_color(surf.divider))

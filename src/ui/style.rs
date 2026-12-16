@@ -95,6 +95,18 @@ pub fn section_desc(text: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div 
         .child(text.into())
 }
 
+/// The frame of a card: translucent, rounded, bordered, content clipped at the
+/// corners.
+pub fn card(s: &Surfaces) -> gpui::Div {
+    div()
+        .v_flex()
+        .rounded_lg()
+        .border_1()
+        .border_color(s.card_border)
+        .bg(s.card)
+        .overflow_hidden()
+}
+
 /// The "add" row at the end of a list, the same in every list (settings
 /// rows like "New profile", macros, identities): a card with a plus icon,
 /// what gets added, and the button that adds it.

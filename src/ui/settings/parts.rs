@@ -15,18 +15,7 @@ use gpui_component::{
 };
 use rust_i18n::t;
 
-use super::{Control, element, style};
-
-/// The frame of a card: rounded, bordered, content clipped at the corners.
-pub(super) fn card(surf: &style::Surfaces) -> Div {
-    div()
-        .v_flex()
-        .rounded_lg()
-        .border_1()
-        .border_color(surf.card_border)
-        .bg(surf.card)
-        .overflow_hidden()
-}
+use super::{Control, element};
 
 /// Shown instead of the card while a list has no entries.
 pub(super) fn empty_list(key: &str, cx: &App) -> Div {

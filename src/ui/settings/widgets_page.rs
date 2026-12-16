@@ -200,7 +200,7 @@ fn interval_button(
 /// A card with one line per entry.
 fn card(cx: &App, rows: impl IntoIterator<Item = Div>) -> AnyElement {
     let surf = style::surfaces(cx);
-    parts::card(&surf)
+    style::card(&surf)
         .w_full()
         .children(rows.into_iter().enumerate().map(|(ix, row)| {
             row.h_flex()
