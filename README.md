@@ -91,7 +91,7 @@ GPU-rendered, written in Rust. One small exe, no Electron, no cloud.</p>
 - **Terminal**: tabs and splits, truecolor, scrollback search, highlighting rules, session logs, and
   local shells (PowerShell, cmd, WSL).
 - **Shell integration**: command blocks via OSC 133, jump between prompts, a notification when a long
-  command finishes. Off by default.
+  command finishes.
 - **Files**: SFTP, FTP and FTPS panels with a transfer queue, safe uploads, permissions, edit in your
   own editor, follow the shell's folder.
 - **Remote desktop**: RDP with TLS and NLA, fit to the tab, full keyboard, text clipboard both ways.
@@ -187,11 +187,11 @@ the output into command blocks:
 - Command history picker (Ctrl+Shift+R): Enter inserts, Shift+Enter runs. Kept in memory only.
 - A notification when a long command (default 10 s) finishes while its tab is out of view; a click
   focuses the pane.
-- Setup per connection: Off (default), Automatic (Rift sends a small one-line script into the
+- Setup, globally and per connection: Automatic (default; Rift sends a small one-line script into the
   session after login for bash, zsh and fish; nothing is written on the server, it also turns on
-  follow-folder) or Manual (lines to copy into `.bashrc`, `.zshrc`, `config.fish`). Shells that
-  already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs can turn it on
-  too; cmd is not supported.
+  follow-folder), Off, or Manual (lines to copy into `.bashrc`, `.zshrc`, `config.fish`). Shells that
+  already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs have it too,
+  with a switch of their own; cmd is not supported.
 
 </details>
 
@@ -374,8 +374,8 @@ the output into command blocks:
 - Customize language, theme, accent color, font and size with a live preview, tick existing keys from
   `%USERPROFILE%\.ssh` and the running SSH agent to turn them into identities, choose the config
   folder.
-- Asks once whether to turn on shell integration (Off preselected, with what it does and that it
-  sends a small script into the session).
+- Asks once about shell integration (Automatic preselected, with what it does and that it sends a
+  small script into the session).
 - Everything is preselected: Enter applies, Esc skips. It can be reopened in Settings > About.
 
 </details>
@@ -456,7 +456,8 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   few seconds without a setup; Ctrl+C skips the wait. A login that asks for a password or anything
   else gets no script. If the screen shows no prompt after a failed setup, only the first line of your
   input is sent, without Enter, and Rift says so.
-  Nothing is written on the server. Off is the default. Command lines seen through it are kept in
+  Nothing is written on the server. Automatic is the default; you can turn it off on the welcome page,
+  in the settings and per connection. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;
   reported command lines and history entries need it, so server output or a nested shell cannot
   plant commands in the history. History entries are single-line, without control or invisible

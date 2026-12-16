@@ -466,7 +466,7 @@ mod tests {
             assert_eq!(M::Automatic.resolve(g), G::Automatic);
             assert_eq!(M::Manual.resolve(g), G::Manual);
         }
-        assert_eq!(G::default(), G::Off, "safe default");
+        assert_eq!(G::default(), G::Automatic);
         assert!(M::default().is_default());
     }
 }
