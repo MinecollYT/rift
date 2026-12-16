@@ -1,5 +1,9 @@
 //! SFTP through `russh-sftp` on a subsystem channel of an open SSH session
 //! (`SessionHandle::sftp`): no second login, no second host key check.
+//!
+//! [`open`] gives the file panel a [`SftpTransfer`], which implements the
+//! common [`FileTransfer`] calls. On top of those it can tell links from their
+//! targets (`lstat`) and change owners, neither of which FTP has a command for.
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
@@ -7,7 +11,7 @@ use russh_sftp::protocol::FileAttributes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::{
-    Entry, EntryKind, FileTransfer, Progress, TransferError, clean_server_text, copy, path,
+    Entry, EntryKind, FileTransfer, Progress, TransferError, checked, clean_server_text, copy, path,
 };
 use crate::ssh::SessionHandle;
 
@@ -54,6 +58,7 @@ const WRITE_PACKET: u32 = 64 * 1024;
 /// of reads take 16 s at 2 Mbit/s, beyond russh-sftp's 10 s default.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 
+/// The client settings above; everything else as russh-sftp has it.
 fn config() -> russh_sftp::client::Config {
     russh_sftp::client::Config {
         max_concurrent_writes: WRITES_IN_FLIGHT,
@@ -63,20 +68,14 @@ fn config() -> russh_sftp::client::Config {
     }
 }
 
+/// A failed request, with the server's message made safe to show.
 fn remote(e: SftpError) -> TransferError {
     TransferError::Remote(clean_server_text(&e.to_string()))
 }
 
-fn checked(path: &str) -> Result<&str, TransferError> {
-    if path::remote_path_ok(path) {
-        Ok(path)
-    } else {
-        Err(TransferError::BadRemotePath(
-            path.escape_debug().to_string(),
-        ))
-    }
-}
-
+/// `attrs` as the server sent them for `name`. The mode holds the file type
+/// and the permission bits; only the latter go into `perms`. SFTP version 3
+/// has no separate owner names.
 fn entry(name: String, attrs: &FileAttributes) -> Entry {
     let t = attrs.file_type();
     let kind = if t.is_dir() {
@@ -148,6 +147,8 @@ impl SftpTransfer {
         if !super::perms::same_object(expect, &now) {
             return Ok(false);
         }
+        // A file: open it, check again on the handle and change the handle.
+        // From here on it does not matter what the path points to.
         if now.kind == EntryKind::File
             && let Ok(mut file) = self.session.open(path).await
         {
@@ -164,6 +165,7 @@ impl SftpTransfer {
             let _ = file.shutdown().await;
             return result;
         }
+        // A folder, or a file we may not read: by path.
         self.session
             .set_metadata(path, attrs)
             .await
@@ -171,13 +173,15 @@ impl SftpTransfer {
             .map_err(remote)
     }
 
-    /// Kind of `path` itself (a symlink stays a symlink).
+    /// Attributes of `path` itself: a symlink is reported as a symlink, not
+    /// as what it points to.
     pub async fn lstat(&mut self, path: &str) -> Result<Entry, TransferError> {
         let path = checked(path)?;
         let attrs = self.session.symlink_metadata(path).await.map_err(remote)?;
         Ok(entry(path::remote_file_name(path).to_string(), &attrs))
     }
 
+    /// Closes the channel. The SSH session it ran on stays open.
     pub async fn close(self) {
         let _ = self.session.close().await;
     }
@@ -190,8 +194,7 @@ impl FileTransfer for SftpTransfer {
         Ok(entries
             .filter_map(|e| {
                 let name = e.file_name();
-                let bad = name.is_empty() || name == "." || name == ".." || name.contains('/');
-                (!bad).then(|| entry(name, &e.metadata()))
+                path::is_segment(&name).then(|| entry(name, &e.metadata()))
             })
             .collect())
     }

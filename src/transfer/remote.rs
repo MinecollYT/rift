@@ -1,6 +1,11 @@
 //! One type over both backends, so the file panel drives SFTP and FTP the
 //! same way, plus the panel actions built from [`FileTransfer`] calls
 //! (recursive delete, permissions and owners, the server's accounts).
+//!
+//! Everything recursive here follows one rule: never walk through a symlink.
+//! A link to `/` inside a folder that the user deletes must cost the link, not
+//! the server. SFTP can ask whether something is a link; FTP cannot, so its
+//! recursive delete has a more careful variant ([`remove_tree_typed`]).
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,6 +20,9 @@ use super::perms::{self, Accounts, PermState, Recurse};
 use super::sftp::{self, SftpTransfer};
 use super::{Entry, EntryKind, FileTransfer, Progress, TransferError, path};
 use crate::ssh::SessionHandle;
+
+/// How long closing an FTP connection waits for the answer to `QUIT`.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A connected backend.
 #[derive(Debug)]
@@ -45,6 +53,8 @@ impl std::fmt::Debug for Opener {
 }
 
 impl Opener {
+    /// Opens one more connection. Transfers get their own, so the panel can
+    /// go on listing folders meanwhile.
     pub async fn open(&self) -> Result<Remote, TransferError> {
         match self {
             Self::Sftp(session) => sftp::open(session).await.map(Remote::Sftp),
@@ -87,43 +97,8 @@ impl Remote {
         change: &AttrChange,
     ) -> Result<Applied, TransferError> {
         match self {
-            Self::Sftp(s) => {
-                let e = s.lstat(target).await?;
-                if e.kind == EntryKind::Symlink {
-                    return Ok(Applied::default());
-                }
-                let (mut n, now) = apply_one(s, target, &e, change, None).await?;
-                if e.kind == EntryKind::Dir
-                    && n.skipped == 0
-                    && let Some(rule) = change.recurse
-                {
-                    n += Box::pin(apply_tree(s, target.to_string(), &now, change, rule, 0)).await?;
-                }
-                Ok(n)
-            }
-            Self::Ftp(f) => {
-                if change.uid.is_some() || change.gid.is_some() || change.recurse.is_some() {
-                    return Err(TransferError::Remote(t!("files.ftp_no_owner").into()));
-                }
-                let Some(state) = &change.perms else {
-                    return Ok(Applied::default());
-                };
-                if listed.kind == EntryKind::Symlink {
-                    return Ok(Applied::default());
-                }
-                let mode = match listed.perms {
-                    Some(old) => state.apply(old),
-                    None if state.mixed == 0 => state.on,
-                    None => return Err(unknown_perms(target)),
-                };
-                if listed.perms == Some(mode) {
-                    return Ok(Applied::default());
-                }
-                f.chmod(target, mode).await.map(|_| Applied {
-                    changed: 1,
-                    skipped: 0,
-                })
-            }
+            Self::Sftp(s) => apply_attrs_sftp(s, target, change).await,
+            Self::Ftp(f) => apply_attrs_ftp(f, target, listed, change).await,
         }
     }
 
@@ -147,12 +122,13 @@ impl Remote {
         }
     }
 
+    /// Ends the connection; for SFTP only its channel.
     pub async fn close(self) {
         match self {
             Self::Sftp(s) => s.close().await,
             Self::Ftp(f) => {
                 // A server that hangs on QUIT must not keep the task around.
-                let _ = tokio::time::timeout(Duration::from_secs(3), f.quit()).await;
+                let _ = tokio::time::timeout(QUIT_TIMEOUT, f.quit()).await;
             }
         }
     }
@@ -238,6 +214,8 @@ pub struct AttrChange {
     pub recurse: Option<Recurse>,
 }
 
+/// The change keeps some bits as they were, but the server never said how
+/// they were.
 fn unknown_perms(path: &str) -> TransferError {
     TransferError::Remote(t!("files.perms_unknown", path = path).into())
 }
@@ -245,10 +223,27 @@ fn unknown_perms(path: &str) -> TransferError {
 /// What a permissions change did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Applied {
+    /// Entries that now have the new permissions or owner. Entries that had
+    /// them already are not counted.
     pub changed: usize,
     /// Entries that were no longer what the listing showed (a link
     /// swapped in, replaced files): left alone, never followed.
     pub skipped: usize,
+}
+
+impl Applied {
+    const NOTHING: Self = Self {
+        changed: 0,
+        skipped: 0,
+    };
+    const CHANGED_ONE: Self = Self {
+        changed: 1,
+        skipped: 0,
+    };
+    const SKIPPED_ONE: Self = Self {
+        changed: 0,
+        skipped: 1,
+    };
 }
 
 impl std::ops::AddAssign for Applied {
@@ -258,10 +253,64 @@ impl std::ops::AddAssign for Applied {
     }
 }
 
-/// Changes one entry, `e` as listed: `inside` is the recursion rule for
-/// an entry inside a selected folder (`None`: a selected entry). Also
-/// returns the entry as it should be now (for the check before a folder
-/// is entered).
+/// [`Remote::apply_attrs`] over SFTP: the entry itself and, with a
+/// recursion rule, everything inside it.
+async fn apply_attrs_sftp(
+    s: &mut SftpTransfer,
+    target: &str,
+    change: &AttrChange,
+) -> Result<Applied, TransferError> {
+    // Asked again instead of trusting the panel's listing, which may be
+    // minutes old.
+    let e = s.lstat(target).await?;
+    if e.kind == EntryKind::Symlink {
+        return Ok(Applied::NOTHING);
+    }
+    let (mut n, now) = apply_one(s, target, &e, change, None).await?;
+    if e.kind == EntryKind::Dir
+        && n.skipped == 0
+        && let Some(rule) = change.recurse
+    {
+        n += Box::pin(apply_tree(s, target.to_string(), &now, change, rule, 0)).await?;
+    }
+    Ok(n)
+}
+
+/// [`Remote::apply_attrs`] over FTP: the permissions of the one entry, with
+/// `SITE CHMOD`. There is no `lstat`, so whether the entry is a link and
+/// which bits it had comes from the panel's listing.
+async fn apply_attrs_ftp(
+    f: &mut FtpTransfer,
+    target: &str,
+    listed: &Entry,
+    change: &AttrChange,
+) -> Result<Applied, TransferError> {
+    if change.uid.is_some() || change.gid.is_some() || change.recurse.is_some() {
+        return Err(TransferError::Remote(t!("files.ftp_no_owner").into()));
+    }
+    let Some(state) = &change.perms else {
+        return Ok(Applied::NOTHING);
+    };
+    if listed.kind == EntryKind::Symlink {
+        return Ok(Applied::NOTHING);
+    }
+    let mode = match listed.perms {
+        Some(old) => state.apply(old),
+        // Without the old bits only a change that decides every bit works.
+        None if state.mixed == 0 => state.on,
+        None => return Err(unknown_perms(target)),
+    };
+    if listed.perms == Some(mode) {
+        return Ok(Applied::NOTHING);
+    }
+    f.chmod(target, mode).await?;
+    Ok(Applied::CHANGED_ONE)
+}
+
+/// Changes one entry. `e` is the entry as listed, `inside` the recursion
+/// rule for something inside a selected folder (`None`: the selected entry
+/// itself). Also returns the entry as it should be now, which
+/// [`apply_tree`] compares with the server before it enters a folder.
 async fn apply_one(
     s: &mut SftpTransfer,
     path: &str,
@@ -269,12 +318,13 @@ async fn apply_one(
     change: &AttrChange,
     inside: Option<Recurse>,
 ) -> Result<(Applied, Entry), TransferError> {
-    let same = || Ok((Applied::default(), e.clone()));
+    let same = || Ok((Applied::NOTHING, e.clone()));
     if let Some(rule) = inside
         && !rule.touches(e.kind)
     {
         return same();
     }
+    // The new mode, or `None` when the entry has it already.
     let mut mode = None;
     if let Some(state) = &change.perms {
         mode = match (e.perms, inside) {
@@ -285,6 +335,8 @@ async fn apply_one(
         }
         .filter(|m| e.perms != Some(*m));
     }
+    // SFTP sets user and group together, so the one that stays has to be sent
+    // along and must be known.
     let mut owner = None;
     if change.uid.is_some() || change.gid.is_some() {
         let (Some(uid), Some(gid)) = (change.uid.or(e.uid), change.gid.or(e.gid)) else {
@@ -298,25 +350,19 @@ async fn apply_one(
         return same();
     }
     if !s.set_attrs_checked(path, e, mode, owner).await? {
-        let skipped = Applied {
-            changed: 0,
-            skipped: 1,
-        };
-        return Ok((skipped, e.clone()));
+        return Ok((Applied::SKIPPED_ONE, e.clone()));
     }
+    // What the server should report from now on.
     let mut now = e.clone();
     now.perms = mode.or(now.perms);
     if let Some((uid, gid)) = owner {
         (now.uid, now.gid) = (Some(uid), Some(gid));
     }
-    let changed = Applied {
-        changed: 1,
-        skipped: 0,
-    };
-    Ok((changed, now))
+    Ok((Applied::CHANGED_ONE, now))
 }
 
-/// What is inside `dir`, depth first. SFTP listings report links as links,
+/// Changes what is inside `dir`, depth first; `dir` itself is done already and
+/// should look like `listed` now. SFTP listings report links as links,
 /// and every folder is checked again (`lstat`) right before it is listed,
 /// so the walk never enters a link, also not one swapped in meanwhile.
 async fn apply_tree(
@@ -332,12 +378,9 @@ async fn apply_tree(
     }
     let now = s.lstat(&dir).await?;
     if !perms::same_object(listed, &now) {
-        return Ok(Applied {
-            changed: 0,
-            skipped: 1,
-        });
+        return Ok(Applied::SKIPPED_ONE);
     }
-    let mut n = Applied::default();
+    let mut n = Applied::NOTHING;
     for e in s.list(&dir).await? {
         let child = path::remote_join(&dir, &e.name)
             .ok_or_else(|| TransferError::BadRemotePath(e.name.clone()))?;
@@ -424,15 +467,17 @@ impl AsyncWrite for Capped {
     }
 }
 
-/// Deepest folder level a recursive delete goes into (a server reporting
-/// a loop cannot keep it going forever).
+/// Deepest folder level a recursive delete or permission change goes into (a
+/// server reporting a loop cannot keep it going forever).
 const MAX_DEPTH: usize = 64;
 
+/// Error for a folder below [`MAX_DEPTH`]; the action stops there.
 fn too_deep(dir: &str) -> TransferError {
     TransferError::Remote(format!("{dir}: too deep"))
 }
 
-/// SFTP: `list` reports links as links (attributes are not followed).
+/// Deletes the folder `dir` with everything inside, for SFTP: its `list`
+/// reports links as links, so they are removed like files.
 async fn remove_dir_all<T: FileTransfer>(
     t: &mut T,
     dir: String,
@@ -453,7 +498,8 @@ async fn remove_dir_all<T: FileTransfer>(
     t.remove_dir(&dir).await
 }
 
-/// A listing that also says whether every entry's kind is known.
+/// A listing that also says whether every entry's kind is known. A trait so
+/// that the tests can run the FTP delete against a fake server.
 pub trait ListTyped: FileTransfer {
     fn list_typed(
         &mut self,
@@ -480,6 +526,7 @@ async fn typed<T: ListTyped>(t: &mut T, dir: &str) -> Result<Vec<Entry>, Transfe
 /// Recursive delete for servers without `lstat` (FTP), see
 /// [`Remote::remove_tree`].
 pub async fn remove_tree_typed<T: ListTyped>(t: &mut T, target: &str) -> Result<(), TransferError> {
+    // What `target` is stands in the listing of its parent folder.
     let name = path::remote_file_name(target);
     let parent = path::remote_parent(target)
         .ok_or_else(|| TransferError::BadRemotePath(target.escape_debug().to_string()))?;
@@ -501,6 +548,7 @@ pub async fn remove_tree_typed<T: ListTyped>(t: &mut T, target: &str) -> Result<
     Box::pin(remove_typed_dir(t, target.to_string(), 0)).await
 }
 
+/// Deletes the folder `dir` with everything inside, for [`remove_tree_typed`].
 async fn remove_typed_dir<T: ListTyped>(
     t: &mut T,
     dir: String,
@@ -546,6 +594,7 @@ mod tests {
         nodes: BTreeMap<String, Node>,
         /// Report this kind for links in listings (a lying server: `Dir`).
         link_kind: EntryKind,
+        /// Whether listings claim to know every entry's kind.
         typed: bool,
     }
 
@@ -573,6 +622,7 @@ mod tests {
             }
         }
 
+        /// Where listing `dir` really leads.
         fn resolve(&self, dir: &str) -> String {
             match self.nodes.get(dir) {
                 Some(Node::Link(to)) => (*to).to_string(),
@@ -675,6 +725,7 @@ mod tests {
         }
     }
 
+    /// Adds `/`, so that entries at the top have a parent to be listed in.
     fn with_root(mut f: Fake) -> Fake {
         f.nodes.insert("/".into(), Node::Dir);
         f

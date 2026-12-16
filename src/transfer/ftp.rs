@@ -7,6 +7,12 @@
 //! to the control connection's address, never to an address the server
 //! names in its PASV reply (a hostile server could otherwise point it at
 //! another host inside the user's network).
+//!
+//! An FTP session has one control connection that takes one command at a time,
+//! and a new data connection for every listing and transfer. Listings come in
+//! several formats: `MLSD` (machine readable) where the server has it, else
+//! `LIST`, whose lines look like `ls -l` or like DOS `dir`. `parse_line` turns
+//! them all into [`Entry`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,19 +21,21 @@ use rustls::RootCertStore;
 use suppaftp::list::{File, ListParser};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::tokio_rustls::TlsConnector;
-use suppaftp::types::FileType;
+use suppaftp::types::{FileType, Response};
 use suppaftp::{FtpError, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroizing;
 
 use super::tls::{self, PinningVerifier};
 use super::{
-    Entry, EntryKind, FileTransfer, Progress, TransferError, clean_server_text, copy, path,
+    Entry, EntryKind, FileTransfer, Progress, TransferError, checked, clean_server_text, copy,
+    path, perms as accounts,
 };
 use crate::model::{Connection, PinMode, Protocol};
 use crate::ssh::ConnectError;
 use crate::ssh::tcp;
 
+/// How the connection is encrypted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
     /// `AUTH TLS` after the greeting; control and data encrypted.
@@ -51,12 +59,13 @@ pub struct FtpTarget {
     pub pin_mode: PinMode,
     /// For the TCP connect, the TLS handshake and the login together.
     pub timeout: Duration,
+    /// CA certificates to trust: Mozilla's, or a test's own.
     pub roots: Arc<RootCertStore>,
 }
 
 impl FtpTarget {
-    /// Target for an FTP connection (`None` for SSH). `username` comes from
-    /// the resolved login (or a prompt).
+    /// Target for an FTP connection (`None` for the other protocols).
+    /// `username` comes from the resolved login (or a prompt).
     pub fn from_connection(
         conn: &Connection,
         username: String,
@@ -109,10 +118,12 @@ pub async fn connect(
         .unwrap_or_else(|_| Err(timed_out()))
 }
 
+/// The same timeout message as for SSH.
 fn t_timeout(host: &str, secs: u64) -> String {
     rust_i18n::t!("ssh.err.timeout", host = host, secs = secs).into()
 }
 
+/// [`connect`] without the overall time limit.
 async fn connect_inner(
     target: &FtpTarget,
     password: &Zeroizing<String>,
@@ -127,23 +138,12 @@ async fn connect_inner(
         })?;
     // TLS name: the host without IPv6 brackets.
     let domain = host.trim_start_matches('[').trim_end_matches(']');
-    let secure = || -> Result<(AsyncRustlsConnector, Arc<PinningVerifier>), TransferError> {
-        let (config, verifier) = tls::client_config(
-            target.roots.clone(),
-            target.tls_pin.clone(),
-            target.pin_mode,
-        )
-        .map_err(|e| TransferError::Tls(e.to_string()))?;
-        Ok((
-            AsyncRustlsConnector::from(TlsConnector::from(config)),
-            verifier,
-        ))
-    };
+    // Kept to find out afterwards whether the certificate was the problem.
     let mut verifier = None;
     let opened = match target.security {
         Security::None => AsyncRustlsFtpStream::connect_with_stream(stream).await,
         Security::Explicit => {
-            let (connector, v) = secure()?;
+            let (connector, v) = tls_connector(target)?;
             verifier = Some(v);
             match AsyncRustlsFtpStream::connect_with_stream(stream).await {
                 Ok(ftp) => ftp.into_secure(connector, domain).await,
@@ -151,7 +151,7 @@ async fn connect_inner(
             }
         }
         Security::Implicit => {
-            let (connector, v) = secure()?;
+            let (connector, v) = tls_connector(target)?;
             verifier = Some(v);
             AsyncRustlsFtpStream::connect_secure_implicit_with_stream(stream, connector, domain)
                 .await
@@ -173,6 +173,23 @@ async fn connect_inner(
     Ok(FtpTransfer { ftp, mlsd: None })
 }
 
+/// TLS settings for `target`, with the verifier that can say afterwards
+/// which certificate it refused and why.
+fn tls_connector(
+    target: &FtpTarget,
+) -> Result<(AsyncRustlsConnector, Arc<PinningVerifier>), TransferError> {
+    let (config, verifier) = tls::client_config(
+        target.roots.clone(),
+        target.tls_pin.clone(),
+        target.pin_mode,
+    )
+    .map_err(|e| TransferError::Tls(e.to_string()))?;
+    Ok((
+        AsyncRustlsConnector::from(TlsConnector::from(config)),
+        verifier,
+    ))
+}
+
 /// Implicit FTPS: asks for encrypted data connections (`PBSZ 0`, `PROT P`).
 /// suppaftp sends these only after `AUTH TLS`, yet it wraps every data
 /// connection in TLS either way; without them the server sends the data in
@@ -182,9 +199,7 @@ async fn protect_data(ftp: &mut AsyncRustlsFtpStream) -> Result<(), TransferErro
         ftp.custom_command(cmd, &[Status::CommandOk])
             .await
             .map_err(|e| match e {
-                FtpError::UnexpectedResponse(r) => {
-                    TransferError::Tls(clean_server_text(&String::from_utf8_lossy(&r.body)))
-                }
+                FtpError::UnexpectedResponse(r) => TransferError::Tls(reply_text(&r)),
                 other => remote(other),
             })?;
     }
@@ -214,34 +229,30 @@ fn handshake_error(
         FtpError::SecureError(s) => TransferError::Tls(clean_server_text(&s)),
         // AUTH TLS refused: the server has no FTPS.
         FtpError::UnexpectedResponse(r) if target.security == Security::Explicit => {
-            TransferError::Tls(clean_server_text(&String::from_utf8_lossy(&r.body)))
+            TransferError::Tls(reply_text(&r))
         }
         other => remote(other),
     }
 }
 
+/// The text of a server reply, made safe to show.
+fn reply_text(r: &Response) -> String {
+    clean_server_text(&String::from_utf8_lossy(&r.body))
+}
+
+/// Maps a failed command. A lost connection becomes `Connect`, everything
+/// else `Remote` with the server's (or suppaftp's) own words.
 fn remote(e: FtpError) -> TransferError {
     match e {
-        FtpError::UnexpectedResponse(r) => {
-            TransferError::Remote(clean_server_text(&String::from_utf8_lossy(&r.body)))
-        }
+        FtpError::UnexpectedResponse(r) => TransferError::Remote(reply_text(&r)),
         FtpError::ConnectionError(io) => TransferError::Connect(clean_server_text(&io.to_string())),
         other => TransferError::Remote(clean_server_text(&other.to_string())),
     }
 }
 
-fn checked(path: &str) -> Result<&str, TransferError> {
-    if path::remote_path_ok(path) {
-        Ok(path)
-    } else {
-        Err(TransferError::BadRemotePath(
-            path.escape_debug().to_string(),
-        ))
-    }
-}
-
-/// POSIX permission bits of a listing line; `None` when the line did not
-/// carry them (DOS listings, MLSD without `unix.mode`).
+/// The `rwxrwxrwx` bits of a listing line. Setuid, setgid and sticky are not
+/// reported by suppaftp. Only meaningful when the line had permissions at all,
+/// which the caller knows (DOS listings and MLSD without `unix.mode` do not).
 fn perms(f: &File) -> u32 {
     use suppaftp::list::PosixPexQuery as Who;
     let mut bits = 0;
@@ -254,6 +265,8 @@ fn perms(f: &File) -> u32 {
     bits
 }
 
+/// A parsed line as an entry, without permissions, owner and group names:
+/// `parse_line` adds them when the line really had them.
 fn entry(f: &File) -> Entry {
     let kind = if f.is_directory() {
         EntryKind::Dir
@@ -280,11 +293,7 @@ fn entry(f: &File) -> Entry {
 /// A user or group name from a listing: shown only, so anything that is
 /// not a plain short name is dropped.
 fn listed_name(s: &str) -> Option<String> {
-    let ok = !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '$' | '@'));
-    ok.then(|| s.to_string())
+    accounts::is_plain_name(s).then(|| s.to_string())
 }
 
 /// Owner and group named in a listing line: the `unix.owner` /
@@ -304,6 +313,8 @@ fn owner_group(line: &str, mlsx: bool) -> (Option<String>, Option<String>) {
         };
         return (fact("unix.owner"), fact("unix.group"));
     }
+    // `ls -l`: mode (at least 10 characters), link count, owner, group, size.
+    // Where the size stands tells whether there is a group column.
     let cols: Vec<&str> = line.split_whitespace().take(6).collect();
     let numeric = |s: &&str| s.bytes().all(|b| b.is_ascii_digit());
     if cols.len() < 5 || cols[0].len() < 10 || !cols.get(1).is_some_and(numeric) {
@@ -322,6 +333,9 @@ fn owner_group(line: &str, mlsx: bool) -> (Option<String>, Option<String>) {
 /// `type` fact. A link reported as `type=OS.unix=symlink` / `slink` (which
 /// suppaftp would drop) or by the link bits of a long `unix.mode` becomes
 /// `type=link`; a long `unix.mode` keeps only its permission digits.
+///
+/// Such a line is `fact=value;fact=value; name` (RFC 3659 7.2). The name may
+/// contain anything, also `; `, so only the first separator counts.
 fn normalize_mlsx(line: &str) -> (String, bool) {
     let (facts, name) = if let Some(name) = line.strip_prefix(' ') {
         ("", name)
@@ -353,6 +367,7 @@ fn normalize_mlsx(line: &str) -> (String, bool) {
                 let Ok(mode) = u32::from_str_radix(value, 8) else {
                     continue;
                 };
+                // File type bits of a Unix mode: S_IFMT and S_IFLNK.
                 if mode & 0o170000 == 0o120000 {
                     link = true;
                 }
@@ -390,8 +405,7 @@ fn parse_line(line: &str, mlsx: bool) -> Option<(Entry, bool)> {
     if typed || mlsx {
         (e.owner, e.group) = owner_group(line, mlsx);
     }
-    let bad = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains('/');
-    (!bad).then_some((e, typed))
+    path::is_segment(&e.name).then_some((e, typed))
 }
 
 /// "425 Can't open data connection": often transient (a busy passive
@@ -400,16 +414,22 @@ fn no_data_connection(e: &FtpError) -> bool {
     matches!(e, FtpError::UnexpectedResponse(r) if r.status == Status::CannotOpenDataConnection)
 }
 
-/// Runs a command that opens a data connection, retrying a 425 twice after
-/// a short pause like common clients do.
+/// How often a command is repeated after a 425, and the pause before the
+/// first repeat (the second one waits twice as long).
+const DATA_RETRIES: u32 = 2;
+const DATA_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Runs a command that opens a data connection and repeats it after a 425.
+/// `$e` is the whole `....await` expression; it is evaluated again for
+/// every try.
 macro_rules! with_data_retry {
     ($e:expr) => {{
         let mut tries = 0;
         loop {
             match $e {
-                Err(e) if tries < 2 && no_data_connection(&e) => {
+                Err(e) if tries < DATA_RETRIES && no_data_connection(&e) => {
                     tries += 1;
-                    tokio::time::sleep(Duration::from_millis(100 * tries)).await;
+                    tokio::time::sleep(DATA_RETRY_PAUSE * tries).await;
                 }
                 other => break other,
             }
@@ -434,7 +454,8 @@ impl FtpTransfer {
         self.ftp.pwd().await.map_err(remote)
     }
 
-    /// Ends the session politely.
+    /// Sends `QUIT` and waits for the answer, however long it takes; the
+    /// caller sets the limit.
     pub async fn quit(mut self) {
         let _ = self.ftp.quit().await;
     }
@@ -448,14 +469,14 @@ impl FtpTransfer {
             .map(|_| ())
             .map_err(remote)
     }
-}
 
-impl FtpTransfer {
     /// Entries of `dir` and whether every one of them says what it is
     /// (file, folder or link). Without that, a link to a folder can look
     /// like a folder, so recursive delete refuses to go on.
     pub async fn list_typed(&mut self, dir: &str) -> Result<(Vec<Entry>, bool), TransferError> {
         let dir = checked(dir)?;
+        // MLSD first. When the server does not know it, that is remembered
+        // and the connection uses LIST from then on.
         let mut parsed = None;
         if self.mlsd != Some(false) {
             match with_data_retry!(self.ftp.mlsd(Some(dir)).await) {
@@ -496,6 +517,7 @@ impl FileTransfer for FtpTransfer {
         let path = checked(path)?;
         match self.ftp.mlst(Some(path)).await {
             Ok(line) => {
+                // If the cleaned-up line does not parse, try the original.
                 let file = ListParser::parse_mlst(&normalize_mlsx(line.trim_start()).0)
                     .or_else(|_| ListParser::parse_mlst(&line))
                     .map_err(|_| TransferError::Remote(clean_server_text(&line)))?;
@@ -574,9 +596,7 @@ impl FileTransfer for FtpTransfer {
                 Ok(n)
             }
             Err(e) => {
-                // Closing the data connection and reading the one reply
-                // keeps the control channel in step; ABOR answers differ
-                // between servers (one or two replies).
+                // Same as in `read_into`.
                 let _ = stream.finish().await;
                 Err(e.into_transfer(false))
             }
@@ -643,6 +663,7 @@ mod unit {
 mod link_tests {
     use super::*;
 
+    /// Kind of the entry in `line`, and whether the line really said so.
     fn kind(line: &str, mlsx: bool) -> Option<(EntryKind, bool)> {
         parse_line(line, mlsx).map(|(e, typed)| (e.kind, typed))
     }

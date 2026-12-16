@@ -4,8 +4,10 @@
 use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::perms::{SETGID, SETUID, STICKY};
 use super::{Entry, EntryKind};
 
+/// The column the file list is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -38,7 +40,9 @@ pub fn sort(entries: &mut [Entry], key: SortKey, ascending: bool) {
     });
 }
 
-/// Case-insensitive, digits compared as numbers (`file2` before `file10`).
+/// Order of two file names: case-insensitive, digits compared as numbers
+/// (`file2` before `file10`). Names that are equal that way (`a1` and `A01`)
+/// fall back to a plain comparison, so the order never depends on the server.
 pub fn name_cmp(a: &str, b: &str) -> Ordering {
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -71,6 +75,7 @@ pub fn name_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Takes the run of digits at the front of `it`.
 fn take_number(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut s = String::new();
     while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
@@ -105,7 +110,7 @@ pub fn format_perms(kind: EntryKind, mode: u32) -> String {
         EntryKind::File => '-',
         EntryKind::Other => '?',
     });
-    let special = [(0o4000, 's', 'S'), (0o2000, 's', 'S'), (0o1000, 't', 'T')];
+    let special = [(SETUID, 's', 'S'), (SETGID, 's', 'S'), (STICKY, 't', 'T')];
     for (i, shift) in [6u32, 3, 0].into_iter().enumerate() {
         let bits = (mode >> shift) & 7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
@@ -122,14 +127,20 @@ pub fn format_perms(kind: EntryKind, mode: u32) -> String {
     s
 }
 
-/// `YYYY-MM-DD HH:MM` in local time (UTC where the local zone is unknown).
+const SECS_PER_DAY: i64 = 86_400;
+
+/// `YYYY-MM-DD HH:MM` (`DD.MM.YYYY HH:MM` in German) in local time, or UTC
+/// where the local zone is unknown.
 pub fn format_time(t: SystemTime) -> String {
     let secs = match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),
     };
     let local = secs + local_offset_secs(secs);
-    let (days, rem) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let (days, rem) = (
+        local.div_euclid(SECS_PER_DAY),
+        local.rem_euclid(SECS_PER_DAY),
+    );
     let (y, m, d) = civil_from_days(days);
     let (h, min) = (rem / 3600, rem % 3600 / 60);
     // German: 13.12.2026 22:29; otherwise ISO (unambiguous in English).
@@ -140,7 +151,11 @@ pub fn format_time(t: SystemTime) -> String {
     }
 }
 
-/// Date of a day count since 1970-01-01 (Howard Hinnant's algorithm).
+/// Date (year, month, day) of a day count since 1970-01-01, with Howard
+/// Hinnant's `civil_from_days` algorithm. It counts in eras of 400 years
+/// (146,097 days, after which the calendar repeats) and lets the year start in
+/// March, so the leap day is the last day of the year. 719,468 is the number
+/// of days from 0000-03-01 to 1970-01-01.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -153,15 +168,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Offset of local time from UTC at `secs` (with daylight saving time).
+/// Seconds between 1601-01-01, where Windows `FILETIME` starts, and the
+/// Unix epoch, and the number of its 100 ns ticks in a second.
+#[cfg(windows)]
+const FILETIME_UNIX_OFFSET: i64 = 11_644_473_600;
+#[cfg(windows)]
+const FILETIME_TICKS_PER_SEC: i64 = 10_000_000;
+
+/// Offset of local time from UTC in seconds, at the moment `secs` (Unix
+/// time), so daylight saving time is right for old files too. 0 if the time
+/// is out of range or Windows cannot convert it.
 #[cfg(windows)]
 fn local_offset_secs(secs: i64) -> i64 {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    // FILETIME: 100 ns ticks since 1601-01-01.
     let Some(ticks) = secs
-        .checked_add(11_644_473_600)
-        .and_then(|s| s.checked_mul(10_000_000))
+        .checked_add(FILETIME_UNIX_OFFSET)
+        .and_then(|s| s.checked_mul(FILETIME_TICKS_PER_SEC))
         .and_then(|t| u64::try_from(t).ok())
     else {
         return 0;
@@ -190,6 +213,7 @@ fn local_offset_secs(secs: i64) -> i64 {
     if !ok {
         return 0;
     }
+    // Windows gives both as calendar dates; the offset is their difference.
     let minutes = |t: &SYSTEMTIME| {
         days_from_civil(i64::from(t.wYear), u32::from(t.wMonth), u32::from(t.wDay)) * 1440
             + i64::from(t.wHour) * 60
@@ -203,6 +227,7 @@ fn local_offset_secs(_secs: i64) -> i64 {
     0
 }
 
+/// The reverse of [`civil_from_days`].
 #[cfg(windows)]
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };

@@ -1,11 +1,16 @@
 //! Path rules for file transfer. Every name a server sends is untrusted: it
 //! must not climb out of the local folder it is downloaded into, alias a
 //! Windows device, or smuggle a second FTP command into the control channel.
+//!
+//! Local paths are Windows paths (`Path`), remote ones plain strings with `/`.
+//! [`safe_local_name`] guards the way from the server to the disk,
+//! [`remote_path_ok`] and [`remote_join`] the way back.
 
 use std::path::{Path, PathBuf};
 
-/// Longest local file name accepted (NTFS limit in UTF-16 units; counted in
-/// chars here, which is never more).
+/// Longest local file name accepted, in characters. NTFS allows 255 UTF-16
+/// units; a name with emojis can have more units than characters and is then
+/// refused by Windows itself when the file is created.
 const MAX_NAME: usize = 255;
 
 /// `name` (one path segment from the server) as a file name that is safe to
@@ -62,10 +67,17 @@ pub fn remote_path_ok(path: &str) -> bool {
     !path.is_empty() && !path.contains(['\r', '\n', '\0'])
 }
 
+/// Whether `name` names one entry directly inside a remote folder: not
+/// empty, not `.` or `..`, and without a `/`. Listings drop every other
+/// name, so a server cannot make the panel act outside the listed folder.
+pub fn is_segment(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
 /// `dir` + `/` + `name` for the server, or `None` if `name` is not a single
-/// segment (contains `/`, is `.` or `..`, empty) or has CR/LF/NUL.
+/// segment (see [`is_segment`]) or the result has CR, LF or NUL.
 pub fn remote_join(dir: &str, name: &str) -> Option<String> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+    if !is_segment(name) {
         return None;
     }
     let joined = if dir.is_empty() {
@@ -105,6 +117,7 @@ pub fn resolve_remote(cwd: &str, home: &str, input: &str) -> Option<String> {
     } else {
         format!("{cwd}/{input}")
     };
+    // Fold the path segment by segment; `..` at the top has nothing to remove.
     let mut parts: Vec<&str> = Vec::new();
     for seg in base.split('/') {
         match seg {

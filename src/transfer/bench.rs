@@ -26,10 +26,12 @@ use crate::credentials::Resolved;
 use crate::model::{Connection, Login, PinMode};
 use crate::ssh::session::{ConnectOptions, SessionEvent, connect};
 
+/// An environment variable; an empty one counts as not set.
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// Throughput in MiB/s.
 fn mbps(bytes: u64, took: Duration) -> f64 {
     bytes as f64 / took.as_secs_f64() / (1024.0 * 1024.0)
 }

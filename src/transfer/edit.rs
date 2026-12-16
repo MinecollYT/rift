@@ -9,6 +9,10 @@
 //!
 //! Nothing downloaded is executed: only plain text types are handed to the
 //! shell's default app, everything else opens in Notepad (see [`is_inert`]).
+//!
+//! The file panel (`ui::files`) drives this: it polls the local copy every
+//! [`POLL`], asks its [`SaveWatch`] whether a save is complete, and compares
+//! [`RemoteStamp`]s before it overwrites the file on the server.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,6 +27,10 @@ const ROOT_NAME: &str = "Rift-edit";
 
 /// Longest temp file name (the folder path above it is long too).
 const MAX_TEMP_NAME: usize = 120;
+
+/// Longest extension (with its dot, in bytes) that survives cutting a name.
+/// Anything longer is hardly a file type.
+const MAX_KEPT_EXT: usize = 16;
 
 /// Wait after the last local change before uploading.
 pub const DEBOUNCE: Duration = Duration::from_millis(1000);
@@ -52,7 +60,7 @@ pub fn temp_name(name: &str) -> String {
     }
     if s.chars().count() > MAX_TEMP_NAME {
         let ext: String = match s.rfind('.') {
-            Some(i) if s.len() - i <= 16 && i > 0 => s[i..].to_string(),
+            Some(i) if s.len() - i <= MAX_KEPT_EXT && i > 0 => s[i..].to_string(),
             _ => String::new(),
         };
         let keep = MAX_TEMP_NAME - ext.chars().count();
@@ -160,6 +168,7 @@ pub struct RemoteStamp {
 }
 
 impl RemoteStamp {
+    /// The stamp of an entry from `stat` or a listing.
     pub fn of(e: &Entry) -> Self {
         Self {
             size: e.size,
@@ -194,6 +203,7 @@ pub struct LocalStamp {
 }
 
 impl LocalStamp {
+    /// Looks at the file now. Fails while an editor has it deleted or renamed.
     pub fn read(path: &Path) -> io::Result<Self> {
         let m = std::fs::metadata(path)?;
         Ok(Self {
@@ -215,6 +225,7 @@ pub struct SaveWatch {
 }
 
 impl SaveWatch {
+    /// Starts watching a copy that is equal to the file on the server.
     pub fn new(synced: LocalStamp, now: Instant) -> Self {
         Self {
             synced,
@@ -253,6 +264,8 @@ pub fn process_root() -> io::Result<PathBuf> {
     sweep_stale(&base);
     let dir = base.join(format!("{}-{}", std::process::id(), random_hex()));
     std::fs::create_dir(&dir)?;
+    // Two threads may get here at once. The first folder wins; the other one
+    // stays empty and goes with `remove_process_root`.
     Ok(ROOT.get_or_init(|| dir).clone())
 }
 
@@ -285,7 +298,9 @@ pub fn local_copy_path(session: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// Marks a downloaded file as coming from the internet (Mark of the Web),
-/// so Windows warns before anything runs it. Best effort.
+/// so Windows warns before anything runs it. Best effort: the mark is an NTFS
+/// stream next to the content, which other file systems do not have. Zone 3 is
+/// "Internet".
 pub fn mark_of_the_web(path: &Path) {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
@@ -320,13 +335,16 @@ pub fn launch(path: &Path, editor: &str) -> io::Result<Launch> {
     Ok(Launch::DefaultApp)
 }
 
+/// 16 random hex digits for a folder name nobody can guess beforehand.
 fn random_hex() -> String {
     let mut b = [0u8; 8];
     rand::fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Removes `<pid>-*` folders in `base` whose process is not running.
+/// Removes `<pid>-*` folders in `base` whose process is not running: left
+/// over when Rift crashed or the PC was switched off. Windows reuses process
+/// ids, so a folder may survive until a later start.
 fn sweep_stale(base: &Path) {
     let Ok(dir) = std::fs::read_dir(base) else {
         return;
@@ -342,6 +360,8 @@ fn sweep_stale(base: &Path) {
     }
 }
 
+/// Whether a process with this id runs. One that cannot be opened counts as
+/// gone.
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
@@ -361,6 +381,7 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Elsewhere nothing is swept.
 #[cfg(not(windows))]
 fn process_alive(_pid: u32) -> bool {
     true
