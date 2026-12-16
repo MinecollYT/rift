@@ -6,7 +6,7 @@
 //! Everything here is untrusted output from the server: the payload is
 //! capped, the path must be absolute and free of CR, LF and NUL.
 
-use super::{BEL, CAN, ESC, SUB};
+use super::{BEL, CAN, ESC, SUB, hex_byte};
 
 /// Longest OSC payload looked at; longer ones are dropped.
 const MAX_PAYLOAD: usize = 4096;
@@ -139,9 +139,7 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = bytes.get(i + 1..i + 3)?;
-            let v = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-            out.push(v);
+            out.push(hex_byte(bytes.get(i + 1..i + 3)?)?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -209,6 +207,10 @@ mod tests {
             b"\x1b]7;file://h/a%0d\x07",
             b"\x1b]7;file://h\x07",
             b"\x1b]7;file://h/%zz\x07",
+            b"\x1b]7;file://h/%+1\x07",
+            b"\x1b]7;file://h/%-0\x07",
+            b"\x1b]7;file://h/100%\x07",
+            b"\x1b]7;file://h/%4\x07",
             b"\x1b]7;file://h/%ff%fe\x07",
             b"\x1b]7;file://h h/x\x07",
             b"\x1b]7;file://h/x\x18\x07",

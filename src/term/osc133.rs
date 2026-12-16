@@ -12,7 +12,7 @@
 //! Everything here is untrusted server output: the payload is capped and the
 //! command text loses its control characters.
 
-use super::{BEL, CAN, ESC, SUB};
+use super::{BEL, CAN, ESC, SUB, hex_byte};
 
 /// Longest OSC payload looked at; longer ones are dropped. Room for a long
 /// command line in `633;E`.
@@ -188,11 +188,7 @@ pub fn decode_command(s: &str) -> String {
                     continue;
                 }
                 Some(b'x') => {
-                    if let Some(v) = b
-                        .get(i + 2..i + 4)
-                        .and_then(|h| std::str::from_utf8(h).ok())
-                        .and_then(|h| u8::from_str_radix(h, 16).ok())
-                    {
+                    if let Some(v) = b.get(i + 2..i + 4).and_then(hex_byte) {
                         out.push(v);
                         i += 4;
                         continue;
@@ -298,6 +294,7 @@ mod tests {
         assert_eq!(decode_command(r"echo\x0ahi"), "echo\nhi");
         assert_eq!(decode_command(r"x\x1b[2Jy\x07"), "x[2Jy");
         assert_eq!(decode_command(r"bad\xZZ"), r"bad\xZZ");
+        assert_eq!(decode_command(r"a\x+1\x-0\x4"), r"a\x+1\x-0\x4");
         assert_eq!(
             parse(b"633;P;RiftReady=5.2.15,,"),
             Some(Mark::Property("RiftReady".into(), "5.2.15,,".into()))

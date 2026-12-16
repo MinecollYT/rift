@@ -34,3 +34,11 @@ const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
 /// Begins every sequence, and the terminator `ESC \`.
 const ESC: u8 = 0x1b;
+
+/// The byte that exactly two hex digits stand for. `from_str_radix` would also
+/// take a sign (`+1`).
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let &[hi, lo] = digits else { return None };
+    let value = |d: u8| char::from(d).to_digit(16);
+    u8::try_from(value(hi)? << 4 | value(lo)?).ok()
+}
