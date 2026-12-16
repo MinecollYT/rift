@@ -2,26 +2,30 @@
 //! imported) or agent; after a refused key or agent, password as fallback
 //! if the server allows it.
 //!
+//! [`authenticate`] is the only entry point. The session calls it once per
+//! hop, after the host key was checked. What the key or agent attempt saw is
+//! collected in an [`AuthFallback`], so the password prompt (or the final
+//! error) can say why it came to that.
+//!
 //! Secrets come from `secrets` or from the user via `SessionEvent` prompts
 //! and are kept in `Zeroizing` buffers. Nothing here is logged.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use russh::MethodKind;
 use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, PrivateKeyWithHashAlg, decode_secret_key};
+use russh::{MethodKind, MethodSet};
 use rust_i18n::t;
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::error::{ConnectError, ErrorKind};
 use super::session::{ConnectOptions, SessionEvent};
 use super::{agent, key_cache};
-use uuid::Uuid;
-
 use crate::credentials::Resolved;
 use crate::hello;
 use crate::model::{Auth, KeySource};
@@ -29,6 +33,11 @@ use crate::secrets::{self, SecretKind};
 
 /// How often the user may retype a password or passphrase.
 const PROMPT_ATTEMPTS: usize = 3;
+
+/// Rounds of one keyboard-interactive login. One is the password prompt; PAM
+/// may send empty info requests around it. The limit ends the attempt with a
+/// server that never stops asking.
+const KBD_ROUNDS: usize = 4;
 
 /// What a key or agent login tried before falling back to the password.
 /// Plain data for the user (prompt and close message): never a private key
@@ -45,6 +54,7 @@ pub struct AuthFallback {
     pub rsa_hash: Option<String>,
     /// Methods the server still accepts, as it named them.
     pub remaining: Vec<String>,
+    /// The server accepted the key but wants a second method on top.
     pub partial_success: bool,
 }
 
@@ -56,6 +66,7 @@ pub enum Tried {
     Agent(AgentOutcome),
 }
 
+/// How far an agent login got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentOutcome {
     /// Neither the OpenSSH agent nor Pageant answered.
@@ -69,6 +80,8 @@ pub enum AgentOutcome {
 }
 
 impl AuthFallback {
+    /// The state before the first attempt; `record` and `offering` fill in
+    /// the rest.
     fn new(user: &str, host: &str, tried: Tried) -> Self {
         Self {
             user: user.to_string(),
@@ -136,12 +149,10 @@ impl AuthFallback {
             t!("ssh.detail.remaining"),
             methods_text(&self.remaining),
         ));
-        let partial = if self.partial_success {
-            t!("ssh.detail.yes")
-        } else {
-            t!("ssh.detail.no")
-        };
-        out.push(pair(t!("ssh.fallback.label_partial"), partial.to_string()));
+        out.push(pair(
+            t!("ssh.fallback.label_partial"),
+            yes_no(self.partial_success),
+        ));
         out
     }
 
@@ -177,10 +188,7 @@ impl AuthFallback {
             partial_success,
         } = r
         {
-            self.remaining = remaining_methods
-                .iter()
-                .map(|m| <&str>::from(m).to_string())
-                .collect();
+            self.remaining = method_names(remaining_methods);
             self.partial_success = *partial_success;
         }
     }
@@ -200,6 +208,14 @@ impl AuthFallback {
     }
 }
 
+/// The protocol names of `methods` (`publickey`, `password`, ...).
+fn method_names(methods: &MethodSet) -> Vec<String> {
+    methods
+        .iter()
+        .map(|m| <&str>::from(m).to_string())
+        .collect()
+}
+
 /// Methods as the server named them, or "nothing".
 fn methods_text(methods: &[String]) -> String {
     if methods.is_empty() {
@@ -209,6 +225,7 @@ fn methods_text(methods: &[String]) -> String {
     }
 }
 
+/// "yes" or "no" in the UI language, for the error details.
 fn yes_no(b: bool) -> String {
     if b {
         t!("ssh.detail.yes")
@@ -220,6 +237,11 @@ fn yes_no(b: bool) -> String {
 
 /// Logs in with the resolved login. An empty user name is asked first.
 /// `host` (`host:port`) only goes into the error details.
+///
+/// A password login only tries passwords. A key or agent login tries its keys
+/// first and then falls back to asking for the password, but only when the
+/// server still accepts one. `Ok` means logged in; every error is final for
+/// this hop, the caller then disconnects.
 pub(super) async fn authenticate<H: Handler>(
     h: &mut Handle<H>,
     login: &Resolved,
@@ -241,7 +263,8 @@ pub(super) async fn authenticate<H: Handler>(
         }
         Auth::Agent => {
             let mut why = AuthFallback::new(&user, host, Tried::Agent(AgentOutcome::NotRunning));
-            let r = agent_auth(h, &user, login.login.public_key.as_deref(), &mut why).await?;
+            let public_key = login.login.public_key.as_deref();
+            let r = agent_auth(h, &user, public_key, &mut why).await?;
             (r, why)
         }
         Auth::Key { source, .. } => {
@@ -251,27 +274,24 @@ pub(super) async fn authenticate<H: Handler>(
             };
             let mut why = AuthFallback::new(&user, host, tried);
             let r = key_auth(h, &user, owner, source, opts, events, &mut why).await?;
-            (r, why)
+            (Some(r), why)
         }
     };
     // Nothing could be offered (no agent or no matching key): ask the
     // server what it takes, so a key-only server is not asked a password.
-    let tried = match tried {
-        Some(r) => Some(r),
-        None => Some(
-            h.authenticate_none(&user)
-                .await
-                .map_err(|e| ConnectError::lost(&e))?,
-        ),
+    let result = match tried {
+        Some(r) => r,
+        None => h
+            .authenticate_none(&user)
+            .await
+            .map_err(|e| ConnectError::lost(&e))?,
     };
-    if let Some(r) = &tried {
-        why.record(r);
-    }
-    match tried {
-        Some(AuthResult::Success) => return Ok(()),
-        Some(AuthResult::Failure {
+    why.record(&result);
+    match result {
+        AuthResult::Success => return Ok(()),
+        AuthResult::Failure {
             remaining_methods, ..
-        }) if !remaining_methods.contains(&MethodKind::Password)
+        } if !remaining_methods.contains(&MethodKind::Password)
             && !remaining_methods.contains(&MethodKind::KeyboardInteractive) =>
         {
             return Err(why.to_error());
@@ -282,25 +302,26 @@ pub(super) async fn authenticate<H: Handler>(
     password_auth(h, &user, host, owner, false, Some(why), events).await
 }
 
-/// `Ok(None)`: the key could not be tried.
-async fn key_auth<H: Handler>(
-    h: &mut Handle<H>,
-    user: &str,
-    owner: Uuid,
+/// Reads the private key of the login: the key file, or the key imported
+/// into Credential Manager under `owner`. Returns the key text (possibly
+/// encrypted) and the name of its source for the error details. A key that
+/// cannot be read ends the login; there is no fallback to the password.
+async fn read_key(
     source: &KeySource,
-    opts: &ConnectOptions,
-    events: &mpsc::Sender<SessionEvent>,
-    why: &mut AuthFallback,
-) -> Result<Option<AuthResult>, ConnectError> {
+    owner: Uuid,
+    allow_network_paths: bool,
+) -> Result<(Zeroizing<String>, String), ConnectError> {
     let label = t!("ssh.detail.key_file").to_string();
-    let (text, source_text) = match source {
+    match source {
         KeySource::File { path } => {
             let shown = path.display().to_string();
-            if !opts.allow_network_key_paths && crate::platform::netpath::reaches_network(path) {
+            // Opening a file on another computer sends the user's NTLM
+            // credentials there, so it has to be allowed explicitly.
+            if !allow_network_paths && crate::platform::netpath::reaches_network(path) {
                 return Err(
                     ConnectError::new(ErrorKind::KeyFile, t!("ssh.err.key_network"))
                         .hint(t!("ssh.hint.key_network"))
-                        .detail(label.clone(), &shown),
+                        .detail(label, &shown),
                 );
             }
             let text = std::fs::read_to_string(path).map_err(|e| {
@@ -314,7 +335,7 @@ async fn key_auth<H: Handler>(
                     .detail(label.clone(), &shown)
                     .detail(t!("ssh.detail.error"), &e)
             })?;
-            (Zeroizing::new(text), shown)
+            Ok((Zeroizing::new(text), shown))
         }
         KeySource::Imported => {
             let shown = t!("ssh.fallback.method_imported").to_string();
@@ -331,9 +352,25 @@ async fn key_auth<H: Handler>(
                     .hint(t!("ssh.hint.key_missing"))
                     .detail(label.clone(), &shown)
             })?;
-            (text, shown)
+            Ok((text, shown))
         }
-    };
+    }
+}
+
+/// Offers the private key of the login to the server. `why` collects what was
+/// offered. `Err` only when the key could not be used at all (unreadable,
+/// passphrase prompt cancelled) or the connection broke; a refusal by the
+/// server is an `AuthResult::Failure`.
+async fn key_auth<H: Handler>(
+    h: &mut Handle<H>,
+    user: &str,
+    owner: Uuid,
+    source: &KeySource,
+    opts: &ConnectOptions,
+    events: &mpsc::Sender<SessionEvent>,
+    why: &mut AuthFallback,
+) -> Result<AuthResult, ConnectError> {
+    let (text, source_text) = read_key(source, owner, opts.allow_network_key_paths).await?;
     let key = load_key(
         &text,
         &source_text,
@@ -358,10 +395,9 @@ async fn key_auth<H: Handler>(
         return h
             .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash))
             .await
-            .map(Some)
             .map_err(|e| ConnectError::lost(&e));
     }
-    Ok(Some(r))
+    Ok(r)
 }
 
 /// A plain refusal (not a partial success that wants a second factor).
@@ -380,6 +416,9 @@ fn refused(r: &AuthResult) -> bool {
 /// an unlocked encrypted key is kept in `key_cache` for later connects;
 /// without it, any cached copy of this identity is dropped.
 /// `source`: path or "imported key", for the error details.
+///
+/// Order: no passphrase, the cache, the saved passphrase, then up to
+/// [`PROMPT_ATTEMPTS`] prompts.
 async fn load_key(
     text: &str,
     source: &str,
@@ -387,6 +426,8 @@ async fn load_key(
     remember: bool,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<Arc<PrivateKey>, ConnectError> {
+    // The same text always has to give the same cache entry, so line ends and
+    // surrounding blank lines are evened out first.
     let text = Arc::new(Zeroizing::new(text.trim().replace("\r\n", "\n")));
     match decode(text.clone(), None).await {
         Ok(k) => return Ok(Arc::new(k)),
@@ -417,6 +458,7 @@ async fn load_key(
         }
         k
     };
+    // A saved passphrase that no longer fits is not an error: ask instead.
     let mut stored_tried = false;
     if !hello_refused && let Ok(Some(stored)) = saved_secret(owner, SecretKind::Passphrase).await {
         stored_tried = true;
@@ -504,6 +546,13 @@ async fn decode(
     .unwrap_or(Err(KeyError::CouldNotReadKey))
 }
 
+/// Offers the agent's keys to the server until one is accepted: all keys of
+/// every running agent, or only `public_key` (an OpenSSH public key line) when
+/// the login names one. `why` follows how far it got.
+///
+/// `Ok(None)`: nothing was refused by the server, because no agent runs, none
+/// has a matching key or every signature was declined. `Ok(Some(_))`: success,
+/// or the server's last refusal.
 async fn agent_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
@@ -524,6 +573,8 @@ async fn agent_auth<H: Handler>(
         for candidate in agent::candidates(available, wanted.as_ref()) {
             let is_rsa = candidate.is_rsa();
             let tried = rsa.first(is_rsa);
+            // Holds until the server refuses a key; from then on that is the
+            // better explanation.
             if last.is_none() {
                 why.tried = Tried::Agent(AgentOutcome::Declined);
             }
@@ -579,6 +630,10 @@ struct PwState {
     remaining: Vec<String>,
 }
 
+/// Logs in with a password: first the saved one (only if `saved`, i.e. the
+/// login says there is one), then up to [`PROMPT_ATTEMPTS`] typed ones.
+/// `reason`: why a key or agent login ended up here, shown with the prompt and
+/// added to the error details.
 async fn password_auth<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
@@ -596,6 +651,8 @@ async fn password_auth<H: Handler>(
             return Ok(());
         }
     }
+    // Built on a throwaway error to reuse its ordering rules (`context`,
+    // `set`); only the detail list is taken from it.
     let details = |attempts: usize, st: &PwState| {
         let mut e = ConnectError::new(ErrorKind::AuthFailed, "");
         if let Some(why) = &reason {
@@ -644,6 +701,7 @@ async fn password_auth<H: Handler>(
 /// it does not take it but offers keyboard-interactive (sshd with
 /// `PasswordAuthentication no`, FreeBSD's default and many PAM setups);
 /// from then on (`st.kbd`) the password answers the keyboard-interactive prompt.
+/// `Ok(false)`: the server refused the password.
 async fn try_password<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
@@ -660,10 +718,7 @@ async fn try_password<H: Handler>(
             AuthResult::Failure {
                 remaining_methods, ..
             } => {
-                st.remaining = remaining_methods
-                    .iter()
-                    .map(|m| <&str>::from(m).to_string())
-                    .collect();
+                st.remaining = method_names(&remaining_methods);
                 if remaining_methods.contains(&MethodKind::Password)
                     || !remaining_methods.contains(&MethodKind::KeyboardInteractive)
                 {
@@ -677,7 +732,9 @@ async fn try_password<H: Handler>(
 }
 
 /// Keyboard-interactive login answering password prompts with `pw`.
-/// Other prompts (echoed ones such as one-time codes) are not supported.
+/// Other prompts (echoed ones such as one-time codes) are not supported and
+/// end the login, so the password is never sent as the answer to another
+/// question the server marks as visible.
 async fn keyboard_interactive<H: Handler>(
     h: &mut Handle<H>,
     user: &str,
@@ -688,17 +745,13 @@ async fn keyboard_interactive<H: Handler>(
         .authenticate_keyboard_interactive_start(user, None::<String>)
         .await
         .map_err(|e| ConnectError::lost(&e))?;
-    // PAM may send an empty info request around the password prompt.
-    for _ in 0..4 {
+    for _ in 0..KBD_ROUNDS {
         r = match r {
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
             KeyboardInteractiveAuthResponse::Failure {
                 remaining_methods, ..
             } => {
-                st.remaining = remaining_methods
-                    .iter()
-                    .map(|m| <&str>::from(m).to_string())
-                    .collect();
+                st.remaining = method_names(&remaining_methods);
                 return Ok(false);
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
@@ -749,7 +802,9 @@ fn hello_denied(denied: &hello::Denied) -> ConnectError {
     ConnectError::new(kind, denied.to_string()).hint(t!("hello.hint"))
 }
 
-/// Sends a prompt and waits for the answer. `None` or a dropped reply cancels.
+/// Sends a prompt to the UI and waits for the answer, without a time limit.
+/// `make` wraps the reply channel into the event. A `None` answer, a dropped
+/// reply or a closed tab cancels the login.
 async fn ask(
     events: &mpsc::Sender<SessionEvent>,
     make: impl FnOnce(oneshot::Sender<Option<Zeroizing<String>>>) -> SessionEvent,
