@@ -162,6 +162,87 @@ async fn docker_shell_snippets_report_commands() {
     }
 }
 
+/// Folder names that need encoding in OSC 7. The last one would end the
+/// sequence early and set the window title.
+const FOLDERS: [&str; 6] = [
+    "100%",
+    "a%20b",
+    "%+1%zz",
+    "ü x",
+    "a;b&c\\d'e\"f$g",
+    "x\x1b]0;title\x07\x18\x1ay",
+];
+
+/// Types `cd` to `path` in bash, zsh or fish. The name goes through the octal
+/// escapes of `printf`, so no line editor or quoting rule sees it.
+fn cd_line(path: &str) -> String {
+    use std::fmt::Write as _;
+    let octal = path.bytes().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "\\{b:03o}");
+        out
+    });
+    format!("cd \"$(printf '{octal}')\"\r")
+}
+
+impl Shell {
+    /// Goes to each of [`FOLDERS`] and checks that Rift hears the same name.
+    async fn follows_folders(&mut self, what: &str) {
+        let base = unique("/tmp/cwd");
+        for folder in FOLDERS {
+            let path = format!("{base}/{folder}");
+            let quoted = path.replace('\'', r"'\''");
+            self.live.run(&format!("mkdir -p '{quoted}'")).await;
+            self.key(cd_line(&path).as_bytes());
+            self.until(&format!("{what}: {folder:?}"), |s| {
+                let cwd = s.term.cwd_signal();
+                let cwd = cwd.lock().unwrap();
+                cwd.as_ref().is_some_and(|c| c.path == path)
+            })
+            .await;
+        }
+    }
+}
+
+/// The folder arrives as it is, whatever is in its name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_snippets_report_the_folder() {
+    let env = env();
+    for user in ["bash", "zsh", "fish"] {
+        let mut s = Shell::login(user, &env).await;
+        s.until("the setup", |s| !s.setup.active()).await;
+        assert!(s.term.integrated(), "{user}");
+        s.follows_folders(user).await;
+        s.live.close().await;
+    }
+}
+
+/// The same for the lines of the help dialog, read from an rc file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_help_lines_report_the_folder() {
+    let env = env();
+    for (shell, _, code) in crate::ui::files::SHELL_SNIPPETS {
+        let dir = unique("/tmp/rc");
+        let (rc, start) = match *shell {
+            "bash" => ("bashrc", format!("bash --rcfile {dir}/bashrc")),
+            "zsh" => (".zshrc", format!("ZDOTDIR={dir} zsh")),
+            _ => ("fish/config.fish", format!("XDG_CONFIG_HOME={dir} fish")),
+        };
+        // `dash` gets no setup from Rift, so only the line reports here.
+        let mut s = Shell::login("dash", &env).await;
+        let write = format!("mkdir -p {dir}/fish && cat > {dir}/{rc}");
+        let out = sh_as("shells", "dash", &write, code.as_bytes());
+        assert!(out.ok, "{out:?}");
+        s.key(format!("{start}\r").as_bytes());
+        s.until(shell, |s| s.term.cwd_signal().lock().unwrap().is_some())
+            .await;
+        s.follows_folders(shell).await;
+        assert!(!s.term.integrated(), "{shell}");
+        s.live.close().await;
+    }
+}
+
 /// A shell without a snippet: no setup, the typed line runs at once.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker: scripts/docker-tests.ps1"]

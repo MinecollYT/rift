@@ -227,6 +227,14 @@ mod tests {
     fn uri_parsing() {
         assert_eq!(parse_uri("FILE://x/%C3%A4"), cwd("x", "/ä"));
         assert_eq!(parse_uri("file://x/a/../b"), cwd("x", "/a/../b"));
+        // Rift's bash and zsh snippets encode `%` and leave the rest, other
+        // shells encode everything.
+        for uri in [
+            "file://x/100%25/a%2520b/ü x",
+            "file://x/100%25/a%2520b/%C3%BC%20x",
+        ] {
+            assert_eq!(parse_uri(uri), cwd("x", "/100%/a%20b/ü x"));
+        }
         assert_eq!(parse_uri("file:/x"), None);
         assert_eq!(parse_uri(""), None);
     }

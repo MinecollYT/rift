@@ -3095,22 +3095,23 @@ fn three_way(
 }
 
 /// Snippets that make a shell report its folder (OSC 7), for the user to
-/// add to their rc file themselves. Rift never changes remote files.
-const SHELL_SNIPPETS: &[(&str, &str, &str)] = &[
+/// add to their rc file themselves. Rift never changes remote files. The
+/// folder is encoded as in `crate::shell_integration`.
+pub(crate) const SHELL_SNIPPETS: &[(&str, &str, &str)] = &[
     (
         "bash",
         "~/.bashrc",
-        r#"PROMPT_COMMAND='printf "\033]7;file://%s%s\033\\" "$HOSTNAME" "$PWD"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}""#,
+        r#"_rift_osc7() { local d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\033]7;file://%s%s\033\\' "$HOSTNAME" "$d"; }; PROMPT_COMMAND="_rift_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}""#,
     ),
     (
         "zsh",
         "~/.zshrc",
-        r#"autoload -Uz add-zsh-hook; _rift_osc7() { printf '\e]7;file://%s%s\e\\' "$HOST" "$PWD" }; add-zsh-hook precmd _rift_osc7"#,
+        r#"autoload -Uz add-zsh-hook; _rift_osc7() { local d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\e]7;file://%s%s\e\\' "$HOST" "$d"; }; add-zsh-hook precmd _rift_osc7"#,
     ),
     (
         "fish",
         "~/.config/fish/config.fish",
-        r#"function __rift_osc7 --on-event fish_prompt; printf '\e]7;file://%s%s\e\\' (hostname) "$PWD"; end"#,
+        r#"function __rift_osc7 --on-event fish_prompt; printf '\e]7;file://%s%s\e\\' "$hostname" (string escape --style=url -- "$PWD"); end"#,
     ),
 ];
 

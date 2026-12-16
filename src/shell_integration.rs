@@ -225,6 +225,11 @@ pub fn new_nonce() -> String {
 // - A and B go around the prompt, C is sent when a command was entered and D
 //   with the exit code when it ended. OSC 7 reports the folder, and
 //   `633;P;RiftNonce` shows that the next prompt comes from this snippet.
+// - The folder goes into a URI, so its `%` is sent as `%25`. ESC, BEL, CAN and
+//   SUB are encoded too: in a folder name they would end the sequence early and
+//   the rest of the name would act on the terminal. bash and zsh replace just
+//   these (other bytes are fine as they are), fish has a URL escape built in.
+//   No program is started for it, this runs at every prompt.
 // - The exit code is saved first and handed on, so the user's own prompt still
 //   shows the code of the command.
 // - They are typed as one line (`Shell::inject_line`), and a terminal in line
@@ -235,7 +240,7 @@ pub fn new_nonce() -> String {
 /// it anew. The command line is not reported, Rift reads it from the screen.
 const BASH: &str = r#"if [ -z "${__rift_si-}" ]; then
 __rift_si=1;
-__rift_prompt() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$PWD" "${__rift_nonce-}"; return $s; };
+__rift_prompt() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$d" "${__rift_nonce-}"; return $s; };
 __rift_ps1() { local s=$?; case "$PS1" in *'133;B'*) ;; *) PS1='\[\033]133;A\007\]'"$PS1"'\[\033]133;B\007\]';; esac; return $s; };
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND=(__rift_prompt "${PROMPT_COMMAND[@]}" __rift_ps1); else PROMPT_COMMAND=$'__rift_prompt\n'"${PROMPT_COMMAND-}"$'\n__rift_ps1'; fi;
 PS0="${PS0-}"'\033]133;C\007';
@@ -247,7 +252,7 @@ fi"#;
 const ZSH: &str = r#"if [[ -z "${__rift_si-}" ]]; then
 __rift_si=1;
 __rift_esc() { local s="${1//\\/\\\\}"; s="${s//;/\\x3b}"; s="${s//$'\n'/\\x0a}"; s="${s//$'\e'/\\x1b}"; s="${s//$'\a'/\\x07}"; print -rn -- "$s"; };
-__rift_precmd() { local s=$?; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$HOST" "$PWD" "${__rift_nonce-}"; return $s; };
+__rift_precmd() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$HOST" "$d" "${__rift_nonce-}"; return $s; };
 __rift_ps1() { [[ "$PS1" == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"$'%{\e]133;B\a%}'; };
 __rift_preexec() { __rift_run=1; printf '\033]633;E;%s;%s\007\033]133;C\007' "$(__rift_esc "$1")" "${__rift_nonce-}"; };
 precmd_functions=(__rift_precmd ${precmd_functions[@]} __rift_ps1);
@@ -262,7 +267,7 @@ function __rift_st; return $argv[1]; end
 function __rift_postexec --on-event fish_postexec; printf '\e]133;D;%s\a' $status; end
 function __rift_preexec --on-event fish_preexec; set -l c (string replace -a -- '\\' '\\\\' $argv[1] | string replace -a -- ';' '\\x3b' | string replace -a -- \e '\\x1b' | string replace -a -- \a '\\x07'); printf '\e]633;E;%s;%s\a\e]133;C\a' (string join '\\x0a' $c) "$__rift_nonce"; end
 functions -q fish_prompt; and functions -c fish_prompt __rift_orig_prompt
-function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]633;P;RiftNonce=%s\a\e]133;A\a' $hostname $PWD "$__rift_nonce"; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
+function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]633;P;RiftNonce=%s\a\e]133;A\a' $hostname (string escape --style=url -- $PWD) "$__rift_nonce"; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
 end"#;
 
 /// PowerShell (5.1 and 7): wraps `prompt` (D, A, B) and PSReadLine's
@@ -386,6 +391,11 @@ mod tests {
         // A prompt that already has marks is not wrapped again.
         assert!(BASH.contains("*'133;B'*) ;;"));
         assert!(ZSH.contains("[[ \"$PS1\" == *'133;B'* ]] ||"));
+        // The folder is never sent as it is (the Docker tests run the snippets).
+        for s in [BASH, ZSH] {
+            assert!(s.contains(r"d=${PWD//\%/%25};") && !s.contains("\"$PWD\""));
+        }
+        assert!(FISH.contains("(string escape --style=url -- $PWD)"));
         // Every snippet emits all four marks and the folder.
         for s in [BASH, ZSH, FISH] {
             for m in ["133;A", "133;B", "133;C", "133;D", "]7;file://"] {
