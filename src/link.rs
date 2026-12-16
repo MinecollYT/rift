@@ -1,45 +1,60 @@
-//! One strict parser for quick connect input (`user@host:port`),
-//! `sftp://` (a files-only connection) and `ssh://` links (`ssh://[user[;params]@]host[:port]`, RFC 3986 /
-//! draft-ietf-secsh-scp-sftp-ssh-uri). Link input is untrusted: anything
-//! unusual is rejected rather than guessed. The host only ever goes to the
-//! TCP connect, never to a shell.
+//! The parser for addresses the user types into quick connect and for `ssh://`
+//! links that come from outside.
+//!
+//! Accepted are `user@host:port` (user and port optional), `sftp://` addresses
+//! for a connection without a terminal, and `ssh://[user[;params]@]host[:port]`
+//! as in RFC 3986 and draft-ietf-secsh-scp-sftp-ssh-uri. Any web page can offer
+//! a link, so its content is not trusted: whatever looks unusual is rejected
+//! instead of guessed at, and the app asks before it connects. The host only
+//! ever goes to the TCP connect, never to a shell.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::model::{Connection, Identity, Profile, Settings};
 
-/// Longest accepted input (bytes).
+/// Longest accepted input in bytes. The single-instance pipe uses the same
+/// limit.
 pub const MAX_LEN: usize = 512;
+/// Longest accepted user name in characters.
 const MAX_USER: usize = 64;
+/// Longest host name DNS allows, in bytes.
 const MAX_HOST: usize = 253;
+/// Longest part of a host name between two dots, also from DNS.
 const MAX_LABEL: usize = 63;
 const SSH_SCHEME: &str = "ssh://";
 const SFTP_SCHEME: &str = "sftp://";
 
-/// Where to connect, as typed. `None` parts take the settings' defaults.
+/// Where to connect, as typed. Parts that were left out are `None` and take the
+/// defaults from the settings when connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSpec {
     pub user: Option<String>,
-    /// Without brackets for IPv6.
+    /// Host name in lower case, or an IP address. IPv6 is without brackets.
     pub host: String,
     pub port: Option<u16>,
     /// Typed as `sftp://`: a files-only SFTP connection, no terminal.
     pub sftp: bool,
 }
 
-/// Why an input was rejected.
+/// Why an input was rejected. [`Self::key`] gives the message for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
     Empty,
+    /// Longer than [`MAX_LEN`].
     TooLong,
-    /// Control character or whitespace inside.
+    /// Holds a control character or white space.
     BadChar,
-    /// `ssh://` with a query, fragment or path, or another scheme.
+    /// A scheme other than `ssh://` and `sftp://`, or a link with a path, query
+    /// or fragment.
     BadUrl,
-    /// `user:password@`: secrets never come from a link.
+    /// Written as `user:password@`. Rift never takes a secret out of an
+    /// address.
     Password,
+    /// See [`valid_user`].
     BadUser,
+    /// Neither a host name ([`valid_host`]) nor an IP address.
     BadHost,
+    /// Not a number from 1 to 65535.
     BadPort,
 }
 
@@ -59,13 +74,15 @@ impl ParseError {
     }
 }
 
-/// Whether `s` is meant as an `ssh://` link (scheme case-insensitive).
+/// Whether `s` is meant as an `ssh://` link, in any case. Only `ssh:` is
+/// compared, so a mistyped link such as `ssh:/host` gets the message about bad
+/// links and is not taken for a host named `ssh`.
 pub fn is_link(s: &str) -> bool {
     s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("ssh:"))
 }
 
-/// Parses quick connect input or an `ssh://` link. Surrounding whitespace
-/// is ignored.
+/// Parses what was typed into quick connect, or an `ssh://` link. White space
+/// around the input is ignored.
 pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
     if input.len() > MAX_LEN {
         return Err(ParseError::TooLong);
@@ -88,17 +105,19 @@ pub fn parse(input: &str) -> Result<HostSpec, ParseError> {
     }
 }
 
-/// Whether `s` starts with `sftp://` (case-insensitive). Quick connect
-/// only: Rift registers no `sftp://` handler.
+/// Whether `s` starts with `sftp://`, in any case. This only comes from quick
+/// connect, because Rift registers no handler for `sftp://` links.
 fn is_sftp(s: &str) -> bool {
     s.get(..SFTP_SCHEME.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(SFTP_SCHEME))
 }
 
-/// `ssh://[user[;params]@]host[:port][/]` (or `sftp://`); `scheme`: the
-/// length of the `scheme://` prefix already recognised.
+/// Parses `ssh://[user[;params]@]host[:port][/]`, or the same with `sftp://`.
+/// `scheme` is the length of the `scheme://` the caller recognized.
 fn parse_url(s: &str, scheme: usize) -> Result<HostSpec, ParseError> {
     let rest = s
+        // `is_link` only looked at `ssh:`, so check that `//` really follows.
+        // `get` also returns `None` inside of a multi-byte character.
         .get(..scheme)
         .filter(|p| p.ends_with("://"))
         .map(|_| &s[scheme..])
@@ -106,6 +125,7 @@ fn parse_url(s: &str, scheme: usize) -> Result<HostSpec, ParseError> {
     if rest.contains(['?', '#']) {
         return Err(ParseError::BadUrl);
     }
+    // A single slash at the end is common and harmless; any other path is not.
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if authority.contains('/') {
         return Err(ParseError::BadUrl);
@@ -123,19 +143,23 @@ fn parse_url(s: &str, scheme: usize) -> Result<HostSpec, ParseError> {
     finish(user, hostport)
 }
 
-/// `[user@]host[:port]`, `[v6]:port`, or a bare IPv6 address.
+/// Parses input without a scheme: `[user@]host[:port]`, where an IPv6 address
+/// needs brackets if a port follows.
 fn parse_plain(s: &str) -> Result<HostSpec, ParseError> {
     let (user, hostport) = split_user(s)?;
     finish(user.map(str::to_string), hostport)
 }
 
-/// Splits at the last `@` (a user name never holds one; a host never does).
+/// Splits off the part before the last `@`. Neither a user name nor a host may
+/// contain one, so a second `@` is an error.
 fn split_user(s: &str) -> Result<(Option<&str>, &str), ParseError> {
     match s.rsplit_once('@') {
         Some((user, host)) => {
             if user.contains('@') {
                 return Err(ParseError::BadUser);
             }
+            // Only before the parameters: `;fingerprint=SHA256:...` may hold a
+            // colon.
             if user.split(';').next().unwrap_or_default().contains(':') {
                 return Err(ParseError::Password);
             }
@@ -145,6 +169,8 @@ fn split_user(s: &str) -> Result<(Option<&str>, &str), ParseError> {
     }
 }
 
+/// The last step of both forms: checks the user, splits the host from the port
+/// and checks them too.
 fn finish(user: Option<String>, hostport: &str) -> Result<HostSpec, ParseError> {
     if let Some(u) = &user
         && !valid_user(u)
@@ -160,7 +186,8 @@ fn finish(user: Option<String>, hostport: &str) -> Result<HostSpec, ParseError> 
     })
 }
 
-/// Host and optional port; IPv6 needs brackets unless there is no port.
+/// Splits `s` into host and port. An IPv6 address needs brackets when a port
+/// follows, because its own colons could not be told apart from the port's.
 fn split_port(s: &str) -> Result<(String, Option<u16>), ParseError> {
     if let Some(rest) = s.strip_prefix('[') {
         let (addr, after) = rest.split_once(']').ok_or(ParseError::BadHost)?;
@@ -186,6 +213,7 @@ fn split_port(s: &str) -> Result<(String, Option<u16>), ParseError> {
     Ok((host.to_ascii_lowercase(), port))
 }
 
+/// Digits only: `u16::from_str` alone would also accept a leading `+`.
 fn parse_port(p: &str) -> Result<u16, ParseError> {
     if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ParseError::BadPort);
@@ -196,6 +224,9 @@ fn parse_port(p: &str) -> Result<u16, ParseError> {
     }
 }
 
+/// Whether `u` can be a user name: letters of any language, digits and `._-+$`,
+/// and a backslash for Windows domain accounts (`DOMAIN\name`). It must not
+/// start with `-`, so it can never be read as a command line option.
 fn valid_user(u: &str) -> bool {
     !u.is_empty()
         && u.chars().count() <= MAX_USER
@@ -205,7 +236,9 @@ fn valid_user(u: &str) -> bool {
         && !u.chars().any(char::is_control)
 }
 
-/// DNS name or IPv4, ASCII only.
+/// Whether `h` is an IPv4 address or a host name in ASCII. International names
+/// have to be typed in their `xn--` form. Underscores are not valid in DNS host
+/// names but do occur in local networks.
 fn valid_host(h: &str) -> bool {
     if h.is_empty() || h.len() > MAX_HOST || h.starts_with(['-', '.']) {
         return false;
@@ -222,7 +255,8 @@ fn valid_host(h: &str) -> bool {
     })
 }
 
-/// `%XX` decoding to UTF-8; `None` on a broken escape or invalid UTF-8.
+/// Decodes `%XX` in the user name of a link. `None` if an escape is broken or
+/// the result is not UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -241,7 +275,7 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 impl HostSpec {
-    /// Host for display and URLs: IPv6 in brackets.
+    /// The host as it is shown and written in addresses: IPv6 in brackets.
     fn host_display(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]", self.host)
@@ -250,7 +284,8 @@ impl HostSpec {
         }
     }
 
-    /// The typed parts only (`user@host:port`); the history entry.
+    /// The address with only the parts that were typed, for the quick connect
+    /// history. [`parse`] gives the same value for it again.
     pub fn canonical(&self) -> String {
         let mut s = String::new();
         if self.sftp {
@@ -267,18 +302,21 @@ impl HostSpec {
         s
     }
 
-    /// User after the default (may be empty: asked on connect).
+    /// The user, or the default user from the settings. May be empty; then Rift
+    /// asks for the name when it connects.
     pub fn user_or(&self, settings: &Settings) -> String {
         self.user
             .clone()
             .unwrap_or_else(|| settings.default_user.trim().to_string())
     }
 
+    /// The port, or the default port from the settings.
     pub fn port_or(&self, settings: &Settings) -> u16 {
         self.port.unwrap_or(settings.default_port.max(1))
     }
 
-    /// `user@host:port` with the defaults filled in (the confirm text).
+    /// `user@host:port` with the defaults filled in. The dialog that asks
+    /// before opening a link shows this, so the user sees where it really goes.
     pub fn effective(&self, settings: &Settings) -> String {
         let user = self.user_or(settings);
         let host = self.host_display();
@@ -291,9 +329,11 @@ impl HostSpec {
         }
     }
 
-    /// Saved SSH (or, for `sftp://`, SFTP) connections this points to: same host (case-insensitive)
-    /// and port; the same user if one is named (link or default), any user
-    /// otherwise.
+    /// The saved connections that lead to the same place, so they can be
+    /// offered instead of a new one. The host (in any case) and the port must
+    /// be equal. If the address or the settings name a user, that must be equal
+    /// too, otherwise any user fits. `sftp://` only finds SFTP connections,
+    /// everything else only SSH connections.
     pub fn matches<'a>(&self, profile: &'a Profile, settings: &Settings) -> Vec<&'a Connection> {
         let port = self.port_or(settings);
         let user = self.user_or(settings);
@@ -313,11 +353,13 @@ impl HostSpec {
     }
 }
 
+/// The user name of a saved connection, which may come from its identity.
 fn saved_user<'a>(c: &'a Connection, identities: &'a [Identity]) -> &'a str {
     crate::credentials::username(c, identities).trim()
 }
 
-/// Puts `entry` first in `history`, without duplicates, at most `max` long.
+/// Puts `entry` at the top of the quick connect history. An older entry for the
+/// same address (in any case) goes away, and at most `max` entries stay.
 pub fn push_history(history: &mut Vec<String>, entry: String, max: usize) {
     history.retain(|e| !e.eq_ignore_ascii_case(&entry));
     history.insert(0, entry);

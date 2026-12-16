@@ -1,12 +1,17 @@
-//! Arranging the sidebar tree: moving folders and connections between
-//! folders and within one, keyboard steps, sort-by-name normalization and
-//! the undo snapshot. No UI here (see `ui::sidebar`).
+//! The arrangement of the sidebar tree: moving folders and connections, sorting
+//! them by name, deleting an entry and undoing all of that. This file only
+//! changes a [`Profile`]; dragging, menus and the Undo toasts are in
+//! `ui::sidebar`.
 //!
-//! Manual order is the order of `Profile::folders` and
-//! `Profile::connections`: siblings (same parent folder) are shown in the
-//! order they appear in their list. A move removes the item from its list
-//! and inserts it next to its new neighbour (or at the end of the target
-//! folder), so the files keep an ordered list and need no order field.
+//! Manual order is the order of `Profile::folders` and `Profile::connections`:
+//! siblings (entries with the same parent folder) are shown in the order they
+//! appear in their list. A move takes the item out of its list and inserts it
+//! next to its new neighbour, or at the end for a drop on a folder. The profile
+//! file therefore needs no field for the position.
+//!
+//! Profile files can be edited by hand, so a folder may name a parent that does
+//! not exist or be its own ancestor. Everything here goes through
+//! [`effective_parents`], which repairs both the way the sidebar shows it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,25 +19,28 @@ use uuid::Uuid;
 
 use crate::model::{Connection, Folder, Profile, SortMode};
 
-/// Where a dragged or moved item goes.
+/// Where a dragged or moved item goes. The neighbour in `Before` and `After`
+/// must be of the same kind as the item (folder next to folder, connection next
+/// to connection), because the tree always lists folders first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    /// Right before this sibling (same kind: folder before folder,
-    /// connection before connection); takes the sibling's parent.
+    /// Right before this sibling, in the sibling's parent folder.
     Before(Uuid),
-    /// Right after this sibling.
+    /// Right after this sibling, in the sibling's parent folder.
     After(Uuid),
-    /// Last in this folder (`None` = top level).
+    /// Last in this folder (`None` means the top level).
     Into(Option<Uuid>),
 }
 
 impl Target {
-    /// Reordering among siblings only means something in manual order.
+    /// True if the target names an exact position between siblings. That only
+    /// means something in manual order, so such a move ends sorting by name.
     pub fn reorders(self) -> bool {
         matches!(self, Target::Before(_) | Target::After(_))
     }
 }
 
+/// Why [`move_item`] refused a move. The profile is unchanged then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveError {
     /// The item or the target does not exist.
@@ -43,13 +51,18 @@ pub enum MoveError {
     KindMismatch,
 }
 
-/// Parent of every folder as the tree shows it: a missing parent or a
-/// parent cycle (hand-edited file) puts the folder at the top level.
+/// The parent of every folder as the tree shows it (`None` means top level). A
+/// folder whose chain of parents leads to a missing folder or back to itself is
+/// put at the top level. The result has no cycles, so callers can walk it
+/// upwards without a guard.
 pub fn effective_parents(p: &Profile) -> HashMap<Uuid, Option<Uuid>> {
     let parent: HashMap<Uuid, Option<Uuid>> = p.folders.iter().map(|f| (f.id, f.parent)).collect();
     p.folders
         .iter()
         .map(|f| {
+            // Walk up from the folder. The chain is sound if it ends at the top
+            // level; it is broken if it meets an unknown id or a folder for the
+            // second time.
             let mut seen = HashSet::from([f.id]);
             let mut cur = f.parent;
             let ok = loop {
@@ -64,13 +77,14 @@ pub fn effective_parents(p: &Profile) -> HashMap<Uuid, Option<Uuid>> {
         .collect()
 }
 
-/// Folder of a connection as the tree shows it (top level if the folder
-/// does not exist).
+/// Folder of a connection as the tree shows it: the top level if its folder
+/// does not exist. `parents` comes from [`effective_parents`].
 pub fn conn_folder(c: &Connection, parents: &HashMap<Uuid, Option<Uuid>>) -> Option<Uuid> {
     c.folder.filter(|f| parents.contains_key(f))
 }
 
-/// True if `folder` is `root` or lies anywhere below it.
+/// True if `folder` is `root` or lies anywhere below it. `parents` comes from
+/// [`effective_parents`].
 pub fn is_within(parents: &HashMap<Uuid, Option<Uuid>>, folder: Uuid, root: Uuid) -> bool {
     let mut cur = Some(folder);
     // Effective parents have no cycles; the bound is a second guard.
@@ -84,7 +98,8 @@ pub fn is_within(parents: &HashMap<Uuid, Option<Uuid>>, folder: Uuid, root: Uuid
     false
 }
 
-/// Label of a connection as the sidebar shows it: its name, or the host.
+/// The name a connection has in the sidebar: its own, or its host if the user
+/// gave it none.
 pub fn conn_label(c: &Connection) -> &str {
     if c.name.trim().is_empty() {
         &c.host
@@ -93,22 +108,23 @@ pub fn conn_label(c: &Connection) -> &str {
     }
 }
 
-/// Sort key of a name in "by name" order.
+/// What names are compared by in "by name" order (ignores upper and lower
+/// case).
 pub fn name_key(s: &str) -> String {
     s.to_lowercase()
 }
 
-/// Puts both lists into the order "by name" shows, so switching to manual
-/// order starts from what the user saw. Stable: equal names keep their
-/// relative order.
+/// Puts both lists into the order that "by name" shows. Equal names keep their
+/// relative order. The sort setting itself is not changed.
 pub fn sort_by_name(p: &mut Profile) {
     p.folders.sort_by_cached_key(|f| name_key(&f.name));
     p.connections
         .sort_by_cached_key(|c| name_key(conn_label(c)));
 }
 
-/// Switches to manual order, starting from the name order on screen.
-/// Does nothing if the profile is in manual order already.
+/// Switches a profile that is sorted by name to manual order, starting from the
+/// order the user had on screen. Does nothing if the profile is in manual order
+/// already.
 pub fn make_manual(p: &mut Profile) {
     if p.sort == SortMode::Name {
         sort_by_name(p);
@@ -116,9 +132,10 @@ pub fn make_manual(p: &mut Profile) {
     }
 }
 
-/// Moves folder or connection `id` to `to`. A reorder (`Before`/`After`)
-/// in a profile sorted by name first switches it to manual order (see
-/// [`make_manual`]). Returns whether anything changed.
+/// Moves the folder or connection `id` to `to`. A `Before` or `After` move in a
+/// profile that is sorted by name first switches it to manual order (see
+/// [`make_manual`]). Returns whether anything changed, so the caller neither
+/// saves nor offers Undo for a drop on the same place.
 pub fn move_item(p: &mut Profile, id: Uuid, to: Target) -> Result<bool, MoveError> {
     let parents = effective_parents(p);
     let is_folder = parents.contains_key(&id);
@@ -207,7 +224,8 @@ fn connection_destination(
     }
 }
 
-/// Inserts `item` before/after its target, or at the end for `Into`.
+/// Puts `item`, which the caller has taken out of `list`, next to the neighbour
+/// that `to` names, or at the end for `Into`. `id` reads the id of an entry.
 fn insert<T>(list: &mut Vec<T>, item: T, to: Target, id: impl Fn(&T) -> Uuid) {
     let at = match to {
         Target::Before(t) => list.iter().position(|x| id(x) == t),
@@ -220,9 +238,9 @@ fn insert<T>(list: &mut Vec<T>, item: T, to: Target, id: impl Fn(&T) -> Uuid) {
     }
 }
 
-/// The sibling the item would swap with on Alt+Up (`up`) or Alt+Down, as
-/// the target for [`move_item`], in the order the sidebar shows now.
-/// `None` at the first/last place.
+/// Where Alt+Up (`up`) or Alt+Down moves an item: past its neighbour in the
+/// order the sidebar shows now. The result is meant for [`move_item`]. `None`
+/// if the item is already the first or last of its siblings, or unknown.
 pub fn step_target(p: &Profile, id: Uuid, up: bool) -> Option<Target> {
     let parents = effective_parents(p);
     let mut siblings: Vec<(Uuid, String)> = if let Some(parent) = parents.get(&id) {
@@ -253,14 +271,19 @@ pub fn step_target(p: &Profile, id: Uuid, up: bool) -> Option<Target> {
     }
 }
 
-/// Snapshot of the sidebar arrangement, for undo.
+/// Snapshot of the arrangement (sort mode, order and parent folders), taken
+/// before a move so [`restore`] can undo it. It holds ids only, so edits made
+/// to the entries in the meantime survive the undo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     sort: SortMode,
+    /// Every folder with its parent, in list order.
     folders: Vec<(Uuid, Option<Uuid>)>,
+    /// Every connection with its folder, in list order.
     connections: Vec<(Uuid, Option<Uuid>)>,
 }
 
+/// Takes the snapshot of the current arrangement.
 pub fn layout(p: &Profile) -> Layout {
     Layout {
         sort: p.sort,
@@ -269,11 +292,13 @@ pub fn layout(p: &Profile) -> Layout {
     }
 }
 
-/// Puts the arrangement of `l` back: sort mode, order, parent folders.
-/// Items added since keep their relative order after the known ones;
-/// deleted ones are skipped. Nothing but order and parents changes.
+/// Puts the arrangement of `l` back. Entries added since the snapshot go to the
+/// end in their current order; deleted ones are skipped. Nothing but the sort
+/// mode, the order and the parents changes.
 pub fn restore(p: &mut Profile, l: &Layout) {
     p.sort = l.sort;
+    /// Restores one list. `id` reads the id of an entry, `parent` gives access
+    /// to its parent folder.
     fn apply<T>(
         list: &mut [T],
         snap: &[(Uuid, Option<Uuid>)],
@@ -290,6 +315,7 @@ pub fn restore(p: &mut Profile, l: &Layout) {
                 *parent(x) = snap[i].1;
             }
         }
+        // The sort is stable, so entries without a position keep their order.
         list.sort_by_key(|x| pos.get(&id(x)).copied().unwrap_or(usize::MAX));
     }
     apply(&mut p.folders, &l.folders, |f| f.id, |f| &mut f.parent);
@@ -301,22 +327,26 @@ pub fn restore(p: &mut Profile, l: &Layout) {
     );
 }
 
-/// The entry a delete took out, at its place in its list.
+/// The deleted entry with the index it had in its list.
 #[derive(Debug, Clone)]
 enum Taken {
     Folder(usize, Folder),
+    /// Boxed because a connection is much larger than a folder.
     Connection(usize, Box<Connection>),
 }
 
-/// What a delete changed, to put back on undo: the entry itself (every
-/// setting, icon and its place in the list) and, for a folder, the
-/// entries that moved up out of it.
+/// Everything [`put_back`] needs to undo a delete: the entry with all its
+/// settings and its place in the list, and for a folder the entries that moved
+/// up when it went away. Passwords are not in here; they are in Credential
+/// Manager.
 #[derive(Debug, Clone)]
 pub struct Removed {
     taken: Taken,
-    /// Where the folder's content went (its parent).
+    /// Where the content of the folder went (its parent). Always `None` for a
+    /// connection.
     moved_to: Option<Uuid>,
-    /// Subfolders and connections that were directly in the folder.
+    /// Subfolders and connections that were directly in the folder. Empty for a
+    /// connection.
     moved: Vec<Uuid>,
 }
 
@@ -329,7 +359,7 @@ impl Removed {
         }
     }
 
-    /// The connection's id, `None` for a folder.
+    /// The id if the entry is a connection, `None` for a folder.
     pub fn connection(&self) -> Option<Uuid> {
         match &self.taken {
             Taken::Connection(_, c) => Some(c.id),
@@ -337,7 +367,7 @@ impl Removed {
         }
     }
 
-    /// Name as the sidebar shows it.
+    /// The name as the sidebar shows it, for the Undo toast.
     pub fn name(&self) -> &str {
         match &self.taken {
             Taken::Folder(_, f) => &f.name,
@@ -346,9 +376,9 @@ impl Removed {
     }
 }
 
-/// Deletes a folder or connection. A folder's subfolders and connections
-/// move up to its parent, so deleting a folder never deletes connections.
-/// `None` if there is no such entry.
+/// Deletes a folder or connection and returns what [`put_back`] needs. The
+/// subfolders and connections of a folder move up to its parent, so deleting a
+/// folder never deletes a connection. `None` if there is no such entry.
 pub fn remove(p: &mut Profile, id: Uuid) -> Option<Removed> {
     if let Some(ix) = p.connections.iter().position(|c| c.id == id) {
         return Some(Removed {
@@ -376,11 +406,10 @@ pub fn remove(p: &mut Profile, id: Uuid) -> Option<Removed> {
     })
 }
 
-/// Undoes [`remove`]: the entry goes back to its old place in its list
-/// (clamped if the list got shorter) with all its settings, and the
-/// content of a folder goes back into it, unless it was moved elsewhere
-/// since. `false` (and nothing changes) when an entry with that id exists
-/// again.
+/// Undoes [`remove`]. The entry goes back to its old index (or to the end if
+/// the list got shorter). The content of a folder goes back into it, except for
+/// entries that the user moved elsewhere in the meantime. Returns `false` and
+/// changes nothing if an entry with that id exists again.
 pub fn put_back(p: &mut Profile, r: &Removed) -> bool {
     let exists =
         |id| p.folders.iter().any(|f| f.id == id) || p.connections.iter().any(|c| c.id == id);

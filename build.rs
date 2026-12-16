@@ -1,11 +1,19 @@
+//! Build script: puts the app icon into `rift.exe`.
+
 fn main() {
-    // Embed the app icon (Windows only); a resource compile adds nothing to startup.
+    // Only the icon and its resource script can change the result. Without
+    // these two lines Cargo would run the script again after a change to any
+    // file of the package.
     println!("cargo:rerun-if-changed=assets/rift.rc");
     println!("cargo:rerun-if-changed=assets/rift.ico");
+    // A build script runs on the build machine, so `cfg!(windows)` would
+    // describe that one. The target the exe is built for is in this variable.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::path::Path::new("assets/rift.ico").exists()
     {
         embed_resource::compile("assets/rift.rc", embed_resource::NONE)
+            // Without a resource compiler the build goes on and the exe has no
+            // icon.
             .manifest_optional()
             .unwrap();
     }

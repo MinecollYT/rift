@@ -1,44 +1,52 @@
-//! Command palette logic: fuzzy matching, ranking and the recently used
-//! list. The dialog and its entries live in `ui::palette`.
+//! Search logic of the command palette: fuzzy matching, ranking and the list of
+//! recently used commands. `ui::palette` shows the dialog, and
+//! `ui::app::palette_entries` collects the commands.
 
-/// How many recently used commands are remembered.
+/// How many recently used commands are remembered. [`rank`] also uses it as the
+/// scale for the bonus of a recent command.
 const RECENT_CAP: usize = 30;
 
-/// Commands run from the palette, most recent first (kept for the running
-/// app only).
+/// Ids of the commands run from the palette, most recent first. They are kept
+/// only while the app runs: in a file they would be a history of the servers
+/// the user connects to.
 #[derive(Debug, Default, Clone)]
 pub struct Recent(Vec<String>);
 
 impl Recent {
-    /// Marks command `id` as just used.
+    /// Moves command `id` to the top after it was run.
     pub fn touch(&mut self, id: &str) {
         self.0.retain(|r| r != id);
         self.0.insert(0, id.to_string());
         self.0.truncate(RECENT_CAP);
     }
 
-    /// 0 for the most recent command, `None` if `id` was not used.
+    /// Place of `id` in the list, 0 for the most recent one. `None` if it was
+    /// not used.
     pub fn position(&self, id: &str) -> Option<usize> {
         self.0.iter().position(|r| r == id)
     }
 }
 
-/// What the ranking looks at of one command.
+/// The parts of a command that ranking looks at.
 #[derive(Debug, Clone, Copy)]
 pub struct Item<'a> {
-    /// Stable id, used for the recent list.
+    /// Id that stays the same between two openings of the palette, for the list
+    /// of recent commands.
     pub id: &'a str,
     pub label: &'a str,
-    /// Second line (host, origin); matched with less weight.
+    /// Second text of the entry, such as the host or the category. Only used if
+    /// the label does not match, and then with less weight.
     pub detail: &'a str,
 }
 
-/// Fuzzy score of `query` against `text`: `None` unless every non-space
-/// character of `query` appears in `text` in order (case-insensitive).
-/// Higher is better: hits at the start, at word starts and in runs score
-/// more; gaps cost, and a hit in the middle of a word that does not
-/// continue a run costs extra (scattered letters are a weak match). The
-/// best alignment counts, not the first one found.
+/// How well `query` fits `text`, higher is better. `None` unless every
+/// character of `query` appears in `text` in the same order; case and spaces in
+/// the query do not matter.
+///
+/// Hits at the start of the text, at the start of a word and right after the
+/// previous hit score more. Gaps cost points, and so does a hit in the middle
+/// of a word that does not continue a run, because scattered letters are a weak
+/// match. If the characters fit in several ways, the best one counts.
 pub fn score(query: &str, text: &str) -> Option<i32> {
     let q: Vec<char> = query
         .chars()
@@ -51,15 +59,20 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
     let chars: Vec<char> = text.chars().collect();
     let lower: Vec<char> = chars
         .iter()
+        // Exactly one lower-case character per character, so that an index
+        // means the same in `lower` and `chars`.
         .map(|c| c.to_lowercase().next().unwrap_or(*c))
         .collect();
+    // After a space or punctuation, or at a capital letter as in
+    // "OpenSettings".
     let word_start = |i: usize| {
         i == 0 || {
             let (prev, c) = (chars[i - 1], chars[i]);
             !prev.is_alphanumeric() || (prev.is_lowercase() && c.is_uppercase())
         }
     };
-    // Value of a hit at `i` after the previous hit `prev`.
+    // Points for a hit at `i` when the hit before it was at `prev`. Gaps are
+    // capped, so a long text is not punished for its length alone.
     let hit = |i: usize, prev: Option<usize>| -> i32 {
         let run = prev.is_some_and(|p| p + 1 == i);
         let mut v = 1;
@@ -76,7 +89,10 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
             None => -(i as i32).min(5),
         }
     };
-    // best[j]: best score of the query so far with its last hit at j.
+    // best[j] is the best score of the query up to the current character if
+    // that character is matched at position j. For the next character every
+    // earlier position is tried as predecessor. This is quadratic in the length
+    // of the text, which is fine for short labels.
     let n = lower.len();
     let mut best: Vec<Option<i32>> = (0..n)
         .map(|j| (lower[j] == q[0]).then(|| hit(j, None)))
@@ -94,7 +110,8 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
         best = next;
     }
     let mut total = best.into_iter().flatten().max()?;
-    // A contiguous hit beats a scattered one.
+    // The whole query in one piece beats the same letters spread out, most of
+    // all at the start of the text or of a word.
     let needle: String = q.iter().collect();
     let hay: String = lower.iter().collect();
     if let Some(byte) = hay.find(&needle) {
@@ -111,10 +128,12 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
     Some(total)
 }
 
-/// Indexes of `items` to show for `query`, best first. Empty query: the
-/// recently used ones in recency order, then the rest as given. Otherwise
-/// only matches, by score (recent ones get a bonus); on a tie grouped by
-/// category (the detail), then shorter labels first, then as given.
+/// Indexes of the `items` to show for `query`, best first.
+///
+/// Without a query that is every item: the recently used ones first, then the
+/// rest in the given order. With a query only matches are returned, ordered by
+/// score, where recent commands get a small bonus. Equal scores are ordered by
+/// the detail, then shorter labels first, then as given.
 pub fn rank(items: &[Item], query: &str, recent: &Recent) -> Vec<usize> {
     if query.trim().is_empty() {
         let mut order: Vec<usize> = (0..items.len()).collect();
