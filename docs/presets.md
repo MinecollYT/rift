@@ -2,7 +2,7 @@
 
 Preset values for the first-run "Where are you coming from?" page. Only values backed by an official source are set. "not set, no source" means the value stays at Rift's default.
 
-Keymap bindings per preset: `.superpowers/sdd/PLAN/keymap-data.md`.
+Keymap bindings per preset: `TABLE` in [`src/keymap.rs`](../src/keymap.rs).
 
 Research date: 2026-12-12.
 
@@ -46,7 +46,7 @@ OpenSSH (ssh.exe) is a CLI without its own terminal, so it has no terminal prese
 | cursor style | not set, no source (block/underline/vertical line selectable, default not stated on page) | https://the.earth.li/~sgtatham/putty/latest/htmldoc/Chapter4.html |
 | cursor_blink | not set, no source | - |
 | bell | Sound ("Make default system alert sound" is the default) | https://the.earth.li/~sgtatham/putty/latest/htmldoc/Chapter4.html |
-| keymap | Putty (almost no shortcuts, see keymap-data.md) | same |
+| keymap | Putty (almost no shortcuts, see `src/keymap.rs`) | same |
 
 ## XPipe
 
