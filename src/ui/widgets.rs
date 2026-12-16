@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EntityId, EventEmitter, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EntityId, EventEmitter, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
@@ -21,7 +21,7 @@ use super::app::Workspace;
 use super::icons::RiftIcon;
 use super::menu::{ContextMenuExt as _, MenuItem};
 use super::sidebar::display_name;
-use crate::ssh::ExecError;
+use crate::ssh::{ExecError, SessionHandle};
 use crate::term::view::{SessionChanged, TerminalView};
 use crate::widgets::config::{CustomWidget, WidgetKind, WidgetPlace};
 use crate::widgets::poller::{self, CustomPoll, PollConfig, PollError, Poller, Update};
@@ -36,6 +36,25 @@ struct CustomState {
     text: Option<String>,
     /// The last run failed (the old text stays, greyed).
     error: Option<String>,
+}
+
+impl CustomState {
+    /// Takes the result of a run; `true` if anything changed.
+    fn set(&mut self, result: Result<String, ExecError>) -> bool {
+        let new = match result {
+            Ok(text) => CustomState {
+                text: Some(text),
+                error: None,
+            },
+            Err(e) => CustomState {
+                text: self.text.clone(),
+                error: Some(exec_error_text(&e)),
+            },
+        };
+        let changed = *self != new;
+        *self = new;
+        changed
+    }
 }
 
 /// Values of the current session.
@@ -178,8 +197,14 @@ impl WidgetHub {
             self.data.error = None;
             self.data.unsupported = false;
         }
+        self.running = Some(Self::start(&session, cfg, cx));
+    }
+
+    /// Polls `config` on `session` and feeds every result to [`Self::apply`].
+    /// Polling ends when the returned value is dropped.
+    fn start(session: &SessionHandle, config: PollConfig, cx: &mut Context<Self>) -> Running {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let poller = poller::start(&session, &cfg, tx);
+        let poller = poller::start(session, &config, tx);
         let task = cx.spawn(async move |this, cx| {
             while let Some(update) = rx.recv().await {
                 if this.update(cx, |hub, cx| hub.apply(update, cx)).is_err() {
@@ -187,11 +212,11 @@ impl WidgetHub {
                 }
             }
         });
-        self.running = Some(Running {
-            config: cfg,
+        Running {
+            config,
             _poller: poller,
             _task: task,
-        });
+        }
     }
 
     /// Screenshot tour only: the echo server never answers the reads, so
@@ -225,22 +250,7 @@ impl WidgetHub {
                     changed
                 }
                 Update::Unsupported => !std::mem::replace(&mut d.unsupported, true),
-                Update::Custom(id, r) => {
-                    let state = d.custom.entry(id).or_default();
-                    let new = match r {
-                        Ok(text) => CustomState {
-                            text: Some(text),
-                            error: None,
-                        },
-                        Err(e) => CustomState {
-                            text: state.text.clone(),
-                            error: Some(exec_error_text(&e)),
-                        },
-                    };
-                    let changed = *state != new;
-                    *state = new;
-                    changed
-                }
+                Update::Custom(id, r) => d.custom.entry(id).or_default().set(r),
             };
         if changed {
             cx.notify();
@@ -325,8 +335,6 @@ fn poll_error_text(e: &PollError) -> String {
         PollError::Garbled => t!("widgets.err.garbled").to_string(),
     }
 }
-
-// ---- number formatting ----
 
 /// `v` with one decimal below 10, none above, in the UI language.
 fn decimal(v: f64, sep: &str) -> String {
@@ -424,8 +432,6 @@ pub fn kind_icon(kind: WidgetKind) -> Icon {
     }
 }
 
-// ---- views ----
-
 /// One place widgets are drawn in.
 pub struct WidgetArea {
     hub: Entity<WidgetHub>,
@@ -499,11 +505,7 @@ impl Render for WidgetArea {
 }
 
 impl WidgetArea {
-    fn render_sidebar(
-        &self,
-        items: Vec<Item>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn render_sidebar(&self, items: Vec<Item>, cx: &mut Context<Self>) -> Stateful<Div> {
         let hub = self.hub.read(cx);
         let surf = super::style::surfaces(cx);
         let muted = cx.theme().muted_foreground;
@@ -581,7 +583,7 @@ impl WidgetArea {
             .children(body)
     }
 
-    fn render_bar(&self, items: Vec<Item>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_bar(&self, items: Vec<Item>, cx: &mut Context<Self>) -> Stateful<Div> {
         let hub = self.hub.read(cx);
         div()
             .id("widgets-status-bar")
@@ -605,18 +607,15 @@ impl WidgetArea {
 }
 
 /// Wraps a widget with the error tooltip when its last poll failed.
-fn with_error(el: gpui::Stateful<gpui::Div>, error: Option<&String>) -> gpui::Stateful<gpui::Div> {
+fn with_error(el: Stateful<Div>, error: Option<&String>) -> Stateful<Div> {
     match error {
-        Some(e) => {
-            let text = SharedString::from(e.clone());
-            el.tooltip(move |window, cx| crate::ui::menu::tip(text.clone())(window, cx))
-        }
+        Some(e) => el.tooltip(crate::ui::menu::tip(e.clone())),
         None => el,
     }
 }
 
 /// Label left, value right, on one line.
-fn line(label: impl Into<SharedString>, value: impl Into<SharedString>, ink: Ink) -> gpui::Div {
+fn line(label: impl Into<SharedString>, value: impl Into<SharedString>, ink: Ink) -> Div {
     div()
         .h_flex()
         .gap_2()
@@ -632,7 +631,7 @@ fn line(label: impl Into<SharedString>, value: impl Into<SharedString>, ink: Ink
 }
 
 /// Thin usage bar, red from 90 %.
-fn meter(frac: f32, ink: Ink) -> gpui::Div {
+fn meter(frac: f32, ink: Ink) -> Div {
     let frac = frac.clamp(0.0, 1.0);
     div().h(px(4.)).w_full().rounded_full().bg(ink.track).child(
         div()
@@ -644,7 +643,7 @@ fn meter(frac: f32, ink: Ink) -> gpui::Div {
 }
 
 /// Bars of the recent CPU values, newest right.
-fn sparkline(history: &[f32], ink: Ink) -> gpui::Div {
+fn sparkline(history: &[f32], ink: Ink) -> Div {
     const H: f32 = 18.;
     div()
         .h(px(H))
@@ -697,149 +696,164 @@ impl WidgetHub {
 }
 
 /// Tooltip for a widget that got nothing from the server.
-fn with_no_data(el: gpui::Stateful<gpui::Div>, on: bool) -> gpui::Stateful<gpui::Div> {
+fn with_no_data(el: Stateful<Div>, on: bool) -> Stateful<Div> {
     if !on {
         return el;
     }
     el.tooltip(crate::ui::menu::tip(t!("widgets.no_data").to_string()))
 }
 
+/// Widget `ix` of the sidebar area.
 fn sidebar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
-    let sep = sep();
     let base = div().id(("widget", ix)).v_flex().gap_1().text_xs();
     match item {
-        Item::Custom(w) => {
-            let state = hub.data.custom.get(&w.id);
-            let error = state.and_then(|s| s.error.as_ref());
-            let ink = Ink::of(cx, error.is_some());
-            let text = state.and_then(|s| s.text.clone());
-            let mono = cx.theme().mono_font_family.clone();
-            with_error(base, error)
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(ink.muted)
-                        .child(w.title.clone()),
-                )
-                .child(
+        Item::Custom(w) => sidebar_custom(base, hub, w, cx),
+        Item::Builtin(kind) => sidebar_builtin(base, hub, *kind, cx),
+    }
+    .into_any_element()
+}
+
+/// A command widget in the sidebar: its title and the lines of its output.
+fn sidebar_custom(
+    base: Stateful<Div>,
+    hub: &WidgetHub,
+    w: &CustomWidget,
+    cx: &App,
+) -> Stateful<Div> {
+    let state = hub.data.custom.get(&w.id);
+    let error = state.and_then(|s| s.error.as_ref());
+    let ink = Ink::of(cx, error.is_some());
+    let text = state.and_then(|s| s.text.clone());
+    let mono = cx.theme().mono_font_family.clone();
+    with_error(base, error)
+        .child(
+            div()
+                .truncate()
+                .text_color(ink.muted)
+                .child(w.title.clone()),
+        )
+        .child(
+            div()
+                .v_flex()
+                .font_family(mono)
+                .text_color(ink.fg)
+                .children(
+                    text.unwrap_or_else(|| if error.is_some() { NO_DATA } else { PENDING }.into())
+                        .lines()
+                        .map(|l| div().truncate().child(l.to_string()))
+                        .collect::<Vec<_>>(),
+                ),
+        )
+}
+
+/// A built-in widget in the sidebar: the label with a placeholder until there
+/// are values, then the values as [`sidebar_values`] draws them.
+fn sidebar_builtin(
+    base: Stateful<Div>,
+    hub: &WidgetHub,
+    kind: WidgetKind,
+    cx: &App,
+) -> Stateful<Div> {
+    let ink = Ink::of(cx, hub.data.error.is_some());
+    let base = with_no_data(with_error(base, hub.data.error.as_ref()), hub.no_data(kind));
+    if hub.data.unsupported {
+        let text = t!("widgets.unsupported").to_string();
+        return base.child(line(kind_label(kind), text, ink));
+    }
+    match hub.data.stats.as_ref() {
+        Some(s) => sidebar_values(base, kind, s, hub.gap(), ink),
+        None => base.child(line(kind_label(kind), hub.gap(), ink)),
+    }
+}
+
+/// Adds the values of `kind` to `base`; `gap` stands for a missing one.
+fn sidebar_values(
+    base: Stateful<Div>,
+    kind: WidgetKind,
+    s: &Stats,
+    gap: &'static str,
+    ink: Ink,
+) -> Stateful<Div> {
+    let sep = sep();
+    match kind {
+        WidgetKind::Cpu => base
+            .child(line(
+                kind_label(kind),
+                s.cpu.map(percent).unwrap_or(gap.into()),
+                ink,
+            ))
+            .when(!s.cpu_history.is_empty(), |d| {
+                d.child(sparkline(&s.cpu_history, ink))
+            }),
+        WidgetKind::Memory => match s.mem {
+            Some(m) => base
+                .child(line(
+                    kind_label(kind),
+                    fmt_pair(m.used(), m.total, &sep),
+                    ink,
+                ))
+                .child(meter(share(m.used(), m.total), ink))
+                .when(m.swap_total > 0, |d| {
+                    d.child(line(
+                        t!("widgets.swap").to_string(),
+                        fmt_pair(m.swap_used(), m.swap_total, &sep),
+                        ink,
+                    ))
+                    .child(meter(share(m.swap_used(), m.swap_total), ink))
+                }),
+            None => base.child(line(kind_label(kind), gap, ink)),
+        },
+        WidgetKind::Disks => {
+            if s.disks.is_empty() {
+                base.child(line(kind_label(kind), gap, ink))
+            } else {
+                base.children(s.disks.iter().map(|d| {
                     div()
                         .v_flex()
-                        .font_family(mono)
-                        .text_color(ink.fg)
-                        .children(
-                            text.unwrap_or_else(|| {
-                                if error.is_some() { NO_DATA } else { PENDING }.into()
-                            })
-                            .lines()
-                            .map(|l| div().truncate().child(l.to_string()))
-                            .collect::<Vec<_>>(),
-                        ),
+                        .gap_1()
+                        .child(line(d.mount.clone(), fmt_pair(d.used, d.total, &sep), ink))
+                        .child(meter(share(d.used, d.total), ink))
+                }))
+            }
+        }
+        WidgetKind::Load => base.child(line(
+            kind_label(kind),
+            s.load
+                .map(|l| {
+                    l.iter()
+                        .map(|v| format!("{v:.2}").replace('.', &sep))
+                        .collect::<Vec<_>>()
+                        .join("  ")
+                })
+                .unwrap_or(gap.into()),
+            ink,
+        )),
+        WidgetKind::Network => {
+            if s.net.is_empty() {
+                base.child(line(kind_label(kind), gap, ink))
+            } else {
+                base.children(
+                    s.net
+                        .iter()
+                        .map(|n| line(n.name.clone(), net_text(n.rate, &sep), ink)),
                 )
-                .into_any_element()
-        }
-        Item::Builtin(kind) => {
-            let ink = Ink::of(cx, hub.data.error.is_some());
-            let base = with_no_data(
-                with_error(base, hub.data.error.as_ref()),
-                hub.no_data(*kind),
-            );
-            let gap = hub.gap();
-            if hub.data.unsupported {
-                return base
-                    .child(line(
-                        kind_label(*kind),
-                        t!("widgets.unsupported").to_string(),
-                        ink,
-                    ))
-                    .into_any_element();
             }
-            let Some(s) = hub.data.stats.as_ref() else {
-                return base
-                    .child(line(kind_label(*kind), gap, ink))
-                    .into_any_element();
-            };
-            match kind {
-                WidgetKind::Cpu => base
-                    .child(line(
-                        kind_label(*kind),
-                        s.cpu.map(percent).unwrap_or(gap.into()),
-                        ink,
-                    ))
-                    .when(!s.cpu_history.is_empty(), |d| {
-                        d.child(sparkline(&s.cpu_history, ink))
-                    }),
-                WidgetKind::Memory => match s.mem {
-                    Some(m) => base
-                        .child(line(
-                            kind_label(*kind),
-                            fmt_pair(m.used(), m.total, &sep),
-                            ink,
-                        ))
-                        .child(meter(share(m.used(), m.total), ink))
-                        .when(m.swap_total > 0, |d| {
-                            d.child(line(
-                                t!("widgets.swap").to_string(),
-                                fmt_pair(m.swap_used(), m.swap_total, &sep),
-                                ink,
-                            ))
-                            .child(meter(share(m.swap_used(), m.swap_total), ink))
-                        }),
-                    None => base.child(line(kind_label(*kind), gap, ink)),
-                },
-                WidgetKind::Disks => {
-                    if s.disks.is_empty() {
-                        base.child(line(kind_label(*kind), gap, ink))
-                    } else {
-                        base.children(s.disks.iter().map(|d| {
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(line(d.mount.clone(), fmt_pair(d.used, d.total, &sep), ink))
-                                .child(meter(share(d.used, d.total), ink))
-                        }))
-                    }
-                }
-                WidgetKind::Load => base.child(line(
-                    kind_label(*kind),
-                    s.load
-                        .map(|l| {
-                            l.iter()
-                                .map(|v| format!("{v:.2}").replace('.', &sep))
-                                .collect::<Vec<_>>()
-                                .join("  ")
-                        })
-                        .unwrap_or(gap.into()),
-                    ink,
-                )),
-                WidgetKind::Network => {
-                    if s.net.is_empty() {
-                        base.child(line(kind_label(*kind), gap, ink))
-                    } else {
-                        base.children(
-                            s.net
-                                .iter()
-                                .map(|n| line(n.name.clone(), net_text(n.rate, &sep), ink)),
-                        )
-                    }
-                }
-                WidgetKind::Uptime => base.child(line(
-                    kind_label(*kind),
-                    s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
-                    ink,
-                )),
-                WidgetKind::Os => base
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(ink.fg)
-                            .child(s.os.clone().unwrap_or(gap.into())),
-                    )
-                    .when_some(s.kernel.clone(), |d, k| {
-                        d.child(div().truncate().text_color(ink.muted).child(k))
-                    }),
-            }
-            .into_any_element()
         }
+        WidgetKind::Uptime => base.child(line(
+            kind_label(kind),
+            s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
+            ink,
+        )),
+        WidgetKind::Os => base
+            .child(
+                div()
+                    .truncate()
+                    .text_color(ink.fg)
+                    .child(s.os.clone().unwrap_or(gap.into())),
+            )
+            .when_some(s.kernel.clone(), |d, k| {
+                d.child(div().truncate().text_color(ink.muted).child(k))
+            }),
     }
 }
 
@@ -854,8 +868,8 @@ fn net_text(rate: Option<(f64, f64)>, sep: &str) -> String {
     }
 }
 
+/// Widget `ix` of the status bar: label and value on one line.
 fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
-    let sep = sep();
     let base = div().id(("bar-widget", ix)).flex_none().h_flex().gap_1();
     let pair = |label: String, value: String, ink: Ink| {
         [
@@ -879,44 +893,51 @@ fn bar_item(hub: &WidgetHub, item: &Item, ix: usize, cx: &App) -> AnyElement {
         }
         Item::Builtin(kind) => {
             let ink = Ink::of(cx, hub.data.error.is_some());
-            let base = with_no_data(
-                with_error(base, hub.data.error.as_ref()),
-                hub.no_data(*kind),
-            );
-            let gap = hub.gap();
-            let label = kind_label(*kind);
             let value = match hub.data.stats.as_ref() {
                 _ if hub.data.unsupported => t!("widgets.unsupported").to_string(),
-                None => gap.into(),
-                Some(s) => match kind {
-                    WidgetKind::Cpu => s.cpu.map(percent).unwrap_or(gap.into()),
-                    WidgetKind::Memory => s
-                        .mem
-                        .map(|m| fmt_pair(m.used(), m.total, &sep))
-                        .unwrap_or(gap.into()),
-                    WidgetKind::Disks => s
-                        .disks
-                        .iter()
-                        .map(|d| format!("{} {}", d.mount, percent(share(d.used, d.total) * 100.)))
-                        .collect::<Vec<_>>()
-                        .join("  "),
-                    WidgetKind::Load => s
-                        .load
-                        .map(|l| format!("{:.2}", l[0]).replace('.', &sep))
-                        .unwrap_or(gap.into()),
-                    WidgetKind::Network => s
-                        .net
-                        .iter()
-                        .take(2)
-                        .map(|n| format!("{} {}", n.name, net_text(n.rate, &sep)))
-                        .collect::<Vec<_>>()
-                        .join("  "),
-                    WidgetKind::Uptime => s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
-                    WidgetKind::Os => s.os.clone().unwrap_or(gap.into()),
-                },
+                None => hub.gap().into(),
+                Some(s) => bar_value(*kind, s, hub.gap()),
             };
-            base.children(pair(label, value, ink)).into_any_element()
+            with_no_data(
+                with_error(base, hub.data.error.as_ref()),
+                hub.no_data(*kind),
+            )
+            .children(pair(kind_label(*kind), value, ink))
+            .into_any_element()
         }
+    }
+}
+
+/// The values of `kind` as one short text for the status bar; `gap` stands for
+/// a missing one.
+fn bar_value(kind: WidgetKind, s: &Stats, gap: &str) -> String {
+    let sep = sep();
+    match kind {
+        WidgetKind::Cpu => s.cpu.map(percent).unwrap_or(gap.into()),
+        WidgetKind::Memory => s
+            .mem
+            .map(|m| fmt_pair(m.used(), m.total, &sep))
+            .unwrap_or(gap.into()),
+        WidgetKind::Disks => s
+            .disks
+            .iter()
+            .map(|d| format!("{} {}", d.mount, percent(share(d.used, d.total) * 100.)))
+            .collect::<Vec<_>>()
+            .join("  "),
+        WidgetKind::Load => s
+            .load
+            .map(|l| format!("{:.2}", l[0]).replace('.', &sep))
+            .unwrap_or(gap.into()),
+        // Two interfaces at most: the bar is one line for all widgets.
+        WidgetKind::Network => s
+            .net
+            .iter()
+            .take(2)
+            .map(|n| format!("{} {}", n.name, net_text(n.rate, &sep)))
+            .collect::<Vec<_>>()
+            .join("  "),
+        WidgetKind::Uptime => s.uptime_secs.map(fmt_uptime).unwrap_or(gap.into()),
+        WidgetKind::Os => s.os.clone().unwrap_or(gap.into()),
     }
 }
 

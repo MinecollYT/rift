@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px, uniform_list,
@@ -41,6 +42,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(1);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// Ping lines kept on screen.
 const PING_LINES: usize = 200;
+/// Height of a result row (port check and DNS).
+const ROW_H: f32 = 22.;
+/// Results taller than this scroll.
+const RESULTS_MAX_H: f32 = 320.;
+const LEN_RANGE: RangeInclusive<usize> = passgen::MIN_LEN..=passgen::MAX_LEN;
+const WORDS_RANGE: RangeInclusive<usize> = passgen::MIN_WORDS..=passgen::MAX_WORDS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolPage {
@@ -135,6 +142,19 @@ impl Scan {
     fn count(&self, state: PortState) -> usize {
         self.results.values().filter(|s| **s == state).count()
     }
+
+    /// How many ports are open, closed and filtered, and how far the scan is.
+    fn summary(&self) -> String {
+        t!(
+            "tools.ports.summary",
+            open = self.count(PortState::Open),
+            closed = self.count(PortState::Closed),
+            filtered = self.count(PortState::Filtered),
+            done = self.results.len(),
+            total = self.total
+        )
+        .to_string()
+    }
 }
 
 enum PingMsg {
@@ -150,6 +170,26 @@ struct PingRun {
     stats: PingStats,
     lines: VecDeque<String>,
     error: Option<String>,
+}
+
+impl PingRun {
+    /// Counts an answer and adds its line; only the last [`PING_LINES`] stay.
+    fn push(&mut self, r: Reply) {
+        self.stats.add(r.rtt());
+        let seq = self.stats.sent;
+        let line = match r {
+            Reply::Ok(d) => t!("tools.ping.reply", seq = seq, ms = fmt_ms(d)),
+            Reply::Lost(LostReason::Timeout) => t!("tools.ping.timeout", seq = seq),
+            Reply::Lost(LostReason::Refused) => t!("tools.ping.refused", seq = seq),
+            Reply::Lost(LostReason::Unreachable) => {
+                t!("tools.ping.unreachable", seq = seq)
+            }
+        };
+        self.lines.push_back(line.to_string());
+        if self.lines.len() > PING_LINES {
+            self.lines.pop_front();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -197,20 +237,20 @@ impl ToolsView {
         let ping_port = input("tools.ping.port", "22", window, cx);
         let dns_query = input("tools.dns.placeholder", "", window, cx);
         let pass_opts = Options::default();
-        let pass_len = cx.new(|cx| {
-            InputState::new(window, cx)
-                .min(passgen::MIN_LEN as f64)
-                .max(passgen::MAX_LEN as f64)
-                .step(1.)
-                .default_value(pass_opts.length.to_string())
-        });
-        let pass_words = cx.new(|cx| {
-            InputState::new(window, cx)
-                .min(passgen::MIN_WORDS as f64)
-                .max(passgen::MAX_WORDS as f64)
-                .step(1.)
-                .default_value(pass_opts.words.to_string())
-        });
+        let number = |range: &RangeInclusive<usize>,
+                      value: usize,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .min(*range.start() as f64)
+                    .max(*range.end() as f64)
+                    .step(1.)
+                    .default_value(value.to_string())
+            })
+        };
+        let pass_len = number(&LEN_RANGE, pass_opts.length, window, cx);
+        let pass_words = number(&WORDS_RANGE, pass_opts.words, window, cx);
         let enter = |input: &Entity<InputState>,
                      f: fn(&mut Self, &mut Window, &mut Context<Self>),
                      window: &mut Window,
@@ -233,8 +273,7 @@ impl ToolsView {
             enter(&dns_query, Self::start_dns, window, cx),
             cx.subscribe(&pass_len, |this, input, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
-                    && let Ok(n) = input.read(cx).value().trim().parse::<usize>()
-                    && (passgen::MIN_LEN..=passgen::MAX_LEN).contains(&n)
+                    && let Some(n) = number_in(&input, &LEN_RANGE, cx)
                     && n != this.pass_opts.length
                 {
                     this.pass_opts.length = n;
@@ -243,8 +282,7 @@ impl ToolsView {
             }),
             cx.subscribe(&pass_words, |this, input, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
-                    && let Ok(n) = input.read(cx).value().trim().parse::<usize>()
-                    && (passgen::MIN_WORDS..=passgen::MAX_WORDS).contains(&n)
+                    && let Some(n) = number_in(&input, &WORDS_RANGE, cx)
                     && n != this.pass_opts.words
                 {
                     this.pass_opts.words = n;
@@ -360,8 +398,6 @@ impl ToolsView {
         self.start_scan(window, cx);
     }
 
-    // ---- port scan ----
-
     fn start_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.scan_host.read(cx).value().trim().to_string();
         let list = parse_error_text(ports::parse_ports(&self.scan_ports.read(cx).value()));
@@ -385,25 +421,7 @@ impl ToolsView {
             window,
             cx,
             move |tx: mpsc::UnboundedSender<ScanMsg>| {
-                Box::pin(async move {
-                    let ip = match first_addr(&host, false).await {
-                        Ok(ip) => ip,
-                        Err(e) => {
-                            tx.send(ScanMsg::Failed(e)).ok();
-                            return;
-                        }
-                    };
-                    tx.send(ScanMsg::Resolved(ip)).ok();
-                    let (ptx, mut prx) = mpsc::unbounded_channel();
-                    let forward = async {
-                        while let Some((p, st)) = prx.recv().await {
-                            if tx.send(ScanMsg::Port(p, st)).is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::join!(ports::scan(ip, ports, concurrency, timeout, ptx), forward);
-                })
+                Box::pin(run_scan(host, ports, concurrency, timeout, tx))
             },
             |this: &mut Self, msg, cx| {
                 match msg {
@@ -442,21 +460,9 @@ impl ToolsView {
                 ports::service_name(*port).unwrap_or("")
             ));
         }
-        out.push_str(&format!(
-            "{}\n",
-            t!(
-                "tools.ports.summary",
-                open = s.count(PortState::Open),
-                closed = s.count(PortState::Closed),
-                filtered = s.count(PortState::Filtered),
-                done = s.results.len(),
-                total = s.total
-            )
-        ));
+        out.push_str(&format!("{}\n", s.summary()));
         out
     }
-
-    // ---- ping ----
 
     fn start_ping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.ping_host.read(cx).value().trim().to_string();
@@ -484,44 +490,7 @@ impl ToolsView {
             window,
             cx,
             move |tx: mpsc::UnboundedSender<PingMsg>| {
-                Box::pin(async move {
-                    let ip = match first_addr(&host, icmp).await {
-                        Ok(ip) => ip,
-                        Err(e) => {
-                            tx.send(PingMsg::Failed(e)).ok();
-                            return;
-                        }
-                    };
-                    tx.send(PingMsg::Resolved(ip)).ok();
-                    let mut n = 0;
-                    loop {
-                        let started = tokio::time::Instant::now();
-                        let reply = if icmp {
-                            match tokio::task::spawn_blocking(move || ping::icmp(ip, PING_TIMEOUT))
-                                .await
-                            {
-                                Ok(Ok(r)) => r,
-                                _ => {
-                                    tx.send(PingMsg::Failed(
-                                        t!("tools.ping.icmp_unsupported").to_string(),
-                                    ))
-                                    .ok();
-                                    return;
-                                }
-                            }
-                        } else {
-                            ping::tcp(SocketAddr::new(ip, port), PING_TIMEOUT).await
-                        };
-                        if tx.send(PingMsg::Reply(reply)).is_err() {
-                            return;
-                        }
-                        n += 1;
-                        if count.is_some_and(|c| n >= c) {
-                            return;
-                        }
-                        tokio::time::sleep_until(started + PING_INTERVAL).await;
-                    }
-                })
+                Box::pin(run_ping(host, port, icmp, count, tx))
             },
             move |this: &mut Self, msg, cx| {
                 match msg {
@@ -532,22 +501,7 @@ impl ToolsView {
                             SocketAddr::new(ip, port).to_string()
                         });
                     }
-                    Some(PingMsg::Reply(r)) => {
-                        this.ping.stats.add(r.rtt());
-                        let seq = this.ping.stats.sent;
-                        let line = match r {
-                            Reply::Ok(d) => t!("tools.ping.reply", seq = seq, ms = fmt_ms(d)),
-                            Reply::Lost(LostReason::Timeout) => t!("tools.ping.timeout", seq = seq),
-                            Reply::Lost(LostReason::Refused) => t!("tools.ping.refused", seq = seq),
-                            Reply::Lost(LostReason::Unreachable) => {
-                                t!("tools.ping.unreachable", seq = seq)
-                            }
-                        };
-                        this.ping.lines.push_back(line.to_string());
-                        if this.ping.lines.len() > PING_LINES {
-                            this.ping.lines.pop_front();
-                        }
-                    }
+                    Some(PingMsg::Reply(r)) => this.ping.push(r),
                     Some(PingMsg::Failed(e)) => this.ping.error = Some(e),
                     None => this.ping.job = None,
                 }
@@ -571,8 +525,6 @@ impl ToolsView {
         )
         .to_string()
     }
-
-    // ---- DNS ----
 
     fn start_dns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.dns_query.read(cx).value().trim().to_string();
@@ -615,8 +567,6 @@ impl ToolsView {
         out
     }
 
-    // ---- password ----
-
     fn generate(&mut self, cx: &mut Context<Self>) {
         self.password = passgen::generate(&self.pass_opts).ok();
         cx.notify();
@@ -627,8 +577,6 @@ impl ToolsView {
         let secs = self.settings(cx).clipboard_clear_secs;
         copy_secret(pw, secs, cx);
     }
-
-    // ---- rendering ----
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -667,37 +615,6 @@ impl ToolsView {
             .map(|(p, s)| (*p, *s))
             .collect();
         let has_results = !self.scan.results.is_empty();
-        let colors = state_colors(cx);
-        let mono = cx.theme().mono_font_family.clone();
-        // As tall as its rows, up to 320 px (then it scrolls), so the card
-        // fits its content like the other tools.
-        let list_h = px((shown.len() as f32 * 22.).min(320.));
-        let list = uniform_list("tools-scan-results", shown.len(), {
-            let shown = shown.clone();
-            let mono = mono.clone();
-            move |range, _, _| {
-                range
-                    .map(|ix| {
-                        let (port, state) = shown[ix];
-                        div()
-                            .h(px(22.))
-                            .h_flex()
-                            .gap_4()
-                            .text_sm()
-                            .font_family(mono.clone())
-                            .child(div().w(px(64.)).child(port.to_string()))
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .text_color(colors(state))
-                                    .child(state_label(state)),
-                            )
-                            .child(div().child(ports::service_name(port).unwrap_or("")))
-                    })
-                    .collect()
-            }
-        })
-        .h(list_h);
         div()
             .v_flex()
             .gap_3()
@@ -749,10 +666,7 @@ impl ToolsView {
                             }))
                     })
                     .child(
-                        Button::new("scan-copy")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(t!("tools.copy").to_string())
+                        copy_button("scan-copy")
                             .disabled(!has_results)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(this.scan_report()))
@@ -769,7 +683,7 @@ impl ToolsView {
                     ),
             )
             .when_some(self.scan.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(danger).child(e))
+                d.child(error_line(e, danger))
             })
             .when(self.scan.total > 0 && self.scan.error.is_none(), |d| {
                 let s = &self.scan;
@@ -777,19 +691,14 @@ impl ToolsView {
                     Some(ip) => format!("{} ({ip})", s.host),
                     None => s.host.clone(),
                 };
-                d.child(div().text_sm().text_color(muted).child(format!(
-                    "{target}: {}",
-                    t!(
-                        "tools.ports.summary",
-                        open = s.count(PortState::Open),
-                        closed = s.count(PortState::Closed),
-                        filtered = s.count(PortState::Filtered),
-                        done = s.results.len(),
-                        total = s.total
-                    )
-                )))
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(format!("{target}: {}", s.summary())),
+                )
             })
-            .when(!shown.is_empty(), |d| d.child(list))
+            .when(!shown.is_empty(), |d| d.child(scan_results(shown, cx)))
             .into_any_element()
     }
 
@@ -877,10 +786,7 @@ impl ToolsView {
                             }))
                     })
                     .child(
-                        Button::new("ping-copy")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(t!("tools.copy").to_string())
+                        copy_button("ping-copy")
                             .disabled(self.ping.stats.sent == 0)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let mut text: String =
@@ -891,7 +797,7 @@ impl ToolsView {
                     ),
             )
             .when_some(self.ping.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(danger).child(e))
+                d.child(error_line(e, danger))
             })
             .when_some(self.ping.target.clone(), |d, target| {
                 d.child(
@@ -904,7 +810,7 @@ impl ToolsView {
                 d.child(
                     div()
                         .id("ping-lines")
-                        .max_h(px(320.))
+                        .max_h(px(RESULTS_MAX_H))
                         .overflow_y_scroll()
                         .v_flex()
                         .text_sm()
@@ -948,24 +854,19 @@ impl ToolsView {
                                 this.start_dns(window, cx)
                             })),
                     )
-                    .child(
-                        Button::new("dns-copy")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(t!("tools.copy").to_string())
-                            .disabled(lines.is_empty())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let text: String = this
-                                    .dns_lines()
-                                    .into_iter()
-                                    .map(|(k, v)| format!("{k}\t{v}\n"))
-                                    .collect();
-                                cx.write_to_clipboard(ClipboardItem::new_string(text))
-                            })),
-                    ),
+                    .child(copy_button("dns-copy").disabled(lines.is_empty()).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let text: String = this
+                                .dns_lines()
+                                .into_iter()
+                                .map(|(k, v)| format!("{k}\t{v}\n"))
+                                .collect();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text))
+                        }),
+                    )),
             )
             .when_some(self.dns.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(danger).child(e))
+                d.child(error_line(e, danger))
             })
             .when(empty, |d| {
                 d.child(
@@ -982,7 +883,7 @@ impl ToolsView {
                         .v_flex()
                         .children(lines.into_iter().map(|(kind, value)| {
                             div()
-                                .min_h(px(22.))
+                                .min_h(px(ROW_H))
                                 .h_flex()
                                 .gap_4()
                                 .text_sm()
@@ -1051,10 +952,7 @@ impl ToolsView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.generate(cx))),
                     )
                     .child(
-                        Button::new("password-copy")
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .label(t!("tools.copy").to_string())
+                        copy_button("password-copy")
                             .disabled(self.password.is_none())
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.copy_password(cx)),
@@ -1068,25 +966,9 @@ impl ToolsView {
                 |o, v| o.passphrase = v,
             ))
             .child(if o.passphrase {
-                labeled(
-                    t!("tools.password.words").to_string(),
-                    div().w(px(140.)).child(
-                        NumberInput::new(&self.pass_words)
-                            .small()
-                            .accessibility_label(t!("tools.password.words").to_string()),
-                    ),
-                )
-                .into_any_element()
+                number_field("tools.password.words", &self.pass_words)
             } else {
-                labeled(
-                    t!("tools.password.length").to_string(),
-                    div().w(px(140.)).child(
-                        NumberInput::new(&self.pass_len)
-                            .small()
-                            .accessibility_label(t!("tools.password.length").to_string()),
-                    ),
-                )
-                .into_any_element()
+                number_field("tools.password.length", &self.pass_len)
             })
             .child(
                 div()
@@ -1193,6 +1075,68 @@ impl Render for ToolsView {
     }
 }
 
+/// The list of scanned ports: number, state and the usual service.
+fn scan_results(shown: Vec<(u16, PortState)>, cx: &App) -> impl IntoElement + use<> {
+    let colors = state_colors(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    // As tall as its rows, up to 320 px (then it scrolls), so the card
+    // fits its content like the other tools.
+    let list_h = px((shown.len() as f32 * ROW_H).min(RESULTS_MAX_H));
+    uniform_list("tools-scan-results", shown.len(), move |range, _, _| {
+        range
+            .map(|ix| {
+                let (port, state) = shown[ix];
+                div()
+                    .h(px(ROW_H))
+                    .h_flex()
+                    .gap_4()
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .child(div().w(px(64.)).child(port.to_string()))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .text_color(colors(state))
+                            .child(state_label(state)),
+                    )
+                    .child(div().child(ports::service_name(port).unwrap_or("")))
+            })
+            .collect()
+    })
+    .h(list_h)
+}
+
+/// The number typed into `input`, if it is one and lies in `range`.
+fn number_in(input: &Entity<InputState>, range: &RangeInclusive<usize>, cx: &App) -> Option<usize> {
+    let n = input.read(cx).value().trim().parse().ok()?;
+    range.contains(&n).then_some(n)
+}
+
+/// Why a tool could not start or ended early.
+fn error_line(text: String, color: Hsla) -> impl IntoElement {
+    div().text_sm().text_color(color).child(text)
+}
+
+/// A labeled number field (length or number of words); `key`: its label.
+fn number_field(key: &str, input: &Entity<InputState>) -> impl IntoElement {
+    labeled(
+        t!(key).to_string(),
+        div().w(px(140.)).child(
+            NumberInput::new(input)
+                .small()
+                .accessibility_label(t!(key).to_string()),
+        ),
+    )
+}
+
+/// "Copy" next to a tool's start button; the caller adds the click.
+fn copy_button(id: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .icon(IconName::Copy)
+        .label(t!("tools.copy").to_string())
+}
+
 /// Label above a control.
 fn labeled(label: String, control: impl IntoElement) -> impl IntoElement {
     div()
@@ -1211,7 +1155,7 @@ fn state_label(s: PortState) -> String {
     .to_string()
 }
 
-fn state_colors(cx: &App) -> impl Fn(PortState) -> gpui::Hsla + Clone + 'static {
+fn state_colors(cx: &App) -> impl Fn(PortState) -> Hsla + Clone + 'static {
     let t = cx.theme();
     let (ok, muted, warn) = (t.success, t.muted_foreground, t.warning);
     move |s| match s {
@@ -1233,6 +1177,78 @@ fn fmt_ms(d: Duration) -> String {
     let ms = d.as_secs_f64() * 1000.0;
     let places = if ms < 10.0 { 1 } else { 0 };
     format!("{} ms", crate::i18n::decimal(ms, places))
+}
+
+/// The port scan job: resolves `host`, then reports every port as soon as its
+/// state is known.
+async fn run_scan(
+    host: String,
+    ports: Vec<u16>,
+    concurrency: usize,
+    timeout: Duration,
+    tx: mpsc::UnboundedSender<ScanMsg>,
+) {
+    let ip = match first_addr(&host, false).await {
+        Ok(ip) => ip,
+        Err(e) => {
+            tx.send(ScanMsg::Failed(e)).ok();
+            return;
+        }
+    };
+    tx.send(ScanMsg::Resolved(ip)).ok();
+    let (ptx, mut prx) = mpsc::unbounded_channel();
+    let forward = async {
+        while let Some((p, st)) = prx.recv().await {
+            if tx.send(ScanMsg::Port(p, st)).is_err() {
+                break;
+            }
+        }
+    };
+    tokio::join!(ports::scan(ip, ports, concurrency, timeout, ptx), forward);
+}
+
+/// The ping job: resolves `host`, then sends one ping a second. `count`: how
+/// many (`None`: until stopped). With `icmp` the `port` is not used; without it
+/// each ping is a TCP connection to `port`.
+async fn run_ping(
+    host: String,
+    port: u16,
+    icmp: bool,
+    count: Option<u32>,
+    tx: mpsc::UnboundedSender<PingMsg>,
+) {
+    let ip = match first_addr(&host, icmp).await {
+        Ok(ip) => ip,
+        Err(e) => {
+            tx.send(PingMsg::Failed(e)).ok();
+            return;
+        }
+    };
+    tx.send(PingMsg::Resolved(ip)).ok();
+    let mut n = 0;
+    loop {
+        let started = tokio::time::Instant::now();
+        let reply = if icmp {
+            // The Windows ICMP call blocks until the answer.
+            let one = tokio::task::spawn_blocking(move || ping::icmp(ip, PING_TIMEOUT));
+            let Ok(Ok(reply)) = one.await else {
+                let text = t!("tools.ping.icmp_unsupported").to_string();
+                tx.send(PingMsg::Failed(text)).ok();
+                return;
+            };
+            reply
+        } else {
+            ping::tcp(SocketAddr::new(ip, port), PING_TIMEOUT).await
+        };
+        if tx.send(PingMsg::Reply(reply)).is_err() {
+            return;
+        }
+        n += 1;
+        if count.is_some_and(|c| n >= c) {
+            return;
+        }
+        tokio::time::sleep_until(started + PING_INTERVAL).await;
+    }
 }
 
 /// First address of `host`; with `v4_first` an IPv4 address if there is one

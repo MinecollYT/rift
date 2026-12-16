@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ElementId, Entity, InteractiveElement as _,
+    AnyElement, App, AppContext as _, ClickEvent, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement as _, Styled,
     Window, canvas, div, prelude::FluentBuilder as _, px,
 };
@@ -99,6 +99,21 @@ pub fn scroll_body(
             .size_0(),
         )
         .into_any_element()
+}
+
+/// The buttons of a dialog, right aligned: Cancel, which only closes the
+/// dialog, then `ok`. `cancel_id` is the element id of the Cancel button.
+pub fn footer(cancel_id: &'static str, ok: Button) -> Div {
+    div()
+        .h_flex()
+        .justify_end()
+        .gap_2()
+        .child(
+            Button::new(cancel_id)
+                .label(t!("common.cancel").to_string())
+                .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
+        )
+        .child(ok)
 }
 
 /// Close-window confirmation is needed: setting on and at least one session open.
@@ -285,26 +300,16 @@ pub fn confirm_with_option(
                             }),
                     ),
             )
-            .footer(
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("confirm-cancel")
-                            .label(t!("common.cancel").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("confirm-ok")
-                            .danger()
-                            .label(texts.ok_label.clone())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                window.close_dialog(cx);
-                                ok(ticked_ok.get(), window, cx);
-                            }),
-                    ),
-            )
+            .footer(footer(
+                "confirm-cancel",
+                Button::new("confirm-ok")
+                    .danger()
+                    .label(texts.ok_label.clone())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        window.close_dialog(cx);
+                        ok(ticked_ok.get(), window, cx);
+                    }),
+            ))
     });
 }
 

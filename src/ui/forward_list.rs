@@ -16,6 +16,8 @@ use super::connection_editor::{Choice, ChoiceSelect, choice_select, parse_port};
 use crate::model::{Forward, ForwardKind, is_loopback};
 
 struct Row {
+    /// Part of the element ids; stays the same when rows above are removed.
+    id: usize,
     kind: ChoiceSelect<ForwardKind>,
     bind_address: Entity<InputState>,
     bind_port: Entity<InputState>,
@@ -27,8 +29,7 @@ struct Row {
 
 pub struct ForwardList {
     rows: Vec<Row>,
-    /// Ids for element ids, stable while rows are removed.
-    ids: Vec<usize>,
+    /// [`Row::id`] of the next new row.
     next_id: usize,
     /// Mark rows with problems (after a failed save).
     show_errors: bool,
@@ -108,7 +109,6 @@ impl ForwardList {
     pub fn new(forwards: &[Forward], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut list = Self {
             rows: Vec::new(),
-            ids: Vec::new(),
             next_id: 0,
             show_errors: false,
         };
@@ -154,6 +154,7 @@ impl ForwardList {
             cx.subscribe_in(&bind_port, window, redraw),
         ];
         self.rows.push(Row {
+            id: self.next_id,
             kind,
             bind_address,
             bind_port,
@@ -162,7 +163,6 @@ impl ForwardList {
             allow_public: f.allow_public,
             _subs: subs,
         });
-        self.ids.push(self.next_id);
         self.next_id += 1;
     }
 
@@ -205,95 +205,101 @@ impl ForwardList {
         cx.notify();
         ok
     }
+
+    /// Row `ix`: kind, listen address and remove button, under it the
+    /// destination, then what the user should know about this forward.
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (muted, danger, warning) = (theme.muted_foreground, theme.danger, theme.warning);
+        let surf = super::style::surfaces(cx);
+        let row = &self.rows[ix];
+        let id = row.id;
+        let f = Self::value(row, cx);
+        let dynamic = f.kind == ForwardKind::Dynamic;
+        let public = !is_loopback(f.bind());
+        let problem = self.show_errors.then(|| f.problem()).flatten();
+        let input = |id_name: &'static str, state: &Entity<InputState>, key: &str| {
+            Input::new(state)
+                .id((id_name, id))
+                .small()
+                .aria_label(t!(key).to_string())
+        };
+        div()
+            .id(("forward", id))
+            .v_flex()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
+            .child(columns(
+                Select::new(&row.kind)
+                    .id(("forward-kind", id))
+                    .small()
+                    .accessibility_label(t!("forward.kind_label").to_string()),
+                input("forward-bind", &row.bind_address, "forward.bind_address"),
+                input("forward-bind-port", &row.bind_port, "forward.bind_port"),
+                Some({
+                    let text = t!("forward.remove").to_string();
+                    Button::new(("forward-remove", id))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Delete)
+                        .tooltip(text.clone())
+                        .accessibility_label(text)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.rows.retain(|r| r.id != id);
+                            cx.notify();
+                        }))
+                }),
+                muted,
+            ))
+            .when(!dynamic, |d| {
+                d.child(columns(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(t!("forward.to").to_string()),
+                    input("forward-host", &row.host, "forward.host"),
+                    input("forward-port", &row.port, "forward.port"),
+                    None::<Button>,
+                    muted,
+                ))
+            })
+            .when(public, |d| {
+                d.child(
+                    Checkbox::new(("forward-public", id))
+                        .label(t!("forward.allow_public").to_string())
+                        .checked(row.allow_public)
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            if let Some(r) = this.rows.iter_mut().find(|r| r.id == id) {
+                                r.allow_public = *checked;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(warning)
+                        .child(t!("forward.public_warning").to_string()),
+                )
+            })
+            .children(problem.map(|key| {
+                div()
+                    .text_xs()
+                    .text_color(danger)
+                    .child(t!(key).to_string())
+            }))
+    }
 }
 
 impl Render for ForwardList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, danger, warning) = (theme.muted_foreground, theme.danger, theme.warning);
+        let muted = cx.theme().muted_foreground;
         let surf = super::style::surfaces(cx);
-        let rows = self.rows.iter().enumerate().map(|(ix, row)| {
-            let id = self.ids[ix];
-            let f = Self::value(row, cx);
-            let dynamic = f.kind == ForwardKind::Dynamic;
-            let public = !is_loopback(f.bind());
-            let problem = self.show_errors.then(|| f.problem()).flatten();
-            let input = |id_name: &'static str, state: &Entity<InputState>, key: &str| {
-                Input::new(state)
-                    .id((id_name, id))
-                    .small()
-                    .aria_label(t!(key).to_string())
-            };
-            div()
-                .id(("forward", id))
-                .v_flex()
-                .gap_1p5()
-                .px_3()
-                .py_2()
-                .when(ix > 0, |d| d.border_t_1().border_color(surf.divider))
-                .child(columns(
-                    Select::new(&row.kind)
-                        .id(("forward-kind", id))
-                        .small()
-                        .accessibility_label(t!("forward.kind_label").to_string()),
-                    input("forward-bind", &row.bind_address, "forward.bind_address"),
-                    input("forward-bind-port", &row.bind_port, "forward.bind_port"),
-                    Some({
-                        let text = t!("forward.remove").to_string();
-                        Button::new(("forward-remove", id))
-                            .small()
-                            .ghost()
-                            .icon(IconName::Delete)
-                            .tooltip(text.clone())
-                            .accessibility_label(text)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(i) = this.ids.iter().position(|x| *x == id) {
-                                    this.rows.remove(i);
-                                    this.ids.remove(i);
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-                    muted,
-                ))
-                .when(!dynamic, |d| {
-                    d.child(columns(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(t!("forward.to").to_string()),
-                        input("forward-host", &row.host, "forward.host"),
-                        input("forward-port", &row.port, "forward.port"),
-                        None::<Button>,
-                        muted,
-                    ))
-                })
-                .when(public, |d| {
-                    d.child(
-                        Checkbox::new(("forward-public", id))
-                            .label(t!("forward.allow_public").to_string())
-                            .checked(row.allow_public)
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                if let Some(i) = this.ids.iter().position(|x| *x == id) {
-                                    this.rows[i].allow_public = *checked;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(warning)
-                            .child(t!("forward.public_warning").to_string()),
-                    )
-                })
-                .children(problem.map(|key| {
-                    div()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(t!(key).to_string())
-                }))
-        });
+        let rows: Vec<_> = (0..self.rows.len())
+            .map(|ix| self.render_row(ix, cx))
+            .collect();
         let empty = self.rows.is_empty();
         div()
             .v_flex()

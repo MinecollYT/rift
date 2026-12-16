@@ -6,9 +6,11 @@
 //! a secret behind. `commit` also deletes the secrets the old login kept and
 //! the new one does not use (see [`credentials::stale_secrets`]).
 
+use std::path::PathBuf;
+
 use gpui::{
-    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, ParentElement,
-    PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _,
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, IntoElement,
+    ParentElement, PathPromptOptions, Render, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_component::form::field;
@@ -28,12 +30,38 @@ use crate::credentials::{self, secret_kinds};
 use crate::keys;
 use crate::model::{Auth, KeySource, Login};
 use crate::secrets::{self, SecretKind};
+use crate::tools::passgen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Password,
     Key,
     Agent,
+}
+
+/// Reads the public half of the key file at `path` in the background and shows
+/// it, unless another key was chosen meanwhile. Failures stay silent: the login
+/// works without it, only "Copy public key" does not.
+fn derive_public(path: PathBuf, cx: &mut Context<AuthEditor>) {
+    cx.spawn(async move |this, cx| {
+        let read = path.clone();
+        let public = cx
+            .background_executor()
+            .spawn(async move { keys::public_from_file(&read) })
+            .await;
+        if let Ok(public) = public {
+            this.update(cx, |this, cx| {
+                // Only if the key was not changed meanwhile.
+                let same = matches!(&this.source, Some(KeySource::File { path: p }) if *p == path);
+                if same && this.public_key.is_none() {
+                    this.public_key = Some(public);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }
+    })
+    .detach();
 }
 
 /// A login being edited and where its secrets go.
@@ -127,27 +155,7 @@ impl AuthEditor {
         if let (Some(KeySource::File { path }), None, Auth::Key { .. }) =
             (&source, &login.public_key, &login.auth)
         {
-            let path = path.clone();
-            cx.spawn(async move |this, cx| {
-                let read = path.clone();
-                let public = cx
-                    .background_executor()
-                    .spawn(async move { keys::public_from_file(&read) })
-                    .await;
-                if let Ok(public) = public {
-                    this.update(cx, |this, cx| {
-                        // Only if the key was not changed meanwhile.
-                        let same =
-                            matches!(&this.source, Some(KeySource::File { path: p }) if *p == path);
-                        if same && this.public_key.is_none() {
-                            this.public_key = Some(public);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            derive_public(path.clone(), cx);
         }
         Self {
             owner,
@@ -392,6 +400,15 @@ impl AuthEditor {
         self.report(false, t!("auth.key_generated").to_string(), cx);
     }
 
+    /// Fills the password field with a new password, made with the default
+    /// options of the password generator (Tools tab).
+    fn generate_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(pw) = passgen::generate(&passgen::Options::default()) {
+            self.password
+                .update(cx, |s, cx| s.set_value(pw.as_str(), window, cx));
+        }
+    }
+
     fn copy_public(&mut self, cx: &mut Context<Self>) {
         if let Some(key) = self.public_key.clone() {
             cx.write_to_clipboard(ClipboardItem::new_string(key));
@@ -413,11 +430,14 @@ impl AuthEditor {
     }
 }
 
-impl Render for AuthEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let l = |key: &str| t!(key).to_string();
+/// The translated text of `key`.
+fn l(key: &str) -> String {
+    t!(key).to_string()
+}
+
+impl AuthEditor {
+    /// Password, Key or Agent as a group of three buttons.
+    fn method_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let kind = self.kind;
         // The chosen method is a filled button, the others outlined.
         let tab = |id: &'static str, label: &str, icon: Icon, k: Kind| {
@@ -427,7 +447,208 @@ impl Render for AuthEditor {
                 .selected(kind == k);
             if kind == k { b.primary() } else { b.outline() }
         };
-        let mut form = div()
+        field().label(l("auth.method")).child(
+            ButtonGroup::new("auth-kind")
+                .small()
+                .child(tab(
+                    "auth-password",
+                    "auth.kind.password",
+                    Icon::new(RiftIcon::Lock),
+                    Kind::Password,
+                ))
+                .child(tab(
+                    "auth-key",
+                    "auth.kind.key",
+                    Icon::new(RiftIcon::KeyRound),
+                    Kind::Key,
+                ))
+                .child(tab(
+                    "auth-agent",
+                    "auth.kind.agent",
+                    Icon::new(IconName::Bot),
+                    Kind::Agent,
+                ))
+                .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                    let kind = match clicked.first() {
+                        Some(0) => Kind::Password,
+                        Some(1) => Kind::Key,
+                        _ => Kind::Agent,
+                    };
+                    this.set_kind(kind, cx);
+                })),
+        )
+    }
+
+    /// Adds the password method: whether to save it and, if so, the password.
+    fn password_fields(&self, form: Div, cx: &mut Context<Self>) -> Div {
+        form.child(
+            // The hint sits right under its switch, as a field
+            // description (not a separate form row with a full gap).
+            field()
+                .child(
+                    Switch::new("save-password")
+                        .checked(self.save_password)
+                        .label(l("editor.save_password"))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.save_password = *checked;
+                            cx.notify();
+                        })),
+                )
+                .when(!self.save_password, |f| {
+                    f.description(l("auth.password_asked"))
+                }),
+        )
+        .when(self.save_password, |form| {
+            form.child(
+                field().label(l("editor.password")).child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&self.password)
+                                    .mask_toggle()
+                                    .aria_label(l("editor.password")),
+                            ),
+                        )
+                        .child(
+                            Button::new("password-generate")
+                                .outline()
+                                .icon(IconName::Redo)
+                                .label(l("tools.password.generate"))
+                                .tooltip(l("tools.password.generate_hint"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.generate_password(window, cx)
+                                })),
+                        ),
+                ),
+            )
+        })
+    }
+
+    /// Adds the key method: the chosen key with its actions, the box for
+    /// pasting one while it is open, and the passphrase.
+    fn key_fields(&self, form: Div, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let summary = self.public_key.as_deref().and_then(public_key_summary);
+        form.child(
+            field().label(l("auth.key")).child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(self.key_label()))
+                    .children(
+                        summary.map(|s| div().text_xs().text_color(muted).truncate().child(s)),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("key-file")
+                                    .small()
+                                    .outline()
+                                    .icon(Icon::new(RiftIcon::Folders))
+                                    .label(l("identities.import_file"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.choose_file(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("key-paste")
+                                    .small()
+                                    .outline()
+                                    .icon(Icon::new(RiftIcon::ClipboardPaste))
+                                    .label(l("auth.paste_key"))
+                                    .selected(self.pasting)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.pasting = !this.pasting;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("key-generate")
+                                    .small()
+                                    .outline()
+                                    .icon(Icon::new(RiftIcon::Sparkles))
+                                    .label(l("identities.generate"))
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.generate(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("key-copy")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Copy)
+                                    .label(l("identities.copy_public"))
+                                    .disabled(self.public_key.is_none())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.copy_public(cx)
+                                    })),
+                            ),
+                    ),
+            ),
+        )
+        .when(self.pasting, |form| {
+            form.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(Textarea::new(&self.paste).aria_label(l("identities.paste_placeholder")))
+                    .child(
+                        div().h_flex().child(
+                            Button::new("key-use-paste")
+                                .small()
+                                .primary()
+                                .label(l("identities.import_paste"))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.use_paste(window, cx)
+                                })),
+                        ),
+                    ),
+            )
+        })
+        .child(
+            field().child(
+                Switch::new("save-passphrase")
+                    .checked(self.save_passphrase)
+                    .label(l("auth.save_passphrase"))
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.save_passphrase = *checked;
+                        cx.notify();
+                    })),
+            ),
+        )
+        .when(self.save_passphrase, |form| {
+            form.child(
+                field()
+                    .label(l("auth.passphrase"))
+                    .description(l("auth.passphrase_hint"))
+                    .child(Input::new(&self.passphrase).aria_label(l("auth.passphrase"))),
+            )
+        })
+    }
+
+    /// Adds the agent method: which of the agent's keys to use.
+    fn agent_fields(&self, form: Div) -> Div {
+        form.child(
+            field()
+                .label(l("auth.agent_key"))
+                .description(l("auth.agent_key_hint"))
+                .child(Input::new(&self.agent_key).aria_label(l("auth.agent_key"))),
+        )
+    }
+}
+
+impl Render for AuthEditor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let form = div()
             .v_flex()
             .gap_3()
             .child(
@@ -437,211 +658,12 @@ impl Render for AuthEditor {
                     .child(Input::new(&self.username).aria_label(l("editor.user"))),
             )
             .when(!self.password_only, |form| {
-                form.child(
-                    field().label(l("auth.method")).child(
-                        ButtonGroup::new("auth-kind")
-                            .small()
-                            .child(tab(
-                                "auth-password",
-                                "auth.kind.password",
-                                Icon::new(RiftIcon::Lock),
-                                Kind::Password,
-                            ))
-                            .child(tab(
-                                "auth-key",
-                                "auth.kind.key",
-                                Icon::new(RiftIcon::KeyRound),
-                                Kind::Key,
-                            ))
-                            .child(tab(
-                                "auth-agent",
-                                "auth.kind.agent",
-                                Icon::new(IconName::Bot),
-                                Kind::Agent,
-                            ))
-                            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
-                                let kind = match clicked.first() {
-                                    Some(0) => Kind::Password,
-                                    Some(1) => Kind::Key,
-                                    _ => Kind::Agent,
-                                };
-                                this.set_kind(kind, cx);
-                            })),
-                    ),
-                )
+                form.child(self.method_buttons(cx))
             });
-        form = match self.kind {
-            Kind::Password => form
-                .child(
-                    // The hint sits right under its switch, as a field
-                    // description (not a separate form row with a full gap).
-                    field()
-                        .child(
-                            Switch::new("save-password")
-                                .checked(self.save_password)
-                                .label(l("editor.save_password"))
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.save_password = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!self.save_password, |f| {
-                            f.description(l("auth.password_asked"))
-                        }),
-                )
-                .when(self.save_password, |form| {
-                    form.child(
-                        field().label(l("editor.password")).child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .child(
-                                    div().flex_1().child(
-                                        Input::new(&self.password)
-                                            .mask_toggle()
-                                            .aria_label(l("editor.password")),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("password-generate")
-                                        .outline()
-                                        .icon(IconName::Redo)
-                                        .label(l("tools.password.generate"))
-                                        .tooltip(l("tools.password.generate_hint"))
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                let opts =
-                                                    crate::tools::passgen::Options::default();
-                                                if let Ok(pw) =
-                                                    crate::tools::passgen::generate(&opts)
-                                                {
-                                                    this.password.update(cx, |s, cx| {
-                                                        s.set_value(pw.as_str(), window, cx)
-                                                    });
-                                                }
-                                            },
-                                        )),
-                                ),
-                        ),
-                    )
-                }),
-            Kind::Key => {
-                let summary = self.public_key.as_deref().and_then(public_key_summary);
-                form.child(
-                    field().label(l("auth.key")).child(
-                        div()
-                            .v_flex()
-                            .gap_2()
-                            .child(div().text_sm().child(self.key_label()))
-                            .children(
-                                summary
-                                    .map(|s| div().text_xs().text_color(muted).truncate().child(s)),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("key-file")
-                                            .small()
-                                            .outline()
-                                            .icon(Icon::new(RiftIcon::Folders))
-                                            .label(l("identities.import_file"))
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    this.choose_file(window, cx)
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("key-paste")
-                                            .small()
-                                            .outline()
-                                            .icon(Icon::new(RiftIcon::ClipboardPaste))
-                                            .label(l("auth.paste_key"))
-                                            .selected(self.pasting)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.pasting = !this.pasting;
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("key-generate")
-                                            .small()
-                                            .outline()
-                                            .icon(Icon::new(RiftIcon::Sparkles))
-                                            .label(l("identities.generate"))
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| this.generate(cx),
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("key-copy")
-                                            .small()
-                                            .outline()
-                                            .icon(IconName::Copy)
-                                            .label(l("identities.copy_public"))
-                                            .disabled(self.public_key.is_none())
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| this.copy_public(cx),
-                                            )),
-                                    ),
-                            ),
-                    ),
-                )
-                .when(self.pasting, |form| {
-                    form.child(
-                        div()
-                            .v_flex()
-                            .gap_2()
-                            .child(
-                                Textarea::new(&self.paste)
-                                    .aria_label(l("identities.paste_placeholder")),
-                            )
-                            .child(
-                                div().h_flex().child(
-                                    Button::new("key-use-paste")
-                                        .small()
-                                        .primary()
-                                        .label(l("identities.import_paste"))
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.use_paste(window, cx)
-                                            },
-                                        )),
-                                ),
-                            ),
-                    )
-                })
-                .child(
-                    field().child(
-                        Switch::new("save-passphrase")
-                            .checked(self.save_passphrase)
-                            .label(l("auth.save_passphrase"))
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.save_passphrase = *checked;
-                                cx.notify();
-                            })),
-                    ),
-                )
-                .when(self.save_passphrase, |form| {
-                    form.child(
-                        field()
-                            .label(l("auth.passphrase"))
-                            .description(l("auth.passphrase_hint"))
-                            .child(Input::new(&self.passphrase).aria_label(l("auth.passphrase"))),
-                    )
-                })
-            }
-            Kind::Agent => form.child(
-                field()
-                    .label(l("auth.agent_key"))
-                    .description(l("auth.agent_key_hint"))
-                    .child(Input::new(&self.agent_key).aria_label(l("auth.agent_key"))),
-            ),
+        let form = match self.kind {
+            Kind::Password => self.password_fields(form, cx),
+            Kind::Key => self.key_fields(form, cx),
+            Kind::Agent => self.agent_fields(form),
         };
         form.when_some(self.status.clone(), |d, (error, msg)| {
             d.child(

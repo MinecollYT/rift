@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Pixels, Render,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _};
@@ -230,18 +230,35 @@ fn item(cmd: &PaletteCommand) -> CommandItem {
         })
 }
 
+/// Height limit of the list in the palette and the history picker. The 240 px
+/// leave room for the dialog's title, search field, hint and margins.
+pub(super) fn list_max_h(window: &Window) -> Pixels {
+    (window.viewport_size().height - px(240.)).clamp(px(160.), px(420.))
+}
+
+/// The line under the list that names the keys ("Enter runs, Esc closes").
+pub(super) fn key_hint(text: String, cx: &App) -> Div {
+    div()
+        .px_3()
+        .py_1p5()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let on_confirm = this.clone();
-        let max_h = (window.viewport_size().height - px(240.)).clamp(px(160.), px(420.));
         Command::new(&self.state)
             .filterable(false)
             .bordered(false)
             .large()
             .placeholder(t!("palette.placeholder").to_string())
             .aria_label(t!("palette.title").to_string())
-            .max_h(max_h)
+            .max_h(list_max_h(window))
             .items(self.shown.iter().map(item))
             .on_query(move |query, _, cx| {
                 this.update(cx, |p, cx| p.set_query(query, cx)).ok();
@@ -260,16 +277,7 @@ impl Render for Palette {
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("palette.empty").to_string())
             })
-            .footer(|_, _, cx| {
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("palette.hint").to_string())
-            })
+            .footer(|_, _, cx| key_hint(t!("palette.hint").to_string(), cx))
     }
 }
 
