@@ -1,19 +1,23 @@
-//! DNS lookup through the system resolver: A/AAAA for a name, PTR for an
-//! address (`GetNameInfoW` with `NI_NAMEREQD`).
+//! DNS lookup with the resolver of Windows, so the result is what other
+//! programs on this PC get too (including the hosts file). A name gives its
+//! addresses, an address gives its name.
 
 use std::net::IpAddr;
 
-/// Result of a lookup.
+/// Result of [`lookup`]. Depending on the question either the addresses or the
+/// name are filled in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lookup {
+    /// IPv4 addresses of the name, without duplicates.
     pub v4: Vec<IpAddr>,
+    /// IPv6 addresses of the name, without duplicates.
     pub v6: Vec<IpAddr>,
-    /// PTR name, when the input was an address.
+    /// Name of the address, if an address was looked up.
     pub ptr: Option<String>,
 }
 
-/// Looks up `query`: an address gets its PTR name, a name its addresses.
-/// Blocking for PTR; run on the tokio runtime (it uses `spawn_blocking`).
+/// Looks up `query`, a name or an address (IPv6 also in brackets). An error if
+/// nothing was found. Must run on the tokio runtime.
 pub async fn lookup(query: &str) -> std::io::Result<Lookup> {
     let q = query.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = q.parse::<IpAddr>() {
@@ -45,7 +49,8 @@ pub async fn lookup(query: &str) -> std::io::Result<Lookup> {
 #[cfg(windows)]
 const NI_MAXHOST: usize = 1025;
 
-/// Reverse lookup (PTR) of `ip`.
+/// The name that belongs to `ip` (PTR record). An address without a name is an
+/// error. Blocks until the resolver has answered.
 #[cfg(windows)]
 pub fn reverse(ip: IpAddr) -> std::io::Result<String> {
     use windows_sys::Win32::Networking::WinSock::{
@@ -64,6 +69,8 @@ pub fn reverse(ip: IpAddr) -> std::io::Result<String> {
                 host.len() as u32,
                 std::ptr::null_mut(),
                 0,
+                // Without this flag the function returns the address as text
+                // when there is no name.
                 NI_NAMEREQD as i32,
             )
         }

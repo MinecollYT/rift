@@ -1,6 +1,10 @@
-//! Network and password tools (no UI): port scan, ping, DNS lookup,
-//! password generator. All network work runs on the shared tokio runtime
-//! (`ssh::runtime`), created on first use, never at startup.
+//! The network and password tools of the Tools tab, without any UI: port scan
+//! ([`ports`]), ping ([`ping`]), DNS lookup ([`dns`]) and password generator
+//! ([`passgen`]). `ui::tools` shows them, and the reachability dots in the
+//! sidebar (`ui::reach`) use [`tcp_probe`] too.
+//!
+//! All network work runs on the tokio runtime that the SSH sessions use
+//! (`ssh::runtime`). It is created on first use, never at startup.
 
 pub mod dns;
 pub mod passgen;
@@ -12,20 +16,22 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// `[settings.tools]`.
+/// The `[settings.tools]` section of `config.toml`. The file can hold any
+/// number, so read the values through the methods, which keep them in a sane
+/// range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolSettings {
-    /// Port scan: connects at the same time.
+    /// Port scan: how many connects run at the same time.
     pub scan_concurrency: u16,
-    /// Port scan: connect timeout per port.
+    /// Port scan: how long to wait for one port, in milliseconds.
     pub scan_timeout_ms: u32,
-    /// Reachability dots in the sidebar. Off by default.
+    /// Whether the sidebar shows if a host can be reached. Off by default.
     pub reachability: bool,
-    /// Seconds between two reachability rounds.
+    /// Seconds between two checks of the same host.
     pub reachability_secs: u32,
-    /// Seconds after which a copied password is cleared from the clipboard;
-    /// 0 = never.
+    /// Seconds until a copied password is cleared from the clipboard, 0 for
+    /// never.
     pub clipboard_clear_secs: u32,
 }
 
@@ -42,20 +48,24 @@ impl Default for ToolSettings {
 }
 
 impl ToolSettings {
+    /// Connects at the same time, 1 to 1024.
     pub fn concurrency(&self) -> usize {
         self.scan_concurrency.clamp(1, 1024) as usize
     }
 
+    /// Time limit per port, 50 ms to 30 s.
     pub fn scan_timeout(&self) -> Duration {
         Duration::from_millis(self.scan_timeout_ms.clamp(50, 30_000) as u64)
     }
 
+    /// Time between two reachability checks, 10 s to 1 h.
     pub fn reach_interval(&self) -> Duration {
         Duration::from_secs(self.reachability_secs.clamp(10, 3600) as u64)
     }
 }
 
-/// Resolves `host` (name or literal address) with the system resolver.
+/// Turns `host`, a name or an address (IPv6 also in brackets), into addresses
+/// with the system resolver. The port in the result is always 0.
 pub async fn resolve(host: &str) -> std::io::Result<Vec<SocketAddr>> {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host.parse() {
@@ -64,14 +74,16 @@ pub async fn resolve(host: &str) -> std::io::Result<Vec<SocketAddr>> {
     Ok(tokio::net::lookup_host((host, 0)).await?.collect())
 }
 
-/// Outcome of one TCP connect.
+/// What one TCP connect showed about a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
-    /// Connected after this long.
+    /// Something listens there. The connect took this long.
     Open(Duration),
-    /// Actively refused (RST).
+    /// The host refused the connect, so it is up but nothing listens on the
+    /// port.
     Closed,
-    /// No answer in time, or unreachable.
+    /// No answer in time or no route, for example because a firewall drops the
+    /// packets.
     Filtered,
 }
 

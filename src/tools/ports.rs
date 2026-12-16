@@ -1,4 +1,5 @@
-//! Port list parsing and the TCP connect scan.
+//! The port scan: reads a list of ports as the user types it ([`parse_ports`])
+//! and tries a TCP connect on each ([`scan`]).
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -12,15 +13,18 @@ use super::{Probe, tcp_probe};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortError {
     Empty,
-    /// Not a number, or 0, or above 65535 (the offending part).
+    /// This part is not a number from 1 to 65535.
     Invalid(String),
-    /// `b-a` with a > b.
+    /// This range starts with the larger number.
     Reversed(String),
 }
 
-/// Parses `22,80,443`, `1-1024`, or a mix (commas or whitespace between
-/// parts). Result is sorted and without duplicates, so at most 65535 ports.
+/// Parses a list such as `22,80,443`, `1-1024` or both mixed. Commas,
+/// semicolons and white space separate the parts. The result is sorted and has
+/// no duplicates.
 pub fn parse_ports(text: &str) -> Result<Vec<u16>, PortError> {
+    // One flag per port sorts the list and removes duplicates on the way, and
+    // keeps the memory fixed even for many overlapping ranges.
     let mut seen = vec![false; 65536];
     let mut any = false;
     for part in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
@@ -55,7 +59,7 @@ pub fn parse_ports(text: &str) -> Result<Vec<u16>, PortError> {
     Ok((1..=65535u16).filter(|p| seen[*p as usize]).collect())
 }
 
-/// Port state as the scan reports it.
+/// State of a port as the scan reports it, see [`Probe`] for the meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PortState {
     Open,
@@ -73,9 +77,10 @@ impl From<Probe> for PortState {
     }
 }
 
-/// Connects to every port of `ip`, at most `concurrency` at once, and sends
-/// each result as it arrives. Ends when all ports are done or the receiver
-/// is gone. Aborting the task running this aborts all open connects.
+/// Connects to every port in `ports` on `ip`, at most `concurrency` at the same
+/// time, and sends each result to `tx` as it arrives, in no fixed order. Ends
+/// when all ports are done or the receiver is gone. If the task that runs this
+/// is aborted, the open connects are dropped with it.
 pub async fn scan(
     ip: IpAddr,
     ports: Vec<u16>,
@@ -86,6 +91,7 @@ pub async fn scan(
     let mut set = JoinSet::new();
     let mut todo = ports.into_iter();
     loop {
+        // Fill up to the limit, then wait for one connect to finish.
         while set.len() < concurrency.max(1) {
             let Some(port) = todo.next() else { break };
             set.spawn(async move {
@@ -105,7 +111,8 @@ pub async fn scan(
     }
 }
 
-/// Common service name of a well-known port, for the result list.
+/// Common name of the service on a well-known port, shown next to the result.
+/// It is only a guess from the number, nothing asks the service.
 pub fn service_name(port: u16) -> Option<&'static str> {
     Some(match port {
         20 | 21 => "ftp",

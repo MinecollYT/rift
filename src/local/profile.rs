@@ -1,5 +1,5 @@
-//! Local shell settings: the default shell and user-made profiles, plus the
-//! ids that name a shell in settings and menus.
+//! The settings for local shells: which one is the default, the profiles the
+//! user made, and [`ShellId`], the name of a shell in settings and menus.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,28 +9,32 @@ use uuid::Uuid;
 
 use crate::model::TagColor;
 
-/// Local shell part of the app-wide settings.
+/// The local shell part of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalShellSettings {
-    /// [`ShellId`] of the default local shell; empty = the first one found
-    /// (PowerShell 7, Windows PowerShell, Command Prompt).
+    /// The shell a new local tab starts, as the text form of a [`ShellId`]. If
+    /// it is empty or that shell is gone, the first one found is used (see
+    /// [`super::default_id`]).
     pub default: String,
+    /// The user's own shells, in menu order.
     pub profiles: Vec<LocalProfile>,
-    /// PowerShell tabs start with Rift's shell integration (command blocks).
-    /// Off by default.
+    /// Whether PowerShell tabs start with Rift's shell integration, which marks
+    /// where commands begin and end. Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub powershell_integration: bool,
 }
 
-/// A user-made local shell. The command line is the user's own, so it is
-/// used as typed (no escaping).
+/// A local shell the user set up. Program and arguments are the user's own
+/// command line, so they are passed on as typed, without escaping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalProfile {
+    /// Stays the same when the profile is renamed, so the default shell still
+    /// points to it.
     pub id: Uuid,
     pub name: String,
-    /// Program to start (path or a name found on PATH).
+    /// The program to start: a path, or a name that Windows finds on PATH.
     pub program: String,
     /// Arguments, appended to the program as typed.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -38,12 +42,13 @@ pub struct LocalProfile {
     /// Start folder; empty = the user's home folder.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub start_dir: String,
-    /// Extra environment variables.
+    /// Environment variables in addition to the ones Rift itself has.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// Connection icon id (`conn_icons`).
+    /// Id of the icon for tab and menu, see `ui::conn_icons`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Color tag of the tab.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<TagColor>,
 }
@@ -64,8 +69,8 @@ impl Default for LocalProfile {
 }
 
 impl LocalProfile {
-    /// The command line CreateProcess gets: the program (quoted when it
-    /// has a space and no quotes of its own), then the arguments as typed.
+    /// Program and arguments in the form `CreateProcess` gets them. The program
+    /// is put in quotes if it contains a space and the user wrote no quotes.
     pub fn command_line(&self) -> (String, String) {
         let program = self.program.trim();
         let program = if program.contains(' ') && !program.contains('"') {
@@ -77,20 +82,25 @@ impl LocalProfile {
     }
 }
 
-/// Names one local shell in settings and menus.
+/// Names one local shell. `config.toml` stores it as text: `pwsh`,
+/// `powershell`, `cmd`, `wsl:<name>` or `profile:<uuid>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ShellId {
     /// PowerShell 7 (`pwsh.exe`).
     Pwsh,
     /// Windows PowerShell 5.1.
     PowerShell,
+    /// The Command Prompt (`cmd.exe`).
     Cmd,
     /// A WSL distribution by name.
     Wsl(String),
+    /// A profile from the settings, by its id.
     Profile(Uuid),
 }
 
 impl ShellId {
+    /// Reads the text form. `None` for anything unknown, including a WSL name
+    /// that could not be one, because the name ends up on a command line.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         match s {
@@ -122,9 +132,9 @@ impl fmt::Display for ShellId {
     }
 }
 
-/// Environment variables typed as `KEY=VALUE`, one per line. Empty lines
-/// are skipped. `Err` holds the 1-based number of the first bad line (no
-/// `=`, empty key, `=` or NUL in the key, NUL in the value).
+/// Parses environment variables typed as `KEY=VALUE`, one per line. Empty lines
+/// are skipped. `Err` holds the number of the first bad line, counted from 1:
+/// it has no `=`, no name before it, or contains a NUL character.
 pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, usize> {
     let mut out = BTreeMap::new();
     for (ix, line) in text.lines().enumerate() {
@@ -144,7 +154,7 @@ pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, usize> {
     Ok(out)
 }
 
-/// The text form of [`parse_env`]'s result, for the edit dialog.
+/// The opposite of [`parse_env`], to fill the edit dialog.
 pub fn env_text(env: &BTreeMap<String, String>) -> String {
     env.iter()
         .map(|(k, v)| format!("{k}={v}"))

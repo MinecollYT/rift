@@ -1,5 +1,7 @@
-//! Finds the local shells: PowerShell 7, Windows PowerShell, Command Prompt
-//! and the WSL distributions. Runs off the UI thread (it starts `wsl.exe`).
+//! Finds the local shells on this PC: PowerShell 7, Windows PowerShell, the
+//! Command Prompt and the WSL distributions. [`detect`] looks at files and
+//! starts `wsl.exe`, so it runs on a background thread (see
+//! [`super::detect_in_background`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,21 +9,24 @@ use std::time::Duration;
 /// Shells found on this machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Detected {
+    /// PowerShell 7 (`pwsh.exe`).
     pub pwsh: Option<PathBuf>,
+    /// Windows PowerShell 5.1.
     pub powershell: Option<PathBuf>,
+    /// The Command Prompt.
     pub cmd: Option<PathBuf>,
-    /// WSL distribution names, as `wsl.exe -l -q` lists them.
+    /// Names of the WSL distributions, in the order `wsl.exe -l -q` lists them.
     pub wsl: Vec<String>,
 }
 
 /// Longest WSL distribution name accepted.
 const MAX_DISTRO: usize = 64;
-/// `wsl.exe -l -q` gets this long before it is killed.
+/// How long `wsl.exe -l -q` may take. It is killed after that.
 const WSL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Whether `name` can be a WSL distribution name. WSL itself allows only
-/// letters, digits, `.`, `_` and `-`; anything else is dropped, so a name
-/// never carries quotes, spaces or shell characters into a command line.
+/// Whether `name` can be the name of a WSL distribution. WSL itself only allows
+/// letters, digits, `.`, `_` and `-`. Everything else is rejected here, so a
+/// name can never bring quotes, spaces or an option into a command line.
 pub fn valid_distro(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_DISTRO
@@ -31,16 +36,18 @@ pub fn valid_distro(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Helper distributions of Docker Desktop and Rancher Desktop have no
-/// usable shell (Windows Terminal hides them too).
+/// Whether this is a distribution that Docker Desktop or Rancher Desktop uses
+/// internally. They have no usable shell, and Windows Terminal hides them too.
 fn helper_distro(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("docker-desktop") || n.starts_with("rancher-desktop")
 }
 
-/// Text of `wsl.exe` output: UTF-16LE (its default, with or without BOM)
-/// or UTF-8 (with `WSL_UTF8=1`).
+/// The text that `wsl.exe` printed. It writes UTF-16 with or without a byte
+/// order mark, or UTF-8 if the user has set `WSL_UTF8=1`.
 pub fn decode_output(bytes: &[u8]) -> String {
+    // Without a mark, a zero as second byte gives UTF-16 away: distribution
+    // names are ASCII, so every second byte is zero.
     let utf16 = bytes.starts_with(&[0xFF, 0xFE])
         || (bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0);
     if utf16 {
@@ -56,8 +63,9 @@ pub fn decode_output(bytes: &[u8]) -> String {
     }
 }
 
-/// Distribution names from the output of `wsl.exe -l -q`, in order, without
-/// duplicates, helper distributions and anything that is not a valid name.
+/// The distribution names in the output of `wsl.exe -l -q`, in its order.
+/// Leaves out duplicates, the helpers of Docker and Rancher, and lines that
+/// cannot be a name, such as the message that nothing is installed.
 pub fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
     let text = decode_output(bytes);
     let mut out: Vec<String> = Vec::new();
@@ -72,7 +80,7 @@ pub fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// First `name` in the folders of a PATH value.
+/// The first file called `name` in the folders of `path`, a PATH value.
 pub fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
     path.split(';')
         .map(|dir| dir.trim().trim_matches('"'))
@@ -81,7 +89,7 @@ pub fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `%SystemRoot%\System32`.
+/// The folder `%SystemRoot%\System32`.
 pub fn system32_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -89,11 +97,13 @@ pub fn system32_dir() -> PathBuf {
         .join("System32")
 }
 
-/// Looks for every shell. Blocking (file checks, `wsl.exe`); never call it
-/// on the UI thread.
+/// Looks for every shell. Blocks for as long as `wsl.exe` takes, so never call
+/// it on the UI thread.
 pub fn detect() -> Detected {
     let system32 = system32_dir();
     let path = std::env::var("PATH").unwrap_or_default();
+    // The normal install folder first, then PATH for copies installed
+    // elsewhere.
     let pwsh = std::env::var_os("ProgramFiles")
         .map(|p| PathBuf::from(p).join(r"PowerShell\7\pwsh.exe"))
         .filter(|p| p.is_file())
@@ -118,8 +128,9 @@ pub fn detect() -> Detected {
     }
 }
 
-/// Runs `wsl.exe -l -q` without a console window. Any failure (WSL not
-/// set up, no distributions, timeout) means no distributions.
+/// Asks `wsl.exe` for the installed distributions, without showing a console
+/// window. Any failure (WSL is not set up, nothing is installed, no answer in
+/// time) gives an empty list.
 #[cfg(windows)]
 fn list_distros(wsl_exe: &Path) -> Vec<String> {
     use std::io::Read as _;
@@ -140,6 +151,8 @@ fn list_distros(wsl_exe: &Path) -> Vec<String> {
     let Some(mut stdout) = child.stdout.take() else {
         return Vec::new();
     };
+    // Read on a thread of its own, so that a `wsl.exe` that hangs does not hold
+    // up the timeout below.
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut buf);
