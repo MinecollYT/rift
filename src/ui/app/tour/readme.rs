@@ -33,6 +33,7 @@ impl Tour {
         self.readme_palette(cx).await;
         self.readme_docking(cx).await;
         self.readme_shell(cx, &ids).await;
+        self.readme_fix(cx).await;
         self.readme_macro(cx).await;
         self.readme_editor(cx, &ids).await;
         self.readme_import(cx).await;
@@ -141,6 +142,17 @@ impl Tour {
             self.shot(cx, "shell-history").await;
             self.reset(cx).await;
         }
+    }
+
+    /// The correction of a mistyped command, in the tab of `readme_shell`.
+    async fn readme_fix(&self, cx: &mut Cx) {
+        self.send(cx, b"clear\r");
+        self.wait(cx, 400).await;
+        for c in ["uptime", "gti pull"] {
+            self.send(cx, format!("{c}\r").as_bytes());
+            self.wait(cx, 400).await;
+        }
+        self.shot(cx, "command-fix").await;
     }
 
     /// Confirmation before a macro runs on two sessions.

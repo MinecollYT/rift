@@ -202,6 +202,13 @@ impl Setup {
         self.lost
     }
 
+    /// Screenshot tour only: ends the setup as if input had been dropped.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_lose_input(&mut self) {
+        self.cancel();
+        self.lost = true;
+    }
+
     /// Takes user input (keys, paste, macros) and returns what to write now:
     /// the input itself without a running setup, otherwise usually nothing.
     pub fn input(&mut self, bytes: Vec<u8>, now: Instant) -> Write {

@@ -1228,6 +1228,33 @@ impl TerminalView {
         }
     }
 
+    /// Screenshot tour only: handles `bytes` as output of the server.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_output(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
+        self.term.ui().feed(bytes);
+        self.shell_output(window, cx);
+        cx.notify();
+    }
+
+    /// Screenshot tour only: shows the hint that typed input was dropped.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_lose_input(&mut self, cx: &mut Context<Self>) {
+        self.shell.setup.tour_lose_input();
+        cx.notify();
+    }
+
+    /// Screenshot tour only: the point `cells` right of and `rows` below the
+    /// cursor, in window coordinates.
+    #[cfg(feature = "audit-tour")]
+    pub fn tour_beside_cursor(&self, cells: f32, rows: f32) -> Option<Point<Pixels>> {
+        let g = self.geometry.get()?;
+        let (col, row) = g.cursor?;
+        Some(point(
+            g.origin.x + g.cell_w * (col as f32 + cells),
+            g.origin.y + g.line_h * (row as f32 + rows + 0.5),
+        ))
+    }
+
     /// Screenshot tour only: whether a prompt is open.
     #[cfg(feature = "audit-tour")]
     pub fn tour_has_prompt(&self) -> bool {

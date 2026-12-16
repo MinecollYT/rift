@@ -24,6 +24,7 @@ use gpui::{
 use uuid::Uuid;
 
 use super::*;
+use crate::local::{Args, ShellId};
 use crate::model::{Credentials, Folder, Forward, ForwardKind, Login, Protocol, TagColor};
 
 /// The tour is one long async function on the UI thread; this is its context.
@@ -450,6 +451,9 @@ impl Tour {
         self.dialogs(cx, &ids).await;
         self.welcome(cx).await;
         self.sessions(cx, &ids).await;
+        self.setup_hints(cx, &ids).await;
+        self.corrections(cx, &ids).await;
+        self.local_correction(cx).await;
         self.narrow_window(cx, &ids).await;
     }
 
@@ -673,10 +677,10 @@ impl Tour {
         self.app(cx, |app, window, cx| app.new_connection(None, window, cx));
         self.shot(cx, "45_editor_new").await;
         // Protocol dropdown open, then validation errors after Save.
-        self.click(cx, 635., 211., MouseButton::Left).await;
+        self.click(cx, 845., 139., MouseButton::Left).await;
         self.shot(cx, "45_editor_protocol_dropdown").await;
         self.vk(cx, 0x1B).await;
-        self.click(cx, 862., 771., MouseButton::Left).await;
+        self.click(cx, 1021., 771., MouseButton::Left).await;
         self.shot(cx, "45_editor_validation").await;
         self.reset(cx).await;
     }
@@ -934,6 +938,14 @@ impl Tour {
             crate::ui::shell_help::open("consolas".into(), window, cx)
         });
         self.shot(cx, "59_shell_help").await;
+        for i in 1..=2 {
+            self.scroll(cx, 0.5, 0.5, -600.);
+            self.shot(cx, &format!("59_shell_help_scroll{i}")).await;
+        }
+        self.reset(cx).await;
+        // The file panel's own dialog: lines that report the folder.
+        self.win(cx, crate::ui::files::shell_help);
+        self.shot(cx, "59_files_shell_help").await;
         self.reset(cx).await;
     }
 
@@ -952,7 +964,8 @@ impl Tour {
         }
         self.wait(cx, 1500).await;
         self.shot(cx, "72_term_connected").await;
-        // Shell integration marks, echoed back by the echo server.
+        // Shell integration marks, as if the server had sent them. Typed into
+        // the echo server they would wait for the setup of the integration.
         let mut s = Vec::new();
         let cmds: [(&str, &[&str], i32); 4] = [
             (
@@ -983,7 +996,7 @@ impl Tour {
         for (cmd, out, code) in cmds {
             s.extend_from_slice(b"\x1b]133;A\x07deploy@echo:~$ \x1b]133;B\x07");
             s.extend_from_slice(cmd.as_bytes());
-            s.extend_from_slice(b"\x1b]133;C\x07\r");
+            s.extend_from_slice(b"\x1b]133;C\x07\r\n");
             // Longer than a screen, so the sticky header has history to
             // scroll into.
             let lines: Vec<String> = if out.is_empty() {
@@ -1001,13 +1014,13 @@ impl Tour {
             };
             for l in lines {
                 s.extend_from_slice(l.as_bytes());
-                s.push(b'\r');
+                s.extend_from_slice(b"\r\n");
             }
             s.extend_from_slice(format!("\x1b]133;D;{code}\x07").as_bytes());
         }
         s.extend_from_slice(b"\x1b]133;A\x07deploy@echo:~$ \x1b]133;B\x07");
-        self.send(cx, &s);
-        self.wait(cx, 1500).await;
+        self.output(cx, &s);
+        self.wait(cx, 500).await;
         self.shot(cx, "73_term_shell_integration_gutter").await;
         // Scroll up into the long output: sticky header.
         self.scroll(cx, 0.6, 0.5, 300.);
@@ -1145,6 +1158,153 @@ impl Tour {
         self.shot(cx, "89_sftp_failed").await;
         self.close_tabs(cx);
     }
+
+    /// Opens the local echo server and logs in. Its host key is trusted since
+    /// [`Self::sessions`].
+    async fn echo_shell(&self, cx: &mut Cx, ids: &Ids, place: Place) {
+        self.app(cx, |app, window, cx| {
+            if let Some(t) = app.workspace.read(cx).target(ids.echo) {
+                app.open(t, place, window, cx);
+            }
+        });
+        if self.wait_prompt(cx, 10).await {
+            self.answer(cx, Some("test"));
+        }
+        self.wait(cx, 600).await;
+    }
+
+    /// Shows `bytes` in the focused terminal as if its server had sent them.
+    fn output(&self, cx: &mut Cx, bytes: &[u8]) {
+        if let Some(t) = self.term(cx) {
+            self.win(cx, |window, cx| {
+                t.update(cx, |v, cx| v.tour_output(bytes, window, cx))
+            });
+        }
+    }
+
+    /// The two hints of the shell integration setup: typed input waits, and
+    /// typed input was not sent.
+    async fn setup_hints(&self, cx: &mut Cx, ids: &Ids) {
+        if !self.wanted("97_") {
+            return;
+        }
+        // The echo server never names its login shell, so the setup waits.
+        self.echo_shell(cx, ids, Place::Tab).await;
+        self.send(cx, b"uptime\r");
+        self.shot(cx, "97_setup_input_waiting").await;
+        // The waiting input is written after three seconds at most.
+        self.wait(cx, 3500).await;
+        if let Some(t) = self.term(cx) {
+            self.win(cx, |_, cx| t.update(cx, |v, cx| v.tour_lose_input(cx)));
+        }
+        self.shot(cx, "97_setup_input_not_sent").await;
+        self.close_tabs(cx);
+    }
+
+    /// Hovers the correction, which is `rows` below the cursor, and captures
+    /// its tooltip.
+    async fn shot_tooltip(&self, cx: &mut Cx, rows: f32, name: &str) {
+        let at = self.term(cx).and_then(|t| {
+            self.win(cx, |_, cx| t.read(cx).tour_beside_cursor(6., rows))
+                .flatten()
+        });
+        if let Some(at) = at {
+            self.hover(cx, at.x.into(), at.y.into()).await;
+            self.shot(cx, name).await;
+            self.hover(cx, 600., 700.).await;
+        }
+    }
+
+    /// The correction of a failed command in every place it can have.
+    async fn corrections(&self, cx: &mut Cx, ids: &Ids) {
+        const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
+        const SHORT: &str = "deploy@web-01:~$ ";
+        const LONG: &str =
+            "deploy@web-01:/var/www/shop/releases/2026-12-16/storage/framework/cache/data$ ";
+        const GTI: &str = "-bash: gti: command not found";
+        let long_command = format!(
+            "gti log --oneline --graph --decorate --since=2026-01-01 -- {}",
+            "app/Http/Controllers/CartController.php ".repeat(4).trim()
+        );
+        if !self.wanted("98_") {
+            return;
+        }
+        self.echo_shell(cx, ids, Place::Tab).await;
+        self.output(cx, CLEAR);
+        self.output(cx, &failed_command(SHORT, "gti status", GTI));
+        self.shot(cx, "98_fix_right").await;
+        self.shot_tooltip(cx, 0., "98_fix_tooltip").await;
+        self.output(cx, CLEAR);
+        let denied = "cat: /etc/shadow: Permission denied";
+        self.output(cx, &failed_command(SHORT, "cat /etc/shadow", denied));
+        self.shot(cx, "98_fix_risky").await;
+        self.shot_tooltip(cx, 0., "98_fix_risky_tooltip").await;
+        self.output(cx, CLEAR);
+        // Too wide for the rest of the row behind the long prompt.
+        let wide = "gti commit --amend --no-edit --signoff --date=now";
+        self.output(cx, &failed_command(LONG, wide, GTI));
+        self.shot(cx, "98_fix_below").await;
+        self.output(cx, CLEAR);
+        self.output(cx, &failed_command(SHORT, &long_command, GTI));
+        self.shot(cx, "98_fix_long").await;
+        self.shot_tooltip(cx, 1., "98_fix_long_tooltip").await;
+        // The prompt ends up on the last row.
+        self.output(cx, &b"\r\n".repeat(80));
+        self.output(cx, &failed_command(LONG, wide, GTI));
+        self.shot(cx, "98_fix_above").await;
+        // Two terminals side by side, each with a correction.
+        self.output(cx, CLEAR);
+        self.output(cx, &failed_command(SHORT, "gti status", GTI));
+        self.echo_shell(cx, ids, Place::Split(Axis::Horizontal))
+            .await;
+        self.output(cx, CLEAR);
+        self.output(cx, &failed_command(SHORT, &long_command, GTI));
+        self.shot(cx, "98_fix_split").await;
+        self.close_tabs(cx);
+    }
+
+    /// A real typo in a real PowerShell, so the marks of Rift's script are
+    /// checked as well. It runs without the user's profile and leaves nothing in
+    /// the user's PSReadLine history.
+    async fn local_correction(&self, cx: &mut Cx) {
+        if !self.wanted("99_") {
+            return;
+        }
+        let Some(found) = self.win(cx, |_, cx| crate::local::when_detected(cx)) else {
+            return;
+        };
+        let found = found.await;
+        self.app(cx, |app, window, cx| {
+            let shells = &app.workspace.read(cx).config.settings.local_shells;
+            let shell = [ShellId::Pwsh, ShellId::PowerShell]
+                .iter()
+                .find_map(|id| crate::local::launch(id, &found, shells));
+            if let Some(mut l) = shell {
+                let script = format!(
+                    "Set-PSReadLineOption -HistorySaveStyle SaveNothing\nSet-PSReadLineOption -PredictionSource None\n{}",
+                    crate::shell_integration::POWERSHELL
+                );
+                l.args = Args::Escaped(
+                    ["-NoLogo", "-NoProfile", "-NoExit", "-Command", &script]
+                        .map(String::from)
+                        .into(),
+                );
+                app.open_local(l, None, window, cx);
+            }
+        });
+        self.wait(cx, 5000).await;
+        self.send(cx, b"gti status\r");
+        self.wait(cx, 3000).await;
+        self.shot(cx, "99_local_fix").await;
+        self.close_tabs(cx);
+    }
+}
+
+/// A command that failed with `error`, and the prompt after it, as a shell with
+/// integration marks prints them.
+fn failed_command(prompt: &str, command: &str, error: &str) -> Vec<u8> {
+    let prompt = format!("\x1b]133;A\x07{prompt}\x1b]133;B\x07");
+    format!("{prompt}{command}\x1b]133;C\x07\r\n{error}\r\n\x1b]133;D;127\x07{prompt}").into()
 }
 
 /// Made-up PuTTY sessions. The real ones would come from the registry of this

@@ -3118,7 +3118,7 @@ pub(crate) const SHELL_SNIPPETS: &[(&str, &str, &str)] = &[
 ];
 
 /// Dialog with the snippets from [`SHELL_SNIPPETS`] and a copy button for each.
-fn shell_help(window: &mut Window, cx: &mut App) {
+pub(super) fn shell_help(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let muted = cx.theme().muted_foreground;
         let surf = super::style::surfaces(cx);
