@@ -1,9 +1,6 @@
 //! Data model: app-wide config and per-profile connection data.
 //! Contains no secrets. Every field has a serde default so older files load.
 
-// Not wired into the UI yet (later tasks consume it).
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
@@ -710,11 +707,6 @@ impl Protocol {
         matches!(self, Self::Ssh | Self::Sftp)
     }
 
-    /// Opens a file panel of its own (FTP in any form, SFTP).
-    pub fn is_files(self) -> bool {
-        self.is_ftp() || self.is_sftp()
-    }
-
     /// May tunnel through a jump host (SSH, SFTP). Only SSH can *be* one.
     pub fn can_jump(self) -> bool {
         self.uses_ssh()
@@ -833,7 +825,7 @@ impl Default for RdpOptions {
             domain: String::new(),
             width: 0,
             height: 0,
-            color_depth: 32,
+            color_depth: Self::DEFAULT_DEPTH,
             clipboard: true,
         }
     }
@@ -841,6 +833,8 @@ impl Default for RdpOptions {
 
 impl RdpOptions {
     pub const COLOR_DEPTHS: [u8; 4] = [32, 24, 16, 15];
+    /// Color depth of new connections, and the fallback for unsupported ones.
+    pub const DEFAULT_DEPTH: u8 = 32;
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -851,12 +845,12 @@ impl RdpOptions {
         (self.width > 0 && self.height > 0).then_some((self.width, self.height))
     }
 
-    /// A supported color depth (a hand-edited value falls back to 32).
+    /// A supported color depth, also for a hand-edited value.
     pub fn color_depth(&self) -> u32 {
         if Self::COLOR_DEPTHS.contains(&self.color_depth) {
-            u32::from(self.color_depth)
+            self.color_depth.into()
         } else {
-            32
+            Self::DEFAULT_DEPTH.into()
         }
     }
 }
@@ -867,7 +861,7 @@ impl Default for Connection {
             id: Uuid::new_v4(),
             name: String::new(),
             host: String::new(),
-            port: 22,
+            port: Protocol::Ssh.default_port(),
             protocol: Protocol::Ssh,
             tls_pin: None,
             skip_plain_warning: false,
@@ -1058,37 +1052,28 @@ fn walk_jumps<'a>(
             c.name.clone()
         }
     };
-    let mut chain: Vec<&Connection> = Vec::new();
+    // `conn` itself, then its hops from the nearest to the farthest.
+    let mut path = vec![conn];
     let mut next = conn.jump_host;
     while let Some(id) = next {
-        if id == conn.id || chain.iter().any(|c| c.id == id) {
-            let mut names: Vec<String> = std::iter::once(conn)
-                .chain(chain.iter().copied())
-                .map(name)
-                .collect();
-            names.push(
-                std::iter::once(conn)
-                    .chain(chain.iter().copied())
-                    .find(|c| c.id == id)
-                    .map(name)
-                    .unwrap_or_default(),
-            );
+        if let Some(repeated) = path.iter().find(|c| c.id == id) {
+            let names = path.iter().chain([repeated]).map(|c| name(c)).collect();
             return Err(JumpError::Cycle(names));
         }
-        if chain.len() == MAX_JUMPS {
+        if path.len() > MAX_JUMPS {
             return Err(JumpError::TooLong);
         }
-        let hop = lookup(id)
-            .filter(|c| c.id != conn.id)
-            .ok_or(JumpError::Missing)?;
+        let hop = lookup(id).ok_or(JumpError::Missing)?;
         if !hop.protocol.is_ssh() {
             return Err(JumpError::NotSsh(name(hop)));
         }
-        chain.push(hop);
+        path.push(hop);
         next = hop.jump_host;
     }
-    chain.reverse();
-    Ok(chain)
+    // Rift connects to the farthest hop first and to `conn` through them all.
+    path.remove(0);
+    path.reverse();
+    Ok(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1263,127 +1248,172 @@ impl<'de> Deserialize<'de> for Profile {
 /// for that user (one per user). Returns (original, copy) pairs whose
 /// secrets the caller copies. Unknown shapes are left for serde to judge.
 pub fn migrate_v1(t: &mut toml::Table) -> Vec<(Uuid, Uuid)> {
-    use toml::{Table, Value};
-    let s = |v: &str| Value::String(v.into());
-    let mut identities: Vec<Table> = match t.remove("identities") {
-        Some(Value::Array(a)) => a
-            .into_iter()
-            .filter_map(|v| match v {
-                Value::Table(t) => Some(t),
-                _ => None,
-            })
-            .collect(),
-        Some(other) => {
-            t.insert("identities".into(), other);
-            Vec::new()
-        }
-        None => Vec::new(),
-    };
-    for ident in &mut identities {
-        let Some(Value::Table(kind)) = ident.remove("kind") else {
-            continue;
-        };
-        let mut auth = Table::new();
-        match kind.get("type").and_then(Value::as_str) {
-            Some("imported") => {
-                auth.insert("type".into(), s("key"));
-                let mut src = Table::new();
-                src.insert("kind".into(), s("imported"));
-                auth.insert("source".into(), Value::Table(src));
-            }
-            Some("file") => {
-                auth.insert("type".into(), s("key"));
-                let mut src = Table::new();
-                src.insert("kind".into(), s("file"));
-                if let Some(p) = kind.get("path") {
-                    src.insert("path".into(), p.clone());
-                }
-                auth.insert("source".into(), Value::Table(src));
-            }
-            _ => {
-                auth.insert("type".into(), s("agent"));
-            }
-        }
-        ident.insert("auth".into(), Value::Table(auth));
-    }
-    let id_of = |t: &Table| t.get("id").and_then(Value::as_str).map(str::to_string);
-    // (identity id, user) -> identity id to use.
-    let mut assigned: Vec<(String, String, String)> = Vec::new();
-    let mut copies = Vec::new();
-    let mut new_idents = Vec::new();
+    use toml::Value;
+    let mut identities = V1Identities::take_from(t);
     if let Some(Value::Array(conns)) = t.get_mut("connections") {
-        for conn in conns.iter_mut() {
-            let Value::Table(c) = conn else { continue };
-            let user = match c.remove("user") {
-                Some(Value::String(u)) => u,
-                _ => String::new(),
-            };
-            let save = c
-                .remove("save_password")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let ident = c
-                .remove("identity")
-                .and_then(|v| v.as_str().map(str::to_string))
-                .and_then(|id| {
-                    identities
-                        .iter()
-                        .position(|i| id_of(i).as_deref() == Some(id.as_str()))
-                });
-            let mut creds = Table::new();
-            match ident {
-                Some(ix) => {
-                    let orig = id_of(&identities[ix]).unwrap_or_default();
-                    let target = if let Some((_, _, use_id)) =
-                        assigned.iter().find(|(o, u, _)| *o == orig && *u == user)
-                    {
-                        use_id.clone()
-                    } else if !assigned.iter().any(|(o, _, _)| *o == orig) {
-                        identities[ix].insert("username".into(), s(&user));
-                        assigned.push((orig.clone(), user.clone(), orig.clone()));
-                        orig.clone()
-                    } else {
-                        let mut copy = identities[ix].clone();
-                        let new_id = Uuid::new_v4();
-                        let name = copy
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        copy.insert("id".into(), s(&new_id.to_string()));
-                        copy.insert("name".into(), s(&format!("{name} ({user})")));
-                        copy.insert("username".into(), s(&user));
-                        if let Ok(old) = Uuid::parse_str(&orig) {
-                            copies.push((old, new_id));
-                        }
-                        new_idents.push(copy);
-                        assigned.push((orig.clone(), user.clone(), new_id.to_string()));
-                        new_id.to_string()
-                    };
-                    creds.insert("type".into(), s("identity"));
-                    creds.insert("id".into(), s(&target));
-                }
-                None => {
-                    creds.insert("type".into(), s("own"));
-                    creds.insert("username".into(), s(&user));
-                    let mut auth = Table::new();
-                    auth.insert("type".into(), s("password"));
-                    auth.insert("save".into(), Value::Boolean(save));
-                    creds.insert("auth".into(), Value::Table(auth));
-                }
+        for conn in conns {
+            if let Value::Table(c) = conn {
+                migrate_v1_connection(c, &mut identities);
             }
-            c.insert("credentials".into(), Value::Table(creds));
         }
     }
-    identities.extend(new_idents);
-    if !identities.is_empty() {
+    let V1Identities {
+        mut list,
+        copies,
+        copied_ids,
+        ..
+    } = identities;
+    list.extend(copies);
+    if !list.is_empty() {
         t.insert(
             "identities".into(),
-            Value::Array(identities.into_iter().map(Value::Table).collect()),
+            Value::Array(list.into_iter().map(Value::Table).collect()),
         );
     }
     t.insert("version".into(), Value::Integer(PROFILE_VERSION.into()));
-    copies
+    copied_ids
+}
+
+/// The identities of a version 1 profile while its connections are converted.
+#[derive(Default)]
+struct V1Identities {
+    /// The identities of the file, already in the new format.
+    list: Vec<toml::Table>,
+    /// Copies made for further users, added to the profile at the end.
+    copies: Vec<toml::Table>,
+    /// (original, copy) ids, to copy the secrets as well.
+    copied_ids: Vec<(Uuid, Uuid)>,
+    /// (original id, user) -> id of the identity that logs in as this user.
+    assigned: HashMap<(String, String), String>,
+}
+
+impl V1Identities {
+    /// Takes the identities out of the profile `t` and converts them.
+    /// Anything that is no list stays where it is, so serde reports it.
+    fn take_from(t: &mut toml::Table) -> Self {
+        use toml::Value;
+        let mut list = match t.remove("identities") {
+            Some(Value::Array(a)) => a
+                .into_iter()
+                .filter_map(|v| match v {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                })
+                .collect(),
+            Some(other) => {
+                t.insert("identities".into(), other);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        list.iter_mut().for_each(migrate_v1_identity);
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+
+    /// Id of the identity that a connection with identity `id` and user name
+    /// `user` uses from now on. `None` if there is no identity `id`.
+    fn for_user(&mut self, id: &str, user: &str) -> Option<String> {
+        let ix = self
+            .list
+            .iter()
+            .position(|i| i.get("id").and_then(toml::Value::as_str) == Some(id))?;
+        let key = (id.to_string(), user.to_string());
+        if let Some(known) = self.assigned.get(&key) {
+            return Some(known.clone());
+        }
+        let taken = self.assigned.keys().any(|(original, _)| original == id);
+        let target = if taken {
+            self.copy_for(ix, id, user)
+        } else {
+            self.list[ix].insert("username".into(), user.into());
+            id.to_string()
+        };
+        self.assigned.insert(key, target.clone());
+        Some(target)
+    }
+
+    /// Copies identity number `ix` (its id is `id`) for another user and
+    /// returns the id of the copy. Its name says which user it is for.
+    fn copy_for(&mut self, ix: usize, id: &str, user: &str) -> String {
+        let mut copy = self.list[ix].clone();
+        let new_id = Uuid::new_v4();
+        let name = copy
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        let name = format!("{name} ({user})");
+        copy.insert("id".into(), new_id.to_string().into());
+        copy.insert("name".into(), name.into());
+        copy.insert("username".into(), user.into());
+        if let Ok(old) = Uuid::parse_str(id) {
+            self.copied_ids.push((old, new_id));
+        }
+        self.copies.push(copy);
+        new_id.to_string()
+    }
+}
+
+/// Turns `kind` of a version 1 identity (imported key, key file or agent)
+/// into `auth`. Without a `kind` the identity stays as it is.
+fn migrate_v1_identity(ident: &mut toml::Table) {
+    use toml::{Table, Value};
+    let Some(Value::Table(kind)) = ident.remove("kind") else {
+        return;
+    };
+    let mut auth = Table::new();
+    match kind.get("type").and_then(Value::as_str) {
+        Some(source @ ("imported" | "file")) => {
+            let mut src = Table::new();
+            src.insert("kind".into(), source.into());
+            if source == "file"
+                && let Some(path) = kind.get("path")
+            {
+                src.insert("path".into(), path.clone());
+            }
+            auth.insert("type".into(), "key".into());
+            auth.insert("source".into(), Value::Table(src));
+        }
+        _ => {
+            auth.insert("type".into(), "agent".into());
+        }
+    }
+    ident.insert("auth".into(), Value::Table(auth));
+}
+
+/// Replaces `user`, `identity` and `save_password` of a version 1 connection
+/// with `credentials`. An identity that does not exist counts as none.
+fn migrate_v1_connection(c: &mut toml::Table, identities: &mut V1Identities) {
+    use toml::{Table, Value};
+    let user = match c.remove("user") {
+        Some(Value::String(u)) => u,
+        _ => String::new(),
+    };
+    let save = c
+        .remove("save_password")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let identity = c
+        .remove("identity")
+        .and_then(|id| identities.for_user(id.as_str()?, &user));
+    let mut creds = Table::new();
+    match identity {
+        Some(id) => {
+            creds.insert("type".into(), "identity".into());
+            creds.insert("id".into(), id.into());
+        }
+        None => {
+            let mut auth = Table::new();
+            auth.insert("type".into(), "password".into());
+            auth.insert("save".into(), save.into());
+            creds.insert("type".into(), "own".into());
+            creds.insert("username".into(), user.into());
+            creds.insert("auth".into(), Value::Table(auth));
+        }
+    }
+    c.insert("credentials".into(), Value::Table(creds));
 }
 
 impl Profile {
@@ -1424,7 +1454,7 @@ impl Profile {
     /// share ids with its original: secrets are keyed by id, so deleting
     /// a connection in one would delete the other's saved password.
     pub fn renew_ids(&mut self) -> Vec<(Uuid, Uuid)> {
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::new();
         let mut renew = |id: &mut Uuid| {
             let new = Uuid::new_v4();
             map.insert(*id, new);
@@ -2190,10 +2220,10 @@ save = false
     #[test]
     fn sftp_protocol_helpers() {
         let s = Protocol::Sftp;
-        assert!(s.uses_ssh() && s.is_files() && s.can_jump() && !s.is_ssh());
+        assert!(s.uses_ssh() && s.is_sftp() && s.can_jump() && !s.is_ssh());
         assert!(!s.password_only() && !s.is_ftp() && !s.uses_tls_pin() && !s.is_plain());
         assert_eq!((s.default_port(), s.scheme()), (22, "sftp"));
-        assert!(Protocol::Ftp.is_files() && !Protocol::Ssh.is_files());
+        assert!(Protocol::Ftp.is_ftp() && !Protocol::Ssh.is_ftp());
         assert!(!Protocol::Ftp.can_jump() && !Protocol::Rdp.can_jump());
     }
 
