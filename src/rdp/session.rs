@@ -1,14 +1,21 @@
 //! One RDP connection: TCP, X.224 negotiation, TLS (certificate checked
 //! before any credential leaves), NLA/CredSSP (NTLM), then the active
 //! session loop on the tokio runtime.
+//!
+//! IronRDP does the protocol without any I/O of its own: it says what to read
+//! and returns the bytes to send. `connect` drives its login sequence,
+//! `active` its running session (`ActiveStage`), where each server message
+//! and each command from the view yields a list of outputs to act on.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_cliprdr::pdu::ClipboardFormatId;
-use ironrdp_connector::connection_activation::ConnectionActivationState;
+use ironrdp_cliprdr::{Client, CliprdrClient, CliprdrSvcMessages};
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
     BitmapConfig, ClientConnector, ConnectionResult, ConnectorError, ConnectorErrorKind,
@@ -17,11 +24,13 @@ use ironrdp_connector::{
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::KeyboardType;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream;
@@ -32,22 +41,26 @@ use super::{CertProblem, Closed, Command, Event, Params};
 use crate::model::PinMode;
 use crate::transfer::tls;
 
+/// Limit for the TCP connection alone (with name resolution).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Negotiation, TLS and login together.
+/// Limit for everything until the desktop: TCP, negotiation, TLS and login.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Smallest and largest desktop width and height (MS-RDPEDISP 2.2.2.2.1).
+const MIN_SIDE: u32 = 200;
+const MAX_SIDE: u32 = 8192;
+
+/// Longest client name in the protocol, in characters.
+const MAX_CLIENT_NAME: usize = 15;
 
 /// Why a session stopped before or while running.
 enum Stop {
+    /// The certificate was refused; the user has to decide.
     Cert(CertProblem),
     Closed(Closed),
 }
 
-impl From<Closed> for Stop {
-    fn from(c: Closed) -> Self {
-        Stop::Closed(c)
-    }
-}
-
+/// A failure before the session runs. `key`: the `t!()` key of the summary.
 fn failed(key: &'static str, details: impl std::fmt::Display) -> Stop {
     Stop::Closed(Closed::Failed {
         key,
@@ -55,7 +68,24 @@ fn failed(key: &'static str, details: impl std::fmt::Display) -> Stop {
     })
 }
 
-/// Error with its whole source chain on one line (no secrets in them).
+/// A running session lost its connection.
+fn lost(e: &std::io::Error) -> Closed {
+    Closed::Failed {
+        key: "rdp.error.lost",
+        details: report(e),
+    }
+}
+
+/// The server sent something a running session cannot handle.
+fn protocol_error(e: &dyn std::error::Error) -> Closed {
+    Closed::Failed {
+        key: "rdp.error.protocol",
+        details: report(e),
+    }
+}
+
+/// Error with its whole source chain on one line (no secrets in them). Parts
+/// that a wrapping error repeats already are left out.
 fn report(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut src = e.source();
@@ -70,7 +100,7 @@ fn report(e: &dyn std::error::Error) -> String {
     out
 }
 
-/// Summary key for a failed connection sequence.
+/// A failed login sequence, with the summary that fits its kind.
 fn connector_stop(e: ConnectorError) -> Stop {
     let key = match e.kind() {
         ConnectorErrorKind::Credssp(_) => "rdp.error.auth",
@@ -94,8 +124,8 @@ impl ironrdp_tokio::NetworkClient for NoNetwork {
 
 /// Desktop sizes the protocol allows: 200..=8192, width even.
 pub fn clamp_size(w: u32, h: u32) -> (u16, u16) {
-    let w = (w.clamp(200, 8192) & !1) as u16;
-    let h = h.clamp(200, 8192) as u16;
+    let w = (w.clamp(MIN_SIDE, MAX_SIDE) & !1) as u16;
+    let h = h.clamp(MIN_SIDE, MAX_SIDE) as u16;
     (w, h)
 }
 
@@ -106,6 +136,7 @@ fn keyboard_layout() -> u32 {
     {
         // SAFETY: plain query for the calling thread's layout.
         let hkl = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0) };
+        // The low word is the language, the high word the physical layout.
         (hkl as usize & 0xFFFF) as u32
     }
     #[cfg(not(windows))]
@@ -115,13 +146,16 @@ fn keyboard_layout() -> u32 {
 }
 
 /// Client name the server shows for the session (like mstsc: the
-/// computer name), at most 15 characters.
+/// computer name).
 fn client_name() -> String {
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let name: String = name.chars().take(15).collect();
+    let name: String = name.chars().take(MAX_CLIENT_NAME).collect();
     if name.is_empty() { "rift".into() } else { name }
 }
 
+/// What Rift tells the server about itself and what it asks for. Features
+/// that Rift does not implement (sound, the graphics pipeline, remote apps)
+/// are switched off, so that the server does not use them.
 #[allow(deprecated, reason = "a `Config` literal names every field")]
 fn config(p: &Params) -> ironrdp_connector::Config {
     let (username, domain) = super::split_user(&p.username, &p.domain);
@@ -134,6 +168,7 @@ fn config(p: &Params) -> ironrdp_connector::Config {
             password: p.password.to_string(),
         },
         domain,
+        // TLS with or without NLA, but never the old RDP encryption.
         enable_tls: true,
         enable_credssp: true,
         enable_standard_rdp_security: false,
@@ -163,6 +198,7 @@ fn config(p: &Params) -> ironrdp_connector::Config {
         enable_audio_capture: false,
         audio_playback_mode: None,
         compression_type: None,
+        // IronRDP draws the server's pointer into the picture.
         pointer_software_rendering: true,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
@@ -184,6 +220,7 @@ fn config(p: &Params) -> ironrdp_connector::Config {
     }
 }
 
+/// The encrypted connection everything after the negotiation runs on.
 type Tls = TlsStream<TcpStream>;
 
 /// TLS with the FTPS verifier: CA-valid certificates pass, others only
@@ -214,6 +251,7 @@ async fn tls_upgrade(
             });
         }
     };
+    // CredSSP needs the key of the certificate that was really presented.
     let cert = stream
         .get_ref()
         .1
@@ -224,7 +262,8 @@ async fn tls_upgrade(
     Ok((stream, key))
 }
 
-/// The subjectPublicKey bits of a DER certificate.
+/// The subjectPublicKey bits of a DER certificate: the key alone, without the
+/// algorithm that stands in front of it.
 fn server_public_key(der: &[u8]) -> Result<Vec<u8>, String> {
     use x509_cert::der::Decode as _;
     let cert = x509_cert::Certificate::from_der(der).map_err(|e| e.to_string())?;
@@ -236,16 +275,18 @@ fn server_public_key(der: &[u8]) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "public key is not byte aligned".to_string())
 }
 
-async fn connect(
-    p: &Params,
-) -> Result<
-    (
-        ConnectionResult,
-        TokioFramed<Tls>,
-        mpsc::UnboundedReceiver<Clip>,
-    ),
-    Stop,
-> {
+/// A connection that is logged in and has not shown anything yet.
+struct Connected {
+    /// What was negotiated: channels, desktop size, options.
+    result: ConnectionResult,
+    stream: TokioFramed<Tls>,
+    /// What the clipboard channel wants done (see [`clipboard`]).
+    clips: mpsc::UnboundedReceiver<Clip>,
+}
+
+/// Connects and logs in. The order matters: the password is only sent by
+/// `connect_finalize`, after `tls_upgrade` has checked the certificate.
+async fn connect(p: &Params) -> Result<Connected, Stop> {
     let addr = format!("{}:{}", p.host, p.port);
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
@@ -256,7 +297,9 @@ async fn connect(
         .local_addr()
         .map_err(|e| failed("rdp.error.connect", e))?;
 
-    let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+    // Channels have to be announced before the login: the display control
+    // channel (resizing), and the clipboard unless it is switched off.
+    let (clip_tx, clips) = mpsc::unbounded_channel();
     let drdynvc =
         DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     let mut connector = ClientConnector::new(config(p), client_addr).with_static_channel(drdynvc);
@@ -265,6 +308,7 @@ async fn connect(
             connector.with_static_channel(CliprdrClient::new(Box::new(Backend::new(clip_tx))));
     }
 
+    // Agree on a security protocol in clear text, then switch to TLS.
     let mut framed = TokioFramed::new(tcp);
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
@@ -272,11 +316,13 @@ async fn connect(
     let tcp = framed.into_inner_no_leftover();
     let (tls, server_key) = tls_upgrade(tcp, &p.host, p.pin.as_deref()).await?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-    let mut framed = TokioFramed::new(tls);
+
+    // NLA login, licensing and the exchange of capabilities.
+    let mut stream = TokioFramed::new(tls);
     let outcome = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
-        &mut framed,
+        &mut stream,
         &mut NoNetwork,
         p.host.clone().into(),
         server_key,
@@ -285,7 +331,11 @@ async fn connect(
     .await
     .map_err(connector_stop)?;
     let result = outcome.into_connected().map_err(connector_stop)?;
-    Ok((result, framed, clip_rx))
+    Ok(Connected {
+        result,
+        stream,
+        clips,
+    })
 }
 
 /// Session task: connects, then runs until closed. Reports everything as
@@ -306,7 +356,7 @@ pub async fn run(
             _ = wait_close(&mut commands) => Err(Stop::Closed(Closed::User)),
         }
     };
-    let (result, framed, clip_rx) = match login.await {
+    let connected = match login.await {
         Ok(v) => v,
         Err(Stop::Cert(c)) => {
             let _ = events.send(Event::Certificate(c));
@@ -317,21 +367,14 @@ pub async fn run(
             return;
         }
     };
+    // Wipes this copy of the password; the login is done.
     drop(params);
-    let end = active(
-        result,
-        framed,
-        clip_rx,
-        &mut commands,
-        &events,
-        &frame,
-        &redraw,
-    )
-    .await;
+    let end = active(connected, &mut commands, &events, &frame, &redraw).await;
     let _ = events.send(Event::Closed(end));
 }
 
-/// Waits for `Command::Close` (or the view going away), dropping others.
+/// Waits for `Command::Close` (or the view going away) while connecting. Other
+/// commands are dropped: there is no desktop yet that they could apply to.
 async fn wait_close(commands: &mut mpsc::UnboundedReceiver<Command>) {
     while let Some(c) = commands.recv().await {
         if matches!(c, Command::Close) {
@@ -340,21 +383,30 @@ async fn wait_close(commands: &mut mpsc::UnboundedReceiver<Command>) {
     }
 }
 
+/// Posts `Event::Redraw` unless the view still has one to handle. Without
+/// this a busy desktop would fill the channel faster than the view paints.
 fn post_redraw(events: &mpsc::UnboundedSender<Event>, redraw: &AtomicBool) {
     if !redraw.swap(true, Ordering::AcqRel) {
         let _ = events.send(Event::Redraw);
     }
 }
 
+/// The loop of a running session, until one side ends it. Every round takes
+/// one server message, command or clipboard message, and then acts on what
+/// IronRDP makes of it.
 async fn active(
-    result: ConnectionResult,
-    framed: TokioFramed<Tls>,
-    mut clip_rx: mpsc::UnboundedReceiver<Clip>,
+    connected: Connected,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &mpsc::UnboundedSender<Event>,
     frame: &SharedFrame,
     redraw: &AtomicBool,
 ) -> Closed {
+    let Connected {
+        result,
+        stream,
+        mut clips,
+    } = connected;
+    // The server may have chosen another size than the one asked for.
     let size = result.desktop_size;
     frame::lock(frame).reset(size.width, size.height);
     let _ = events.send(Event::Connected {
@@ -373,15 +425,12 @@ async fn active(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
-    let (mut reader, mut writer) = ironrdp_tokio::split_tokio_framed(framed);
+    let (mut reader, mut writer) = ironrdp_tokio::split_tokio_framed(stream);
 
     macro_rules! send {
         ($bytes:expr) => {
             if let Err(e) = writer.write_all(&$bytes).await {
-                return Closed::Failed {
-                    key: "rdp.error.lost",
-                    details: report(&e),
-                };
+                return lost(&e);
             }
         };
     }
@@ -391,22 +440,23 @@ async fn active(
             pdu = reader.read_pdu() => {
                 let (action, payload) = match pdu {
                     Ok(v) => v,
-                    Err(e) => return Closed::Failed { key: "rdp.error.lost", details: report(&e) },
+                    Err(e) => return lost(&e),
                 };
                 let at = reader.last_read_at();
                 let mut f = frame::lock(frame);
                 match stage.process(&mut f.image, action, &payload, at) {
                     Ok(o) => o,
-                    Err(e) => return Closed::Failed { key: "rdp.error.protocol", details: report(&e) },
+                    Err(e) => return protocol_error(&e),
                 }
             }
             cmd = commands.recv() => match cmd {
                 None | Some(Command::Close) => return Closed::User,
                 Some(Command::Input(ev)) => {
+                    // Needs the picture because the pointer is drawn into it.
                     let mut f = frame::lock(frame);
                     match stage.process_fastpath_input(&mut f.image, &ev) {
                         Ok(o) => o,
-                        Err(e) => return Closed::Failed { key: "rdp.error.protocol", details: report(&e) },
+                        Err(e) => return protocol_error(&e),
                     }
                 }
                 Some(Command::Resize(w, h)) => {
@@ -430,28 +480,20 @@ async fn active(
                     Vec::new()
                 }
             },
-            Some(clip) = clip_rx.recv() => {
-                match clip {
-                    Clip::Text(t) => { let _ = events.send(Event::RemoteText(t)); }
-                    Clip::Advertise => if let Some(bytes) = advertise(&mut stage) { send!(bytes) },
-                    Clip::Fetch => {
-                        let msgs = stage.get_svc_processor_mut::<CliprdrClient>()
-                            .map(|c| c.initiate_paste(ClipboardFormatId::CF_UNICODETEXT));
-                        if let Some(Ok(msgs)) = msgs
-                            && let Ok(bytes) = stage.process_svc_processor_messages(msgs)
-                        {
-                            send!(bytes);
-                        }
+            Some(clip) = clips.recv() => {
+                let bytes = match clip {
+                    Clip::Text(t) => {
+                        let _ = events.send(Event::RemoteText(t));
+                        None
                     }
-                    Clip::Reply(r) => {
-                        let msgs = stage.get_svc_processor_mut::<CliprdrClient>()
-                            .map(|c| c.submit_format_data(r));
-                        if let Some(Ok(msgs)) = msgs
-                            && let Ok(bytes) = stage.process_svc_processor_messages(msgs)
-                        {
-                            send!(bytes);
-                        }
-                    }
+                    Clip::Advertise => advertise(&mut stage),
+                    Clip::Fetch => on_clipboard(&mut stage, |c| {
+                        c.initiate_paste(ClipboardFormatId::CF_UNICODETEXT)
+                    }),
+                    Clip::Reply(r) => on_clipboard(&mut stage, |c| c.submit_format_data(r)),
+                };
+                if let Some(bytes) = bytes {
+                    send!(bytes);
                 }
                 Vec::new()
             }
@@ -473,59 +515,16 @@ async fn active(
                     return Closed::Server(reason.description());
                 }
                 ActiveStageOutput::DeactivateAll => {
-                    // Deactivation-Reactivation: the server changed the
-                    // desktop (resize); run the activation again.
-                    let mut seq = activation.create();
-                    let mut buf = WriteBuf::new();
-                    loop {
-                        let written = match ironrdp_tokio::single_sequence_step_read(
-                            &mut reader,
-                            &mut seq,
-                            &mut buf,
-                        )
-                        .await
-                        {
-                            Ok(w) => w,
-                            Err(e) => {
-                                return Closed::Failed {
-                                    key: "rdp.error.protocol",
-                                    details: report(&e),
-                                };
-                            }
-                        };
-                        if written.size().is_some() {
-                            send!(buf.filled());
-                        }
-                        if let ConnectionActivationState::Finalized {
-                            desktop_size,
-                            share_id,
-                            enable_server_pointer,
-                            pointer_software_rendering,
-                            static_channel_chunk_size,
-                            ..
-                        } = seq.connection_activation_state()
-                        {
-                            frame::lock(frame).reset(desktop_size.width, desktop_size.height);
-                            if !stage.reactivate(
-                                seq.io_channel_id(),
-                                seq.user_channel_id(),
-                                share_id,
-                                enable_server_pointer,
-                                pointer_software_rendering,
-                                static_channel_chunk_size,
-                            ) {
-                                return Closed::Failed {
-                                    key: "rdp.error.protocol",
-                                    details: "invalid static channel chunk size".into(),
-                                };
-                            }
+                    let seq = activation.create();
+                    match reactivate(seq, &mut stage, &mut reader, &mut writer, frame).await {
+                        Ok(size) => {
                             let _ = events.send(Event::Resized {
-                                width: desktop_size.width,
-                                height: desktop_size.height,
+                                width: size.width,
+                                height: size.height,
                             });
                             drawn = true;
-                            break;
                         }
+                        Err(closed) => return closed,
                     }
                 }
                 _ => {}
@@ -537,13 +536,69 @@ async fn active(
     }
 }
 
+/// The Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3): the server
+/// changes the desktop, usually its size after a resize, by taking the session
+/// down and running the last part of the connection setup again. `seq` is a
+/// fresh run of that part. Returns the new size; the frame is empty then.
+async fn reactivate(
+    mut seq: ConnectionActivationSequence,
+    stage: &mut ActiveStage,
+    reader: &mut TokioFramed<ReadHalf<Tls>>,
+    writer: &mut TokioFramed<WriteHalf<Tls>>,
+    frame: &SharedFrame,
+) -> Result<DesktopSize, Closed> {
+    let mut buf = WriteBuf::new();
+    loop {
+        let written = ironrdp_tokio::single_sequence_step_read(reader, &mut seq, &mut buf)
+            .await
+            .map_err(|e| protocol_error(&e))?;
+        if written.size().is_some() {
+            writer.write_all(buf.filled()).await.map_err(|e| lost(&e))?;
+        }
+        let ConnectionActivationState::Finalized {
+            desktop_size,
+            share_id,
+            enable_server_pointer,
+            pointer_software_rendering,
+            static_channel_chunk_size,
+            ..
+        } = seq.connection_activation_state()
+        else {
+            continue;
+        };
+        frame::lock(frame).reset(desktop_size.width, desktop_size.height);
+        let accepted = stage.reactivate(
+            seq.io_channel_id(),
+            seq.user_channel_id(),
+            share_id,
+            enable_server_pointer,
+            pointer_software_rendering,
+            static_channel_chunk_size,
+        );
+        if !accepted {
+            return Err(Closed::Failed {
+                key: "rdp.error.protocol",
+                details: "invalid static channel chunk size".into(),
+            });
+        }
+        return Ok(desktop_size);
+    }
+}
+
+/// Lets the clipboard channel build a message and encodes it for sending.
+/// `None` without a clipboard channel or if the channel refuses; a clipboard
+/// that does not work must not end the session.
+fn on_clipboard(
+    stage: &mut ActiveStage,
+    build: impl FnOnce(&mut CliprdrClient) -> PduResult<CliprdrSvcMessages<Client>>,
+) -> Option<Vec<u8>> {
+    let msgs = build(stage.get_svc_processor_mut::<CliprdrClient>()?).ok()?;
+    stage.process_svc_processor_messages(msgs).ok()
+}
+
 /// Encodes "our clipboard has text" for the server.
 fn advertise(stage: &mut ActiveStage) -> Option<Vec<u8>> {
-    let msgs = stage
-        .get_svc_processor_mut::<CliprdrClient>()?
-        .initiate_copy(&clipboard::text_formats())
-        .ok()?;
-    stage.process_svc_processor_messages(msgs).ok()
+    on_clipboard(stage, |c| c.initiate_copy(&clipboard::text_formats()))
 }
 
 #[cfg(test)]

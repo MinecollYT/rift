@@ -1,4 +1,6 @@
-//! SSH key import and generation.
+//! SSH keys for the login editor (`ui::auth_editor`): reading a key the user
+//! picks or pastes, generating a new Ed25519 key, and finding the public key
+//! of a key file. The key manager with all its formats is in `keymgr`.
 //!
 //! Uses the `ssh_key` re-export of russh so there is exactly one copy of the
 //! crate in the tree. Private key material is wrapped in `Zeroizing`.

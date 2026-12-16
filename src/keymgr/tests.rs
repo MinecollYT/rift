@@ -6,6 +6,7 @@ use super::copy_id::{self, Installed};
 use super::inventory::{self, FileKind};
 use super::*;
 
+/// A key file from `testdata/keys/ppk` as text.
 macro_rules! vector {
     ($name:literal) => {
         include_str!(concat!("../../testdata/keys/ppk/", $name))
@@ -27,10 +28,13 @@ const RSA_PPK2_ENC: &str = vector!("id_rsa_3072_enc.ppk2");
 const PEM_RSA: &str = include_str!("../../testdata/keys/rsa_pkcs1.pem");
 const ED_ENC_OPENSSH: &str = include_str!("../../testdata/keys/ed25519_encrypted");
 
+/// `s` without surrounding blanks and with LF line ends, since git may check
+/// the vectors out with CRLF.
 fn lf(s: &str) -> String {
     s.replace("\r\n", "\n").trim().to_string()
 }
 
+/// Asserts that both halves of two keys are equal; comments may differ.
 fn same_key(a: &PrivateKey, b: &PrivateKey) {
     assert_eq!(a.key_data(), b.key_data());
     assert_eq!(a.public_key().key_data(), b.public_key().key_data());

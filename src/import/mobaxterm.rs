@@ -26,7 +26,9 @@ pub fn mobaxterm_file(path: &Path, home: &Path) -> io::Result<Preview> {
     Ok(mobaxterm(&decode(&bytes), &home.to_string_lossy(), &drive))
 }
 
-/// UTF-8 (with or without BOM) if valid, else Windows-1252.
+/// UTF-8 (with or without BOM) if valid, else Windows-1252. Windows-1252 text
+/// with umlauts is practically never valid UTF-8, so trying UTF-8 first is
+/// safe.
 fn decode(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -61,6 +63,20 @@ const SSH: u32 = 0;
 const RDP: u32 = 4;
 const FTP: u32 = 6;
 const SFTP: u32 = 7;
+
+// Positions of the `%` fields that are read. The first three mean the same in
+// every session type, the others belong to one type.
+const HOST: usize = 1;
+const PORT: usize = 2;
+const USER: usize = 3;
+const SSH_COMMAND: usize = 7;
+/// Hosts, ports, users and key files of the SSH gateways.
+const SSH_GATEWAYS: [usize; 4] = [8, 9, 10, 15];
+const SSH_KEY: usize = 14;
+const SSH_PROXY: usize = 19;
+const SFTP_KEY: usize = 9;
+const RDP_SSH_GATEWAY: usize = 13;
+const RDP_GATEWAY: usize = 20;
 
 /// Display name of a type Rift does not import. Only ids confirmed by the
 /// format write-up are named; the rest show their number.
@@ -118,6 +134,7 @@ pub fn mobaxterm(text: &str, home: &str, drive: &str) -> Preview {
                     .collect();
             }
             "" => {}
+            // Icon of the folder.
             k if k.eq_ignore_ascii_case("ImgNum") => {}
             k => sessions.push((unescape(k), value.to_string())),
         }
@@ -130,7 +147,8 @@ pub fn mobaxterm(text: &str, home: &str, drive: &str) -> Preview {
     p
 }
 
-/// One bookmark line.
+/// Adds one bookmark line to the preview, or the reason why it is left out.
+/// `value` is the part after `=`; the other parameters as in [`mobaxterm`].
 fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &str, drive: &str) {
     // `#icon#type%...#...`: the part before the first `#` is empty.
     let Some(settings) = value.split('#').nth(2) else {
@@ -144,8 +162,8 @@ fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &s
         return;
     };
     let (protocol, key_field) = match kind {
-        SSH => (Protocol::Ssh, Some(14)),
-        SFTP => (Protocol::Sftp, Some(9)),
+        SSH => (Protocol::Ssh, Some(SSH_KEY)),
+        SFTP => (Protocol::Sftp, Some(SFTP_KEY)),
         RDP => (Protocol::Rdp, None),
         // ponytail: MobaXterm's FTP has an "explicit TLS" box whose field is
         // not documented; imported as plain FTP (marked), user can switch.
@@ -155,12 +173,12 @@ fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &s
             return;
         }
     };
-    let host = f(1);
+    let host = f(HOST);
     if host.is_empty() {
         p.skip(name, Reason::NoHost);
         return;
     }
-    let Some(port) = app_port(p, name, Some(&f(2)), protocol.default_port()) else {
+    let Some(port) = app_port(p, name, Some(&f(PORT)), protocol.default_port()) else {
         return;
     };
     let path = |s: String| expand(&s, home, drive);
@@ -170,7 +188,7 @@ fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &s
         name: name.to_string(),
         host,
         port,
-        user: f(3),
+        user: f(USER),
         key_file,
         protocol,
         folder: folder.to_vec(),
@@ -178,22 +196,24 @@ fn session(p: &mut Preview, folder: &[String], name: &str, value: &str, home: &s
         ..Default::default()
     });
     let idx = p.items.len() - 1;
+    // What else the session has set: SSH gateways become jump hosts, the rest
+    // is reported.
     match kind {
         SSH => {
-            if !f(7).is_empty() {
+            if !f(SSH_COMMAND).is_empty() {
                 p.skip(name, Reason::Unsupported("Execute command".into()));
             }
-            if !matches!(f(19).as_str(), "" | "0") {
+            if !matches!(f(SSH_PROXY).as_str(), "" | "0") {
                 p.skip(name, Reason::Unsupported("Proxy".into()));
             }
-            let gws = gateways(p, name, &raw, [8, 9, 10, 15], home, drive);
+            let gws = gateways(p, name, &raw, SSH_GATEWAYS, home, drive);
             set_gateways(p, idx, gws);
         }
         RDP => {
-            if !f(13).is_empty() {
+            if !f(RDP_SSH_GATEWAY).is_empty() {
                 p.skip(name, Reason::Unsupported("SSH gateway".into()));
             }
-            if !f(20).is_empty() {
+            if !f(RDP_GATEWAY).is_empty() {
                 p.skip(name, Reason::Unsupported("RD Gateway".into()));
             }
         }
@@ -220,37 +240,28 @@ fn gateways(
             .map(|s| unescape(s.trim()))
             .collect()
     };
-    let (h, po, u, k) = (list(hosts), list(ports), list(users), list(keys));
+    let (hosts, ports, users, keys) = (list(hosts), list(ports), list(users), list(keys));
     let mut out = Vec::new();
-    for (i, host) in h.iter().enumerate() {
+    for (i, host) in hosts.iter().enumerate() {
         if host.is_empty() {
             continue;
         }
-        let port_raw = po.get(i).cloned().unwrap_or_default();
-        let Ok(port) = (if port_raw.is_empty() {
-            Ok(22)
-        } else {
-            port_raw.parse::<u16>().map_err(|_| ())
-        }) else {
-            p.skip(name, Reason::BadPort(port_raw));
+        let Some(port) = app_port(p, name, ports.get(i).map(String::as_str), 22) else {
             return Vec::new();
         };
-        if port == 0 {
-            p.skip(name, Reason::BadPort(port_raw));
-            return Vec::new();
-        }
-        let key = k.get(i).cloned().unwrap_or_default();
+        let key = keys.get(i).cloned().unwrap_or_default();
         out.push(Gateway {
             host: host.clone(),
             port,
-            user: u.get(i).cloned().unwrap_or_default(),
+            user: users.get(i).cloned().unwrap_or_default(),
             key_file: app_key(p, name, &expand(&key, home, drive)),
         });
     }
     out
 }
 
-/// `_ProfileDir_` -> home, `_CurrentDrive_` -> the ini's drive.
+/// Replaces the placeholder a MobaXterm path can start with: `_ProfileDir_`
+/// by `home`, `_CurrentDrive_` by the drive the ini is on.
 fn expand(s: &str, home: &str, drive: &str) -> String {
     if let Some(rest) = s.strip_prefix("_ProfileDir_") {
         format!("{home}{rest}")

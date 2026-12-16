@@ -1,6 +1,12 @@
 //! Key manager: generate, inspect, convert and re-encrypt SSH keys, write
 //! key files, list the user's keys and install a public key on a server.
 //!
+//! This file holds the key operations that work on text and memory only:
+//! generating, detecting the format, loading, encoding and describing a key.
+//! `ppk` writes PuTTY files, `files` puts key files on disk, `inventory`
+//! builds the key list of the settings page and `copy_id` installs a public
+//! key on a server. The UI is in `ui::key_manager`.
+//!
 //! Key material stays in `ssh_key::PrivateKey` (zeroized on drop) or
 //! `Zeroizing` buffers; nothing here logs or prints a secret.
 
@@ -32,6 +38,8 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
+    /// Every type in the order of the generator's menu. The weak RSA 2048
+    /// comes last.
     pub const ALL: [KeyKind; 7] = [
         KeyKind::Ed25519,
         KeyKind::EcdsaP256,
@@ -75,11 +83,11 @@ pub fn generate(kind: KeyKind, comment: &str) -> anyhow::Result<PrivateKey> {
     let mut rng = rand::rng();
     let data = match kind {
         KeyKind::Ed25519 => {
-            return Ok(with_comment(
-                PrivateKey::random(&mut rng, Algorithm::Ed25519)?,
-                comment,
-            ));
+            let key = PrivateKey::random(&mut rng, Algorithm::Ed25519)?;
+            return Ok(recomment(&key, comment));
         }
+        // `PrivateKey::random` has no parameter for the RSA size, so the
+        // other types are built from their key pair.
         KeyKind::EcdsaP256 => {
             KeypairData::Ecdsa(EcdsaKeypair::random(&mut rng, EcdsaCurve::NistP256)?)
         }
@@ -94,11 +102,6 @@ pub fn generate(kind: KeyKind, comment: &str) -> anyhow::Result<PrivateKey> {
         KeyKind::Rsa4096 => KeypairData::Rsa(RsaKeypair::random(&mut rng, 4096)?),
     };
     Ok(PrivateKey::new(data, clean_comment(comment))?)
-}
-
-fn with_comment(mut key: PrivateKey, comment: &str) -> PrivateKey {
-    key.set_comment(clean_comment(comment));
-    key
 }
 
 /// A comment as one line without control characters (it ends up in
@@ -123,6 +126,7 @@ pub enum PrivateFormat {
 }
 
 impl PrivateFormat {
+    /// Display name (not translated: these are technical names).
     pub fn label(self) -> &'static str {
         match self {
             PrivateFormat::OpenSsh => "OpenSSH",
@@ -162,7 +166,8 @@ pub fn detect(text: &str) -> Option<PrivateFormat> {
         .then_some(PrivateFormat::Pem)
 }
 
-/// The key text is protected by a passphrase. Only looks at headers.
+/// Whether a passphrase protects the key text. Nothing is decrypted: all
+/// formats say so in clear text. `false` for text that is not a key.
 pub fn is_encrypted(text: &str) -> bool {
     match detect(text) {
         Some(PrivateFormat::OpenSsh) => PrivateKey::from_openssh(normalize(text).as_str())
@@ -172,6 +177,8 @@ pub fn is_encrypted(text: &str) -> bool {
             l.strip_prefix("Encryption:")
                 .is_some_and(|v| v.trim() != "none")
         }),
+        // PKCS#8 has its own BEGIN line for encrypted keys, the older
+        // formats say it in a header line.
         Some(PrivateFormat::Pem) => {
             text.contains("ENCRYPTED PRIVATE KEY") || text.contains("Proc-Type: 4,ENCRYPTED")
         }
@@ -202,7 +209,9 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Text with LF line endings, in a zeroized buffer.
+/// `text` without surrounding blanks, with LF line endings and one line
+/// break at the end. Pasted keys and files from Windows often differ there,
+/// and the parsers expect this form.
 fn normalize(text: &str) -> Zeroizing<String> {
     Zeroizing::new(text.trim().replace("\r\n", "\n").replace('\r', "\n") + "\n")
 }
@@ -230,6 +239,8 @@ pub fn load_private(text: &str, passphrase: Option<&str>) -> Result<PrivateKey, 
                 return Err(LoadError::NeedPassphrase);
             }
             PrivateKey::from_ppk(text.as_str(), pass.map(str::to_string)).map_err(|e| {
+                // A wrong passphrase gives a wrong MAC key, and ssh-key then
+                // reports "incorrect MAC".
                 let msg = e.to_string();
                 if encrypted && msg.to_ascii_lowercase().contains("mac") {
                     LoadError::WrongPassphrase
@@ -245,6 +256,8 @@ pub fn load_private(text: &str, passphrase: Option<&str>) -> Result<PrivateKey, 
             }
             russh::keys::decode_secret_key(text.as_str(), pass).map_err(|e| match e {
                 russh::keys::Error::KeyIsEncrypted => LoadError::NeedPassphrase,
+                // PEM has no checksum: a wrong passphrase decrypts to garbage,
+                // and the error is whatever the parser trips over.
                 _ if encrypted => LoadError::WrongPassphrase,
                 e => LoadError::Invalid(e.to_string()),
             })
@@ -259,8 +272,10 @@ pub enum OutFormat {
     PpkV3,
 }
 
-/// Private key file text. With a non-empty passphrase the key is encrypted
-/// (OpenSSH: aes256-ctr + bcrypt-pbkdf; PPK: Argon2id + aes256-cbc).
+/// Text of a private key file. With a non-empty passphrase the key is
+/// encrypted (OpenSSH: aes256-ctr + bcrypt-pbkdf; PPK: Argon2id +
+/// aes256-cbc), without one it is stored in clear. `key` itself must be
+/// decrypted.
 pub fn encode_private(
     key: &PrivateKey,
     format: OutFormat,
@@ -325,7 +340,8 @@ pub fn kind_and_bits(key: &KeyData) -> (String, u32) {
     }
 }
 
-/// MD5 fingerprint in OpenSSH's legacy form.
+/// MD5 fingerprint in OpenSSH's legacy form (`MD5:aa:bb:...`). Only shown,
+/// for comparing with old tools; Rift never decides anything by it.
 pub fn md5_fingerprint(key: &PublicKey) -> String {
     let blob = key.to_bytes().unwrap_or_default();
     let digest = Md5::digest(&blob);
@@ -339,6 +355,7 @@ pub fn md5_fingerprint(key: &PublicKey) -> String {
     out
 }
 
+/// Collects everything the UI shows about `key`.
 pub fn info(key: &PublicKey) -> KeyInfo {
     let (kind, bits) = kind_and_bits(key.key_data());
     let fp = key.fingerprint(HashAlg::Sha256);
@@ -358,6 +375,11 @@ pub fn info(key: &PublicKey) -> KeyInfo {
     }
 }
 
+/// Longest header line RFC 4716 allows, in bytes, without the line break.
+const RFC4716_HEADER_LINE: usize = 72;
+/// Base64 characters per line. RFC 4716 allows 72; ssh-keygen writes 70.
+const RFC4716_BODY_LINE: usize = 70;
+
 /// RFC 4716 ("SSH2") public key file, as PuTTYgen and ssh-keygen -e write it.
 pub fn to_rfc4716(key: &PublicKey) -> String {
     let blob = B64.encode(key.to_bytes().unwrap_or_default());
@@ -365,11 +387,12 @@ pub fn to_rfc4716(key: &PublicKey) -> String {
     let comment = clean_comment(key.comment().as_str_lossy());
     if !comment.is_empty() {
         let comment = comment.replace('\\', "\\\\").replace('"', "\\\"");
-        // Header lines are at most 72 bytes; longer ones continue with `\`.
+        // A longer header goes on in the next line after a `\`, which itself
+        // needs one byte of the line.
         let line = format!("Comment: \"{comment}\"");
         let mut cur = String::new();
         for ch in line.chars() {
-            if cur.len() + ch.len_utf8() > 71 {
+            if cur.len() + ch.len_utf8() > RFC4716_HEADER_LINE - 1 {
                 out.push_str(&cur);
                 out.push_str("\\\n");
                 cur.clear();
@@ -379,7 +402,7 @@ pub fn to_rfc4716(key: &PublicKey) -> String {
         out.push_str(&cur);
         out.push('\n');
     }
-    for chunk in blob.as_bytes().chunks(70) {
+    for chunk in blob.as_bytes().chunks(RFC4716_BODY_LINE) {
         out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
         out.push('\n');
     }
@@ -397,12 +420,19 @@ pub enum Strength {
     Strong,
 }
 
+/// Below this many estimated bits a passphrase counts as weak.
+const FAIR_BITS: f64 = 45.0;
+/// From this many estimated bits on it counts as strong.
+const STRONG_BITS: f64 = 70.0;
+
 /// Estimates bits from length, character classes and repeats. Not a
 /// cracking model, only enough to say "too short" or "fine".
 pub fn strength(pass: &str) -> Strength {
     if pass.is_empty() {
         return Strength::None;
     }
+    // How many different characters someone guessing would have to try per
+    // position: the sizes of all character classes that occur.
     let mut pool = 0u32;
     let has = |f: fn(char) -> bool| pass.chars().any(f);
     if has(|c| c.is_ascii_lowercase()) {
@@ -418,16 +448,19 @@ pub fn strength(pass: &str) -> Strength {
         pool += 33;
     }
     if has(|c| !c.is_ascii()) {
+        // Unicode has far more; this is a rough guess at what people use.
         pool += 100;
     }
+    // "aaaaaaaaaaaa" is not worth its length: every different character
+    // counts at most twice.
     let mut distinct: Vec<char> = pass.chars().collect();
     distinct.sort_unstable();
     distinct.dedup();
     let len = pass.chars().count().min(distinct.len() * 2) as f64;
     let bits = len * f64::from(pool.max(2)).log2();
-    if bits < 45.0 {
+    if bits < FAIR_BITS {
         Strength::Weak
-    } else if bits < 70.0 {
+    } else if bits < STRONG_BITS {
         Strength::Fair
     } else {
         Strength::Strong

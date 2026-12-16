@@ -1,6 +1,10 @@
 //! TCP connect with happy eyeballs (RFC 8305): resolve the host, then race
 //! the addresses with a short stagger so a dead IPv6 (or IPv4) path does not
 //! hold up the other family.
+//!
+//! SSH and FTP both connect through [`connect`]; `error` turns a [`Failure`]
+//! into the message for the user. [`Recorded`] keeps the first bytes of a
+//! server for the SSH error details.
 
 use std::collections::VecDeque;
 use std::io;
@@ -19,7 +23,8 @@ use tokio::time::Instant;
 /// pending (RFC 8305 "Connection Attempt Delay", recommended 250 ms).
 pub(super) const STAGGER: Duration = Duration::from_millis(250);
 
-/// One address tried: `None` while (or if) it never answered.
+/// One address tried. `error` is `None` while it has not failed, so after a
+/// timeout it marks an address that never answered.
 #[derive(Debug)]
 pub(crate) struct Attempt {
     pub addr: SocketAddr,
@@ -60,6 +65,8 @@ pub(crate) async fn connect(
             "host name has no address",
         )));
     }
+    // Lives outside the race, so the attempts survive when the timeout drops
+    // the race half way.
     let mut log = Vec::new();
     let raced = tokio::time::timeout_at(deadline, race(addrs, STAGGER, &mut log)).await;
     match raced {
@@ -86,6 +93,7 @@ pub(super) async fn race(
 ) -> Option<TcpStream> {
     let mut queue = interleave(addrs);
     type Set = JoinSet<(SocketAddr, io::Result<TcpStream>)>;
+    /// Spawns the attempt for `a` and notes it in the log.
     fn start(a: SocketAddr, set: &mut Set, log: &mut Vec<Attempt>) {
         log.push(Attempt {
             addr: a,
@@ -95,6 +103,7 @@ pub(super) async fn race(
     }
     let mut attempts = Set::new();
     loop {
+        // Nothing is running (at the start, or after the last one failed).
         if attempts.is_empty() {
             match queue.pop_front() {
                 Some(a) => start(a, &mut attempts, log),
@@ -113,6 +122,7 @@ pub(super) async fn race(
                         start(a, &mut attempts, log);
                     }
                 }
+                // The task panicked or was aborted: nothing to learn from it.
                 Err(_) => {}
             },
             () = tokio::time::sleep(stagger), if !queue.is_empty() => {
@@ -128,10 +138,13 @@ pub(super) async fn race(
 /// version line, or whatever a non-SSH service sends instead).
 const BANNER_BYTES: usize = 256;
 
-/// A stream that keeps a copy of the first bytes it reads.
+/// A stream that keeps a copy of the first [`BANNER_BYTES`] it reads and
+/// otherwise passes everything through. russh consumes the stream, so this is
+/// the only way to see afterwards what a server sent.
 pub(super) struct Recorded<S> {
     inner: S,
     banner: Arc<Mutex<Vec<u8>>>,
+    /// The copy is complete; later reads skip the lock.
     full: bool,
 }
 

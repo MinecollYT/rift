@@ -26,6 +26,9 @@ use crate::model::{Forward, ForwardKind};
 /// Limit for a SOCKS client to send its request.
 const SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pause after a failed `accept`, so a lasting error does not spin the loop.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// Remote forwards the server accepted: (bound port, destination host,
 /// destination port). Read by the session's handler when the server opens
 /// a `forwarded-tcpip` channel.
@@ -45,6 +48,7 @@ impl Remote {
             .map(|(_, h, p)| (h.clone(), *p))
     }
 
+    /// Remembers that connections to the server's `port` go to `host:to`.
     fn add(&self, port: u32, host: String, to: u16) {
         self.active
             .lock()
@@ -53,7 +57,9 @@ impl Remote {
     }
 }
 
-/// Connects a channel the server opened for a remote forward to `host:port`.
+/// Connects a channel the server opened for a remote forward to `host:port`
+/// (seen from this PC) and copies data until both sides are done. When nothing
+/// answers there, the channel is closed.
 pub(super) async fn serve_remote(channel: Channel<client::Msg>, host: String, port: u16) {
     match TcpStream::connect((host.as_str(), port)).await {
         Ok(mut sock) => {
@@ -67,7 +73,13 @@ pub(super) async fn serve_remote(channel: Channel<client::Msg>, host: String, po
     }
 }
 
-/// Starts `forwards` on `handle` and serves them until aborted.
+/// Starts `forwards` on `handle` and serves them until aborted. `timeout`
+/// limits the server's answer to a remote forward request.
+///
+/// [`Forward::problem`] is checked again here although the editor already
+/// does, because it also refuses a listener that other computers could reach
+/// without the user's explicit consent, and a hand-edited or imported profile
+/// never passed the editor.
 pub(super) async fn run<H: client::Handler + 'static>(
     handle: Arc<Handle<H>>,
     forwards: Vec<Forward>,
@@ -77,58 +89,23 @@ pub(super) async fn run<H: client::Handler + 'static>(
 ) {
     let mut tasks = JoinSet::new();
     for f in forwards {
-        let failed = |e: ConnectError| {
-            let events = events.clone();
-            async move {
-                let _ = events.send(SessionEvent::ForwardFailed { reason: e }).await;
-            }
-        };
-        if let Some(key) = f.problem() {
-            failed(error(&f, t!(key))).await;
-            continue;
-        }
-        match f.kind {
-            ForwardKind::Local | ForwardKind::Dynamic => {
+        let started = match (f.problem(), f.kind) {
+            (Some(key), _) => Err(error(&f, t!(key))),
+            (None, ForwardKind::Local | ForwardKind::Dynamic) => {
                 match TcpListener::bind((f.bind(), f.bind_port)).await {
                     Ok(listener) => {
                         tasks.spawn(accept_loop(listener, handle.clone(), f));
+                        Ok(())
                     }
-                    Err(e) => {
-                        failed(
-                            error(&f, t!("forward.err.bind"))
-                                .hint(t!("forward.hint.bind"))
-                                .detail(t!("ssh.detail.error"), e),
-                        )
-                        .await
-                    }
+                    Err(e) => Err(error(&f, t!("forward.err.bind"))
+                        .hint(t!("forward.hint.bind"))
+                        .detail(t!("ssh.detail.error"), e)),
                 }
             }
-            ForwardKind::Remote => {
-                let asked = handle.tcpip_forward(f.bind(), u32::from(f.bind_port));
-                match tokio::time::timeout(timeout, asked).await {
-                    Ok(Ok(port)) => {
-                        // 0: the server kept the port that was asked for.
-                        let port = if port == 0 {
-                            u32::from(f.bind_port)
-                        } else {
-                            port
-                        };
-                        remote.add(port, f.host.trim().to_string(), f.port);
-                    }
-                    Ok(Err(e)) => {
-                        failed(
-                            error(&f, t!("forward.err.remote"))
-                                .hint(t!("forward.hint.remote"))
-                                .detail(t!("ssh.detail.error"), e),
-                        )
-                        .await
-                    }
-                    Err(_) => {
-                        failed(error(&f, t!("forward.err.remote")).hint(t!("forward.hint.remote")))
-                            .await
-                    }
-                }
-            }
+            (None, ForwardKind::Remote) => start_remote(&handle, &f, &remote, timeout).await,
+        };
+        if let Err(reason) = started {
+            let _ = events.send(SessionEvent::ForwardFailed { reason }).await;
         }
     }
     while tasks.join_next().await.is_some() {}
@@ -136,13 +113,39 @@ pub(super) async fn run<H: client::Handler + 'static>(
     std::future::pending::<()>().await;
 }
 
-/// A failed forward, named in the details.
+/// Asks the server to listen for the remote forward `f` and notes the port in
+/// `remote`, where the session's handler looks up incoming connections.
+async fn start_remote<H: client::Handler>(
+    handle: &Handle<H>,
+    f: &Forward,
+    remote: &Remote,
+    timeout: Duration,
+) -> Result<(), ConnectError> {
+    let refused = || error(f, t!("forward.err.remote")).hint(t!("forward.hint.remote"));
+    let asked = handle.tcpip_forward(f.bind(), u32::from(f.bind_port));
+    let port = match tokio::time::timeout(timeout, asked).await {
+        Ok(Ok(port)) => port,
+        Ok(Err(e)) => return Err(refused().detail(t!("ssh.detail.error"), e)),
+        Err(_) => return Err(refused()),
+    };
+    // russh returns 0 when the server kept the port that was asked for.
+    let port = if port == 0 {
+        u32::from(f.bind_port)
+    } else {
+        port
+    };
+    remote.add(port, f.host.trim().to_string(), f.port);
+    Ok(())
+}
+
+/// The error for a forward that cannot start; the details say which one.
 fn error(f: &Forward, headline: impl Into<String>) -> ConnectError {
     ConnectError::new(ErrorKind::Forward, headline)
         .detail(t!("forward.detail.forward"), f.summary())
 }
 
-/// Accepts connections on a local or dynamic forward's listener.
+/// Accepts connections on a local or dynamic forward's listener, each served
+/// by a task of its own. Never returns; it ends when the session aborts `run`.
 async fn accept_loop<H: client::Handler + 'static>(
     listener: TcpListener,
     handle: Arc<Handle<H>>,
@@ -165,13 +168,16 @@ async fn accept_loop<H: client::Handler + 'static>(
                     });
                 }
                 // Out of sockets or similar: do not spin.
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
             },
+            // Finished connections are collected so the set does not grow.
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
     }
 }
 
+/// Opens a `direct-tcpip` channel: the server connects to `host:port` for us.
+/// `peer`, the local program's address, is sent along as the origin.
 async fn open<H: client::Handler + 'static>(
     handle: &Handle<H>,
     host: &str,
@@ -189,6 +195,8 @@ async fn open<H: client::Handler + 'static>(
     Ok(ch.into_stream())
 }
 
+/// Serves one connection `sock` to a local forward. When the server cannot
+/// reach `host:port`, the connection is closed without data.
 async fn local<H: client::Handler + 'static>(
     mut sock: TcpStream,
     peer: SocketAddr,
@@ -201,6 +209,8 @@ async fn local<H: client::Handler + 'static>(
     }
 }
 
+/// Serves one connection `sock` to a dynamic forward: reads the SOCKS request,
+/// connects through the server, answers and then copies data.
 async fn socks<H: client::Handler + 'static>(
     mut sock: TcpStream,
     peer: SocketAddr,
@@ -222,10 +232,15 @@ async fn socks<H: client::Handler + 'static>(
     }
 }
 
+// SOCKS5 protocol numbers (RFC 1928): version, authentication methods,
+// command, address types and reply codes.
 const SOCKS_VERSION: u8 = 5;
 const NO_AUTH: u8 = 0;
 const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 const CMD_CONNECT: u8 = 1;
+const ATYP_IPV4: u8 = 1;
+const ATYP_DOMAIN: u8 = 3;
+const ATYP_IPV6: u8 = 4;
 const REP_OK: u8 = 0;
 const REP_REFUSED: u8 = 5;
 const REP_CMD_UNSUPPORTED: u8 = 7;
@@ -238,6 +253,8 @@ pub(super) async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
 ) -> io::Result<(String, u16)> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    // Greeting: version, number of methods, the methods. Answered with the
+    // chosen method.
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await?;
     if head[0] != SOCKS_VERSION {
@@ -250,25 +267,26 @@ pub(super) async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(bad("no acceptable auth method"));
     }
     s.write_all(&[SOCKS_VERSION, NO_AUTH]).await?;
+    // Request: version, command, reserved, address type, address, port.
     let mut req = [0u8; 4];
     s.read_exact(&mut req).await?;
     if req[0] != SOCKS_VERSION {
         return Err(bad("not SOCKS5"));
     }
     let host = match req[3] {
-        1 => {
+        ATYP_IPV4 => {
             let mut a = [0u8; 4];
             s.read_exact(&mut a).await?;
             IpAddr::from(a).to_string()
         }
-        3 => {
+        ATYP_DOMAIN => {
             let mut len = [0u8; 1];
             s.read_exact(&mut len).await?;
             let mut name = vec![0u8; usize::from(len[0])];
             s.read_exact(&mut name).await?;
             String::from_utf8(name).map_err(|_| bad("host name not UTF-8"))?
         }
-        4 => {
+        ATYP_IPV6 => {
             let mut a = [0u8; 16];
             s.read_exact(&mut a).await?;
             IpAddr::from(a).to_string()
@@ -280,6 +298,7 @@ pub(super) async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut port = [0u8; 2];
     s.read_exact(&mut port).await?;
+    // Checked only now, so the whole request is read before the refusal.
     if req[1] != CMD_CONNECT {
         socks_reply(s, REP_CMD_UNSUPPORTED).await?;
         return Err(bad("only CONNECT"));
@@ -289,7 +308,8 @@ pub(super) async fn socks_request<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Reply with an empty IPv4 bound address (clients ignore it for CONNECT).
 async fn socks_reply<S: AsyncWrite + Unpin>(s: &mut S, code: u8) -> io::Result<()> {
-    s.write_all(&[SOCKS_VERSION, code, 0, 1, 0, 0, 0, 0, 0, 0])
+    // Version, code, reserved, address type, 4 address bytes, 2 port bytes.
+    s.write_all(&[SOCKS_VERSION, code, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
         .await
 }
 
@@ -297,6 +317,8 @@ async fn socks_reply<S: AsyncWrite + Unpin>(s: &mut S, code: u8) -> io::Result<(
 mod tests {
     use super::*;
 
+    /// Feeds `bytes` to `socks_request` as a client; returns its result and
+    /// everything it answered.
     async fn request(bytes: &[u8]) -> (io::Result<(String, u16)>, Vec<u8>) {
         let (mut client, mut server) = tokio::io::duplex(1024);
         client.write_all(bytes).await.unwrap();

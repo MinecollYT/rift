@@ -1,6 +1,9 @@
 //! The remote desktop as the session decoded it, shared with the view. The
 //! session writes under the lock while it decodes; the view copies the
 //! changed tiles out (see `ui::rdp_view`).
+//!
+//! The view keeps the desktop as square tiles of [`TILE`] pixels, one texture
+//! each, so a blinking cursor uploads one tile and not the whole picture.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -19,7 +22,9 @@ pub struct Rect {
     pub bottom: u16,
 }
 
+/// The desktop and what changed on it.
 pub struct Frame {
+    /// The picture IronRDP decodes into, in [`FORMAT`].
     pub image: DecodedImage,
     /// Changed since the view last looked.
     pub dirty: Vec<Rect>,
@@ -73,10 +78,13 @@ impl Frame {
     }
 }
 
+/// Changed areas kept before they are replaced by one for the whole desktop.
 const MAX_DIRTY: usize = 256;
 
+/// The frame as session and view share it.
 pub type SharedFrame = Arc<Mutex<Frame>>;
 
+/// A frame of one black pixel; `reset` gives it the real size after the login.
 pub fn new_shared() -> SharedFrame {
     Arc::new(Mutex::new(Frame {
         image: DecodedImage::new(FORMAT, 1, 1),
@@ -85,6 +93,9 @@ pub fn new_shared() -> SharedFrame {
     }))
 }
 
+/// Locks the frame. Hold it only briefly: the session cannot decode meanwhile.
+/// After a panic in another thread the frame is used as it is; the worst that
+/// can be wrong with it are some pixels.
 pub fn lock(frame: &SharedFrame) -> MutexGuard<'_, Frame> {
     frame.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -1,6 +1,9 @@
 //! Writing key files. Private keys get an ACL that only lets the current
 //! user in (OpenSSH for Windows refuses keys others can read), set when the
 //! file is created, so the key is never on disk with a wider ACL.
+//!
+//! Both kinds of file are written under a temporary name and then renamed,
+//! so a crash never leaves half a key under the real name.
 
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -13,10 +16,9 @@ pub fn pub_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Writes a private key file: a temp file next to it, created with the
-/// owner-only ACL, then renamed over `path`. Without `overwrite` an
-/// existing file is an `AlreadyExists` error.
-pub fn write_private(path: &Path, contents: &[u8], overwrite: bool) -> io::Result<()> {
+/// Refuses an existing `path` unless `overwrite` is set (`AlreadyExists`
+/// error) and creates the folder it goes into.
+fn prepare(path: &Path, overwrite: bool) -> io::Result<()> {
     if !overwrite && path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -26,7 +28,17 @@ pub fn write_private(path: &Path, contents: &[u8], overwrite: bool) -> io::Resul
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
+    Ok(())
+}
+
+/// Writes a private key file: a temp file next to it, created with the
+/// owner-only ACL, then renamed over `path`. Without `overwrite` an
+/// existing file is an `AlreadyExists` error.
+pub fn write_private(path: &Path, contents: &[u8], overwrite: bool) -> io::Result<()> {
+    prepare(path, overwrite)?;
     let tmp = temp_path(path);
+    // A leftover of an earlier crash: the file must be created anew, or it
+    // would keep its old ACL.
     let _ = std::fs::remove_file(&tmp);
     let result = (|| {
         let mut f = create_owner_only(&tmp)?;
@@ -41,17 +53,10 @@ pub fn write_private(path: &Path, contents: &[u8], overwrite: bool) -> io::Resul
     result
 }
 
-/// Writes a public key (`.pub`, export) file; normal ACL.
+/// Writes a public key (`.pub`, export) file with the folder's normal ACL.
+/// `overwrite` as in [`write_private`].
 pub fn write_public(path: &Path, contents: &str, overwrite: bool) -> io::Result<()> {
-    if !overwrite && path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} exists", path.display()),
-        ));
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
+    prepare(path, overwrite)?;
     let tmp = temp_path(path);
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -59,6 +64,8 @@ pub fn write_public(path: &Path, contents: &str, overwrite: bool) -> io::Result<
     })
 }
 
+/// Hidden name next to `path`: on the same drive, so that the rename is
+/// atomic. The key list skips files with this ending.
 fn temp_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
@@ -93,6 +100,8 @@ fn create_owner_only(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
 
+    // D:P = a DACL that inherits nothing from the folder; the one entry
+    // allows (A) full access (FA) to the user.
     let sid = current_user_sid()?;
     let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})")
         .encode_utf16()
@@ -129,6 +138,7 @@ fn create_owner_only(path: &Path) -> io::Result<File> {
             std::ptr::null_mut(),
         )
     };
+    // Read the error before LocalFree can replace it.
     let err = io::Error::last_os_error();
     // SAFETY: sd came from LocalAlloc in the conversion above.
     unsafe { LocalFree(sd as HLOCAL) };

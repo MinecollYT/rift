@@ -5,6 +5,8 @@
 //! category.json` (name, parent). Nothing else is opened: not `vaultkey`,
 //! not `data/`. Secrets in the files (passwords, keys) are vault-encrypted
 //! objects and are never looked at; only plain strings are taken.
+//!
+//! [`xpipe`] reads the files, [`map`] turns the entries into candidates.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -12,7 +14,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{Candidate, Gateway, Preview, Reason, Source, set_gateways};
+use super::{Candidate, Gateway, Preview, Reason, Source, numeric_port, set_gateways};
 use crate::model::TagColor;
 
 /// Built-in ids from XPipe's `DataStorage`.
@@ -20,15 +22,30 @@ const ALL_CONNECTIONS: &str = "bfb0b51a-e7a3-4ce4-8878-8d4cb5828d6c";
 const DEFAULT_CATEGORY: &str = "97458c07-75c0-4f9d-a06e-92d8cdf67c40";
 const LOCAL_MACHINE: &str = "f0ec68aa-63f5-405c-b178-9a4454556d6b";
 
+/// One entry of XPipe's connection tree: `entry.json` and `store.json` put
+/// together.
 struct Entry {
     uuid: String,
     name: String,
+    /// Id of the category it is in.
     category: Option<String>,
     color: Option<String>,
+    /// `store.json`; its fields depend on the type.
     store: Value,
 }
 
+/// A category, which is XPipe's kind of folder.
+struct Category {
+    name: String,
+    /// Id of the category above it; none for the root.
+    parent: Option<String>,
+}
+
+/// All categories by id.
+type Categories = HashMap<String, Category>;
+
 impl Entry {
+    /// XPipe's store type, such as `ssh` or `docker`; empty if it is missing.
     fn kind(&self) -> &str {
         self.store["type"].as_str().unwrap_or_default()
     }
@@ -72,8 +89,9 @@ pub fn xpipe(dir: &Path) -> io::Result<Preview> {
     Ok(p)
 }
 
-/// uuid -> (name, parent uuid). A missing folder means no categories.
-fn read_categories(dir: &Path) -> HashMap<String, (String, Option<String>)> {
+/// Reads the categories. A missing folder means there are none, and a broken
+/// file is left out.
+fn read_categories(dir: &Path) -> Categories {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return HashMap::new();
     };
@@ -83,26 +101,30 @@ fn read_categories(dir: &Path) -> HashMap<String, (String, Option<String>)> {
         .filter_map(|c| {
             let id = c["uuid"].as_str()?.to_string();
             let name = c["name"].as_str().unwrap_or_default().to_string();
-            Some((id, (name, c["parentUuid"].as_str().map(str::to_string))))
+            let parent = c["parentUuid"].as_str().map(str::to_string);
+            Some((id, Category { name, parent }))
         })
         .collect()
 }
 
-/// Folder path of a category: its chain without the root and the built-in
-/// "All connections" and "Default" categories.
-fn folder(cats: &HashMap<String, (String, Option<String>)>, id: Option<&str>) -> Vec<String> {
+/// How many nested categories are followed. The limit is there because a loop
+/// in a hand-edited file must not hang the import.
+const MAX_CATEGORY_DEPTH: usize = 32;
+
+/// Folder path of a category, outermost first: its chain without the root and
+/// the built-in "All connections" and "Default" categories.
+fn folder(cats: &Categories, id: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut at = id;
-    // Bounded: a hand-edited loop must not hang.
-    for _ in 0..32 {
+    for _ in 0..MAX_CATEGORY_DEPTH {
         let Some(cur) = at else { break };
-        let Some((name, parent)) = cats.get(cur) else {
+        let Some(category) = cats.get(cur) else {
             break;
         };
-        if parent.is_some() && cur != ALL_CONNECTIONS && cur != DEFAULT_CATEGORY {
-            out.push(name.clone());
+        if category.parent.is_some() && cur != ALL_CONNECTIONS && cur != DEFAULT_CATEGORY {
+            out.push(category.name.clone());
         }
-        at = parent.as_deref();
+        at = category.parent.as_deref();
     }
     out.reverse();
     out
@@ -119,6 +141,7 @@ fn ignored(kind: &str) -> bool {
         || k == "shellenvironment"
 }
 
+/// The tag color for XPipe's color name; none for a name Rift does not know.
 fn color(c: Option<&str>) -> Option<TagColor> {
     match c? {
         "red" => Some(TagColor::Red),
@@ -147,8 +170,13 @@ fn user_of(store: &Value, by_id: &HashMap<&str, &Entry>) -> String {
         .unwrap_or_default()
 }
 
+/// How many levels below its start [`find_username`] looks.
+const MAX_IDENTITY_DEPTH: usize = 4;
+
+/// The first plain `username` in `v` or the objects inside it. `ref` is left
+/// out: it points to another entry.
 fn find_username(v: &Value, depth: usize) -> Option<String> {
-    if depth > 4 {
+    if depth > MAX_IDENTITY_DEPTH {
         return None;
     }
     let obj = v.as_object()?;
@@ -166,7 +194,9 @@ fn target(store: &Value, by_id: &HashMap<&str, &Entry>) -> Option<(String, Optio
     (!host.is_empty()).then(|| (host, store["port"].as_i64(), user_of(store, by_id)))
 }
 
-fn map(p: &mut Preview, entries: &[Entry], cats: &HashMap<String, (String, Option<String>)>) {
+/// Turns the `ssh` entries into candidates and counts the entries of other
+/// types, which the preview then lists per type.
+fn map(p: &mut Preview, entries: &[Entry], cats: &Categories) {
     let by_id: HashMap<&str, &Entry> = entries.iter().map(|e| (e.uuid.as_str(), e)).collect();
     let mut other: BTreeMap<String, usize> = BTreeMap::new();
     // (candidate index, proxy entry) to link after every candidate exists.
@@ -188,15 +218,8 @@ fn map(p: &mut Preview, entries: &[Entry], cats: &HashMap<String, (String, Optio
             p.skip(name, Reason::NoHost);
             continue;
         };
-        let port = match port {
-            None => 22,
-            Some(n) => match u16::try_from(n) {
-                Ok(n) if n > 0 => n,
-                _ => {
-                    p.skip(name, Reason::BadPort(n.to_string()));
-                    continue;
-                }
-            },
+        let Some(port) = numeric_port(p, &name, port, 22) else {
+            continue;
         };
         p.items.push(Candidate {
             uid: e.uuid.clone(),
@@ -208,6 +231,7 @@ fn map(p: &mut Preview, entries: &[Entry], cats: &HashMap<String, (String, Optio
             color: color(e.color.as_deref()),
             ..Default::default()
         });
+        // The entry it connects through. The local machine means directly.
         let proxy = e.store["proxy"]["storeId"].as_str();
         match proxy.map(|id| (id, by_id.get(id))) {
             None => {}

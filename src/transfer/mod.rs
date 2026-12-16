@@ -38,9 +38,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Bigger than one SFTP packet so each chunk fills several requests.
 const CHUNK: usize = 256 * 1024;
 
-/// Suffix of a download that is not complete yet.
+/// Suffix of a file that is still being downloaded or uploaded. It gets its
+/// real name only when all data is there.
 pub const PART_SUFFIX: &str = ".rift-part";
 
+/// What a directory entry is. Listings and `lstat` report a link as
+/// `Symlink`; [`FileTransfer::stat`] over SFTP follows it to its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
@@ -55,6 +58,7 @@ pub enum EntryKind {
 pub struct Entry {
     pub name: String,
     pub kind: EntryKind,
+    /// Size in bytes as the server reports it, 0 if it does not.
     pub size: u64,
     pub modified: Option<SystemTime>,
     /// POSIX permission bits (`0o755`), when the server reports them.
@@ -70,6 +74,7 @@ pub struct Entry {
 /// Why a transfer action failed. Never carries a password.
 #[derive(Debug)]
 pub enum TransferError {
+    /// The user stopped the transfer.
     Cancelled,
     /// A server-supplied name that is not safe as a local file name.
     UnsafeName(String),
@@ -79,6 +84,7 @@ pub enum TransferError {
     LocalExists(PathBuf),
     /// Downloads and uploads are for files, not folders.
     NotAFile(String),
+    /// Reading or writing on this PC failed.
     Local(io::Error),
     /// The server refused the request; its own message, cleaned.
     Remote(String),
@@ -90,16 +96,10 @@ pub enum TransferError {
     SftpUnavailable,
     /// FTPS certificate not trusted and not pinned: ask the user, then
     /// connect again with `fingerprint` as the pin.
-    CertUntrusted {
-        fingerprint: String,
-        reason: String,
-    },
+    CertUntrusted { fingerprint: String, reason: String },
     /// FTPS certificate is not trusted and differs from the pinned one.
     /// Blocks like a changed SSH host key; there is no "connect anyway".
-    CertMismatch {
-        pinned: String,
-        presented: String,
-    },
+    CertMismatch { pinned: String, presented: String },
     /// TLS failed for another reason (no common version, server refused AUTH TLS).
     Tls(String),
     /// The FTP server's listing of this folder does not say which entries
@@ -145,15 +145,31 @@ impl From<io::Error> for TransferError {
     }
 }
 
-/// Server text made safe to show: control characters become spaces, at
-/// most 300 characters.
+/// Longest server message that is shown, in characters.
+const MAX_SERVER_TEXT: usize = 300;
+
+/// Server text made safe to show: control characters become spaces and
+/// anything past [`MAX_SERVER_TEXT`] is cut off.
 pub(crate) fn clean_server_text(text: &str) -> String {
     let cleaned: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(300)
+        .take(MAX_SERVER_TEXT)
         .collect();
     cleaned.trim().to_string()
+}
+
+/// `path` unchanged if it may be sent to a server, else `BadRemotePath`
+/// (see [`path::remote_path_ok`]). Both backends pass every path through
+/// this before it goes into a request.
+fn checked(path: &str) -> Result<&str, TransferError> {
+    if path::remote_path_ok(path) {
+        Ok(path)
+    } else {
+        Err(TransferError::BadRemotePath(
+            path.escape_debug().to_string(),
+        ))
+    }
 }
 
 /// Shared cancel flag: the panel keeps one clone, the running transfer
@@ -162,6 +178,8 @@ pub(crate) fn clean_server_text(text: &str) -> String {
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
+    /// Stops the transfer at its next chunk. Cannot be taken back; every
+    /// transfer gets a flag of its own.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -172,14 +190,16 @@ impl Cancel {
 }
 
 /// Progress reporting and cancel for one copy. `on_progress` gets the bytes
-/// done so far and the total, if known.
+/// done so far and the total, if known. It runs on the transfer's task after
+/// every chunk, so it must not block.
 pub struct Progress<'a> {
     pub total: Option<u64>,
     pub cancel: &'a Cancel,
     pub on_progress: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
 }
 
-/// Why [`copy`] stopped early.
+/// Why [`copy`] stopped early. Keeps apart which side failed, because only
+/// the caller knows which of them is the server.
 #[derive(Debug)]
 pub enum CopyError {
     Cancelled,
@@ -233,20 +253,25 @@ where
 /// What SFTP and FTP both offer. Paths are server paths with `/`.
 /// Implementations refuse paths with CR, LF or NUL.
 pub trait FileTransfer: Send {
-    /// Entries of `dir`, without `.` and `..`.
+    /// Entries of `dir`, without `.` and `..`, in the server's order.
     fn list(&mut self, dir: &str)
     -> impl Future<Output = Result<Vec<Entry>, TransferError>> + Send;
 
+    /// Kind, size and time of one file or folder.
     fn stat(&mut self, path: &str) -> impl Future<Output = Result<Entry, TransferError>> + Send;
 
+    /// Creates a folder; its parent must exist.
     fn mkdir(&mut self, path: &str) -> impl Future<Output = Result<(), TransferError>> + Send;
 
+    /// Renames or moves an entry. What happens when `to` exists depends on the
+    /// server: SFTP version 3 refuses, an FTP server may replace it.
     fn rename(
         &mut self,
         from: &str,
         to: &str,
     ) -> impl Future<Output = Result<(), TransferError>> + Send;
 
+    /// Removes a file, or a link without touching its target.
     fn remove_file(&mut self, path: &str)
     -> impl Future<Output = Result<(), TransferError>> + Send;
 
@@ -299,6 +324,7 @@ pub async fn download_to<T: FileTransfer>(
     on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<PathBuf, TransferError> {
     let target = target.to_path_buf();
+    // Refuse what cannot work before any data moves.
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(TransferError::UnsafeName(target.display().to_string()));
     };
@@ -310,6 +336,8 @@ pub async fn download_to<T: FileTransfer>(
     if entry.kind == EntryKind::Dir {
         return Err(TransferError::NotAFile(remote.into()));
     }
+    // `create_new` fails if the part file exists, so two downloads of the same
+    // file never write into each other.
     let part = dir.join(format!("{name}{PART_SUFFIX}"));
     let file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -322,23 +350,10 @@ pub async fn download_to<T: FileTransfer>(
         cancel,
         on_progress,
     };
-    let result = t.read_into(remote, &mut sink, &mut progress).await;
-    let finished = match result {
-        Ok(_) => {
-            async {
-                sink.flush().await?;
-                sink.get_ref().sync_all().await?;
-                drop(sink);
-                // Checked again: something may have appeared meanwhile.
-                if target.exists() {
-                    return Err(TransferError::LocalExists(target.clone()));
-                }
-                tokio::fs::rename(&part, &target).await?;
-                Ok(())
-            }
-            .await
-        }
+    let finished = match t.read_into(remote, &mut sink, &mut progress).await {
+        Ok(_) => finish_download(sink, &part, &target).await,
         Err(e) => {
+            // The file must be closed before it can be deleted below.
             drop(sink);
             Err(e)
         }
@@ -350,6 +365,25 @@ pub async fn download_to<T: FileTransfer>(
             Err(e)
         }
     }
+}
+
+/// Last step of [`download_to`]: writes everything to disk, closes the part
+/// file and gives it its final name. On an error the caller deletes `part`.
+async fn finish_download(
+    mut sink: tokio::io::BufWriter<tokio::fs::File>,
+    part: &Path,
+    target: &Path,
+) -> Result<(), TransferError> {
+    sink.flush().await?;
+    sink.get_ref().sync_all().await?;
+    drop(sink);
+    // Checked a second time: the download may have taken minutes, and the
+    // rename would replace a file that appeared meanwhile.
+    if target.exists() {
+        return Err(TransferError::LocalExists(target.to_path_buf()));
+    }
+    tokio::fs::rename(part, target).await?;
+    Ok(())
 }
 
 /// Uploads the local file `local` into the remote folder `dir` under its own

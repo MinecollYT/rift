@@ -81,6 +81,7 @@ impl PermState {
         }
     }
 
+    /// Every bit decided: exactly `mode`.
     pub fn exact(mode: u32) -> Self {
         Self {
             on: mode & ALL,
@@ -88,6 +89,7 @@ impl PermState {
         }
     }
 
+    /// How the checkbox for `bit` (a single bit) is drawn.
     pub fn tri(&self, bit: u32) -> Tri {
         if self.mixed & bit != 0 {
             Tri::Mixed
@@ -116,6 +118,8 @@ impl PermState {
     /// `rwxr-xr-x` (with `s`/`S`/`t`/`T`); a mixed bit shows as `?`.
     pub fn symbolic(&self) -> String {
         let mut s = String::with_capacity(9);
+        // As in `ls -l`, a special bit shares the place of `x`: lower case
+        // when the execute bit is set too, upper case when it is not.
         let special = [(SETUID, 's', 'S'), (SETGID, 's', 'S'), (STICKY, 't', 'T')];
         for (i, shift) in [6u32, 3, 0].into_iter().enumerate() {
             for (j, c) in ['r', 'w'].into_iter().enumerate() {
@@ -182,6 +186,7 @@ impl Recurse {
         if !self.touches(kind) {
             return None;
         }
+        // "Mixed" means "leave it", which is what files need here.
         let mut state = *state;
         if kind == EntryKind::File && self.x_dirs_only {
             state.mixed |= EXEC;
@@ -210,7 +215,8 @@ pub struct Account {
     pub id: u32,
 }
 
-/// Users and groups of the server, and where they came from.
+/// Users and groups of the server, to choose from and to show names for
+/// numbers. Empty when the server does not tell.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Accounts {
     pub users: Vec<Account>,
@@ -227,6 +233,7 @@ impl Accounts {
     }
 }
 
+/// The name for `id`. Several accounts can share one; the first is used.
 fn name_of(list: &[Account], id: u32) -> Option<&str> {
     list.iter().find(|a| a.id == id).map(|a| a.name.as_str())
 }
@@ -256,12 +263,7 @@ fn parse_accounts(text: &[u8], fields: usize) -> Vec<Account> {
             continue;
         }
         let name = parts[0];
-        let ok_name = !name.is_empty()
-            && name.len() <= MAX_NAME
-            && !name.starts_with(['#', '+', '-'])
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '$' | '@'));
+        let ok_name = is_plain_name(name) && !name.starts_with(['#', '+', '-']);
         let Ok(id) = parts[2].parse::<u32>() else {
             continue;
         };
@@ -274,6 +276,17 @@ fn parse_accounts(text: &[u8], fields: usize) -> Vec<Account> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Whether a user or group name sent by the server is short and made only
+/// of characters that real account names use. Others are dropped: the name
+/// is shown to the user, and odd text there could only confuse.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '$' | '@'))
 }
 
 /// Owner or group as the listing shows it: the name, else the number.

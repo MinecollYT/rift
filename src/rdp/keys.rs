@@ -4,6 +4,12 @@
 //! low-level keyboard hook (`hook`) takes the real scancodes and keeps them
 //! from Windows (no Start menu, no local shortcuts). [`translate`] turns a
 //! hook event into what RDP expects; [`Keyboard`] tracks pressed keys.
+//!
+//! A scancode is the number of a key on the keyboard, whatever is printed on
+//! it; the server maps it to a character with its own layout. Keys that came
+//! later (right Ctrl, arrows, Win) share the number of an older key and are
+//! told apart by the "extended" flag. A virtual key code (`vk`) is Windows'
+//! own number for the same key.
 
 use ironrdp_input::{Database, Operation, Scancode};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
@@ -11,14 +17,19 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, Synchroni
 /// One event of the hook, as Windows reports it (`KBDLLHOOKSTRUCT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawKey {
+    /// Virtual key code.
     pub vk: u32,
+    /// Hardware scancode, 0 for some keys that a program sends.
     pub scan: u32,
+    /// `LLKHF_*` bits.
     pub flags: u32,
 }
 
+// Bits of `RawKey::flags` (winuser.h).
 pub const LLKHF_EXTENDED: u32 = 0x01;
 pub const LLKHF_UP: u32 = 0x80;
 
+// Virtual key codes of the keys that need special treatment (winuser.h).
 const VK_PAUSE: u32 = 0x13;
 const VK_SNAPSHOT: u32 = 0x2C;
 const VK_NUMLOCK: u32 = 0x90;
@@ -27,10 +38,8 @@ const VK_RSHIFT: u32 = 0xA1;
 /// What a key is on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    Scancode {
-        extended: bool,
-        code: u8,
-    },
+    /// An ordinary key.
+    Scancode { extended: bool, code: u8 },
     /// Pause/Break: its own two-part sequence (E1 1D 45).
     Pause,
 }
@@ -61,6 +70,8 @@ pub fn translate(k: RawKey, vk_to_scan: impl Fn(u32) -> u32) -> Option<Key> {
                 code: 0x36,
             });
         }
+        // Print Screen reports other scancodes together with Alt; the key
+        // itself is always extended 0x37.
         VK_SNAPSHOT => {
             return Some(Key::Scancode {
                 extended: true,
@@ -82,6 +93,8 @@ pub fn translate(k: RawKey, vk_to_scan: impl Fn(u32) -> u32) -> Option<Key> {
     })
 }
 
+// Scancodes of the keys this module looks for or sends itself. Left and right
+// Ctrl and Alt share a number; Del and Home are the extended ones.
 const CTRL: u8 = 0x1D;
 const ALT: u8 = 0x38;
 const DEL: u8 = 0x53;
@@ -94,10 +107,12 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// The pressed state itself, for the view's mouse events.
     pub fn database(&mut self) -> &mut Database {
         &mut self.db
     }
 
+    /// Whether the left or the right variant of a key is down.
     fn pressed(&self, code: u8) -> bool {
         self.db.is_key_pressed(Scancode::from_u8(false, code))
             || self.db.is_key_pressed(Scancode::from_u8(true, code))
@@ -168,6 +183,8 @@ impl Keyboard {
     }
 }
 
+/// Pause is sent as Ctrl with the E1 prefix followed by the NumLock code. The
+/// pressed state does not know it, so `release_all` never has to undo it.
 fn pause(up: bool) -> Vec<FastPathInputEvent> {
     let r = if up {
         KeyboardFlags::RELEASE
@@ -180,7 +197,8 @@ fn pause(up: bool) -> Vec<FastPathInputEvent> {
     ]
 }
 
-/// Lock key states for the server (sent when the view takes the keys).
+/// Lock key states for the server, so that Caps Lock and the others mean the
+/// same on both sides (sent when the view takes the keys).
 pub fn sync_event(caps: bool, num: bool, scroll: bool) -> FastPathInputEvent {
     let mut f = SynchronizeFlags::empty();
     if caps {
@@ -212,7 +230,8 @@ pub fn local_locks() -> (bool, bool, bool) {
     }
 }
 
-/// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`.
+/// The scancode of `vk` in the active layout, 0 if it has none: the lookup
+/// [`translate`] needs, `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`.
 pub fn vk_to_scan(vk: u32) -> u32 {
     #[cfg(windows)]
     {
@@ -246,15 +265,22 @@ pub mod hook {
 
     use super::RawKey;
 
+    /// Who gets the keys at the moment.
     struct Claim {
+        /// The view, so that only it can give the claim back.
         owner: u64,
+        /// The window that must be in front.
         hwnd: isize,
         tx: UnboundedSender<RawKey>,
     }
 
+    /// At most one view holds the keys. `None`: all keys go to Windows.
     static CLAIM: Mutex<Option<Claim>> = Mutex::new(None);
+    /// Whether the hook could be installed; tried once per process.
     static STARTED: OnceLock<bool> = OnceLock::new();
 
+    /// Locks the claim. A poisoned lock is used as is: the hook uses it too,
+    /// and a panic in there would end Rift.
     fn claim() -> std::sync::MutexGuard<'static, Option<Claim>> {
         CLAIM.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -277,6 +303,7 @@ pub mod hook {
         }
     }
 
+    /// Starts the hook thread and waits until Windows accepted the hook.
     fn start() -> bool {
         let (ok_tx, ok_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -305,6 +332,9 @@ pub mod hook {
         spawned.is_ok() && ok_rx.recv().unwrap_or(false)
     }
 
+    /// Windows calls this for every key on the whole desktop and holds the key
+    /// back until it returns, so it must be quick: it only passes the event to
+    /// the view. Returning 1 swallows the key.
     unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT.

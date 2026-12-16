@@ -1,8 +1,11 @@
-//! Atomic TOML store for the app config and per-profile files.
-//! Functions take explicit paths; callers resolve them via `platform::config_dir()`.
-
-// Not wired into the UI yet (later tasks consume it).
-#![allow(dead_code)]
+//! Reads and writes Rift's TOML files: the app config and one file per
+//! profile in `profiles/`. Functions take explicit paths; callers resolve
+//! them via `platform::config_dir()`.
+//!
+//! Two rules protect the user's data. A file is replaced in one step
+//! ([`save`]), so a crash leaves the old or the new version but never half of
+//! one. And a file that cannot be read is moved aside or left alone, never
+//! overwritten with defaults ([`LoadResult`]).
 
 use std::fs;
 use std::io::{self, Write};
@@ -16,6 +19,9 @@ use uuid::Uuid;
 
 use crate::model::Profile;
 
+/// What [`load`] found. Every variant holds a value to go on with, but the
+/// caller has to look at the variant before it saves: see
+/// `QuarantineFailed` and `Unreadable`.
 #[derive(Debug)]
 pub enum LoadResult<T> {
     Ok(T),
@@ -42,7 +48,7 @@ pub enum LoadResult<T> {
 }
 
 impl<T> LoadResult<T> {
-    /// Borrow the loaded value (defaults when missing/corrupt).
+    /// Borrows the loaded value, or the defaults if there was none.
     pub fn value(&self) -> &T {
         match self {
             Self::Ok(v)
@@ -53,7 +59,7 @@ impl<T> LoadResult<T> {
         }
     }
 
-    /// The loaded value, or defaults when missing/corrupt.
+    /// The loaded value, or the defaults if there was none.
     pub fn into_value(self) -> T {
         match self {
             Self::Ok(v)
@@ -65,7 +71,17 @@ impl<T> LoadResult<T> {
     }
 }
 
-/// Move a bad file out of the way, never overwrite or delete it.
+/// UTF-8 byte order mark. Notepad can write one when a user edits a file by
+/// hand; it is cut off before parsing.
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(BOM).unwrap_or(bytes)
+}
+
+/// Renames a bad file to `<file>.bad-<unix time>`, so the user can still
+/// repair it. Returns the new path. A counter is added to the name if it is
+/// taken: an earlier backup is never overwritten.
 fn quarantine(path: &Path) -> io::Result<PathBuf> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -89,6 +105,10 @@ fn quarantine(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Reads a TOML file. Never fails: the result says what was wrong and holds
+/// defaults in that case. A file with invalid content is moved away first
+/// ([`quarantine`]); an empty one counts as invalid, because Rift itself
+/// never writes one.
 pub fn load<T: Default + DeserializeOwned>(path: &Path) -> LoadResult<T> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -100,9 +120,7 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> LoadResult<T> {
             };
         }
     };
-    // Notepad writes a BOM on hand edits.
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let parsed = match std::str::from_utf8(bytes) {
+    let parsed = match std::str::from_utf8(strip_bom(&bytes)) {
         Ok(s) if s.trim().is_empty() => Err("file is empty".to_string()),
         Ok(s) => toml::from_str::<T>(s).map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
@@ -113,6 +131,8 @@ pub fn load<T: Default + DeserializeOwned>(path: &Path) -> LoadResult<T> {
     }
 }
 
+/// Moves the invalid file at `path` away and builds the result for it.
+/// `error` is what the parser said.
 fn corrupt<T: Default>(path: &Path, error: String) -> LoadResult<T> {
     match quarantine(path) {
         Ok(backup) => LoadResult::Corrupt {
@@ -127,7 +147,7 @@ fn corrupt<T: Default>(path: &Path, error: String) -> LoadResult<T> {
     }
 }
 
-/// Write `<file>.tmp`, flush to disk, rename over the target.
+/// Writes `value` as TOML, atomically like [`save_bytes`].
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     save_text(path, &to_text(value)?)
 }
@@ -142,7 +162,9 @@ pub fn save_text(path: &Path, text: &str) -> io::Result<()> {
     save_bytes(path, text.as_bytes())
 }
 
-/// Atomic write of raw bytes (`<file>.tmp`, flush, rename).
+/// Writes `<file>.tmp`, flushes it to the disk and renames it over `path`.
+/// The flush comes first, so that the rename never makes a file visible whose
+/// content is not on the disk yet. Creates the folder if it is missing.
 pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -158,12 +180,14 @@ pub fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-// ---- profiles ----
-
+/// File of profile `name` below the config folder `dir`. `name` becomes part
+/// of the path, so check it with [`validate_profile_name`] first.
 pub fn profile_path(dir: &Path, name: &str) -> PathBuf {
     dir.join("profiles").join(format!("{name}.toml"))
 }
 
+/// Names of all profiles below the config folder `dir`, sorted. Empty if the
+/// folder is missing.
 pub fn list_profiles(dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir.join("profiles")) else {
         return Vec::new();
@@ -188,6 +212,10 @@ pub fn profile_label(name: &str) -> String {
     }
 }
 
+/// Whether `name` can be a profile name, that is a file name on Windows:
+/// 1 to 64 characters, no path parts (`..`, slashes, drive letters), no
+/// character or device name that Windows reserves, no dot or space at the
+/// end (Windows drops those silently).
 pub fn validate_profile_name(name: &str) -> bool {
     let len = name.chars().count();
     if !(1..=64).contains(&len) || name.contains("..") {
@@ -211,32 +239,41 @@ pub fn validate_profile_name(name: &str) -> bool {
     !reserved
 }
 
-fn invalid_name(name: &str) -> io::Error {
-    io::Error::new(
+/// [`validate_profile_name`] as an `InvalidInput` error.
+fn check_name(name: &str) -> io::Result<()> {
+    if validate_profile_name(name) {
+        return Ok(());
+    }
+    Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!("invalid profile name: {name:?}"),
-    )
+    ))
 }
 
-fn already_exists(name: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("profile exists: {name}"),
-    )
+/// Puts the profile's name into an "already exists" error; other errors stay
+/// as they are.
+fn map_exists(e: io::Error, name: &str) -> io::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("profile exists: {name}"),
+        )
+    } else {
+        e
+    }
 }
 
-/// Create an empty profile. Fails if it exists.
+/// Creates an empty profile. Fails if it exists.
 pub fn create_profile(dir: &Path, name: &str) -> io::Result<()> {
     create_profile_with(dir, name, &Profile::default())
 }
 
-/// Create profile `name` with `profile` as content (imports). Fails if it
-/// exists, so nothing is ever overwritten.
+/// Creates profile `name` with `profile` as content. Fails if it exists
+/// (`create_new` checks that and creates the file in one step), so nothing is
+/// ever overwritten.
 pub fn create_profile_with(dir: &Path, name: &str, profile: &Profile) -> io::Result<()> {
-    if !validate_profile_name(name) {
-        return Err(invalid_name(name));
-    }
-    let text = toml::to_string_pretty(profile).map_err(io::Error::other)?;
+    check_name(name)?;
+    let text = to_text(profile)?;
     let path = profile_path(dir, name);
     fs::create_dir_all(dir.join("profiles"))?;
     let mut f = fs::OpenOptions::new()
@@ -248,14 +285,6 @@ pub fn create_profile_with(dir: &Path, name: &str, profile: &Profile) -> io::Res
     f.sync_all()
 }
 
-fn map_exists(e: io::Error, name: &str) -> io::Error {
-    if e.kind() == io::ErrorKind::AlreadyExists {
-        already_exists(name)
-    } else {
-        e
-    }
-}
-
 /// Profile names compare case-insensitively on Windows (case-insensitive file system).
 pub fn same_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
@@ -265,27 +294,25 @@ pub fn same_name(a: &str, b: &str) -> bool {
     }
 }
 
-/// Rename a profile file. The caller updates `Config::active_profile` if needed.
+/// Renames a profile file. Fails if `to` exists. The caller updates
+/// `Config::active_profile` if needed.
 pub fn rename_profile(dir: &Path, from: &str, to: &str) -> io::Result<()> {
-    if !validate_profile_name(from) {
-        return Err(invalid_name(from));
-    }
-    if !validate_profile_name(to) {
-        return Err(invalid_name(to));
-    }
+    check_name(from)?;
+    check_name(to)?;
     let dst = profile_path(dir, to);
-    // hard_link fails if `dst` exists, so a racing create is never overwritten.
+    // `fs::rename` would replace an existing `dst`. A hard link fails then,
+    // even if another Rift creates the file at this very moment.
     let src = profile_path(dir, from);
     fs::hard_link(&src, &dst).map_err(|e| map_exists(e, to))?;
     fs::remove_file(&src)
 }
 
-/// Reads a profile file without quarantining it on errors (unlike [`load`]).
+/// Reads a profile file without moving it away on errors (unlike [`load`]).
+/// For profiles that are only looked at, not opened.
 pub fn read_profile(dir: &Path, name: &str) -> io::Result<Profile> {
     let bytes = fs::read(profile_path(dir, name))?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let text =
-        std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let text = std::str::from_utf8(strip_bom(&bytes))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     toml::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -293,12 +320,8 @@ pub fn read_profile(dir: &Path, name: &str) -> io::Result<Profile> {
 /// folder, identity and connection (see [`Profile::renew_ids`]). Returns the
 /// (old, new) ids of the secret owners so the caller can copy the secrets.
 pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<Vec<(Uuid, Uuid)>> {
-    if !validate_profile_name(from) {
-        return Err(invalid_name(from));
-    }
-    if !validate_profile_name(to) {
-        return Err(invalid_name(to));
-    }
+    check_name(from)?;
+    check_name(to)?;
     // Reading converts a version 1 file like `load` does; the split-off
     // identities have no secrets yet, so their source is the original's.
     let mut profile = read_profile(dir, from)?;
@@ -309,14 +332,7 @@ pub fn duplicate_profile(dir: &Path, from: &str, to: &str) -> io::Result<Vec<(Uu
             *old = *orig;
         }
     }
-    let text = toml::to_string_pretty(&profile).map_err(io::Error::other)?;
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(profile_path(dir, to))
-        .map_err(|e| map_exists(e, to))?;
-    out.write_all(text.as_bytes())?;
-    out.sync_all()?;
+    create_profile_with(dir, to, &profile)?;
     Ok(owners)
 }
 
@@ -345,11 +361,11 @@ pub fn exclusive_secret_owners(dir: &Path, name: &str, active: &Profile) -> Vec<
         .collect()
 }
 
-/// Delete a profile. Refuses the active profile and the last remaining one.
+/// Deletes a profile file. Refuses the active profile and the last remaining
+/// one. The secrets stay; see [`exclusive_secret_owners`] for which of them
+/// the caller may delete.
 pub fn delete_profile(dir: &Path, name: &str, active: &str) -> io::Result<()> {
-    if !validate_profile_name(name) {
-        return Err(invalid_name(name));
-    }
+    check_name(name)?;
     if same_name(name, active) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -524,8 +540,9 @@ mod tests {
         assert_eq!(list_profiles(dir), ["work"]);
     }
 
-    /// Secrets are keyed by connection/identity id: a copy that kept the ids
-    /// would share (and on delete destroy) the original's secrets.
+    /// Reading a version 1 file splits an identity that two users share. The
+    /// secrets are still stored under the id from the file, so both halves
+    /// must name that id as their source.
     #[test]
     fn duplicate_of_v1_profile_remaps_split_identities() {
         let d = tempfile::tempdir().unwrap();
@@ -559,6 +576,8 @@ identity = "{shared}"
         }
     }
 
+    /// Secrets are keyed by connection/identity id: a copy that kept the ids
+    /// would share (and on delete destroy) the original's secrets.
     #[test]
     fn duplicate_gets_new_ids() {
         let d = tempfile::tempdir().unwrap();

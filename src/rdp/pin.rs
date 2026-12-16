@@ -16,8 +16,8 @@ pub enum CertProblem {
 }
 
 impl CertProblem {
-    /// What to do with a certificate the verifier refused, given the pin
-    /// the connection had for that handshake.
+    /// What to do with a certificate the verifier refused. `pin` is the one
+    /// that handshake was checked against, not a newer one from the editor.
     pub fn from_rejected(pin: Option<&str>, rejected: Rejected) -> Self {
         match pin {
             Some(p) if !p.eq_ignore_ascii_case(&rejected.fingerprint) => Self::Changed {

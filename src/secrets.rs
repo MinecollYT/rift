@@ -5,6 +5,11 @@
 //! stored DPAPI-encrypted in `<config_dir>/keys/<kind>-<uuid>.bin` instead.
 //! `put`, `get` and `delete` handle both places transparently.
 //! Secret values are never logged.
+//!
+//! The `uuid` is the owner of the secret: an identity, or a connection with
+//! its own login (`credentials::resolve`). The public functions work on
+//! Rift's config folder; the `*_in` functions behind them take the folder
+//! for the key files, so that tests can use their own.
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,10 +23,7 @@ use zeroize::Zeroizing;
 /// Max blob size of one Credential Manager entry (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
 const BLOB_LIMIT: usize = 2560;
 
-#[allow(
-    dead_code,
-    reason = "consumed by the SSH and editor layers in later tasks"
-)]
+/// What a stored secret is. An owner has at most one of each kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretKind {
     PrivateKey,
@@ -30,6 +32,8 @@ pub enum SecretKind {
 }
 
 impl SecretKind {
+    /// Name in credential targets and file names. Changing one would orphan
+    /// the secrets that users have saved.
     fn as_str(self) -> &'static str {
         match self {
             Self::PrivateKey => "PrivateKey",
@@ -46,10 +50,13 @@ const PREFIX: &str = "Rift";
 #[cfg(test)]
 const PREFIX: &str = "RiftTest";
 
+/// Credential target name, also how the entry appears in Windows'
+/// Credential Manager.
 fn target(owner: Uuid, kind: SecretKind) -> String {
     format!("{PREFIX}/{}/{owner}", kind.as_str())
 }
 
+/// Handle for one Credential Manager entry, whether it exists or not.
 fn entry(owner: Uuid, kind: SecretKind) -> Result<keyring_core::Entry> {
     // Initializes the default Windows credential store once.
     if let Err(e) = keyring::Entry::store_status() {
@@ -62,6 +69,7 @@ fn entry(owner: Uuid, kind: SecretKind) -> Result<keyring_core::Entry> {
         .context("creating credential entry")
 }
 
+/// Where a secret goes that is too big for Credential Manager.
 fn file_path(dir: &Path, owner: Uuid, kind: SecretKind) -> PathBuf {
     dir.join(format!("{}-{owner}.bin", kind.as_str()))
 }
@@ -72,10 +80,17 @@ fn file_path(dir: &Path, owner: Uuid, kind: SecretKind) -> PathBuf {
 /// with 8 threads, a read right after a successful write failed about 1 in
 /// 400 times and the same read 200 ms later succeeded; parallel test
 /// processes hit it too). The windows-native-keyring-store docs note the same.
+///
+/// The lock is held until the guard is dropped. `None` means the call goes
+/// ahead without it, see [`cred_mutex::lock`].
 fn cred_lock() -> Option<cred_mutex::Guard> {
     cred_mutex::lock()
 }
 
+/// Stores `value` where its size belongs, then removes an older value from
+/// the other place. In this order a failed write loses nothing. The removal
+/// matters: [`get_in`] looks into Credential Manager first, so an old entry
+/// there would hide a new file.
 fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) -> Result<()> {
     let _lock = cred_lock();
     let entry = entry(owner, kind)?;
@@ -94,6 +109,8 @@ fn put_in(dir: &Path, owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) 
     Ok(())
 }
 
+/// Reads a secret from Credential Manager, else from its key file. `None` if
+/// it is in neither place. Does not ask for Windows Hello, see [`get`].
 fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<String>>> {
     let _lock = cred_lock();
     let bytes = match entry(owner, kind)?.get_secret() {
@@ -116,12 +133,14 @@ fn get_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<
         .transpose()
 }
 
+/// Removes a secret from both places. Succeeds if there was none.
 fn delete_in(dir: &Path, owner: Uuid, kind: SecretKind) -> Result<()> {
     let _lock = cred_lock();
     delete_credential(&entry(owner, kind)?)?;
     remove_file(&file_path(dir, owner, kind))
 }
 
+/// Deletes an entry; a missing one is fine.
 fn delete_credential(entry: &keyring_core::Entry) -> Result<()> {
     match entry.delete_credential() {
         Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
@@ -129,6 +148,7 @@ fn delete_credential(entry: &keyring_core::Entry) -> Result<()> {
     }
 }
 
+/// Deletes a key file; a missing one is fine.
 fn remove_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -137,6 +157,7 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Folder of the DPAPI-encrypted key files.
 #[cfg(not(test))]
 fn keys_dir() -> PathBuf {
     crate::platform::config_dir().join("keys")
@@ -158,6 +179,7 @@ pub struct TestSecrets(std::sync::Mutex<Vec<Uuid>>);
 
 #[cfg(test)]
 impl TestSecrets {
+    /// Marks `id` for the cleanup and returns it.
     pub fn own(&self, id: Uuid) -> Uuid {
         self.0.lock().unwrap().push(id);
         id
@@ -175,10 +197,6 @@ impl Drop for TestSecrets {
 }
 
 /// Stores `value`, replacing any earlier one.
-#[allow(
-    dead_code,
-    reason = "consumed by the SSH and editor layers in later tasks"
-)]
 pub fn put(owner: Uuid, kind: SecretKind, value: &Zeroizing<String>) -> Result<()> {
     put_in(&keys_dir(), owner, kind, value)
 }
@@ -196,24 +214,25 @@ pub fn get(owner: Uuid, kind: SecretKind) -> Result<Option<Zeroizing<String>>> {
 }
 
 /// Copies one secret of `from` to `to` if there is one. Not gated by
-/// Windows Hello: the value never leaves Credential Manager.
+/// Windows Hello: the value goes from one entry to another and is not handed
+/// to the caller.
 pub fn copy_one(from: Uuid, to: Uuid, kind: SecretKind) -> Result<()> {
-    let dir = keys_dir();
-    if let Some(value) = get_in(&dir, from, kind)? {
-        put_in(&dir, to, kind, &value)?;
+    copy_one_in(&keys_dir(), from, to, kind)
+}
+
+fn copy_one_in(dir: &Path, from: Uuid, to: Uuid, kind: SecretKind) -> Result<()> {
+    match get_in(dir, from, kind)? {
+        Some(value) => put_in(dir, to, kind, &value),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Removes the secret. Succeeds if there was none.
-#[allow(
-    dead_code,
-    reason = "consumed by the SSH and editor layers in later tasks"
-)]
 pub fn delete(owner: Uuid, kind: SecretKind) -> Result<()> {
     delete_in(&keys_dir(), owner, kind)
 }
 
+/// For everything that concerns all secrets of an owner.
 const ALL_KINDS: [SecretKind; 3] = [
     SecretKind::PrivateKey,
     SecretKind::Passphrase,
@@ -221,16 +240,13 @@ const ALL_KINDS: [SecretKind; 3] = [
 ];
 
 fn copy_in(dir: &Path, from: Uuid, to: Uuid) -> Result<()> {
-    for kind in ALL_KINDS {
-        if let Some(value) = get_in(dir, from, kind)? {
-            put_in(dir, to, kind, &value)?;
-        }
-    }
-    Ok(())
+    ALL_KINDS
+        .into_iter()
+        .try_for_each(|kind| copy_one_in(dir, from, to, kind))
 }
 
-/// Copies every secret of `from` to `to` (duplicated profiles). Not gated
-/// by Windows Hello: the values never leave Credential Manager.
+/// Copies every secret of `from` to `to` (duplicated profiles and
+/// identities). Not gated by Windows Hello, like [`copy_one`].
 pub fn copy(from: Uuid, to: Uuid) -> Result<()> {
     copy_in(&keys_dir(), from, to)
 }
@@ -243,7 +259,8 @@ pub fn delete_all(owner: Uuid) -> Result<()> {
         .try_for_each(|kind| delete_in(&dir, owner, kind))
 }
 
-/// `<PREFIX>/<kind>/<uuid>`, exactly as [`target`] writes it.
+/// Whether `name` is `<PREFIX>/<kind>/<uuid>`, exactly as [`target`] writes
+/// it. The purge deletes nothing else, whatever other programs store.
 fn is_rift_target(name: &str) -> bool {
     let Some((kind, id)) = name
         .strip_prefix(PREFIX)
@@ -257,7 +274,8 @@ fn is_rift_target(name: &str) -> bool {
 
 /// Deletes every Rift entry of the current user from Credential Manager
 /// (`rift.exe --purge-secrets`, run by the uninstaller when the user asks
-/// to remove Rift's data). Returns how many were deleted.
+/// to remove Rift's data). Returns how many were deleted. The key files are
+/// not touched; they lie in the config folder.
 pub fn purge_credentials() -> Result<usize> {
     let _lock = cred_lock();
     let targets = cred_enum::targets(&format!("{PREFIX}/*")).context("listing credentials")?;
@@ -269,7 +287,8 @@ pub fn purge_credentials() -> Result<usize> {
     Ok(deleted)
 }
 
-/// Direct Credential Manager enumeration (keyring has no search).
+/// Listing and deleting credentials by target name, directly through the
+/// Windows API (keyring has no search).
 mod cred_enum {
     use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::Security::Credentials::{
@@ -307,6 +326,7 @@ mod cred_enum {
         Ok(out)
     }
 
+    /// Deletes one generic credential; a missing one is fine.
     pub fn delete(target: &str) -> windows::core::Result<()> {
         let target = HSTRING::from(target);
         // SAFETY: plain Win32 call with a valid string.
@@ -327,6 +347,8 @@ mod cred_mutex {
     /// connect, so after this the call goes ahead unlocked.
     const TIMEOUT_MS: u32 = 5_000;
 
+    /// The held mutex; dropping it releases the lock. It must be dropped on
+    /// the thread that took it: a Windows mutex belongs to a thread.
     pub struct Guard(HANDLE);
 
     impl Drop for Guard {
@@ -339,7 +361,8 @@ mod cred_mutex {
         }
     }
 
-    /// `None` if the mutex could not be created or the wait timed out.
+    /// Waits for the mutex, at most [`TIMEOUT_MS`]. `None` if it could not
+    /// be created or the wait timed out.
     pub fn lock() -> Option<Guard> {
         // SAFETY: plain Win32 calls with a static name; the handle is closed
         // on every path.
@@ -368,6 +391,9 @@ mod dpapi {
     };
     use zeroize::Zeroizing;
 
+    /// Calls one of the two DPAPI functions and takes over its output. The
+    /// buffer that Windows allocated is wiped before it is freed, since it
+    /// holds the plain secret after decryption.
     fn run(
         input: &[u8],
         op: impl FnOnce(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> windows::core::Result<()>,
@@ -393,6 +419,7 @@ mod dpapi {
         Ok(result)
     }
 
+    /// Encrypts `data` so that only the current Windows user can read it.
     pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
         // SAFETY: pointers are valid for the duration of the call.
         run(data, |i, o| unsafe {
@@ -401,6 +428,7 @@ mod dpapi {
         .map(|z| z.to_vec())
     }
 
+    /// Decrypts what [`protect`] returned. Fails for another user's data.
     pub fn unprotect(blob: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
         // SAFETY: pointers are valid for the duration of the call.
         run(blob, |i, o| unsafe {
@@ -421,11 +449,7 @@ mod tests {
     struct Cleanup(Uuid, tempfile::TempDir);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            for k in [
-                SecretKind::PrivateKey,
-                SecretKind::Passphrase,
-                SecretKind::Password,
-            ] {
+            for k in ALL_KINDS {
                 let _ = delete_in(self.1.path(), self.0, k);
             }
         }

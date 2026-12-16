@@ -924,7 +924,7 @@ fn drop_bare_shortcuts(p: &mut Profile) -> usize {
 /// `\\?\`, `\\.\` device paths, drive-relative (`C:x`) and relative
 /// paths are refused: opening a remote path makes Windows send the user's
 /// NTLM credentials to that host.
-fn is_local_path(path: &Path) -> bool {
+pub fn is_local_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')

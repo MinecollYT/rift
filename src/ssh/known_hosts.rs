@@ -5,6 +5,12 @@
 //! `[host]:port`, hashed `|1|` entries, `@revoked` and `@cert-authority`.
 //! Fails closed: only a missing file means "unknown"; revoked keys and hosts
 //! covered by a CA line never come back as `Unknown`/`Known` by accident.
+//!
+//! The file is the user's `~/.ssh/known_hosts`, so a host trusted in `ssh` is
+//! trusted here and the other way round. It is read again for every connect.
+//! The session asks [`check`] in the handshake and calls [`add`] when the user
+//! trusts a new host; [`stored_algorithms`] and [`host_key_order`] prepare the
+//! negotiation before that.
 
 use std::io;
 use std::path::Path;
@@ -47,6 +53,7 @@ pub fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
 
+/// russh's error as a plain I/O error, the only kind this module returns.
 fn to_io(e: Error) -> io::Error {
     match e {
         Error::IO(e) => e,
@@ -55,8 +62,13 @@ fn to_io(e: Error) -> io::Error {
 }
 
 /// `*` and `?` glob match (ASCII case-insensitive, like OpenSSH host matching).
+///
+/// Walks both strings once and only ever goes back to the latest `*`, so a
+/// line with many stars cannot make it slow.
 fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+    // Positions in the pattern and in the text.
     let (mut p, mut t) = (0, 0);
+    // The latest `*` and where in the text its match currently ends.
     let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
         if p < pattern.len() && pattern[p] == b'*' {
@@ -68,6 +80,7 @@ fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
             p += 1;
             t += 1;
         } else if let Some((sp, st)) = star {
+            // Does not fit: let the `*` take one more character and retry.
             p = sp + 1;
             t = st + 1;
             star = Some((sp, st + 1));
@@ -75,12 +88,16 @@ fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
             return false;
         }
     }
+    // The text is used up; only stars may be left, they match nothing.
     while p < pattern.len() && pattern[p] == b'*' {
         p += 1;
     }
     p == pattern.len()
 }
 
+/// Whether the hashed host entry `|1|salt|hash` (`HashKnownHosts yes`) stands
+/// for `name`: the hash is HMAC-SHA1 of the lower-case name with the salt as
+/// the key, both in base64. A malformed entry matches nothing.
 fn hashed_match(entry: &str, name: &str) -> bool {
     let Some(rest) = entry.strip_prefix("|1|") else {
         return false;
@@ -99,6 +116,7 @@ fn hashed_match(entry: &str, name: &str) -> bool {
 }
 
 /// Does the hosts field of a line cover `name` (`host` or `[host]:port`)?
+/// A matching `!pattern` excludes the name wherever it stands in the list.
 fn hosts_match(field: &str, name: &str) -> bool {
     if field.starts_with("|1|") {
         return hashed_match(field, name);
@@ -116,14 +134,74 @@ fn hosts_match(field: &str, name: &str) -> bool {
     positive
 }
 
+/// The optional first field of a line.
 #[derive(PartialEq)]
 enum Marker {
+    /// A normal host key line.
     None,
+    /// `@revoked`: this key must never be accepted.
     Revoked,
+    /// `@cert-authority`: the key signs host certificates for these hosts.
     CertAuthority,
 }
 
-/// Check `key` for `host:port` against the known_hosts file at `path`.
+/// The fields of one known_hosts line, not interpreted yet.
+struct Line<'a> {
+    marker: Marker,
+    hosts: &'a str,
+    key_type: &'a str,
+    key_base64: &'a str,
+}
+
+impl<'a> Line<'a> {
+    /// `None` for blank lines, comments, lines with a field missing and
+    /// unknown markers (OpenSSH skips those too).
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut fields = trim_line(line).split_whitespace();
+        let first = fields.next()?;
+        if first.starts_with('#') {
+            return None;
+        }
+        let (marker, hosts) = match first {
+            "@revoked" => (Marker::Revoked, fields.next()?),
+            "@cert-authority" => (Marker::CertAuthority, fields.next()?),
+            unknown if unknown.starts_with('@') => return None,
+            hosts => (Marker::None, hosts),
+        };
+        Some(Self {
+            marker,
+            hosts,
+            key_type: fields.next()?,
+            key_base64: fields.next()?,
+        })
+    }
+
+    /// The stored key; `None` if it is damaged or of a type that the key
+    /// library does not know (`ssh-dss`).
+    fn key(&self) -> Option<PublicKey> {
+        PublicKey::from_openssh(&format!("{} {}", self.key_type, self.key_base64)).ok()
+    }
+}
+
+/// `line` without surrounding blanks and without the byte order mark that
+/// some Windows editors put at the start of a file.
+fn trim_line(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim()
+}
+
+/// How known_hosts names a host: just `host` on the default port, else
+/// `[host]:port`.
+fn entry_name(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+/// Check `key` for `host:port` against the known_hosts file at `path`. An
+/// error means the file exists but cannot be read; the caller must not connect
+/// then.
 pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<HostKeyStatus> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -131,47 +209,24 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
         Err(e) => return Err(e),
     };
     let text = String::from_utf8_lossy(&bytes);
-    let name = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
+    let name = entry_name(host, port);
 
     let mut known = false;
     // First stored key that covers this host.
     let mut listed: Option<StoredKey> = None;
-    for line in text.lines() {
-        let line = line.trim_start_matches('\u{feff}').trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split_whitespace();
-        let Some(mut first) = fields.next() else {
-            continue;
-        };
-        let marker = match first {
-            "@revoked" => Marker::Revoked,
-            "@cert-authority" => Marker::CertAuthority,
-            m if m.starts_with('@') => continue, // unknown marker: OpenSSH skips
-            _ => Marker::None,
-        };
-        if marker != Marker::None {
-            let Some(h) = fields.next() else { continue };
-            first = h;
-        }
-        let (Some(ty), Some(b64)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let parsed = PublicKey::from_openssh(&format!("{ty} {b64}"));
-        let Ok(stored) = parsed else {
+    for line in text.lines().filter_map(Line::parse) {
+        let Some(stored) = line.key() else {
             // Unparseable key (e.g. ssh-dss): never trusted, but if it covers this
-            // host a different presented key must block, not fall to TOFU.
-            if marker != Marker::Revoked && hosts_match(first, &name) {
-                listed.get_or_insert_with(|| StoredKey::Unparseable(ty.to_string()));
+            // host a different presented key must block, not count as a new
+            // host that the user is asked about.
+            if line.marker != Marker::Revoked && hosts_match(line.hosts, &name) {
+                listed.get_or_insert_with(|| StoredKey::Unparseable(line.key_type.to_string()));
             }
             continue;
         };
-        if marker == Marker::Revoked {
+        // sshd(8) says a revoked key "must not ever be accepted", so the hosts
+        // on its line do not matter.
+        if line.marker == Marker::Revoked {
             if stored.key_data() == key.key_data() {
                 return Ok(HostKeyStatus::Revoked {
                     fingerprint: fingerprint(key),
@@ -179,15 +234,15 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
             }
             continue;
         }
-        if !hosts_match(first, &name) {
+        if !hosts_match(line.hosts, &name) {
             continue;
         }
-        if marker == Marker::None && stored.key_data() == key.key_data() {
+        if line.marker == Marker::None && stored.key_data() == key.key_data() {
             known = true;
         }
         // A CA line has no host key of its own: tag it so the dialog does not
         // present the CA fingerprint as the host's old key.
-        listed.get_or_insert_with(|| match marker {
+        listed.get_or_insert_with(|| match line.marker {
             Marker::CertAuthority => StoredKey::CertAuthority(fingerprint(&stored)),
             _ => StoredKey::Plain(fingerprint(&stored)),
         });
@@ -201,22 +256,21 @@ pub fn check(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<
 }
 
 /// 1-based numbers of the lines whose hosts field covers `host:port`
-/// (plain, `@revoked` and `@cert-authority` lines), for error details.
+/// (plain, `@revoked` and `@cert-authority` lines), for error details. Empty
+/// if the file cannot be read.
 pub fn lines_for(path: &Path, host: &str, port: u16) -> Vec<usize> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    let name = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
+    let name = entry_name(host, port);
     String::from_utf8_lossy(&bytes)
         .lines()
         .enumerate()
         .filter(|(_, line)| {
-            let line = line.trim_start_matches('\u{feff}').trim();
-            let mut fields = line.split_whitespace();
+            // Less strict than `Line::parse`: a line without a readable key
+            // is listed too, the user may have to fix exactly that one. "#"
+            // stands for a missing field and is skipped like a comment.
+            let mut fields = trim_line(line).split_whitespace();
             let mut hosts = fields.next().unwrap_or("#");
             if hosts.starts_with('@') {
                 hosts = fields.next().unwrap_or("#");
@@ -234,23 +288,16 @@ pub fn stored_algorithms(path: &Path, host: &str, port: u16) -> Vec<Algorithm> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    let name = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
+    let name = entry_name(host, port);
     let mut out = Vec::new();
-    for line in String::from_utf8_lossy(&bytes).lines() {
-        let line = line.trim_start_matches('\u{feff}').trim();
-        let mut fields = line.split_whitespace();
-        let (Some(hosts), Some(ty), Some(b64)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if hosts.starts_with('#') || hosts.starts_with('@') || !hosts_match(hosts, &name) {
+    for line in String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(Line::parse)
+    {
+        if line.marker != Marker::None || !hosts_match(line.hosts, &name) {
             continue;
         }
-        if let Ok(key) = PublicKey::from_openssh(&format!("{ty} {b64}")) {
+        if let Some(key) = line.key() {
             let alg = key.algorithm();
             if !out.contains(&alg) {
                 out.push(alg);
@@ -279,7 +326,8 @@ pub fn host_key_order(stored: &[Algorithm], default: &[Algorithm]) -> Vec<Algori
 }
 
 /// Append `key` for `host:port` (plain entry; creates the file and parents).
-/// Existing lines stay untouched.
+/// Existing lines stay untouched. Called after the user trusted a host that
+/// [`check`] reported as `Unknown`.
 pub fn add(path: &Path, host: &str, port: u16, key: &PublicKey) -> io::Result<()> {
     known_hosts::learn_known_hosts_path(host, port, key, path).map_err(to_io)
 }
@@ -297,10 +345,12 @@ mod tests {
     /// Generated with `ssh-keygen -H` for `example.org` + ED_A.
     const HASHED_A: &str = "|1|MSvzDCLbNQwjom7Lxzknawq31hI=|2Im7kxNDLxO4K31domuJUMU9NJw=";
 
+    /// Parses one of the public key lines above.
     fn key(s: &str) -> PublicKey {
         PublicKey::from_openssh(s).unwrap()
     }
 
+    /// A known_hosts file with `content`. It lives as long as the `TempDir`.
     fn file(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("known_hosts");
@@ -494,6 +544,7 @@ mod tests {
         );
     }
 
+    /// Result of [`check`] for key `k` against a file with `content`.
     fn status(content: &str, host: &str, port: u16, k: &str) -> HostKeyStatus {
         let (_d, p) = file(content);
         check(&p, host, port, &key(k)).unwrap()

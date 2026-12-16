@@ -2,9 +2,11 @@
 //!
 //! SFTP first: create `~/.ssh` (0700) if missing, read `authorized_keys`,
 //! append the key only if the same key (any options or comment) is not in
-//! it yet, new file 0600, group/other write bits removed. Without SFTP a
-//! fixed `sh` script runs; the key only travels on stdin, so nothing from
-//! the key or its comment ends up in a command line.
+//! it yet, new file 0600, group/other write bits removed. On a server
+//! without SFTP a fixed `sh` script does the same; the key only travels on
+//! stdin, so nothing from the key or its comment ends up in a command line.
+//!
+//! [`install`] is the entry point and picks the way.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -15,18 +17,22 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, AsyncWrite, Asy
 
 use crate::ssh::SessionHandle;
 
-/// `authorized_keys` larger than this is not read (and not changed).
+/// `authorized_keys` larger than this (in bytes) is not read and not
+/// changed.
 pub(crate) const MAX_AUTHORIZED_KEYS: usize = 1024 * 1024;
 
+/// What installing a key did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installed {
     Added,
+    /// The key was in `authorized_keys` before; no line was added.
     AlreadyThere,
 }
 
+/// Why a key could not be installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyError {
-    /// Neither SFTP nor the shell fallback worked; the server's reason.
+    /// SFTP, or the shell on a server without SFTP, did not work; the reason.
     Failed(String),
     /// The session is gone.
     NotConnected,
@@ -77,6 +83,8 @@ pub fn append_text(existing: &str, line: &str) -> String {
     format!("{sep}{line}\n")
 }
 
+/// An error with its text cleaned, because parts of it may come from the
+/// server.
 fn failed(e: impl std::fmt::Display) -> CopyError {
     CopyError::Failed(crate::transfer::clean_server_text(&e.to_string()))
 }
@@ -92,11 +100,14 @@ where
     result
 }
 
+/// The SFTP steps: folder, existing file, append, mode of a new file.
 async fn install_on(sftp: &SftpSession, key: &PublicKey) -> Result<Installed, CopyError> {
     let home = sftp.canonicalize(".").await.map_err(failed)?.to_string();
     let home = home.trim_end_matches('/');
     let dir = format!("{home}/.ssh");
     let file = format!("{dir}/authorized_keys");
+
+    // The folder, with a mode that sshd accepts.
     match sftp.metadata(dir.as_str()).await {
         Ok(m) if m.is_dir() => strip_group_other_write(sftp, &dir, &m).await,
         Ok(_) => return Err(CopyError::Failed(format!("{dir} is not a folder"))),
@@ -105,6 +116,9 @@ async fn install_on(sftp: &SftpSession, key: &PublicKey) -> Result<Installed, Co
             set_mode(sftp, &dir, 0o700).await;
         }
     }
+
+    // What is in the file: its length in bytes and its text. The length is
+    // kept apart, because replacing invalid UTF-8 changes that of the text.
     let existing = match sftp.metadata(file.as_str()).await {
         Ok(m) => {
             strip_group_other_write(sftp, &file, &m).await;
@@ -119,6 +133,7 @@ async fn install_on(sftp: &SftpSession, key: &PublicKey) -> Result<Installed, Co
     if existing.as_ref().is_some_and(|(_, t)| contains_key(t, key)) {
         return Ok(Installed::AlreadyThere);
     }
+
     let (end, text) = existing.as_ref().map_or((0, ""), |(n, t)| (*n, t.as_str()));
     let add = append_text(text, &authorized_line(key));
     let mut f = sftp
@@ -154,6 +169,8 @@ async fn read_capped(sftp: &SftpSession, path: &str) -> Result<Vec<u8>, CopyErro
     Ok(buf)
 }
 
+/// Sets the Unix permissions of `path`. An error is ignored: servers that do
+/// not know Unix modes refuse this, and the key is installed all the same.
 async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) {
     let attrs = FileAttributes {
         permissions: Some(mode),
@@ -162,7 +179,9 @@ async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) {
     let _ = sftp.set_metadata(path, attrs).await;
 }
 
-/// sshd's StrictModes refuses group- or world-writable `.ssh` files.
+/// Removes the write bits for group and others, if any are set: sshd's
+/// StrictModes ignores `.ssh` files that others could change. `m` are the
+/// current attributes of `path`.
 async fn strip_group_other_write(sftp: &SftpSession, path: &str, m: &FileAttributes) {
     if let Some(p) = m.permissions
         && p & 0o022 != 0
@@ -198,22 +217,18 @@ pub fn fallback_result(stdout: &str) -> Result<Installed, CopyError> {
     }
 }
 
-/// Installs `key` on the server of an open session: SFTP, else the shell.
+/// Installs `key` on the server of an open session: over SFTP, or with the
+/// shell if the server has no SFTP.
 pub async fn install(session: &SessionHandle, key: &PublicKey) -> Result<Installed, CopyError> {
-    let sftp_err = match session.sftp().await {
-        Ok(Ok(channel)) => match install_sftp(channel, key).await {
-            Ok(r) => return Ok(r),
-            Err(e) => Some(e),
-        },
+    match session.sftp().await {
+        // Also final if it fails: a real SFTP error (permission denied, ...)
+        // would fail the same way in the shell.
+        Ok(Ok(channel)) => return install_sftp(channel, key).await,
         Ok(Err(crate::ssh::ExecError::NotConnected)) | Err(_) => {
             return Err(CopyError::NotConnected);
         }
-        Ok(Err(_)) => None,
-    };
-    // A real SFTP error (permission denied, ...) would fail the same way
-    // in the shell; only a missing SFTP subsystem falls back.
-    if let Some(e) = sftp_err {
-        return Err(e);
+        // No SFTP subsystem: go on with the shell.
+        Ok(Err(_)) => {}
     }
     let rx = session.exec_input(FALLBACK_COMMAND.to_string(), fallback_input(key));
     match rx.await {

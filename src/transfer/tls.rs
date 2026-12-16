@@ -5,8 +5,10 @@
 //! else fails the handshake; the verifier remembers what it saw so the
 //! caller can ask the user (no pin) or block (pin differs).
 //!
-//! [`PinMode::Strict`]: once a pin exists, only that certificate passes,
-//! even a different one that is CA-valid.
+//! [`PinMode::Strict`]: once a pin exists, only that certificate passes; even
+//! another one that is CA-valid is refused.
+//!
+//! RDP uses the same verifier (`rdp::session`), always in lenient mode.
 
 use std::sync::{Arc, Mutex};
 
@@ -42,11 +44,17 @@ pub struct Rejected {
     pub reason: String,
 }
 
+/// The certificate check rustls calls during the handshake. One per
+/// connection, because it keeps what that connection's server showed.
 #[derive(Debug)]
 pub struct PinningVerifier {
+    /// The normal check against the CA roots.
     inner: Arc<WebPkiServerVerifier>,
+    /// Fingerprint the user trusted for this connection, if any.
     pin: Option<String>,
     mode: PinMode,
+    /// Set when a certificate is refused. The TLS error does not carry the
+    /// fingerprint, so it is handed over here.
     rejected: Mutex<Option<Rejected>>,
 }
 
@@ -56,12 +64,14 @@ impl PinningVerifier {
         self.rejected.lock().ok()?.clone()
     }
 
+    /// Whether `fp` is the pinned fingerprint. Never true without a pin.
     fn pinned(&self, fp: &str) -> bool {
         self.pin
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case(fp))
     }
 
+    /// Remembers the refused certificate for [`Self::rejected`].
     fn reject(&self, fingerprint: String, reason: String) {
         if let Ok(mut slot) = self.rejected.lock() {
             *slot = Some(Rejected {
@@ -81,6 +91,7 @@ impl ServerCertVerifier for PinningVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        // Strict with a pin: the CA check is not asked at all.
         if self.mode == PinMode::Strict && self.pin.is_some() {
             let fp = fingerprint(end_entity.as_ref());
             if self.pinned(&fp) {
@@ -91,6 +102,8 @@ impl ServerCertVerifier for PinningVerifier {
                 CertificateError::ApplicationVerificationFailure,
             ));
         }
+        // Lenient, or nothing pinned yet: a CA-valid certificate is fine, any
+        // other only if it is the pinned one.
         match self.inner.verify_server_cert(
             end_entity,
             intermediates,

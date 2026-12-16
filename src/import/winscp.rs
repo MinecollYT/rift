@@ -4,7 +4,9 @@
 //! missing value means the default (SFTP, port 22, no user). Strings are
 //! URL-encoded (`%5C` for `\`). Passwords are never read.
 
-use super::{Candidate, Gateway, Preview, Reason, Source, app_key, url_decode};
+use super::{
+    Candidate, Gateway, Preview, Reason, Source, app_key, numeric_port, set_gateways, url_decode,
+};
 use crate::model::Protocol;
 
 /// The values of one stored session the import reads, as stored (strings
@@ -30,7 +32,9 @@ pub struct WinscpSession {
 }
 
 impl WinscpSession {
-    /// Sets the field for a WinSCP value name; others are ignored.
+    /// Sets the field for a WinSCP value name; others are ignored. The ini
+    /// holds numbers as text and the registry as numbers, so either kind of
+    /// value fits every field.
     pub fn set(&mut self, name: &str, value: Value) {
         let (s, n) = match value {
             Value::Str(s) => (Some(s.clone()), s.trim().parse::<u32>().ok()),
@@ -83,6 +87,7 @@ pub enum Value {
 /// names in [`WinscpSession::NAMES`].
 pub fn winscp_ini(text: &str) -> Vec<WinscpSession> {
     let mut out: Vec<WinscpSession> = Vec::new();
+    // Whether the line belongs to the last session in `out`.
     let mut current = false;
     for line in text.lines() {
         let line = line.trim();
@@ -115,103 +120,105 @@ pub fn winscp_ini(text: &str) -> Vec<WinscpSession> {
 /// Maps stored sessions to an import preview.
 pub fn winscp(sessions: Vec<WinscpSession>) -> Preview {
     let mut p = Preview::new(Source::WinScp);
-    for s in sessions {
-        let mut path: Vec<String> = s.key.split('/').map(url_decode).collect();
-        let name = path.pop().unwrap_or_default();
-        if path.is_empty() && name == "Default Settings" {
-            continue;
-        }
-        // Workspace entries repeat sessions (and may carry passwords).
-        if s.is_workspace.unwrap_or(0) != 0 {
-            continue;
-        }
-        let protocol = match (s.fs_protocol.unwrap_or(1), s.ftps.unwrap_or(0)) {
-            // WinSCP is a file tool: SCP/SFTP sessions become SFTP connections.
-            (0..=2, _) => Protocol::Sftp,
-            (5, 0) => Protocol::Ftp,
-            (5, 1) => Protocol::FtpsImplicit,
-            (5, _) => Protocol::Ftps,
-            (6, _) => {
-                p.skip(name, Reason::Kind("WebDAV".into()));
-                continue;
-            }
-            (7, _) => {
-                p.skip(name, Reason::Kind("S3".into()));
-                continue;
-            }
-            (n, _) => {
-                p.skip(name, Reason::Kind(format!("WinSCP protocol {n}")));
-                continue;
-            }
-        };
-        let dec = |v: &Option<String>| v.as_deref().map(url_decode).unwrap_or_default();
-        let host = dec(&s.host).trim().to_string();
-        if host.is_empty() {
-            p.skip(name, Reason::NoHost);
-            continue;
-        }
-        let Some(port) = port_of(&mut p, &name, s.port, protocol.default_port()) else {
-            continue;
-        };
-        let key_file = if protocol.uses_ssh() {
-            app_key(&mut p, &name, &dec(&s.key_file))
-        } else {
-            None
-        };
-        if protocol.uses_ssh() && s.agent_fwd.unwrap_or(0) != 0 {
-            p.skip(name.clone(), Reason::AgentForwardOff);
-        }
-        p.items.push(Candidate {
-            uid: s.key.clone(),
-            name: name.clone(),
-            host,
-            port,
-            user: dec(&s.user).trim().to_string(),
-            key_file,
-            protocol,
-            folder: path,
-            ..Default::default()
-        });
-        if s.tunnel.unwrap_or(0) == 0 {
-            continue;
-        }
-        let tunnel_host = dec(&s.tunnel_host).trim().to_string();
-        if !protocol.can_jump() {
-            p.skip(name, Reason::Unsupported("SSH tunnel".into()));
-            continue;
-        }
-        if tunnel_host.is_empty() {
-            continue;
-        }
-        let Some(tport) = port_of(&mut p, &name, s.tunnel_port, 22) else {
-            // The session stays, connecting directly.
-            continue;
-        };
-        let gw = Gateway {
-            host: tunnel_host,
-            port: tport,
-            user: dec(&s.tunnel_user).trim().to_string(),
-            key_file: app_key(&mut p, &name, &dec(&s.tunnel_key_file)),
-        };
-        let idx = p.items.len() - 1;
-        super::set_gateways(&mut p, idx, vec![gw]);
+    for s in &sessions {
+        add_session(&mut p, s);
     }
     p
 }
 
-/// 1-65535, `None` = `default`; anything else skips with
-/// [`Reason::BadPort`].
-fn port_of(p: &mut Preview, name: &str, raw: Option<u32>, default: u16) -> Option<u16> {
-    match raw {
-        None => Some(default),
-        Some(n) => match u16::try_from(n) {
-            Ok(n) if n > 0 => Some(n),
-            _ => {
-                p.skip(name, Reason::BadPort(n.to_string()));
-                None
-            }
-        },
+/// A stored string without its URL encoding; empty if it is not set.
+fn decoded(v: &Option<String>) -> String {
+    v.as_deref().map(url_decode).unwrap_or_default()
+}
+
+/// The connection type for a session, or the name of a kind Rift has none
+/// for. The numbers are WinSCP's `FSProtocol` and `Ftps` settings.
+fn protocol_of(s: &WinscpSession) -> Result<Protocol, String> {
+    match (s.fs_protocol.unwrap_or(1), s.ftps.unwrap_or(0)) {
+        // WinSCP is a file tool: SCP/SFTP sessions become SFTP connections.
+        (0..=2, _) => Ok(Protocol::Sftp),
+        (5, 0) => Ok(Protocol::Ftp),
+        (5, 1) => Ok(Protocol::FtpsImplicit),
+        (5, _) => Ok(Protocol::Ftps),
+        (6, _) => Err("WebDAV".into()),
+        (7, _) => Err("S3".into()),
+        (n, _) => Err(format!("WinSCP protocol {n}")),
     }
+}
+
+/// Adds one session to the preview, or the reason why it is left out.
+fn add_session(p: &mut Preview, s: &WinscpSession) {
+    let mut path: Vec<String> = s.key.split('/').map(url_decode).collect();
+    let name = path.pop().unwrap_or_default();
+    // WinSCP's template for new sessions.
+    if path.is_empty() && name == "Default Settings" {
+        return;
+    }
+    // Workspace entries repeat sessions (and may carry passwords).
+    if s.is_workspace.unwrap_or(0) != 0 {
+        return;
+    }
+    let protocol = match protocol_of(s) {
+        Ok(protocol) => protocol,
+        Err(kind) => {
+            p.skip(name, Reason::Kind(kind));
+            return;
+        }
+    };
+    let host = decoded(&s.host).trim().to_string();
+    if host.is_empty() {
+        p.skip(name, Reason::NoHost);
+        return;
+    }
+    let Some(port) = numeric_port(p, &name, s.port, protocol.default_port()) else {
+        return;
+    };
+    let key_file = if protocol.uses_ssh() {
+        app_key(p, &name, &decoded(&s.key_file))
+    } else {
+        None
+    };
+    if protocol.uses_ssh() && s.agent_fwd.unwrap_or(0) != 0 {
+        p.skip(name.clone(), Reason::AgentForwardOff);
+    }
+    p.items.push(Candidate {
+        uid: s.key.clone(),
+        name: name.clone(),
+        host,
+        port,
+        user: decoded(&s.user).trim().to_string(),
+        key_file,
+        protocol,
+        folder: path,
+        ..Default::default()
+    });
+    if s.tunnel.unwrap_or(0) != 0 {
+        add_tunnel(p, &name, s, protocol);
+    }
+}
+
+/// Sends the session that was added last through its SSH tunnel. If the
+/// tunnel cannot be used, the session stays and connects directly.
+fn add_tunnel(p: &mut Preview, name: &str, s: &WinscpSession, protocol: Protocol) {
+    if !protocol.can_jump() {
+        p.skip(name, Reason::Unsupported("SSH tunnel".into()));
+        return;
+    }
+    let host = decoded(&s.tunnel_host).trim().to_string();
+    if host.is_empty() {
+        return;
+    }
+    let Some(port) = numeric_port(p, name, s.tunnel_port, 22) else {
+        return;
+    };
+    let gateway = Gateway {
+        host,
+        port,
+        user: decoded(&s.tunnel_user).trim().to_string(),
+        key_file: app_key(p, name, &decoded(&s.tunnel_key_file)),
+    };
+    let idx = p.items.len() - 1;
+    set_gateways(p, idx, vec![gateway]);
 }
 
 #[cfg(test)]

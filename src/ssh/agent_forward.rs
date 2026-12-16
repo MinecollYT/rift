@@ -28,10 +28,13 @@ pub(super) struct AgentForward {
     binding: OnceLock<AgentSessionBinding>,
     /// The "no agent" notice was sent (once per session).
     noticed: AtomicBool,
+    /// The session's event channel, for that notice.
     events: mpsc::Sender<SessionEvent>,
 }
 
 impl AgentForward {
+    /// State for a new session, created before it connects. `pipe`: see
+    /// [`agent::connect_one`].
     pub fn new(pipe: Option<String>, events: mpsc::Sender<SessionEvent>) -> Arc<Self> {
         Arc::new(Self {
             pipe,
@@ -42,6 +45,8 @@ impl AgentForward {
     }
 
     /// Remembers the session binding once the target's handshake is done.
+    /// Without one (`None`) the relay works, but the agent cannot tell which
+    /// host it signs for.
     pub fn bind(&self, binding: Option<&AgentSessionBinding>) {
         if let Some(b) = binding {
             let _ = self.binding.set(b.clone());
@@ -104,8 +109,10 @@ const SIGN_REQUEST: u8 = 13;
 /// SSH_AGENT_FAILURE as a whole frame.
 const FAILURE: [u8; 5] = [0, 0, 0, 1, 5];
 
-/// Reads one length-prefixed agent message (type byte first). `None` at
-/// EOF, on a read error, an empty or an oversized message.
+/// Reads one agent message: a big-endian `u32` length, then that many bytes,
+/// the first being the message type. Returns the bytes without the length,
+/// never empty. `None` at EOF, on a read error, an empty or an oversized
+/// message; the length is checked before the buffer is allocated.
 async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await.ok()?;
@@ -118,16 +125,18 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// Writes one agent message with its length prefix and flushes it.
 async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) -> std::io::Result<()> {
     w.write_all(&(body.len() as u32).to_be_bytes()).await?;
     w.write_all(body).await?;
     w.flush().await
 }
 
-/// Relays the server's agent requests one at a time. Only listing keys and
-/// signing reach the agent; everything else (adding or removing keys,
-/// lock/unlock, extensions such as a server-sent `session-bind`) is answered
-/// with FAILURE here. Returns (closing both sides) on EOF or garbage.
+/// Relays the server's agent requests one at a time (`channel` is the server's
+/// side, `agent` the local agent). Only listing keys and signing reach the
+/// agent; everything else (adding or removing keys, lock/unlock, extensions
+/// such as a server-sent `session-bind`) is answered with FAILURE here.
+/// Returns (closing both sides) on EOF or garbage.
 async fn relay<C, A>(mut channel: C, mut agent: A)
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -157,6 +166,7 @@ where
 mod tests {
     use super::*;
 
+    /// IDENTITIES_ANSWER (type 12) with zero keys, as a whole frame.
     const NO_KEYS: [u8; 9] = [0, 0, 0, 5, 12, 0, 0, 0, 0];
 
     /// Server side, fake agent side, and the relay task between them.

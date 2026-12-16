@@ -2,6 +2,11 @@
 //!
 //! Lives inside the crate (not `tests/`) because Rift is a binary crate
 //! without a library target, and the tests need `secrets` and the model.
+//!
+//! A typical test starts a [`TestServer`] with `start`, `start_with` or
+//! `serve`, makes a fresh known_hosts with `env`, connects and then lets
+//! `pump` answer the prompts from a [`Script`] until something it waits for
+//! was [`Seen`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,16 +32,18 @@ use crate::model::{
 };
 use crate::secrets::{self, SecretKind};
 
+/// The password the test server accepts, whatever the user name.
 const PASSWORD: &str = "test";
 const USER: &str = "tester";
-
-// ---------------------------------------------------------------- server
 
 /// What the server observed.
 #[derive(Clone, Default)]
 struct Probe {
+    /// Login attempts of every method, `none` included.
     auth_calls: Arc<AtomicUsize>,
+    /// Everything typed into the shell.
     received: Arc<Mutex<Vec<u8>>>,
+    /// Terminal size (columns, rows) of the latest PTY request.
     pty: Arc<Mutex<Option<(u32, u32)>>>,
     /// Public key algorithms of every publickey offer, in order.
     offered: Arc<Mutex<Vec<String>>>,
@@ -57,6 +64,8 @@ impl Probe {
     }
 }
 
+/// A server whose shell echoes its input. The fields switch on the special
+/// cases that single tests need.
 #[derive(Clone, Default)]
 struct TestServer {
     probe: Probe,
@@ -432,12 +441,15 @@ impl TestServer {
     }
 }
 
+/// A started server.
 struct Running {
     port: u16,
     host_key: PublicKey,
     probe: Probe,
 }
 
+/// Server with a fresh Ed25519 host key. It accepts the password login and,
+/// if given, `client_key`.
 async fn start(client_key: Option<PublicKey>, drop_on_shell: bool) -> Running {
     let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     start_with(vec![host], client_key, drop_on_shell, false).await
@@ -487,12 +499,13 @@ async fn serve(
     }
 }
 
+/// A fresh Ed25519 host key.
 fn ed_host() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
 
-// ---------------------------------------------------------------- client side
-
+/// The client's surroundings: its own known_hosts in a temp folder, which is
+/// deleted with the struct.
 struct Env {
     _dir: tempfile::TempDir,
     known_hosts: PathBuf,
@@ -511,6 +524,7 @@ fn env(port: u16, trust: Option<&PublicKey>) -> Env {
     }
 }
 
+/// Options that use only `env`, never the settings or files of this PC.
 fn opts(env: &Env) -> ConnectOptions {
     ConnectOptions {
         connect_timeout: Duration::from_secs(5),
@@ -552,6 +566,7 @@ fn key_login(source: KeySource) -> Login {
     }
 }
 
+/// A connection to a test server, without keepalives.
 fn conn(port: u16) -> Connection {
     Connection {
         host: "127.0.0.1".into(),
@@ -561,7 +576,7 @@ fn conn(port: u16) -> Connection {
     }
 }
 
-/// Answers prompts automatically and records what happened.
+/// How to answer prompts. `None` cancels the prompt.
 #[derive(Default)]
 struct Script {
     trust_host: bool,
@@ -570,6 +585,7 @@ struct Script {
     username: Option<&'static str>,
 }
 
+/// What happened in a session so far.
 #[derive(Default, Debug)]
 struct Seen {
     host_key_prompts: Vec<HostKeyStatus>,
@@ -643,6 +659,7 @@ async fn pump(
     }
 }
 
+/// Trusts the host and types the right password.
 fn password_script() -> Script {
     Script {
         trust_host: true,
@@ -650,8 +667,6 @@ fn password_script() -> Script {
         ..Default::default()
     }
 }
-
-// ---------------------------------------------------------------- tests
 
 #[tokio::test(flavor = "multi_thread")]
 async fn password_auth_opens_pty_and_echoes() {
@@ -828,6 +843,7 @@ async fn empty_username_is_asked() {
     assert_eq!(*srv.probe.password_users.lock().unwrap(), ["alice"]);
 }
 
+/// A fresh key for the user to log in with.
 fn client_key() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
@@ -1259,8 +1275,6 @@ async fn dropping_receiver_and_handle_ends_session() {
     assert!(ev.is_some());
 }
 
-// ---------------------------------------------------------------- connect speed
-
 /// `localhost` resolves to `::1` first; the server listens on IPv4 only.
 /// Sequential attempts used to cost ~2 s here (Windows SYN retries).
 #[tokio::test(flavor = "multi_thread")]
@@ -1393,10 +1407,13 @@ async fn refused_pty_closes() {
     assert!(reason.details_text().contains("pty-req"), "{reason:?}");
 }
 
+/// The RSA key from `testdata`; generating one is slow.
 fn rsa_key() -> PrivateKey {
     russh::keys::decode_secret_key(include_str!("../../testdata/keys/rsa_pkcs1.pem"), None).unwrap()
 }
 
+/// Writes `key` unencrypted to `name` in the folder of `env`; returns an
+/// identity that logs in with the file.
 fn key_file(env: &Env, name: &str, key: &PrivateKey) -> Identity {
     let path = env._dir.path().join(name);
     std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
@@ -1542,6 +1559,7 @@ async fn key_decryption_does_not_block_the_runtime() {
     );
 }
 
+/// Like [`key_file`], but encrypted with the passphrase `s3cret`.
 fn encrypted_key_id(env: &Env, key: &PrivateKey) -> Identity {
     let encrypted = key.encrypt(&mut rand::rng(), "s3cret").unwrap();
     let path = env._dir.path().join("id_enc");
@@ -1612,8 +1630,6 @@ async fn key_cache_on_reuses_until_turned_off() {
     assert_eq!(passphrase_prompts(&srv, &env, &id, false).await, 1);
     assert!(!super::key_cache::contains(id.id));
 }
-
-// ---------------------------------------------------------------- timing report
 
 /// TCP relay that delays every chunk by `one_way` in both directions.
 async fn delay_proxy(target: u16, one_way: Duration) -> u16 {
@@ -1822,8 +1838,6 @@ async fn connect_timing() {
     );
 }
 
-// ---------------------------------------------------------------- fallback reason
-
 fn sha256(key: &PrivateKey) -> String {
     key.public_key()
         .fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
@@ -1924,8 +1938,6 @@ async fn refused_key_without_password_closes_with_details() {
     assert!(closed.contains("authorized_keys"), "{closed}");
     assert!(!closed.contains("PRIVATE KEY"), "{closed}");
 }
-
-// ---------------------------------------------------------------- failure details
 
 /// Runs a session to `c` with `login` and `script` until it closes.
 async fn closed_with(c: Connection, login: Resolved, env: &Env, script: &Script) -> ConnectError {
@@ -2297,8 +2309,7 @@ async fn data_path_timing() {
     );
 }
 
-// ---------------------------------------------------------------- jump hosts
-
+/// A test server as jump host, with the password login.
 fn hop(port: u16) -> Hop {
     Hop {
         conn: conn(port),
@@ -2493,8 +2504,6 @@ async fn unreachable_next_hop_is_a_tunnel_error() {
     assert_eq!(reason.kind, ErrorKind::JumpTunnel, "{reason:?}");
     assert!(reason.can_edit());
 }
-
-// ---------------------------------------------------------------- forwards
 
 /// Plain TCP echo service on 127.0.0.1.
 async fn echo_service() -> u16 {
@@ -2821,8 +2830,6 @@ async fn sftp_refused_without_subsystem() {
     h.close();
     pump(&mut rx, &script, &mut seen, |_| false).await;
 }
-
-// ---------------------------------------------------------------- agent forwarding
 
 /// What the fake agent received: the body of every request, in order.
 #[cfg(windows)]

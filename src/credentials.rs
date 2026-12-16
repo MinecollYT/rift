@@ -1,5 +1,10 @@
 //! Effective login of a connection (its identity or its own credentials)
 //! and which secrets a login keeps in Credential Manager.
+//!
+//! The profile file holds only what is *not* secret: user name, kind of
+//! login and whether a secret is saved. The secrets themselves are in
+//! `secrets`, under the id that [`resolve`] returns as the owner. When a
+//! login changes, [`clean_up`] deletes the secrets it does not need any more.
 
 use uuid::Uuid;
 
@@ -71,7 +76,8 @@ pub fn username<'a>(conn: &'a Connection, identities: &'a [Identity]) -> &'a str
     }
 }
 
-/// Secret kinds that `auth` may have stored under its owner.
+/// Secret kinds that `auth` may have stored under its owner. A key file
+/// stays where it is, so only an imported key counts as a stored secret.
 pub fn secret_kinds(auth: &Auth) -> Vec<SecretKind> {
     match auth {
         Auth::Password { save: true } => vec![SecretKind::Password],
