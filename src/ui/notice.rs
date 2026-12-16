@@ -116,7 +116,6 @@ pub fn close_button(id: &'static str) -> Button {
 /// Outline on every card (terminal, files, RDP).
 pub fn edit_button(id: &'static str, conn: uuid::Uuid) -> Button {
     Button::new(id)
-        .outline()
         .label(t!("terminal.edit_connection").to_string())
         .on_click(move |_: &ClickEvent, window, cx| {
             window.dispatch_action(Box::new(crate::term::view::EditConnection { id: conn }), cx)
