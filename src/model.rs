@@ -1,5 +1,17 @@
-//! Data model: app-wide config and per-profile connection data.
-//! Contains no secrets. Every field has a serde default so older files load.
+//! The data Rift saves: the app-wide config (`config.toml`) and one file per
+//! profile with its connections, folders, identities and macros.
+//!
+//! Nothing in here is a secret. Passwords, passphrases and imported keys are in
+//! the Windows Credential Manager under the id of the connection or identity
+//! they belong to (see `crate::secrets`).
+//!
+//! **Compatibility.** Files of every older version must keep loading, so names
+//! of fields and variants are part of the file format: renaming one loses the
+//! user's setting. New fields need a default, which is what files from before
+//! the field get. Fields of connections and profiles that most users never
+//! touch are left out of the file while they have their default. A change that
+//! defaults cannot cover needs a new [`PROFILE_VERSION`] and a conversion like
+//! [`migrate_v1`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -9,6 +21,7 @@ use uuid::Uuid;
 
 use crate::widgets::config::{CustomWidget, WidgetSettings};
 
+/// Language of the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -18,6 +31,7 @@ pub enum Language {
     De,
 }
 
+/// Light or dark; `System` follows Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
@@ -42,11 +56,14 @@ pub enum Backdrop {
     Image,
 }
 
+/// How text is copied and pasted with the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyMode {
+    /// Copy with a shortcut or the right mouse button.
     #[default]
     WindowsTerminal,
+    /// Selecting copies at once, the right mouse button pastes.
     Putty,
 }
 
@@ -61,6 +78,7 @@ pub enum SearchDirection {
     OldestFirst,
 }
 
+/// Which program's keyboard shortcuts Rift uses (see `crate::keymap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeymapPreset {
@@ -72,6 +90,7 @@ pub enum KeymapPreset {
     Tmux,
 }
 
+/// Shape of the terminal cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorStyle {
@@ -81,6 +100,7 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// What the terminal does when a program rings the bell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bell {
@@ -256,6 +276,8 @@ pub fn default_highlight_rules() -> Vec<HighlightRule> {
     .collect()
 }
 
+/// Color a connection or local shell profile is marked with. The names are
+/// stored, `ui::tabs::tag_color` has the actual colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TagColor {
@@ -270,6 +292,7 @@ pub enum TagColor {
     Gray,
 }
 
+/// A color in the config file (the accent color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
@@ -386,6 +409,7 @@ mod overrides {
     }
 }
 
+/// Everything on the settings page. Applies to all profiles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -400,11 +424,14 @@ pub struct Settings {
     pub background_blur: u8,
     /// How much the theme color covers the picture, 0 to 100.
     pub background_dim: u8,
+    /// Font of the terminal.
     pub font_family: String,
     pub font_size: f32,
+    /// Lines a terminal keeps above the visible screen.
     pub scrollback: usize,
     pub copy_mode: CopyMode,
     pub search_direction: SearchDirection,
+    /// Look for a new release on GitHub.
     pub check_updates: bool,
     /// Download a found release in the background and install it on quit.
     /// Only acts while `check_updates` is on.
@@ -412,12 +439,15 @@ pub struct Settings {
     /// `None` = Rift purple.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<Rgba>,
+    /// Height of a terminal line as a multiple of the font's own.
     pub line_height: f32,
     pub cursor: CursorStyle,
     pub cursor_blink: bool,
     pub bell: Bell,
+    /// Port, user name and keepalive that a new connection starts with.
     pub default_port: u16,
     pub default_user: String,
+    /// 0 = off.
     pub default_keepalive_secs: u32,
     pub connect_timeout_secs: u32,
     /// Keep decrypted private keys in memory until Rift exits so later
@@ -427,6 +457,7 @@ pub struct Settings {
     /// opening such a path makes Windows send the user's NTLM credentials to
     /// that server.
     pub allow_network_key_paths: bool,
+    /// Ask before closing a tab or window with open sessions.
     pub confirm_close: bool,
     /// FTPS certificate pinning.
     pub ftps_pin_mode: PinMode,
@@ -441,6 +472,7 @@ pub struct Settings {
     /// Program for "Open in editor"; empty = the Windows default app.
     pub editor_path: String,
     pub keymap_preset: KeymapPreset,
+    /// The user's own shortcuts on top of the preset.
     /// `None` value = action explicitly unbound.
     #[serde(with = "overrides")]
     pub keymap_overrides: BTreeMap<Action, Option<String>>,
@@ -542,6 +574,7 @@ impl Default for Settings {
 pub struct Config {
     pub version: u32,
     pub settings: Settings,
+    /// Name of the profile that is open.
     pub active_profile: String,
     /// Last quick connect targets (`user@host:port`), newest first. No secrets.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -684,6 +717,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    /// SSH with a terminal. By reference, because serde calls it for the field.
     pub fn is_ssh(&self) -> bool {
         *self == Self::Ssh
     }
@@ -693,6 +727,7 @@ impl Protocol {
         matches!(self, Self::Ftps | Self::FtpsImplicit | Self::Ftp)
     }
 
+    /// Remote desktop.
     pub fn is_rdp(self) -> bool {
         self == Self::Rdp
     }
@@ -728,6 +763,7 @@ impl Protocol {
         self == Self::Ftp
     }
 
+    /// The port the protocol normally uses.
     pub fn default_port(self) -> u16 {
         match self {
             Self::Ssh | Self::Sftp => 22,
@@ -749,6 +785,8 @@ impl Protocol {
     }
 }
 
+/// A saved connection. Fields that only some protocols use keep their value in
+/// the file, the connection editor resets them when it saves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -768,11 +806,13 @@ pub struct Connection {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip_plain_warning: bool,
     pub credentials: Credentials,
+    /// `None` = top level.
     pub folder: Option<Uuid>,
     pub color: Option<TagColor>,
     pub note: String,
+    /// Typed into the shell after login.
     pub startup_command: String,
-    /// 0 = off.
+    /// Seconds between two keepalive messages; 0 = off.
     pub keepalive_secs: u32,
     /// Icon id from `ui::conn_icons`; `None` (or unknown) = the server icon.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1041,6 +1081,8 @@ pub fn jump_problems(conns: &[Connection]) -> HashMap<Uuid, JumpError> {
     out
 }
 
+/// Follows the jump hosts of `conn` and returns them in the order Rift connects
+/// to them. `lookup` finds a connection by id.
 fn walk_jumps<'a>(
     conn: &'a Connection,
     lookup: impl Fn(Uuid) -> Option<&'a Connection>,
@@ -1076,11 +1118,13 @@ fn walk_jumps<'a>(
     Ok(path)
 }
 
+/// A folder of the sidebar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Folder {
     pub id: Uuid,
     pub name: String,
+    /// The folder this one is in, `None` = top level.
     pub parent: Option<Uuid>,
     /// Icon id from `ui::conn_icons`; `None` (or unknown) = the folder icon.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1185,7 +1229,8 @@ impl Default for Profile {
     }
 }
 
-/// The stored fields, read after an old file was converted.
+/// The stored fields of a [`Profile`], read after an old file was converted.
+/// A new field of `Profile` has to be added here too, or it is never loaded.
 #[derive(Deserialize)]
 #[serde(default)]
 struct ProfileFile {
@@ -1201,7 +1246,8 @@ struct ProfileFile {
 impl Default for ProfileFile {
     fn default() -> Self {
         Self {
-            // A file without a version predates the field: version 1.
+            // Not `PROFILE_VERSION`: a file without a version predates the
+            // field.
             version: 1,
             sort: SortMode::Name,
             folders: Vec::new(),
@@ -1213,6 +1259,8 @@ impl Default for ProfileFile {
     }
 }
 
+/// Reads the file as a plain table first, so that an old version can be
+/// converted before its fields are looked at.
 impl<'de> Deserialize<'de> for Profile {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut table = toml::Table::deserialize(d)?;
@@ -1229,6 +1277,7 @@ impl<'de> Deserialize<'de> for Profile {
             .try_into()
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
+            // A file from a newer Rift keeps its version.
             version: f.version.max(PROFILE_VERSION),
             sort: f.sort,
             folders: f.folders,
@@ -1454,6 +1503,7 @@ impl Profile {
     /// share ids with its original: secrets are keyed by id, so deleting
     /// a connection in one would delete the other's saved password.
     pub fn renew_ids(&mut self) -> Vec<(Uuid, Uuid)> {
+        // Old id -> new id, for the references below.
         let mut map = HashMap::new();
         let mut renew = |id: &mut Uuid| {
             let new = Uuid::new_v4();
