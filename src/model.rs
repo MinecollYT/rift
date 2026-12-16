@@ -3,7 +3,8 @@
 //!
 //! Nothing in here is a secret. Passwords, passphrases and imported keys are in
 //! the Windows Credential Manager under the id of the connection or identity
-//! they belong to (see `crate::secrets`).
+//! they belong to; those too large for it are DPAPI-encrypted files in
+//! `<config_dir>/keys` (see `crate::secrets`).
 //!
 //! **Compatibility.** Files of every older version must keep loading, so names
 //! of fields and variants are part of the file format: renaming one loses the
@@ -439,7 +440,7 @@ pub struct Settings {
     /// `None` = Rift purple.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<Rgba>,
-    /// Height of a terminal line as a multiple of the font's own.
+    /// Height of a terminal line as a multiple of the font size.
     pub line_height: f32,
     pub cursor: CursorStyle,
     pub cursor_blink: bool,
@@ -457,7 +458,8 @@ pub struct Settings {
     /// opening such a path makes Windows send the user's NTLM credentials to
     /// that server.
     pub allow_network_key_paths: bool,
-    /// Ask before closing a tab or window with open sessions.
+    /// Ask before Rift closes or restarts while sessions are open. Closing a
+    /// single tab never asks.
     pub confirm_close: bool,
     /// FTPS certificate pinning.
     pub ftps_pin_mode: PinMode,
@@ -785,8 +787,11 @@ impl Protocol {
     }
 }
 
-/// A saved connection. Fields that only some protocols use keep their value in
-/// the file, the connection editor resets them when it saves.
+/// A saved connection. When the connection editor saves, it resets these fields
+/// if the protocol cannot use them: `tls_pin`, `skip_plain_warning`,
+/// `jump_host`, `forwards`, `forward_agent`, `shell_integration` and `rdp`. The
+/// others keep their value, also where the protocol ignores it
+/// (`startup_command`, `macros`, `session_log`, `keepalive_secs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {

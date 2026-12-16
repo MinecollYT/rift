@@ -7,7 +7,10 @@
 //!
 //! Which fields show depends on the protocol ([`sections`]). Values of hidden
 //! fields stay in the form, so switching the protocol back and forth loses
-//! nothing; `collect` drops those the saved protocol cannot use.
+//! nothing. `collect` resets the certificate pin, the cleartext opt-out, the
+//! jump host, the forwards, agent forwarding, the shell integration and the RDP
+//! options if the saved protocol cannot use them. The startup command, macros,
+//! session log and keepalive are saved as they are.
 //!
 //! The editor never persists the profile itself; it hands the finished
 //! `Connection` to `on_save`. Only after `on_save` succeeds do the secrets of
