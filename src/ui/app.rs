@@ -380,6 +380,30 @@ impl Workspace {
         }
     }
 
+    /// Whether an install that the user started is running.
+    fn installing(&self) -> bool {
+        matches!(self.install, Some(Install::Running))
+    }
+
+    /// Notes that an install starts. False if one is already running, then no
+    /// second one may be started.
+    fn begin_install(&mut self) -> bool {
+        if self.installing() {
+            return false;
+        }
+        self.install = Some(Install::Running);
+        true
+    }
+
+    /// The download after the automatic check failed. It runs independently of
+    /// an install the user has started meanwhile; that one keeps its state and
+    /// reports its own result.
+    fn auto_update_failed(&mut self, reason: String) {
+        if !self.installing() {
+            self.install = Some(Install::Failed(reason));
+        }
+    }
+
     /// Whether changes to the profile can be saved at the moment.
     pub fn profile_writable(&self) -> bool {
         !self
@@ -871,7 +895,7 @@ pub fn request_install(
     cx: &mut App,
 ) {
     let ws = workspace.read(cx);
-    if matches!(ws.install, Some(Install::Running)) {
+    if ws.installing() {
         return;
     }
     if dialogs::should_confirm_close(&ws.config.settings, open_sessions) {
@@ -890,12 +914,8 @@ fn start_install(workspace: &Entity<Workspace>, rel: update::Release, cx: &mut A
     // Checked again here: the other entry point may have started one while
     // the confirm dialog was open.
     let started = workspace.update(cx, |ws, cx| {
-        if matches!(ws.install, Some(Install::Running)) {
-            return false;
-        }
-        ws.install = Some(Install::Running);
         cx.notify();
-        true
+        ws.begin_install()
     });
     if !started {
         return;
@@ -2039,7 +2059,7 @@ impl RiftApp {
             }
             // Quiet: Settings > Updates shows it, no popup.
             UpdateFound::Failed(e) => self.workspace.update(cx, |ws, cx| {
-                ws.install = Some(Install::Failed(e));
+                ws.auto_update_failed(e);
                 cx.notify();
             }),
         }
@@ -2965,6 +2985,21 @@ mod tests {
         ws.edit_profile(|p| p.connections.push(conn("a"))).unwrap();
         let saved = store::load::<Profile>(&store::profile_path(d.path(), "default"));
         assert_eq!(saved.value().connections.len(), 1);
+    }
+
+    #[test]
+    fn failed_auto_update_leaves_a_running_install_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path());
+        assert!(ws.begin_install());
+        ws.auto_update_failed("offline".into());
+        assert!(ws.installing());
+        assert!(!ws.begin_install());
+        // Without a running install the reason is shown, and a new try works.
+        ws.install = None;
+        ws.auto_update_failed("offline".into());
+        assert!(matches!(&ws.install, Some(Install::Failed(e)) if e == "offline"));
+        assert!(ws.begin_install());
     }
 
     #[test]
