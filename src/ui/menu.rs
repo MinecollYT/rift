@@ -1060,12 +1060,17 @@ pub trait ContextMenuExt: InteractiveElement + ParentElement + Sized {
         // Capture phase runs outer to inner, so the innermost menu (a row
         // inside a list with its own menu) is the one left open; the event
         // still reaches the element's own handlers (e.g. select on click).
+        // Those run first: a file list builds the menu for the selection, and
+        // a menu made here would be the one for the row selected before.
         let mut this = self.capture_any_mouse_down(move |ev: &MouseDownEvent, window, cx| {
             if ev.button != MouseButton::Right {
                 return;
             }
-            let menu = f(Menu::new(), window, cx);
-            open(menu, Anchor::At(ev.position), window, cx);
+            let (f, at) = (f.clone(), ev.position);
+            window.defer(cx, move |window, cx| {
+                let menu = f(Menu::new(), window, cx);
+                open(menu, Anchor::At(at), window, cx);
+            });
         });
         this.interactivity()
             .on_action(move |_: &ShowContextMenu, window, cx| {

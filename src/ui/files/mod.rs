@@ -317,6 +317,9 @@ impl FilePanelView {
             window,
             cx,
         );
+        // A login prompt gives the keys back to what had the focus before it,
+        // and the tab has not focused the panel yet.
+        this.focus.focus(window, cx);
         this.connect(window, cx);
         this
     }
