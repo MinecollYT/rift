@@ -115,6 +115,54 @@ struct Rect {
     h: f32,
 }
 
+impl Rect {
+    const UNIT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    fn split(self, axis: Axis, ratio: f32) -> (Rect, Rect) {
+        match axis {
+            Axis::Horizontal => {
+                let w = self.w * ratio;
+                (
+                    Rect { w, ..self },
+                    Rect {
+                        x: self.x + w,
+                        w: self.w * (1.0 - ratio),
+                        ..self
+                    },
+                )
+            }
+            Axis::Vertical => {
+                let h = self.h * ratio;
+                (
+                    Rect { h, ..self },
+                    Rect {
+                        y: self.y + h,
+                        h: self.h * (1.0 - ratio),
+                        ..self
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+    a1.min(b1) - a0.max(b0)
+}
+
 const EPS: f32 = 1e-4;
 
 impl PaneNode {
@@ -296,33 +344,9 @@ impl PaneNode {
         match self {
             PaneNode::Leaf(id) => out.push((*id, rect)),
             PaneNode::Split { axis, ratio, a, b } => {
-                let r = clamp_ratio(*ratio);
-                let (ra, rb) = match axis {
-                    Axis::Horizontal => (
-                        Rect {
-                            w: rect.w * r,
-                            ..rect
-                        },
-                        Rect {
-                            x: rect.x + rect.w * r,
-                            w: rect.w * (1.0 - r),
-                            ..rect
-                        },
-                    ),
-                    Axis::Vertical => (
-                        Rect {
-                            h: rect.h * r,
-                            ..rect
-                        },
-                        Rect {
-                            y: rect.y + rect.h * r,
-                            h: rect.h * (1.0 - r),
-                            ..rect
-                        },
-                    ),
-                };
-                a.layout(ra, out);
-                b.layout(rb, out);
+                let (rect_a, rect_b) = rect.split(*axis, clamp_ratio(*ratio));
+                a.layout(rect_a, out);
+                b.layout(rect_b, out);
             }
         }
     }
@@ -331,39 +355,23 @@ impl PaneNode {
     /// longest shared edge (first in reading order on a tie).
     pub fn neighbor(&self, from: PaneId, dir: Direction) -> Option<PaneId> {
         let mut rects = Vec::new();
-        self.layout(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            },
-            &mut rects,
-        );
-        let f = rects.iter().find(|(id, _)| *id == from)?.1;
-        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        self.layout(Rect::UNIT, &mut rects);
+        let origin = rects.iter().find(|(id, _)| *id == from)?.1;
         let mut best: Option<(PaneId, f32)> = None;
-        for (id, c) in &rects {
+        for (id, other) in &rects {
             if *id == from {
                 continue;
             }
-            let (touches, shared) = match dir {
-                Direction::Left => (
-                    (c.x + c.w - f.x).abs() < EPS,
-                    overlap(c.y, c.y + c.h, f.y, f.y + f.h),
-                ),
-                Direction::Right => (
-                    (f.x + f.w - c.x).abs() < EPS,
-                    overlap(c.y, c.y + c.h, f.y, f.y + f.h),
-                ),
-                Direction::Up => (
-                    (c.y + c.h - f.y).abs() < EPS,
-                    overlap(c.x, c.x + c.w, f.x, f.x + f.w),
-                ),
-                Direction::Down => (
-                    (f.y + f.h - c.y).abs() < EPS,
-                    overlap(c.x, c.x + c.w, f.x, f.x + f.w),
-                ),
+            let gap = match dir {
+                Direction::Left => other.right() - origin.x,
+                Direction::Right => origin.right() - other.x,
+                Direction::Up => other.bottom() - origin.y,
+                Direction::Down => origin.bottom() - other.y,
+            };
+            let touches = gap.abs() < EPS;
+            let shared = match dir.axis() {
+                Axis::Horizontal => overlap(other.y, other.bottom(), origin.y, origin.bottom()),
+                Axis::Vertical => overlap(other.x, other.right(), origin.x, origin.right()),
             };
             if touches && shared > EPS && best.is_none_or(|(_, s)| shared > s + EPS) {
                 best = Some((*id, shared));

@@ -16,8 +16,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, Pixels, Point,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, Pixels, Point, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, point, px, size,
 };
 use gpui_component::{Root, TitleBar};
 use rust_i18n::t;
@@ -219,19 +219,12 @@ fn new_bounds(at: Option<DropAt>, source: Bounds<Pixels>) -> Bounds<Pixels> {
 
 /// Puts `tab` into `tabs` of `window` and moves its terminals there.
 fn adopt(tabs: &Entity<TabsView>, tab: DetachedTab, window: &mut Window, cx: &mut App) {
-    let terminals: Vec<Entity<TerminalView>> = tab
-        .views()
-        .filter_map(|v: &AnyView| v.clone().downcast::<TerminalView>().ok())
-        .collect();
-    for t in terminals {
-        t.update(cx, |t, cx| t.move_to_window(window, cx));
-    }
-    let desktops: Vec<Entity<RdpView>> = tab
-        .views()
-        .filter_map(|v: &AnyView| v.clone().downcast::<RdpView>().ok())
-        .collect();
-    for d in desktops {
-        d.update(cx, |d, cx| d.move_to_window(window, cx));
+    for view in tab.views() {
+        if let Ok(terminal) = view.clone().downcast::<TerminalView>() {
+            terminal.update(cx, |t, cx| t.move_to_window(window, cx));
+        } else if let Ok(desktop) = view.clone().downcast::<RdpView>() {
+            desktop.update(cx, |d, cx| d.move_to_window(window, cx));
+        }
     }
     tabs.update(cx, |tabs, cx| tabs.insert_tab(tab, cx));
 }

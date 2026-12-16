@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     AnyView, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, DragMoveEvent,
@@ -320,8 +321,6 @@ pub fn duplicate_of(conn: &Connection, suffix: &str) -> Connection {
     }
 }
 
-// ---------------------------------------------------------------- view
-
 /// Width of the sidebar.
 const WIDTH: f32 = 260.;
 /// Height of one list row.
@@ -333,8 +332,12 @@ const INDENT: f32 = 14.;
 
 /// Distance from the list's top/bottom edge in which a drag scrolls it.
 const SCROLL_EDGE: f32 = 32.;
+const SCROLL_STEP: f32 = 8.;
+const SCROLL_TICK: Duration = Duration::from_millis(16);
 /// Hovering a collapsed folder this long while dragging opens it.
-const EXPAND_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
+const EXPAND_AFTER: Duration = Duration::from_millis(600);
+const DETECT_DELAY: Duration = Duration::from_secs(3);
+const PAGE_ROWS: isize = 10;
 
 /// Payload of a sidebar row drag.
 struct RowDrag {
@@ -371,6 +374,16 @@ impl Render for RowGhost {
     }
 }
 
+/// Label of the folder or connection `id` (empty if it is gone).
+fn entry_name(p: &Profile, id: Uuid) -> String {
+    let folder = p.folders.iter().find(|f| f.id == id);
+    let conn = p.connections.iter().find(|c| c.id == id);
+    folder
+        .map(|f| f.name.clone())
+        .or_else(|| conn.map(|c| display_name(c).to_string()))
+        .unwrap_or_default()
+}
+
 /// Toast id of the "moved, undo" notification (a new move replaces it).
 struct MoveToast;
 
@@ -393,6 +406,10 @@ struct PendingSecrets(Rc<RefCell<Vec<(usize, Uuid)>>>);
 impl PendingSecrets {
     fn add(&self, toast: usize, id: Uuid) {
         self.0.borrow_mut().push((toast, id));
+    }
+
+    fn contains(&self, toast: usize) -> bool {
+        self.0.borrow().iter().any(|(t, _)| *t == toast)
     }
 
     /// Takes the entry of `toast` (Undo keeps the secrets).
@@ -566,9 +583,7 @@ impl SidebarView {
     /// thread and off the startup path.
     fn detect_sources(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(3))
-                .await;
+            cx.background_executor().timer(DETECT_DELAY).await;
             let found = cx
                 .background_executor()
                 .spawn(async { platform::import_sources_found() })
@@ -713,8 +728,8 @@ impl SidebarView {
             "up" => self.move_selection(-1, cx),
             "home" => self.move_selection(isize::MIN / 2, cx),
             "end" => self.move_selection(isize::MAX / 2, cx),
-            "pagedown" => self.move_selection(10, cx),
-            "pageup" => self.move_selection(-10, cx),
+            "pagedown" => self.move_selection(PAGE_ROWS, cx),
+            "pageup" => self.move_selection(-PAGE_ROWS, cx),
             "enter" => {
                 let place = if m.shift {
                     Place::Split(Axis::Horizontal)
@@ -786,7 +801,7 @@ impl SidebarView {
     }
 
     /// Shortcut labels of Move up / Move down, as the keymap binds them.
-    fn move_keys(&self, cx: &App) -> (Option<String>, Option<String>) {
+    fn move_menu(&self, cx: &App) -> MoveMenu {
         let keymap = crate::keymap::effective(&self.workspace.read(cx).config.settings);
         let label = |a| {
             keymap
@@ -795,10 +810,11 @@ impl SidebarView {
                 .flatten()
                 .map(|k| super::menu::binding_label(&k))
         };
-        (
-            label(crate::model::Action::SidebarMoveUp),
-            label(crate::model::Action::SidebarMoveDown),
-        )
+        MoveMenu {
+            enabled: self.can_move(cx),
+            up: label(crate::model::Action::SidebarMoveUp),
+            down: label(crate::model::Action::SidebarMoveDown),
+        }
     }
 
     /// Drop target for the cursor at `pos` in the list `bounds`.
@@ -860,9 +876,7 @@ impl SidebarView {
         }
         self.autoscroll = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
-                    .await;
+                cx.background_executor().timer(SCROLL_TICK).await;
                 let go = this
                     .update(cx, |this, cx| {
                         if this.scroll_dir == 0. || !cx.has_active_drag() {
@@ -872,7 +886,9 @@ impl SidebarView {
                         let state = this.scroll.0.borrow();
                         let h = &state.base_handle;
                         let (off, max) = (h.offset(), h.max_offset());
-                        let y = (off.y - px(this.scroll_dir * 8.)).max(-max.y).min(px(0.));
+                        let y = (off.y - px(this.scroll_dir * SCROLL_STEP))
+                            .max(-max.y)
+                            .min(px(0.));
                         h.set_offset(point(off.x, y));
                         drop(state);
                         cx.notify();
@@ -952,20 +968,7 @@ impl SidebarView {
         // Undo only applies to the profile the move happened in.
         let profile_name = ws.profile_name.clone();
         let was_name = ws.profile.sort == SortMode::Name;
-        let name = ws
-            .profile
-            .folders
-            .iter()
-            .find(|f| f.id == id)
-            .map(|f| f.name.clone())
-            .or_else(|| {
-                ws.profile
-                    .connections
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map(|c| display_name(c).to_string())
-            })
-            .unwrap_or_default();
+        let name = entry_name(&ws.profile, id);
         // Tried on a copy first: an invalid or empty move writes nothing.
         let mut probe = ws.profile.clone();
         if order::move_item(&mut probe, id, target) != Ok(true) {
@@ -987,10 +990,22 @@ impl SidebarView {
         } else {
             t!("sidebar.moved", name = name)
         };
+        self.offer_undo_move(message.to_string(), profile_name, snapshot, window, cx);
+    }
+
+    /// Toast with an Undo button that restores the order in `snapshot`.
+    fn offer_undo_move(
+        &self,
+        message: String,
+        profile_name: String,
+        snapshot: order::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.entity().downgrade();
         let note = Notification::new()
             .id::<MoveToast>()
-            .message(message.to_string())
+            .message(message)
             .action(move |_, _, cx| {
                 let (this, snapshot) = (this.clone(), snapshot.clone());
                 let profile_name = profile_name.clone();
@@ -1324,14 +1339,7 @@ impl SidebarView {
             return;
         }
         let conn = removed.connection();
-        if conn.is_some()
-            && !self
-                .pending_secrets
-                .0
-                .borrow()
-                .iter()
-                .any(|(t, _)| *t == toast)
-        {
+        if conn.is_some() && !self.pending_secrets.contains(toast) {
             return;
         }
         let mut back = false;
@@ -1358,6 +1366,11 @@ impl SidebarView {
         if let Err(e) = r {
             window.push_notification(t!("sidebar.switch_failed", error = e).to_string(), cx);
         }
+        self.reset_tree(cx);
+    }
+
+    /// Forgets the open folders and the selection (another profile is shown).
+    fn reset_tree(&mut self, cx: &mut Context<Self>) {
         self.collapsed.clear();
         self.selected = None;
         self.rebuild(cx);
@@ -1380,11 +1393,7 @@ impl SidebarView {
                         r
                     });
                     match r {
-                        Ok(()) => {
-                            this.collapsed.clear();
-                            this.selected = None;
-                            this.rebuild(cx);
-                        }
+                        Ok(()) => this.reset_tree(cx),
                         Err(e) => window.push_notification(
                             t!("sidebar.switch_failed", error = e).to_string(),
                             cx,
@@ -1608,21 +1617,79 @@ impl SidebarView {
             .w_full()
     }
 
+    /// The scrollable rows; only the visible ones are built.
+    fn render_list(
+        &self,
+        writable: bool,
+        moves: MoveMenu,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        uniform_list(
+            "connections",
+            self.rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                let focused = this.list_focus.is_focused(window);
+                range
+                    .map(|ix| this.render_list_entry(ix, writable, focused, &moves, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .flex_1()
+        .px_1()
+        .into_any_element()
+    }
+
+    /// Row `ix` with the gap around it and, during a drag, the insertion line.
+    fn render_list_entry(
+        &self,
+        ix: usize,
+        writable: bool,
+        focused_list: bool,
+        moves: &MoveMenu,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let row = &self.rows[ix];
+        // Insertion line above or below the row.
+        let line = match self.drop {
+            Some(Some(Target::Before(t))) if t == row.id() => Some(true),
+            Some(Some(Target::After(t))) if t == row.id() => Some(false),
+            _ => None,
+        };
+        let depth = match row {
+            Row::Folder { depth, .. } | Row::Conn { depth, .. } => *depth,
+        };
+        let color = drop_color(cx);
+        // Entries are blocks with a gap between them.
+        div()
+            .relative()
+            .h(px(ROW_H))
+            .py(px(ROW_GAP / 2.))
+            .child(self.render_row(row, writable, focused_list, moves, cx))
+            .when_some(line, |d, top| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(4. + depth as f32 * INDENT))
+                        .right(px(4.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(color)
+                        .map(|l| if top { l.top_0() } else { l.bottom_0() }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_row(
         &self,
         row: &Row,
         writable: bool,
         focused_list: bool,
-        draggable: bool,
+        moves: &MoveMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let drop_into = self.drop == Some(Some(Target::Into(Some(row.id()))));
-        let (up, down) = self.move_keys(cx);
-        let moves = MoveMenu {
-            enabled: draggable,
-            up,
-            down,
-        };
         let drop_color = drop_color(cx);
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
@@ -1676,7 +1743,7 @@ impl SidebarView {
                     .border_color(drop_color)
                     .bg(drop_color.opacity(0.14))
             })
-            .when(draggable, |d| {
+            .when(moves.enabled, |d| {
                 let label: SharedString = match row {
                     Row::Folder { name, .. } | Row::Conn { name, .. } => name.clone().into(),
                 };
@@ -1693,7 +1760,7 @@ impl SidebarView {
                 icon,
                 ..
             } => {
-                let row = row.clone();
+                let (row, moves) = (row.clone(), moves.clone());
                 base.pl(px(4. + *depth as f32 * INDENT))
                     .child(
                         div()
@@ -1743,7 +1810,7 @@ impl SidebarView {
                 jump_problem,
                 ..
             } => {
-                let row = row.clone();
+                let (row, moves) = (row.clone(), moves.clone());
                 let reach = self.reach.as_ref().and_then(|r| r.read(cx).status(id));
                 // One marker per row: plain FTP has no jump host to break.
                 let warning = if *plain {
@@ -1783,26 +1850,27 @@ impl SidebarView {
                     )
                     .when_some(reach, |row, up| reach_dot(row, id, up, cx))
                     .when_some(warning, |row, label| {
-                        row.child(
-                            div()
-                                .id(("conn-warning", id.as_u64_pair().0))
-                                .flex_none()
-                                .aria_label(label.clone())
-                                .tooltip(move |window, cx| {
-                                    crate::ui::menu::tip(label.clone())(window, cx)
-                                })
-                                .child(
-                                    Icon::new(IconName::TriangleAlert)
-                                        .small()
-                                        .text_color(cx.theme().warning),
-                                ),
-                        )
+                        row.child(warning_marker(id, label, cx))
                     })
                     .context_menu(move |menu, _, _| conn_menu(menu, &this, &row, writable, &moves))
                     .into_any_element()
             }
         }
     }
+}
+
+/// Warning triangle at the end of a connection row, with `label` as tooltip.
+fn warning_marker(id: Uuid, label: String, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id(("conn-warning", id.as_u64_pair().0))
+        .flex_none()
+        .aria_label(label.clone())
+        .tooltip(move |window, cx| crate::ui::menu::tip(label.clone())(window, cx))
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .small()
+                .text_color(cx.theme().warning),
+        )
 }
 
 /// Dot after a connection's name: green reachable, red not, a hollow grey
@@ -2131,6 +2199,29 @@ fn import_items(menu: Menu, this: &WeakEntity<SidebarView>, writable: bool, cx: 
         })
 }
 
+/// Address of an imported connection as the preview shows it:
+/// `scheme://user@host:port  (folder / subfolder)`. SSH has no scheme, and
+/// an IPv6 address gets brackets.
+fn import_target(c: &import::Candidate) -> String {
+    let host = if c.host.contains(':') {
+        format!("[{}]", c.host)
+    } else {
+        c.host.clone()
+    };
+    let mut target = if c.user.is_empty() {
+        format!("{host}:{}", c.port)
+    } else {
+        format!("{}@{host}:{}", c.user, c.port)
+    };
+    if !c.protocol.is_ssh() {
+        target = format!("{}://{target}", c.protocol.scheme());
+    }
+    if !c.folder.is_empty() {
+        target = format!("{target}  ({})", c.folder.join(" / "));
+    }
+    target
+}
+
 /// Lists what an import adds and what it skips.
 fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
@@ -2148,22 +2239,7 @@ fn import_preview_body(p: &Preview, allow_network: bool, cx: &App) -> gpui::AnyE
             .to_string(),
         ));
         for c in &p.items {
-            let host = if c.host.contains(':') {
-                format!("[{}]", c.host)
-            } else {
-                c.host.clone()
-            };
-            let mut target = if c.user.is_empty() {
-                format!("{host}:{}", c.port)
-            } else {
-                format!("{}@{host}:{}", c.user, c.port)
-            };
-            if !c.protocol.is_ssh() {
-                target = format!("{}://{target}", c.protocol.scheme());
-            }
-            if !c.folder.is_empty() {
-                target = format!("{target}  ({})", c.folder.join(" / "));
-            }
+            let target = import_target(c);
             // Long names and targets are cut; the tooltip has both in full.
             let tip: SharedString = format!("{}  {target}", c.name).into();
             list =
@@ -2406,6 +2482,103 @@ fn icon_button(icon: &Rc<RefCell<Option<String>>>, cx: &App) -> Button {
         })
 }
 
+/// Shown instead of the list while the profile has no entries at all.
+fn empty_hint(cx: &App) -> gpui::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .flex_1()
+        .v_flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .pt_10()
+        .text_center()
+        .child(
+            div()
+                .size(px(44.))
+                .rounded_lg()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(super::style::surfaces(cx).card)
+                .child(Icon::new(RiftIcon::Server).size(px(22.)).text_color(muted)),
+        )
+        .child(
+            div()
+                .pt_1()
+                .text_sm()
+                .font_semibold()
+                .child(t!("sidebar.empty_title").to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(t!("sidebar.empty_body").to_string()),
+        )
+        .child(
+            Button::new("sidebar-empty-new")
+                .primary()
+                .small()
+                .mt_2()
+                .icon(IconName::Plus)
+                .label(t!("sidebar.new_connection").to_string())
+                .on_click(|_: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(cmd::NewConnection), cx)
+                }),
+        )
+        .into_any_element()
+}
+
+/// Buttons under the list: new connection, tools, settings. They dispatch
+/// the window's commands, so they do the same as the shortcuts.
+fn bottom_bar(writable: bool) -> impl IntoElement {
+    div()
+        .flex_none()
+        .h(px(super::style::BAR_H))
+        .px_2()
+        .h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new("sidebar-new-connection")
+                .ghost()
+                .small()
+                .h(px(super::style::BAR_CONTROL_H))
+                .icon(IconName::Plus)
+                .label(t!("sidebar.new_connection").to_string())
+                .disabled(!writable)
+                .on_click(|_: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(cmd::NewConnection), cx)
+                }),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("sidebar-tools")
+                .ghost()
+                .small()
+                .size(px(super::style::BAR_CONTROL_H))
+                .icon(conn_icons::connection_icon(Some("wrench")))
+                .tooltip(t!("tools.title").to_string())
+                .accessibility_label(t!("tools.title").to_string())
+                .on_click(|_: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(super::tools::OpenTools), cx)
+                }),
+        )
+        .child(
+            Button::new("sidebar-settings")
+                .ghost()
+                .small()
+                .size(px(super::style::BAR_CONTROL_H))
+                .icon(IconName::Settings)
+                .tooltip(t!("app.settings").to_string())
+                .accessibility_label(t!("app.settings").to_string())
+                .on_click(|_: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(cmd::OpenSettings), cx)
+                }),
+        )
+}
+
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The language can change at runtime (welcome page, settings).
@@ -2420,7 +2593,7 @@ impl Render for SidebarView {
         if self.drop.is_some() && !cx.has_active_drag() {
             self.end_drag();
         }
-        let draggable = self.can_move(cx);
+        let moves = self.move_menu(cx);
         let not_allowed = self.drop == Some(None);
         let drop_root = self.drop == Some(Some(Target::Into(None)));
         let drop_color = drop_color(cx);
@@ -2432,49 +2605,7 @@ impl Render for SidebarView {
         let count = self.rows.len();
         let this = cx.entity().downgrade();
         let list = if count == 0 && empty_profile && writable {
-            div()
-                .flex_1()
-                .v_flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .pt_10()
-                .text_center()
-                .child(
-                    div()
-                        .size(px(44.))
-                        .rounded_lg()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(super::style::surfaces(cx).card)
-                        .child(Icon::new(RiftIcon::Server).size(px(22.)).text_color(muted)),
-                )
-                .child(
-                    div()
-                        .pt_1()
-                        .text_sm()
-                        .font_semibold()
-                        .child(t!("sidebar.empty_title").to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(t!("sidebar.empty_body").to_string()),
-                )
-                .child(
-                    Button::new("sidebar-empty-new")
-                        .primary()
-                        .small()
-                        .mt_2()
-                        .icon(IconName::Plus)
-                        .label(t!("sidebar.new_connection").to_string())
-                        .on_click(|_: &ClickEvent, window, cx| {
-                            window.dispatch_action(Box::new(cmd::NewConnection), cx)
-                        }),
-                )
-                .into_any_element()
+            empty_hint(cx)
         } else if count == 0 {
             div()
                 .flex_1()
@@ -2489,51 +2620,7 @@ impl Render for SidebarView {
                 })
                 .into_any_element()
         } else {
-            uniform_list(
-                "connections",
-                count,
-                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                    let focused = this.list_focus.is_focused(window);
-                    let color = self::drop_color(cx);
-                    range
-                        .map(|ix| {
-                            let row = this.rows[ix].clone();
-                            // Insertion line above or below the row.
-                            let line = match this.drop {
-                                Some(Some(Target::Before(t))) if t == row.id() => Some(true),
-                                Some(Some(Target::After(t))) if t == row.id() => Some(false),
-                                _ => None,
-                            };
-                            let depth = match row {
-                                Row::Folder { depth, .. } | Row::Conn { depth, .. } => depth,
-                            };
-                            // Entries are blocks with a gap between them.
-                            div()
-                                .relative()
-                                .h(px(ROW_H))
-                                .py(px(ROW_GAP / 2.))
-                                .child(this.render_row(&row, writable, focused, draggable, cx))
-                                .when_some(line, |d, top| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(4. + depth as f32 * INDENT))
-                                            .right(px(4.))
-                                            .h(px(2.))
-                                            .rounded_full()
-                                            .bg(color)
-                                            .map(|l| if top { l.top_0() } else { l.bottom_0() }),
-                                    )
-                                })
-                                .into_any_element()
-                        })
-                        .collect()
-                }),
-            )
-            .track_scroll(&self.scroll)
-            .flex_1()
-            .px_1()
-            .into_any_element()
+            self.render_list(writable, moves.clone(), cx)
         };
         div()
             .id("sidebar")
@@ -2620,12 +2707,6 @@ impl Render for SidebarView {
                     })
                     .context_menu({
                         let keyboard = self.keyboard_menu.clone();
-                        let (up, down) = self.move_keys(cx);
-                        let moves = MoveMenu {
-                            enabled: draggable,
-                            up,
-                            down,
-                        };
                         move |menu, _, cx| {
                             let row = keyboard
                                 .replace(false)
@@ -2645,52 +2726,7 @@ impl Render for SidebarView {
                     }),
             )
             .children(self.widgets.clone())
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(super::style::BAR_H))
-                    .px_2()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("sidebar-new-connection")
-                            .ghost()
-                            .small()
-                            .h(px(super::style::BAR_CONTROL_H))
-                            .icon(IconName::Plus)
-                            .label(t!("sidebar.new_connection").to_string())
-                            .disabled(!writable)
-                            .on_click(|_: &ClickEvent, window, cx| {
-                                window.dispatch_action(Box::new(cmd::NewConnection), cx)
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("sidebar-tools")
-                            .ghost()
-                            .small()
-                            .size(px(super::style::BAR_CONTROL_H))
-                            .icon(conn_icons::connection_icon(Some("wrench")))
-                            .tooltip(t!("tools.title").to_string())
-                            .accessibility_label(t!("tools.title").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| {
-                                window.dispatch_action(Box::new(super::tools::OpenTools), cx)
-                            }),
-                    )
-                    .child(
-                        Button::new("sidebar-settings")
-                            .ghost()
-                            .small()
-                            .size(px(super::style::BAR_CONTROL_H))
-                            .icon(IconName::Settings)
-                            .tooltip(t!("app.settings").to_string())
-                            .accessibility_label(t!("app.settings").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| {
-                                window.dispatch_action(Box::new(cmd::OpenSettings), cx)
-                            }),
-                    ),
-            )
+            .child(bottom_bar(writable))
     }
 }
 

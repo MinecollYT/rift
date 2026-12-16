@@ -11,6 +11,7 @@ use gpui::{App, Context, FocusHandle, Global, WeakEntity, Window};
 use gpui_component::{ActiveTheme as _, WindowExt as _};
 use rust_i18n::t;
 
+use super::local_tabs::split_of;
 use super::{RiftApp, macros_ui, origin_label};
 use crate::i18n;
 use crate::import::Source;
@@ -91,6 +92,52 @@ fn on_app(
     }
 }
 
+fn tools_commands(cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>) {
+    for place in PLACES {
+        let (key, label) = match place {
+            Place::Tab => ("tools", t!("palette.open_tools")),
+            Place::Split(Axis::Horizontal) => ("tools-split", t!("palette.tools_split")),
+            Place::Split(Axis::Vertical) => ("tools-split-down", t!("palette.tools_split_down")),
+        };
+        cmds.add(
+            PaletteCommand::new(
+                key,
+                label,
+                on_app(this, move |app, window, cx| {
+                    app.open_tools_at(place, window, cx);
+                }),
+            )
+            .icon(gpui_component::IconName::Settings2),
+        );
+    }
+}
+
+fn quick_connect_command(query: &str, this: &WeakEntity<RiftApp>) -> Option<PaletteCommand> {
+    let query = query.trim();
+    if !(query.contains('@') || query.starts_with("ssh://") || query.starts_with("sftp://")) {
+        return None;
+    }
+    let spec = crate::link::parse(query).ok()?;
+    let shown = spec.canonical();
+    Some(
+        PaletteCommand::new(
+            format!("quick:{shown}"),
+            t!("palette.quick_connect", target = shown),
+            on_app(this, move |app, window, cx| {
+                app.quick_connect(&spec, window, cx)
+            }),
+        )
+        .icon(RiftIcon::Columns2),
+    )
+}
+
+fn notify_save_failed(error: std::io::Error, window: &mut Window, cx: &mut App) {
+    window.push_notification(
+        t!("settings.error_save", error = error.to_string()).to_string(),
+        cx,
+    );
+}
+
 impl RiftApp {
     /// Ctrl+Shift+P.
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -118,25 +165,7 @@ impl RiftApp {
         self.settings_commands(&mut cmds, &this);
         self.profile_commands(&mut cmds, cx);
         self.look_commands(&mut cmds, &this, cx);
-        for place in PLACES {
-            let (key, label) = match place {
-                Place::Tab => ("tools", t!("palette.open_tools")),
-                Place::Split(Axis::Horizontal) => ("tools-split", t!("palette.tools_split")),
-                Place::Split(Axis::Vertical) => {
-                    ("tools-split-down", t!("palette.tools_split_down"))
-                }
-            };
-            cmds.add(
-                PaletteCommand::new(
-                    key,
-                    label,
-                    on_app(&this, move |app, window, cx| {
-                        app.open_tools_at(place, window, cx);
-                    }),
-                )
-                .icon(gpui_component::IconName::Settings2),
-            );
-        }
+        tools_commands(&mut cmds, &this);
         self.local_commands(&mut cmds, &this, cx);
         self.pane_commands(&mut cmds, cx);
         let tabs = self.tabs.downgrade();
@@ -150,29 +179,7 @@ impl RiftApp {
             )
             .icon(gpui_component::IconName::ExternalLink),
         );
-        // Quick connect from the typed text; only with `@`, `ssh://` or `sftp://` so
-        // plain words keep matching commands.
-        let quick = this.clone();
-        cmds.add_for_query(move |q| {
-            let q = q.trim();
-            if !(q.contains('@') || q.starts_with("ssh://") || q.starts_with("sftp://")) {
-                return Vec::new();
-            }
-            let Ok(spec) = crate::link::parse(q) else {
-                return Vec::new();
-            };
-            let shown = spec.canonical();
-            vec![
-                PaletteCommand::new(
-                    format!("quick:{shown}"),
-                    t!("palette.quick_connect", target = shown),
-                    on_app(&quick, move |app, window, cx| {
-                        app.quick_connect(&spec, window, cx)
-                    }),
-                )
-                .icon(RiftIcon::Columns2),
-            ]
-        });
+        cmds.add_for_query(move |q| quick_connect_command(q, &this).into_iter().collect());
         cmds
     }
 
@@ -277,10 +284,7 @@ impl RiftApp {
                         t!("palette.local_shell_split_down", name = name),
                     ),
                 };
-                let split = match place {
-                    Place::Tab => None,
-                    Place::Split(axis) => Some(axis),
-                };
+                let split = split_of(place);
                 let key = format!("{key}:{id}");
                 cmds.add(
                     PaletteCommand::new(
@@ -344,9 +348,7 @@ impl RiftApp {
     /// The focused session's macros (or the global ones), run like Enter in
     /// the "Run macro" list.
     fn macro_commands(&self, cmds: &mut PaletteCommands, this: &WeakEntity<RiftApp>, cx: &App) {
-        let conn = self
-            .focused_terminal(cx)
-            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let conn = self.focused_target(cx).map(|t| t.conn.id);
         let p = &self.workspace.read(cx).profile;
         for (scope, m) in macros::for_connection(p, conn) {
             let name = macros_ui::label(m);
@@ -551,20 +553,12 @@ impl RiftApp {
                         .spawn(async move { write.run() })
                         .await;
                     if let Err(e) = r {
-                        cx.update(|window, cx| {
-                            window.push_notification(
-                                t!("settings.error_save", error = e.to_string()).to_string(),
-                                cx,
-                            )
-                        })
-                        .ok();
+                        cx.update(|window, cx| notify_save_failed(e, window, cx))
+                            .ok();
                     }
                 })
                 .detach(),
-            Err(e) => window.push_notification(
-                t!("settings.error_save", error = e.to_string()).to_string(),
-                cx,
-            ),
+            Err(e) => notify_save_failed(e, window, cx),
         }
         let s = self.workspace.read(cx).config.settings.clone();
         if s.language != language {

@@ -10,8 +10,8 @@ use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
     EventEmitter, FocusHandle, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
-    rgb,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    relative, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -30,6 +30,7 @@ const RESIZE_STEP: f32 = 0.05;
 const DIVIDER_GRAB: f32 = 6.;
 /// Height of the header of a pane in a tab with more than one pane.
 const PANE_HEADER_H: f32 = 26.;
+const FIRST_TAB_GRAB_X: f32 = 60.;
 
 /// Payload of a divider drag: the split at `path` in tab `tab`.
 struct DividerDrag {
@@ -464,6 +465,16 @@ pub fn tag_color(c: TagColor) -> Hsla {
     .into()
 }
 
+fn bar_button(id: &'static str, icon: impl Into<Icon>, label: String) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .size(px(super::style::BAR_CONTROL_H))
+        .icon(icon.into())
+        .tooltip(label.clone())
+        .accessibility_label(label)
+}
+
 impl TabsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -507,14 +518,16 @@ impl TabsView {
                 let at = tab.focused;
                 tab.dock(PaneNode::Leaf(pane), at, split_zone(axis), pane);
             }
-            None => {
-                self.tabs.push(Tab::new(PaneNode::Leaf(pane), pane));
-                self.active = self.tabs.len() - 1;
-            }
+            None => self.push_tab(Tab::new(PaneNode::Leaf(pane), pane)),
         }
         self.refocus = true;
         cx.notify();
         pane
+    }
+
+    fn push_tab(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
     }
 
     /// Splits the focused pane with an empty placeholder pane.
@@ -582,12 +595,7 @@ impl TabsView {
             return None;
         }
         let tab = self.remove_tab(ix);
-        let slots = tab
-            .root
-            .leaves()
-            .into_iter()
-            .filter_map(|p| Some((p, self.panes.remove(&p)?)))
-            .collect();
+        let slots = self.take_slots(&tab.root);
         cx.notify();
         Some(DetachedTab { tab, slots })
     }
@@ -596,16 +604,20 @@ impl TabsView {
     /// and hands it out as a tab of its own.
     fn take_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) -> Option<DetachedTab> {
         let node = self.detach_pane(pane)?;
-        let slots = node
-            .leaves()
-            .into_iter()
-            .filter_map(|p| Some((p, self.panes.remove(&p)?)))
-            .collect();
+        let slots = self.take_slots(&node);
         cx.notify();
         Some(DetachedTab {
             tab: Tab::new(node, pane),
             slots,
         })
+    }
+
+    fn take_slots(&mut self, layout: &PaneNode) -> Vec<(PaneId, Slot)> {
+        layout
+            .leaves()
+            .into_iter()
+            .filter_map(|p| Some((p, self.panes.remove(&p)?)))
+            .collect()
     }
 
     /// Takes `what` out of this tab bar.
@@ -632,8 +644,7 @@ impl TabsView {
         let DetachedTab { mut tab, slots } = detached;
         let mut ids = HashMap::new();
         tab.root.remap(&mut |old| {
-            let new = PaneId(self.next_pane);
-            self.next_pane += 1;
+            let new = self.alloc_pane();
             ids.insert(old, new);
             new
         });
@@ -644,8 +655,7 @@ impl TabsView {
                 self.panes.insert(*new, slot);
             }
         }
-        self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+        self.push_tab(tab);
         self.refocus = true;
         cx.notify();
     }
@@ -810,14 +820,20 @@ impl TabsView {
 
     /// Moves focus to the neighbouring pane. False if there is none.
     pub fn focus_dir(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
-        if let Some(tab) = self.tabs.get_mut(self.active)
-            && tab.focus_dir(dir)
-        {
+        self.change_active_tab(cx, |tab| tab.focus_dir(dir))
+    }
+
+    fn change_active_tab(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Tab) -> bool,
+    ) -> bool {
+        let changed = self.tabs.get_mut(self.active).is_some_and(change);
+        if changed {
             self.refocus = true;
             cx.notify();
-            return true;
         }
-        false
+        changed
     }
 
     /// Moves the nearest divider. False if there is none on that axis (or
@@ -835,26 +851,12 @@ impl TabsView {
 
     /// Exchanges the focused pane with its neighbour in `dir`.
     pub fn swap(&mut self, dir: Direction, cx: &mut Context<Self>) -> bool {
-        if let Some(tab) = self.tabs.get_mut(self.active)
-            && tab.swap(dir)
-        {
-            self.refocus = true;
-            cx.notify();
-            return true;
-        }
-        false
+        self.change_active_tab(cx, |tab| tab.swap(dir))
     }
 
     /// Maximizes the focused pane inside its tab, or restores the layout.
     pub fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(tab) = self.tabs.get_mut(self.active)
-            && tab.toggle_zoom()
-        {
-            self.refocus = true;
-            cx.notify();
-            return true;
-        }
-        false
+        self.change_active_tab(cx, Tab::toggle_zoom)
     }
 
     /// Whether the active tab has more than one pane (pane commands apply).
@@ -915,10 +917,7 @@ impl TabsView {
                 self.active = ix;
             }
             // Cannot happen (checked by the callers); keep the panes anyway.
-            None => {
-                self.tabs.push(Tab::new(node, focus));
-                self.active = self.tabs.len() - 1;
-            }
+            None => self.push_tab(Tab::new(node, focus)),
         }
         self.refocus = true;
         cx.notify();
@@ -935,8 +934,7 @@ impl TabsView {
             return;
         }
         if let Some(node) = self.detach_pane(pane) {
-            self.tabs.push(Tab::new(node, pane));
-            self.active = self.tabs.len() - 1;
+            self.push_tab(Tab::new(node, pane));
             self.refocus = true;
             cx.notify();
         }
@@ -993,13 +991,9 @@ impl TabsView {
     }
 
     /// The terminal in the tab's focused pane, if it shows one.
-    fn terminal_of(&self, tab: &Tab) -> Option<Entity<TerminalView>> {
-        self.panes
-            .get(&tab.focused)?
-            .view
-            .clone()?
-            .downcast::<TerminalView>()
-            .ok()
+    fn terminal_in(&self, pane: PaneId) -> Option<Entity<TerminalView>> {
+        let view = self.panes.get(&pane)?.view.clone()?;
+        view.downcast::<TerminalView>().ok()
     }
 
     /// Log file of the first of `panes` whose terminal writes a session log.
@@ -1008,16 +1002,9 @@ impl TabsView {
         panes: impl IntoIterator<Item = PaneId>,
         cx: &App,
     ) -> Option<std::path::PathBuf> {
-        panes.into_iter().find_map(|p| {
-            let term = self
-                .panes
-                .get(&p)?
-                .view
-                .clone()?
-                .downcast::<TerminalView>()
-                .ok()?;
-            term.read(cx).log_file()
-        })
+        panes
+            .into_iter()
+            .find_map(|p| self.terminal_in(p)?.read(cx).log_file())
     }
 
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1077,10 +1064,33 @@ impl TabsView {
         cx.notify();
     }
 
+    fn released_outside(&mut self, pos: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some((src, root)) = self.drag.take() else {
+            return;
+        };
+        if !cx.has_active_drag() || !outside_window(window.viewport_size(), pos) {
+            return;
+        }
+        let what = match src {
+            DragSrc::Tab(ix) => Detach::Tab(ix),
+            DragSrc::Pane(p) => Detach::Pane(p),
+        };
+        let at = DropAt {
+            screen: window.bounds().origin + pos,
+            grab: gpui::point(
+                root.left() + px(FIRST_TAB_GRAB_X),
+                root.top() + px(super::style::BAR_H / 2.),
+            ),
+        };
+        if self.can_detach(what) {
+            cx.emit(TabsEvent::TearOff { what, at: Some(at) });
+        }
+    }
+
     /// Context menu of a pane (its header).
     fn pane_menu(
         menu: Menu,
-        this: &gpui::WeakEntity<Self>,
+        this: &WeakEntity<Self>,
         pane: PaneId,
         zoomed: bool,
         movable: bool,
@@ -1128,150 +1138,164 @@ impl TabsView {
         )
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_menu(
+        menu: Menu,
+        this: &WeakEntity<Self>,
+        ix: usize,
+        movable: bool,
+        log_term: Option<&Entity<TerminalView>>,
+        cx: &App,
+    ) -> Menu {
+        let (move_tabs, close_tabs) = (this.clone(), this.clone());
+        let menu = match log_term {
+            Some(term) => log_menu(menu, term, cx).separator(),
+            None => menu,
+        };
+        menu.item(
+            MenuItem::new(t!("tabs.move_to_new_window").to_string())
+                .icon(IconName::ExternalLink)
+                .disabled(!movable)
+                .on_click(move |_, cx| {
+                    move_tabs
+                        .update(cx, |t, cx| t.tear_off(Detach::Tab(ix), cx))
+                        .ok();
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new(t!("tabs.close_tab").to_string())
+                .icon(IconName::Close)
+                .on_click(move |_, cx| {
+                    close_tabs.update(cx, |t, cx| t.close_tab(ix, cx)).ok();
+                }),
+        )
+    }
+
+    fn render_tab(&self, ix: usize, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let surf = super::style::surfaces(cx);
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let active = ix == self.active;
+        let movable = self.can_detach(Detach::Tab(ix));
+        let group: SharedString = format!("tab-{ix}").into();
+        let meta = self
+            .tab_meta(tab)
+            .cloned()
+            .unwrap_or_else(|| PaneMeta::new(String::new(), PaneKind::Terminal));
+        let title: SharedString = meta.title.clone().into();
         let this = cx.entity().downgrade();
-        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
-            let active = ix == self.active;
-            let movable = self.can_detach(Detach::Tab(ix));
-            let group: gpui::SharedString = format!("tab-{ix}").into();
-            let meta = self
-                .tab_meta(tab)
-                .cloned()
-                .unwrap_or_else(|| PaneMeta::new(String::new(), PaneKind::Terminal));
-            let title: SharedString = meta.title.clone().into();
-            let menu_tabs = this.clone();
-            let log_term = self.terminal_of(tab);
-            let count = tab.root.pane_count();
-            let log_file = self.log_file_of(tab.root.leaves(), cx);
-            let dot_color = log_dot_color(cx);
-            let tip = title.clone();
-            div()
-                .id(("tab", ix))
-                .group(group.clone())
-                // The full title when the tab is too narrow for it.
-                .tooltip(move |window, cx| crate::ui::menu::tip(tip.clone())(window, cx))
-                .h_flex()
-                .flex_shrink(1.)
-                .min_w(px(96.))
-                .max_w(px(220.))
-                .h(px(super::style::BAR_CONTROL_H))
-                .gap_2()
-                .pl_2p5()
-                .pr_1()
-                .rounded_lg()
-                .border_1()
-                .cursor_pointer()
-                .text_sm()
-                .map(|d| {
-                    if active {
-                        d.bg(surf.selected)
-                            .border_color(surf.layer_border)
-                            .text_color(fg)
-                    } else {
-                        d.border_color(gpui::transparent_black())
-                            .text_color(muted)
-                            .hover(|s| s.bg(surf.hover).text_color(fg))
+        let log_term = self.terminal_in(tab.focused);
+        let count = tab.root.pane_count();
+        let log_file = self.log_file_of(tab.root.leaves(), cx);
+        let dot_color = log_dot_color(cx);
+        let tip = title.clone();
+        div()
+            .id(("tab", ix))
+            .group(group.clone())
+            // The full title when the tab is too narrow for it.
+            .tooltip(move |window, cx| crate::ui::menu::tip(tip.clone())(window, cx))
+            .h_flex()
+            .flex_shrink(1.)
+            .min_w(px(96.))
+            .max_w(px(220.))
+            .h(px(super::style::BAR_CONTROL_H))
+            .gap_2()
+            .pl_2p5()
+            .pr_1()
+            .rounded_lg()
+            .border_1()
+            .cursor_pointer()
+            .text_sm()
+            .map(|d| {
+                if active {
+                    d.bg(surf.selected)
+                        .border_color(surf.layer_border)
+                        .text_color(fg)
+                } else {
+                    d.border_color(gpui::transparent_black())
+                        .text_color(muted)
+                        .hover(|s| s.bg(surf.hover).text_color(fg))
+                }
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
+            .on_drag(TabDrag { ix }, move |_, _, _, cx| {
+                let title = title.clone();
+                cx.new(|_| TabGhost(title))
+            })
+            // A pane dragged over a tab shows that tab, so it can be
+            // docked into its layout.
+            .on_drag_move(
+                cx.listener(move |this, ev: &DragMoveEvent<PaneDrag>, _, cx| {
+                    if this.active != ix && ev.bounds.contains(&ev.event.position) {
+                        this.activate(ix, cx);
                     }
-                })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(ix, cx)))
-                .on_drag(TabDrag { ix }, {
-                    let title = title.clone();
-                    move |_, _, _, cx| {
-                        let title = title.clone();
-                        cx.new(|_| TabGhost(title))
-                    }
-                })
-                // A pane dragged over a tab shows that tab, so it can be
-                // docked into its layout.
-                .on_drag_move(
-                    cx.listener(move |this, ev: &DragMoveEvent<PaneDrag>, _, cx| {
-                        if this.active != ix && ev.bounds.contains(&ev.event.position) {
-                            this.activate(ix, cx);
-                        }
-                    }),
-                )
-                .drag_over::<TabDrag>(move |s, _, _, _| s.border_color(surf.layer_border))
-                .drag_over::<PaneDrag>(move |s, _, _, _| s.bg(surf.hover))
-                .on_drop(cx.listener(move |this, d: &TabDrag, _, cx| {
-                    this.drag = None;
-                    this.reorder(d.ix, ix, cx);
-                }))
-                .on_drop(cx.listener(move |this, d: &PaneDrag, _, cx| {
-                    this.drag = None;
-                    this.pane_to_tab(d.pane, ix, cx);
-                }))
-                .context_menu(move |menu, _, cx| {
-                    let (move_tabs, close_tabs) = (menu_tabs.clone(), menu_tabs.clone());
-                    let menu = match &log_term {
-                        Some(term) => log_menu(menu, term, cx).separator(),
-                        None => menu,
-                    };
-                    menu.item(
-                        MenuItem::new(t!("tabs.move_to_new_window").to_string())
-                            .icon(IconName::ExternalLink)
-                            .disabled(!movable)
-                            .on_click(move |_, cx| {
-                                move_tabs
-                                    .update(cx, |t, cx| t.tear_off(Detach::Tab(ix), cx))
-                                    .ok();
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        MenuItem::new(t!("tabs.close_tab").to_string())
-                            .icon(IconName::Close)
-                            .on_click(move |_, cx| {
-                                close_tabs.update(cx, |t, cx| t.close_tab(ix, cx)).ok();
-                            }),
-                    )
-                })
-                .child(meta.icon_element().small().flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(meta.title.clone()),
-                )
-                // Any pane of the tab writes a session log.
-                .when_some(log_file, |d, file| {
-                    d.child(log_dot(("tab-log", ix).into(), &file, true, dot_color))
-                })
-                // A split tab says how many panes it holds.
-                .when(count > 1, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(count.to_string()),
-                    )
-                })
-                // Like Windows 11 tabs: the close button shows on the
-                // active tab and on hover; it stays keyboard reachable.
-                .child(
+                }),
+            )
+            .drag_over::<TabDrag>(move |s, _, _, _| s.border_color(surf.layer_border))
+            .drag_over::<PaneDrag>(move |s, _, _, _| s.bg(surf.hover))
+            .on_drop(cx.listener(move |this, d: &TabDrag, _, cx| {
+                this.drag = None;
+                this.reorder(d.ix, ix, cx);
+            }))
+            .on_drop(cx.listener(move |this, d: &PaneDrag, _, cx| {
+                this.drag = None;
+                this.pane_to_tab(d.pane, ix, cx);
+            }))
+            .context_menu(move |menu, _, cx| {
+                Self::tab_menu(menu, &this, ix, movable, log_term.as_ref(), cx)
+            })
+            .child(meta.icon_element().small().flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(meta.title.clone()),
+            )
+            // Any pane of the tab writes a session log.
+            .when_some(log_file, |d, file| {
+                d.child(log_dot(("tab-log", ix).into(), &file, true, dot_color))
+            })
+            // A split tab says how many panes it holds.
+            .when(count > 1, |d| {
+                d.child(
                     div()
                         .flex_none()
-                        .when(!active, |d| {
-                            d.invisible().group_hover(group, |s| s.visible())
-                        })
-                        .child(
-                            Button::new(("close-tab", ix))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip(t!("tabs.close_tab").to_string())
-                                .accessibility_label(t!("tabs.close_tab").to_string())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(ix, cx);
-                                })),
-                        ),
+                        .text_xs()
+                        .text_color(muted)
+                        .child(count.to_string()),
                 )
-        });
+            })
+            // Like Windows 11 tabs: the close button shows on the
+            // active tab and on hover; it stays keyboard reachable.
+            .child(
+                div()
+                    .flex_none()
+                    .when(!active, |d| {
+                        d.invisible().group_hover(group, |s| s.visible())
+                    })
+                    .child(
+                        Button::new(("close-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(t!("tabs.close_tab").to_string())
+                            .accessibility_label(t!("tabs.close_tab").to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(ix, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| self.render_tab(ix, tab, cx))
+            .collect();
         div()
             .id("tab-bar")
             .h_flex()
@@ -1294,28 +1318,21 @@ impl TabsView {
             }))
             .children(tabs)
             .child(
-                Button::new("new-tab")
-                    .ghost()
-                    .small()
-                    .size(px(super::style::BAR_CONTROL_H))
-                    .icon(IconName::Plus)
-                    .tooltip(t!("tabs.new_tab").to_string())
-                    .accessibility_label(t!("tabs.new_tab").to_string())
-                    .on_click(|_: &ClickEvent, window, cx| {
+                bar_button("new-tab", IconName::Plus, t!("tabs.new_tab").to_string()).on_click(
+                    |_: &ClickEvent, window, cx| {
                         window.dispatch_action(Box::new(cmd::NewTab), cx);
-                    }),
+                    },
+                ),
             )
             .when_some(self.local_menu.clone(), |d, menu| {
                 use super::menu::DropdownMenuExt as _;
                 d.child(
-                    Button::new("new-local-tab")
-                        .ghost()
-                        .small()
-                        .size(px(super::style::BAR_CONTROL_H))
-                        .icon(IconName::ChevronDown)
-                        .tooltip(t!("local.new_tab_menu").to_string())
-                        .accessibility_label(t!("local.new_tab_menu").to_string())
-                        .dropdown_menu(move |m, window, cx| menu(m, window, cx)),
+                    bar_button(
+                        "new-local-tab",
+                        IconName::ChevronDown,
+                        t!("local.new_tab_menu").to_string(),
+                    )
+                    .dropdown_menu(move |m, window, cx| menu(m, window, cx)),
                 )
             })
             .child(
@@ -1335,42 +1352,33 @@ impl TabsView {
                         )
                     })
                     .child(
-                        Button::new("tab-bar-tools")
-                            .ghost()
-                            .small()
-                            .size(px(super::style::BAR_CONTROL_H))
-                            .icon(super::conn_icons::connection_icon(Some("wrench")))
-                            .tooltip(t!("tools.title").to_string())
-                            .accessibility_label(t!("tools.title").to_string())
-                            .on_click(|_: &ClickEvent, window, cx| {
-                                window.dispatch_action(Box::new(super::tools::OpenTools), cx)
-                            }),
+                        bar_button(
+                            "tab-bar-tools",
+                            PaneKind::Tools.icon(),
+                            t!("tools.title").to_string(),
+                        )
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            window.dispatch_action(Box::new(super::tools::OpenTools), cx)
+                        }),
                     ),
             )
             .child(div().flex_1())
             .child(
-                Button::new("toggle-files")
-                    .ghost()
-                    .small()
-                    .size(px(super::style::BAR_CONTROL_H))
-                    .icon(IconName::FolderOpen)
-                    .tooltip(t!("files.toggle").to_string())
-                    .accessibility_label(t!("files.toggle").to_string())
-                    .on_click(|_: &ClickEvent, window, cx| {
-                        window.dispatch_action(Box::new(cmd::ToggleFiles), cx);
-                    }),
+                bar_button(
+                    "toggle-files",
+                    IconName::FolderOpen,
+                    t!("files.toggle").to_string(),
+                )
+                .on_click(|_: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(cmd::ToggleFiles), cx);
+                }),
             )
             .child(
-                Button::new("run-macro")
-                    .ghost()
-                    .small()
-                    .size(px(super::style::BAR_CONTROL_H))
-                    .icon(Icon::new(RiftIcon::Zap))
-                    .tooltip(t!("macros.run").to_string())
-                    .accessibility_label(t!("macros.run").to_string())
-                    .on_click(|_: &ClickEvent, window, cx| {
+                bar_button("run-macro", RiftIcon::Zap, t!("macros.run").to_string()).on_click(
+                    |_: &ClickEvent, window, cx| {
                         window.dispatch_action(Box::new(cmd::RunMacro), cx);
-                    }),
+                    },
+                ),
             )
     }
 
@@ -1389,76 +1397,87 @@ impl TabsView {
                 self.render_pane(*pane, *pane == focused, !path.is_empty(), header, cx)
             }
             PaneNode::Split { axis, ratio, a, b } => {
-                let ratio = super::panes::clamp_ratio(*ratio);
-                let border = super::style::surfaces(cx).layer_border;
                 let first = self.render_node(a, focused, &[path, &[false]].concat(), header, cx);
                 let second = self.render_node(b, focused, &[path, &[true]].concat(), header, cx);
-                let axis = *axis;
-                // The divider is a few pixels wide to grab, with a 1 px line.
-                let (container, first_box, divider, line, second_box) = match axis {
-                    Axis::Horizontal => (
-                        div().h_flex(),
-                        div().h_full().flex_none().w(relative(ratio)),
-                        div().h_full().w(px(DIVIDER_GRAB)).cursor_col_resize(),
-                        div().h_full().w(px(1.)),
-                        div().h_full().flex_1().min_w_0(),
-                    ),
-                    Axis::Vertical => (
-                        div().v_flex(),
-                        div().w_full().flex_none().h(relative(ratio)),
-                        div().w_full().h(px(DIVIDER_GRAB)).cursor_row_resize(),
-                        div().w_full().h(px(1.)),
-                        div().w_full().flex_1().min_h_0(),
-                    ),
-                };
-                let drag = DividerDrag {
-                    tab: self.active,
-                    path: path.to_vec(),
-                };
-                let own_path = path.to_vec();
-                let reset_path = path.to_vec();
-                let tab = self.active;
-                container
-                    .size_full()
-                    .on_drag_move(cx.listener(
-                        move |this, ev: &DragMoveEvent<DividerDrag>, _, cx| {
-                            let d = ev.drag(cx);
-                            if d.path != own_path {
-                                return;
-                            }
-                            let (b, pos) = (ev.bounds, ev.event.position);
-                            let ratio = match axis {
-                                Axis::Horizontal => (pos.x - b.left()) / b.size.width,
-                                Axis::Vertical => (pos.y - b.top()) / b.size.height,
-                            };
-                            let (tab, path) = (d.tab, d.path.clone());
-                            this.set_ratio(tab, &path, ratio, cx);
-                        },
-                    ))
-                    .child(first_box.min_w_0().min_h_0().child(first))
-                    .child(
-                        divider
-                            .id(("divider", path_id(path)))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
-                            // Double-click: both sides equal again.
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                if ev.click_count() == 2 {
-                                    this.set_ratio(tab, &reset_path, 0.5, cx);
-                                }
-                            }))
-                            // Shows only while hovered: the gap between the
-                            // pane cards is the divider.
-                            .child(line.bg(gpui::transparent_black()))
-                            .hover(move |s| s.bg(border)),
-                    )
-                    .child(second_box.child(second))
-                    .into_any_element()
+                self.render_split(*axis, *ratio, path, first, second, cx)
             }
         }
+    }
+
+    fn render_split(
+        &self,
+        axis: Axis,
+        ratio: f32,
+        path: &[bool],
+        first: AnyElement,
+        second: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ratio = super::panes::clamp_ratio(ratio);
+        let border = super::style::surfaces(cx).layer_border;
+        // The divider is a few pixels wide to grab, with a 1 px line.
+        let (container, first_box, divider, line, second_box) = match axis {
+            Axis::Horizontal => (
+                div().h_flex(),
+                div().h_full().flex_none().w(relative(ratio)),
+                div().h_full().w(px(DIVIDER_GRAB)).cursor_col_resize(),
+                div().h_full().w(px(1.)),
+                div().h_full().flex_1().min_w_0(),
+            ),
+            Axis::Vertical => (
+                div().v_flex(),
+                div().w_full().flex_none().h(relative(ratio)),
+                div().w_full().h(px(DIVIDER_GRAB)).cursor_row_resize(),
+                div().w_full().h(px(1.)),
+                div().w_full().flex_1().min_h_0(),
+            ),
+        };
+        let drag = DividerDrag {
+            tab: self.active,
+            path: path.to_vec(),
+        };
+        let own_path = path.to_vec();
+        let reset_path = path.to_vec();
+        let tab = self.active;
+        container
+            .size_full()
+            .on_drag_move(
+                cx.listener(move |this, ev: &DragMoveEvent<DividerDrag>, _, cx| {
+                    let d = ev.drag(cx);
+                    if d.path != own_path {
+                        return;
+                    }
+                    let (b, pos) = (ev.bounds, ev.event.position);
+                    let ratio = match axis {
+                        Axis::Horizontal => (pos.x - b.left()) / b.size.width,
+                        Axis::Vertical => (pos.y - b.top()) / b.size.height,
+                    };
+                    let (tab, path) = (d.tab, d.path.clone());
+                    this.set_ratio(tab, &path, ratio, cx);
+                }),
+            )
+            .child(first_box.min_w_0().min_h_0().child(first))
+            .child(
+                divider
+                    .id(("divider", path_id(path)))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    // Double-click: both sides equal again.
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if ev.click_count() == 2 {
+                            this.set_ratio(tab, &reset_path, 0.5, cx);
+                        }
+                    }))
+                    // Shows only while hovered: the gap between the
+                    // pane cards is the divider.
+                    .child(line.bg(gpui::transparent_black()))
+                    .hover(move |s| s.bg(border)),
+            )
+            .child(second_box.child(second))
+            .into_any_element()
     }
 
     fn set_ratio(&mut self, tab: usize, path: &[bool], ratio: f32, cx: &mut Context<Self>) {
@@ -1691,6 +1710,37 @@ impl TabsView {
     }
 }
 
+fn no_tabs_hint(cx: &App) -> AnyElement {
+    div()
+        .size_full()
+        .v_flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        // Text never touches the panel edges in a narrow window.
+        .px_6()
+        .text_center()
+        .child(
+            gpui::img(super::icons::LOGO_LARGE)
+                .size(px(64.))
+                .opacity(0.85)
+                .mb_2(),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_semibold()
+                .child(t!("tabs.no_tabs").to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t!("tabs.no_tabs_hint").to_string()),
+        )
+        .into_any_element()
+}
+
 /// Drop zone that matches a split right (`Horizontal`) or down.
 fn split_zone(axis: Axis) -> DropZone {
     match axis {
@@ -1722,34 +1772,7 @@ impl Render for TabsView {
                 let focused = tab.focused;
                 self.render_node(node, focused, &[], header, cx)
             }
-            _ => div()
-                .size_full()
-                .v_flex()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                // Text never touches the panel edges in a narrow window.
-                .px_6()
-                .text_center()
-                .child(
-                    gpui::img(super::icons::LOGO_LARGE)
-                        .size(px(64.))
-                        .opacity(0.85)
-                        .mb_2(),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .child(t!("tabs.no_tabs").to_string()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("tabs.no_tabs_hint").to_string()),
-                )
-                .into_any_element(),
+            _ => no_tabs_hint(cx),
         };
         div()
             .id("tabs-root")
@@ -1772,27 +1795,7 @@ impl Render for TabsView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                    let Some((src, root)) = this.drag.take() else {
-                        return;
-                    };
-                    if !cx.has_active_drag() || !outside_window(window.viewport_size(), ev.position)
-                    {
-                        return;
-                    }
-                    let what = match src {
-                        DragSrc::Tab(ix) => Detach::Tab(ix),
-                        DragSrc::Pane(p) => Detach::Pane(p),
-                    };
-                    let at = DropAt {
-                        screen: window.bounds().origin + ev.position,
-                        grab: gpui::point(
-                            root.left() + px(60.),
-                            root.top() + px(super::style::BAR_H / 2.),
-                        ),
-                    };
-                    if this.can_detach(what) {
-                        cx.emit(TabsEvent::TearOff { what, at: Some(at) });
-                    }
+                    this.released_outside(ev.position, window, cx)
                 }),
             )
             // Any release ends the drag; the drop zone stays for the drop

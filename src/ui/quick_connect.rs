@@ -5,8 +5,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, IntoElement, ParentElement,
-    Render, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, IntoElement,
+    ParentElement, Render, Styled, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -77,7 +78,6 @@ impl Render for QuickConnectView {
         }
         let muted = cx.theme().muted_foreground;
         let history = self.workspace.read(cx).config.quick_connect_history.clone();
-        let this = cx.entity().downgrade();
         div()
             .px_2()
             .h_flex()
@@ -90,58 +90,45 @@ impl Render for QuickConnectView {
                         .prefix(Icon::new(RiftIcon::Zap).small().text_color(muted)),
                 ),
             )
-            // The slot is always there (disabled without history), so the
-            // field does not jump when the first entry arrives.
-            .when(history.is_empty(), |d| {
-                d.child(
-                    Button::new("quick-history")
-                        .ghost()
-                        .small()
-                        .icon(RiftIcon::Clock)
-                        .disabled(true)
-                        .tooltip(t!("quick.history_empty").to_string())
-                        .accessibility_label(t!("quick.history").to_string()),
-                )
-            })
-            .when(!history.is_empty(), |d| {
-                let history = Rc::new(history);
-                d.child(
-                    Button::new("quick-history")
-                        .ghost()
-                        .small()
-                        .icon(RiftIcon::Clock)
-                        .tooltip(t!("quick.history").to_string())
-                        .accessibility_label(t!("quick.history").to_string())
-                        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
-                            let mut menu =
-                                menu.min_w(px(220.)).label(t!("quick.history").to_string());
-                            for entry in history.iter() {
-                                let (this, entry) = (this.clone(), entry.clone());
-                                menu = menu.item(MenuItem::new(entry.clone()).on_click(
-                                    move |_, cx| {
-                                        let entry = entry.clone();
-                                        this.update(cx, |_, cx| {
-                                            cx.emit(QuickConnectEvent::Connect(entry))
-                                        })
-                                        .ok();
-                                    },
-                                ));
-                            }
-                            let this = this.clone();
-                            menu.separator().item(
-                                MenuItem::new(t!("quick.clear_history").to_string())
-                                    .icon(RiftIcon::Trash)
-                                    .on_click(move |_, cx| {
-                                        this.update(cx, |_, cx| {
-                                            cx.emit(QuickConnectEvent::ClearHistory)
-                                        })
-                                        .ok();
-                                    }),
-                            )
-                        }),
-                )
-            })
+            .child(history_button(history, cx.entity().downgrade()))
     }
+}
+
+fn history_button(history: Vec<String>, this: WeakEntity<QuickConnectView>) -> AnyElement {
+    let button = Button::new("quick-history")
+        .ghost()
+        .small()
+        .icon(RiftIcon::Clock)
+        .accessibility_label(t!("quick.history").to_string());
+    if history.is_empty() {
+        return button
+            .disabled(true)
+            .tooltip(t!("quick.history_empty").to_string())
+            .into_any_element();
+    }
+    button
+        .tooltip(t!("quick.history").to_string())
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+            let mut menu = menu.min_w(px(220.)).label(t!("quick.history").to_string());
+            for entry in &history {
+                let (this, entry) = (this.clone(), entry.clone());
+                menu = menu.item(MenuItem::new(entry.clone()).on_click(move |_, cx| {
+                    let entry = entry.clone();
+                    this.update(cx, |_, cx| cx.emit(QuickConnectEvent::Connect(entry)))
+                        .ok();
+                }));
+            }
+            let this = this.clone();
+            menu.separator().item(
+                MenuItem::new(t!("quick.clear_history").to_string())
+                    .icon(RiftIcon::Trash)
+                    .on_click(move |_, cx| {
+                        this.update(cx, |_, cx| cx.emit(QuickConnectEvent::ClearHistory))
+                            .ok();
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 /// A saved connection a link matches.

@@ -4,12 +4,12 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{App, AppContext as _, Context, Entity, Window};
+use gpui::{App, AppContext as _, Context, Entity, WeakEntity, Window};
 use gpui_component::{Icon, IconName, WindowExt as _};
 use rust_i18n::t;
 
 use super::{RiftApp, Workspace};
-use crate::local::{self, Launch, ShellId};
+use crate::local::{self, Detected, Launch, LocalShellSettings, ShellId};
 use crate::term::view::TerminalView;
 use crate::ui::menu::{Menu, MenuItem};
 use crate::ui::panes::Axis;
@@ -91,62 +91,16 @@ type OpenAt = Rc<dyn Fn(Place, &mut Window, &mut App)>;
 
 /// The tab bar's "+" dropdown: local shells, each in a new tab, split right
 /// or split down.
-fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> LocalMenu {
+fn local_menu(workspace: Entity<Workspace>, app: WeakEntity<RiftApp>) -> LocalMenu {
     Rc::new(move |menu: Menu, _: &mut Window, cx: &mut App| {
         local::detect_in_background(cx);
-        let mut menu = menu;
-        let found = local::detected(cx);
-        let shells = workspace.read(cx).config.settings.local_shells.clone();
-        // One row per entry: click opens a tab, the two icons at the right
-        // split right / below.
-        let sides = |item: MenuItem, open: OpenAt| {
-            let (a, b) = (open.clone(), open.clone());
-            item.on_click(move |w, cx| open(Place::Tab, w, cx))
-                .side(
-                    IconName::PanelRight,
-                    t!("local.menu_split_right").to_string(),
-                    move |w, cx| a(Place::Split(Axis::Horizontal), w, cx),
-                )
-                .side(
-                    IconName::PanelBottom,
-                    t!("local.menu_split_down").to_string(),
-                    move |w, cx| b(Place::Split(Axis::Vertical), w, cx),
-                )
-        };
-        match &found {
-            None => {
-                menu = menu.item(MenuItem::new(t!("local.detecting").to_string()).disabled(true));
-            }
+        let menu = match local::detected(cx) {
+            None => menu.item(MenuItem::new(t!("local.detecting").to_string()).disabled(true)),
             Some(found) => {
-                let default = local::default_id(found, &shells);
-                let entries = local::entries(found, &shells);
-                if entries.is_empty() {
-                    menu =
-                        menu.item(MenuItem::new(t!("local.none_found").to_string()).disabled(true));
-                }
-                for (id, name) in entries {
-                    let icon = local::launch(&id, found, &shells)
-                        .and_then(|l| l.icon)
-                        .and_then(|i| crate::ui::conn_icons::find(&i))
-                        .map_or_else(|| Icon::new(IconName::SquareTerminal), |i| i.icon());
-                    let mut item = MenuItem::new(name).icon(icon);
-                    if Some(&id) == default.as_ref() {
-                        item = item.shortcut(t!("local.default").to_string());
-                    }
-                    let app = app.clone();
-                    menu = menu.item(sides(
-                        item,
-                        Rc::new(move |place, window, cx| {
-                            let (id, split) = (id.clone(), split_of(place));
-                            app.update(cx, |app, cx| {
-                                app.open_local_shell(Some(id), split, window, cx)
-                            })
-                            .ok();
-                        }),
-                    ));
-                }
+                let shells = &workspace.read(cx).config.settings.local_shells;
+                shell_items(menu, &found, shells, &app)
             }
-        }
+        };
         let app = app.clone();
         menu.separator().item(
             MenuItem::new(t!("local.menu_settings").to_string())
@@ -161,8 +115,58 @@ fn local_menu(workspace: Entity<Workspace>, app: gpui::WeakEntity<RiftApp>) -> L
     })
 }
 
+fn shell_items(
+    mut menu: Menu,
+    found: &Detected,
+    shells: &LocalShellSettings,
+    app: &WeakEntity<RiftApp>,
+) -> Menu {
+    let default = local::default_id(found, shells);
+    let entries = local::entries(found, shells);
+    if entries.is_empty() {
+        return menu.item(MenuItem::new(t!("local.none_found").to_string()).disabled(true));
+    }
+    for (id, name) in entries {
+        let icon = local::launch(&id, found, shells)
+            .and_then(|l| l.icon)
+            .and_then(|i| crate::ui::conn_icons::find(&i))
+            .map_or_else(|| Icon::new(IconName::SquareTerminal), |i| i.icon());
+        let mut item = MenuItem::new(name).icon(icon);
+        if Some(&id) == default.as_ref() {
+            item = item.shortcut(t!("local.default").to_string());
+        }
+        let app = app.clone();
+        menu = menu.item(open_anywhere(
+            item,
+            Rc::new(move |place, window, cx| {
+                let (id, split) = (id.clone(), split_of(place));
+                app.update(cx, |app, cx| {
+                    app.open_local_shell(Some(id), split, window, cx)
+                })
+                .ok();
+            }),
+        ));
+    }
+    menu
+}
+
+fn open_anywhere(item: MenuItem, open: OpenAt) -> MenuItem {
+    let (right, below) = (open.clone(), open.clone());
+    item.on_click(move |w, cx| open(Place::Tab, w, cx))
+        .side(
+            IconName::PanelRight,
+            t!("local.menu_split_right").to_string(),
+            move |w, cx| right(Place::Split(Axis::Horizontal), w, cx),
+        )
+        .side(
+            IconName::PanelBottom,
+            t!("local.menu_split_down").to_string(),
+            move |w, cx| below(Place::Split(Axis::Vertical), w, cx),
+        )
+}
+
 /// The split axis of `place` (`None`: a new tab).
-fn split_of(place: Place) -> Option<Axis> {
+pub(super) fn split_of(place: Place) -> Option<Axis> {
     match place {
         Place::Tab => None,
         Place::Split(axis) => Some(axis),

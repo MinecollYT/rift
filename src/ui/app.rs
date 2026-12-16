@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Entity,
+    Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Div, Entity,
     FocusHandle, Focusable as _, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement, Render, RenderImage, Styled, StyledImage as _, Subscription, Task, WeakEntity,
     Window, canvas, div, img, prelude::FluentBuilder as _, px,
@@ -132,6 +132,27 @@ fn read_only_error() -> io::Error {
         io::ErrorKind::PermissionDenied,
         t!("app.read_only_error").to_string(),
     )
+}
+
+fn invalid_name_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        t!("app.invalid_profile_name").to_string(),
+    )
+}
+
+/// Runs `f` for every item even if one fails; the last error is returned.
+fn try_all<T>(
+    items: impl IntoIterator<Item = T>,
+    mut f: impl FnMut(T) -> anyhow::Result<()>,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    for item in items {
+        if let Err(e) = f(item) {
+            result = Err(format!("{e:#}"));
+        }
+    }
+    result
 }
 
 /// Stores `conn` in the profile: replaces the connection with the same id,
@@ -345,7 +366,11 @@ impl Workspace {
         }
         let _order = self.config_writer.lock_writes();
         self.config_writer.take();
-        store::save(&self.dir.join("config.toml"), &self.config)
+        store::save(&self.config_path(), &self.config)
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir.join("config.toml")
     }
 
     /// Applies `f` to the settings and queues config.toml for writing; run
@@ -367,7 +392,7 @@ impl Workspace {
             return Err(read_only_error());
         }
         let text = store::to_text(&self.config)?;
-        self.config_writer.queue(self.dir.join("config.toml"), text);
+        self.config_writer.queue(self.config_path(), text);
         Ok(ConfigWrite(self.config_writer.clone()))
     }
 
@@ -434,17 +459,7 @@ impl Workspace {
             self.save_profile()?;
         }
         let owners = store::duplicate_profile(&self.dir, from, to)?;
-        // Every secret is tried; the last error is reported.
-        let mut failed = None;
-        for (old, new) in owners {
-            if let Err(e) = crate::secrets::copy(old, new) {
-                failed = Some(e);
-            }
-        }
-        match failed {
-            Some(e) => Err(io::Error::other(format!("{e:#}"))),
-            None => Ok(()),
-        }
+        try_all(owners, |(old, new)| crate::secrets::copy(old, new)).map_err(io::Error::other)
     }
 
     /// Deletes a profile file and the secrets of its connections and
@@ -453,16 +468,7 @@ impl Workspace {
     pub fn delete_profile(&mut self, name: &str) -> io::Result<()> {
         let owners = store::exclusive_secret_owners(&self.dir, name, &self.profile);
         store::delete_profile(&self.dir, name, &self.profile_name)?;
-        let mut failed = None;
-        for id in owners {
-            if let Err(e) = crate::secrets::delete_all(id) {
-                failed = Some(e);
-            }
-        }
-        match failed {
-            Some(e) => Err(io::Error::other(format!("{e:#}"))),
-            None => Ok(()),
-        }
+        try_all(owners, crate::secrets::delete_all).map_err(io::Error::other)
     }
 
     /// Profile `name` as an export starts from: the active one from memory
@@ -488,13 +494,8 @@ impl Workspace {
     ) -> io::Result<Option<String>> {
         self.refuse_active_name(name)?;
         store::create_profile_with(&self.dir, name, profile)?;
-        let mut failed = None;
-        for s in secrets {
-            if let Err(e) = crate::secrets::put(s.owner, s.kind, &s.value) {
-                failed = Some(format!("{e:#}"));
-            }
-        }
-        Ok(failed)
+        let stored = try_all(secrets, |s| crate::secrets::put(s.owner, s.kind, &s.value));
+        Ok(stored.err())
     }
 
     fn save_profile(&self) -> io::Result<()> {
@@ -546,10 +547,7 @@ impl Workspace {
     /// If the current profile cannot be saved, nothing switches.
     pub fn switch_profile(&mut self, name: &str) -> io::Result<()> {
         if !store::validate_profile_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t!("app.invalid_profile_name").to_string(),
-            ));
+            return Err(invalid_name_error());
         }
         if name == self.profile_name {
             return Ok(());
@@ -568,10 +566,7 @@ impl Workspace {
     /// Creates an empty profile and switches to it.
     pub fn create_profile(&mut self, name: &str) -> io::Result<()> {
         if !store::validate_profile_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t!("app.invalid_profile_name").to_string(),
-            ));
+            return Err(invalid_name_error());
         }
         // Save the current profile first: if that fails, no orphan file is
         // left behind and nothing switches.
@@ -588,7 +583,7 @@ impl Workspace {
     /// copied. Memory is always current, every edit saves from it.
     pub fn moved_to(&mut self, dir: PathBuf) -> io::Result<()> {
         self.dir = dir;
-        if self.config_writable() && self.dir.join("config.toml").exists() {
+        if self.config_writable() && self.config_path().exists() {
             self.save_config()?;
         }
         if self.profile_writable() && store::profile_path(&self.dir, &self.profile_name).exists() {
@@ -601,7 +596,7 @@ impl Workspace {
     /// that is not ours (reinstall, second PC on a synced folder): the target
     /// has one and the current folder has none. Checked before the move.
     pub fn target_has_foreign_config(&self, dir: &Path) -> bool {
-        dir.join("config.toml").exists() && !self.dir.join("config.toml").exists()
+        dir.join("config.toml").exists() && !self.config_path().exists()
     }
 
     /// Saves what the welcome page collected. The config folder is always
@@ -647,8 +642,9 @@ impl Workspace {
     /// Reads config and profile again (the "Retry" button of a read-only
     /// banner). Settings that are already applied (language, keys) stay.
     pub fn reload(&mut self) {
-        let loaded = store::load::<Config>(&self.dir.join("config.toml"));
-        self.config_issue = Issue::of(&loaded, &self.dir.join("config.toml"));
+        let path = self.config_path();
+        let loaded = store::load::<Config>(&path);
+        self.config_issue = Issue::of(&loaded, &path);
         self.config = loaded.into_value();
         let name = self.config.active_profile.clone();
         self.load_profile(&name);
@@ -774,6 +770,12 @@ pub(super) fn open_sessions(tabs: &Entity<TabsView>, cx: &App) -> usize {
                 .is_ok_and(|r| r.read(cx).is_open())
         })
         .count()
+}
+
+/// The terminal in the focused pane of `tabs`, if it shows one.
+fn focused_terminal_of(tabs: &Entity<TabsView>, cx: &App) -> Option<Entity<TerminalView>> {
+    let view = tabs.read(cx).focused_view()?.clone();
+    view.downcast::<TerminalView>().ok()
 }
 
 /// Pane title, color and icon of a connection.
@@ -973,6 +975,16 @@ fn needs_plain_warning(
 /// so typing a name does not look up every partial name.
 const FONT_SETTLE: Duration = Duration::from_millis(150);
 
+const BLUR_SETTLE: Duration = Duration::from_millis(120);
+
+const BACKGROUND_FADE: Duration = Duration::from_millis(250);
+
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+const TOAST_MARGIN: f32 = 16.;
+
+const FILE_PANEL_RESIZE_STEPS: usize = 3;
+
 /// Loads the installed `family` in the variants the terminal grid draws
 /// (regular, bold, italic, bold italic) into GPUI's font cache, so the next
 /// paint finds them. Never call it with a family that is not installed: GPUI
@@ -1000,6 +1012,20 @@ struct Background {
     /// Fade-in animation id: changes only when a picture appears, not when
     /// a new blur replaces the one on screen.
     fade: u64,
+}
+
+/// Fallback when no window entity is left at quit: settings from disk.
+/// Must be registered after [`RiftApp::finish_on_quit`], which takes the
+/// update first.
+fn install_update_on_quit(config: PathBuf, cx: &App) {
+    cx.on_app_quit(move |_| {
+        let config = config.clone();
+        async move {
+            let p = update::prefs(&config);
+            update::run_pending(p.check && p.auto_install);
+        }
+    })
+    .detach();
 }
 
 impl RiftApp {
@@ -1044,8 +1070,10 @@ impl RiftApp {
         let status_bar = cx.new(|cx| WidgetArea::new(widgets.clone(), WidgetPlace::StatusBar, cx));
         let quick = cx.new(|cx| QuickConnectView::new(workspace.clone(), window, cx));
         sidebar.update(cx, |s, cx| s.set_quick(quick.clone().into(), cx));
+        sync_macro_keys(&workspace, cx);
         let subs = vec![
             cx.subscribe_in(&quick, window, Self::on_quick),
+            cx.subscribe_in(&tabs, window, Self::on_tabs),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.observe(&workspace, |_, ws, cx| {
                 sync_macro_keys(&ws, cx);
@@ -1060,18 +1088,66 @@ impl RiftApp {
             ),
             // The widgets follow the terminal of the active tab's focused pane.
             cx.observe(&tabs, |this, tabs, cx| {
-                let term = tabs
-                    .read(cx)
-                    .focused_view()
-                    .and_then(|v| v.clone().downcast::<TerminalView>().ok());
+                let term = focused_terminal_of(&tabs, cx);
                 this.widgets
                     .update(cx, |hub, cx| hub.set_terminal(term, cx));
             }),
         ];
-        sync_macro_keys(&workspace, cx);
-        let mut subs = subs;
-        subs.push(cx.subscribe_in(&tabs, window, Self::on_tabs));
         super::tab_window::register(window, cx.weak_entity(), &tabs, cx);
+        Self::finish_on_quit(cx);
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |app, cx| app.should_close(window, cx))
+                .unwrap_or(true)
+        });
+        if first_window {
+            install_update_on_quit(workspace.read(cx).config_path(), cx);
+            Self::check_for_update(window, cx);
+        }
+        // ponytail: only the first window owns the single-instance pipe.
+        let link_task = if first_window {
+            Self::listen_for_links(window, cx)
+        } else {
+            Task::ready(())
+        };
+        let settings = workspace.read(cx).config.settings.clone();
+        let mut app = Self {
+            workspace,
+            sidebar,
+            tabs,
+            widgets,
+            status_bar,
+            settings: None,
+            _settings_sub: None,
+            tools: None,
+            welcome: None,
+            update_toasted: None,
+            painted: Rc::new(Cell::new(false)),
+            background: Background::default(),
+            term_font: settings.font_family.clone(),
+            _term_font_task: None,
+            plain_ftp_confirmed: HashSet::new(),
+            quick,
+            pending_link: None,
+            link_handler: settings.ssh_link_handler,
+            _link_task: link_task,
+            _subs: subs,
+        };
+        crate::hello::start(&settings, window, cx);
+        app.sync_background(&settings, true, window, cx);
+        app.init_local_shells(cx);
+        if first_run {
+            app.open_welcome(true, window, cx);
+        }
+        #[cfg(feature = "audit-tour")]
+        if first_window {
+            tour::maybe_start(window, cx);
+        }
+        app
+    }
+
+    /// Work that has to happen when Rift quits.
+    fn finish_on_quit(cx: &mut Context<Self>) {
         // A settings change right before quitting may still be queued.
         cx.on_app_quit(|app, cx| {
             let ws = app.workspace.read(cx);
@@ -1088,68 +1164,6 @@ impl RiftApp {
             }
         })
         .detach();
-        let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |app, cx| app.should_close(window, cx))
-                .unwrap_or(true)
-        });
-        if first_window {
-            // Fallback when no window entity is left at quit: settings from
-            // disk. Runs after the handler above, which takes the update first.
-            let config = workspace.read(cx).dir.join("config.toml");
-            let app: &App = cx;
-            app.on_app_quit(move |_| {
-                let config = config.clone();
-                async move {
-                    let p = update::prefs(&config);
-                    update::run_pending(p.check && p.auto_install);
-                }
-            })
-            .detach();
-            Self::check_for_update(window, cx);
-        }
-        // ponytail: only the first window owns the single-instance pipe.
-        let link_task = if first_window {
-            Self::listen_for_links(window, cx)
-        } else {
-            Task::ready(())
-        };
-        let link_handler = workspace.read(cx).config.settings.ssh_link_handler;
-        let mut app = Self {
-            workspace,
-            sidebar,
-            tabs,
-            widgets,
-            status_bar,
-            settings: None,
-            _settings_sub: None,
-            tools: None,
-            welcome: None,
-            update_toasted: None,
-            painted: Rc::new(Cell::new(false)),
-            background: Background::default(),
-            term_font: String::new(),
-            _term_font_task: None,
-            plain_ftp_confirmed: HashSet::new(),
-            quick,
-            pending_link: None,
-            link_handler,
-            _link_task: link_task,
-            _subs: subs,
-        };
-        app.term_font = app.workspace.read(cx).config.settings.font_family.clone();
-        let settings = app.workspace.read(cx).config.settings.clone();
-        crate::hello::start(&settings, window, cx);
-        app.sync_background(&settings, true, window, cx);
-        app.init_local_shells(cx);
-        if first_run {
-            app.open_welcome(true, window, cx);
-        }
-        #[cfg(feature = "audit-tour")]
-        if first_window {
-            tour::maybe_start(window, cx);
-        }
-        app
     }
 
     /// The tab bar of this window.
@@ -1577,15 +1591,18 @@ impl RiftApp {
 
     fn apply_terminal_settings(&self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.terminal_settings(s);
-        let terminals: Vec<Entity<TerminalView>> = self
-            .tabs
+        for t in self.terminal_views(cx) {
+            t.update(cx, |t, cx| t.apply_settings(&s, window, cx));
+        }
+    }
+
+    /// The terminals in all panes of this window.
+    fn terminal_views(&self, cx: &App) -> Vec<Entity<TerminalView>> {
+        self.tabs
             .read(cx)
             .views()
             .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
-            .collect();
-        for t in terminals {
-            t.update(cx, |t, cx| t.apply_settings(&s, window, cx));
-        }
+            .collect()
     }
 
     /// A new terminal font family reaches the terminals only once it is known
@@ -1661,9 +1678,7 @@ impl RiftApp {
         cx.spawn_in(window, async move |this, cx| {
             if !startup {
                 // Debounce: slider steps from the keyboard come quickly.
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
+                cx.background_executor().timer(BLUR_SETTLE).await;
                 let current = this
                     .read_with(cx, |app, _| app.background.generation == generation)
                     .unwrap_or(false);
@@ -1725,7 +1740,7 @@ impl RiftApp {
                 .child(div().absolute().inset_0().bg(veil))
                 .with_animation(
                     ("background-fade", self.background.fade),
-                    Animation::new(Duration::from_millis(250)),
+                    Animation::new(BACKGROUND_FADE),
                     |d, t| d.opacity(t),
                 ),
         )
@@ -1775,26 +1790,7 @@ impl RiftApp {
             WelcomeOutcome::Finished(f) => {
                 let mut f = *f;
                 match f.config_dir.take() {
-                    // Copying the files can be slow (network folder): off the
-                    // UI thread, like Settings > Storage > Move.
-                    Some(dir) => {
-                        let foreign = self.workspace.read(cx).target_has_foreign_config(&dir);
-                        cx.spawn_in(window, async move |this, cx| {
-                            let moved = cx
-                                .background_executor()
-                                .spawn({
-                                    let dir = dir.clone();
-                                    async move { platform::set_config_dir(&dir) }
-                                })
-                                .await
-                                .map(|()| dir);
-                            this.update_in(cx, |app, window, cx| {
-                                app.apply_welcome(f, Some(moved), foreign, window, cx)
-                            })
-                            .ok();
-                        })
-                        .detach();
-                    }
+                    Some(dir) => self.move_then_apply_welcome(f, dir, window, cx),
                     None => self.apply_welcome(f, None, false, window, cx),
                 }
             }
@@ -1802,6 +1798,34 @@ impl RiftApp {
         let focus = self.sidebar.read(cx).list_focus().clone();
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Moves the config folder to `dir` first, then saves the choices there.
+    /// Copying the files can be slow (network folder): off the UI thread,
+    /// like Settings > Storage > Move.
+    fn move_then_apply_welcome(
+        &mut self,
+        f: Finished,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let foreign = self.workspace.read(cx).target_has_foreign_config(&dir);
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = cx
+                .background_executor()
+                .spawn({
+                    let dir = dir.clone();
+                    async move { platform::set_config_dir(&dir) }
+                })
+                .await
+                .map(|()| dir);
+            this.update_in(cx, |app, window, cx| {
+                app.apply_welcome(f, Some(moved), foreign, window, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Saves what the welcome page collected: into the new config folder if
@@ -1856,12 +1880,8 @@ impl RiftApp {
     /// quit; otherwise a toast offers the one-click install.
     fn check_for_update(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(5))
-                .await;
-            let Ok(config) =
-                this.update(cx, |app, cx| app.workspace.read(cx).dir.join("config.toml"))
-            else {
+            cx.background_executor().timer(UPDATE_CHECK_DELAY).await;
+            let Ok(config) = this.update(cx, |app, cx| app.workspace.read(cx).config_path()) else {
                 return;
             };
             let outcome = cx
@@ -1877,7 +1897,7 @@ impl RiftApp {
     }
 
     /// Background half of [`Self::check_for_update`] (network and disk).
-    async fn find_update(config: &std::path::Path) -> UpdateFound {
+    async fn find_update(config: &Path) -> UpdateFound {
         let prefs = update::prefs(config);
         if !prefs.check {
             return UpdateFound::Nothing;
@@ -1991,10 +2011,10 @@ impl RiftApp {
     /// the tab and title bar; at the bottom they slide out of the window.
     fn place_notifications(&self, cx: &mut Context<Self>) {
         let n = &cx.theme().notification;
-        if n.placement != gpui::Anchor::BottomRight || n.margins.bottom != px(16.) {
+        if n.placement != gpui::Anchor::BottomRight || n.margins.bottom != px(TOAST_MARGIN) {
             let n = &mut gpui_component::Theme::global_mut(cx).notification;
             n.placement = gpui::Anchor::BottomRight;
-            n.margins.bottom = px(16.);
+            n.margins.bottom = px(TOAST_MARGIN);
         }
     }
 
@@ -2066,21 +2086,7 @@ impl RiftApp {
                     ok_label: t!("transfer.plain_dialog_ok").to_string(),
                 },
                 move |skip, window, cx| {
-                    let saved = this.update(cx, |app, cx| {
-                        app.plain_ftp_confirmed.insert(id);
-                        if !skip {
-                            return Ok(());
-                        }
-                        app.workspace.update(cx, |ws, cx| {
-                            let r = ws.edit_profile(|p| {
-                                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
-                                    c.skip_plain_warning = true;
-                                }
-                            });
-                            cx.notify();
-                            r
-                        })
-                    });
+                    let saved = this.update(cx, |app, cx| app.accept_plain_ftp(id, skip, cx));
                     if let Ok(Err(e)) = saved {
                         window.push_notification(e.to_string(), cx);
                     }
@@ -2091,6 +2097,25 @@ impl RiftApp {
             return;
         }
         self.open_ftp_pane(conn.id, place, window, cx);
+    }
+
+    /// The user accepted the cleartext warning of connection `id`: not asked
+    /// again in this run, and never again if `skip` is set (saved on the
+    /// connection).
+    fn accept_plain_ftp(&mut self, id: Uuid, skip: bool, cx: &mut Context<Self>) -> io::Result<()> {
+        self.plain_ftp_confirmed.insert(id);
+        if !skip {
+            return Ok(());
+        }
+        self.workspace.update(cx, |ws, cx| {
+            let r = ws.edit_profile(|p| {
+                if let Some(c) = p.connections.iter_mut().find(|c| c.id == id) {
+                    c.skip_plain_warning = true;
+                }
+            });
+            cx.notify();
+            r
+        })
     }
 
     /// The file panel of an FTP connection at `place`.
@@ -2120,14 +2145,9 @@ impl RiftApp {
         };
         if let Ok(panel) = focused.clone().downcast::<FilePanelView>() {
             // An FTP tab is the panel itself; only side panels toggle.
-            if panel.read(cx).terminal_id().is_none() {
-                return;
+            if panel.read(cx).terminal_id().is_some() {
+                self.close_view(&focused, cx);
             }
-            self.tabs.update(cx, |tabs, cx| {
-                if tabs.activate_view(&focused, cx) {
-                    tabs.close_focused_pane(cx);
-                }
-            });
             return;
         }
         let Ok(term) = focused.downcast::<TerminalView>() else {
@@ -2137,21 +2157,35 @@ impl RiftApp {
             let panel = v.clone().downcast::<FilePanelView>().ok()?;
             (panel.read(cx).terminal_id() == Some(term.entity_id())).then(|| v.clone())
         });
-        if let Some(panel) = open {
-            self.tabs.update(cx, |tabs, cx| {
-                if tabs.activate_view(&panel, cx) {
-                    tabs.close_focused_pane(cx);
-                }
-            });
-            return;
+        match open {
+            Some(panel) => self.close_view(&panel, cx),
+            None => self.open_side_panel(&term, window, cx),
         }
+    }
+
+    /// Closes the pane that shows `view`.
+    fn close_view(&mut self, view: &AnyView, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |tabs, cx| {
+            if tabs.activate_view(view, cx) {
+                tabs.close_focused_pane(cx);
+            }
+        });
+    }
+
+    /// Opens the file panel of `term` in a split to its right.
+    fn open_side_panel(
+        &mut self,
+        term: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The panel shows the connection's name and color with a folder.
         let meta = match term.read(cx).target() {
             Some(t) => conn_meta(&t.conn, PaneKind::Files).look(t.conn.color, None),
             None => PaneMeta::new(t!("files.toggle").to_string(), PaneKind::Files),
         };
         let workspace = self.workspace.clone();
-        let panel = cx.new(|cx| FilePanelView::for_terminal(&term, workspace, window, cx));
+        let panel = cx.new(|cx| FilePanelView::for_terminal(term, workspace, window, cx));
         let focus = panel.read(cx).focus_handle().clone();
         let content = PaneContent {
             meta,
@@ -2161,17 +2195,15 @@ impl RiftApp {
         self.tabs.update(cx, |tabs, cx| {
             tabs.open(content, Place::Split(Axis::Horizontal), cx);
             // Terminal 65 %, panel 35 %.
-            for _ in 0..3 {
+            for _ in 0..FILE_PANEL_RESIZE_STEPS {
                 tabs.resize(Direction::Right, cx);
             }
         });
     }
 
     /// Target of the terminal in the focused pane, if any.
-    fn focused_target(&self, cx: &gpui::App) -> Option<Target> {
-        let view = self.tabs.read(cx).focused_view()?.clone();
-        let term = view.downcast::<TerminalView>().ok()?;
-        term.read(cx).target().cloned()
+    fn focused_target(&self, cx: &App) -> Option<Target> {
+        self.focused_terminal(cx)?.read(cx).target().cloned()
     }
 
     /// New tab: the connection selected in the sidebar, otherwise the
@@ -2215,16 +2247,13 @@ impl RiftApp {
 
     /// The terminal in the focused pane, if any.
     fn focused_terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
-        let view = self.tabs.read(cx).focused_view()?.clone();
-        view.downcast::<TerminalView>().ok()
+        focused_terminal_of(&self.tabs, cx)
     }
 
     /// "Run macro...": the macros of the focused session (or the global
     /// ones without a terminal) in a list with search.
     fn run_macro_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conn = self
-            .focused_terminal(cx)
-            .and_then(|t| t.read(cx).target().map(|t| t.conn.id));
+        let conn = self.focused_target(cx).map(|t| t.conn.id);
         let p = &self.workspace.read(cx).profile;
         let items: Vec<RunItem> = macros::for_connection(p, conn)
             .into_iter()
@@ -2277,13 +2306,8 @@ impl RiftApp {
             deliver(vec![t], mac, refocus, window, cx);
             return;
         }
-        let sessions: Vec<Entity<TerminalView>> = self
-            .tabs
-            .read(cx)
-            .views()
-            .filter_map(|v| v.clone().downcast::<TerminalView>().ok())
-            .filter(|t| t.read(cx).is_connected())
-            .collect();
+        let mut sessions = self.terminal_views(cx);
+        sessions.retain(|t| t.read(cx).is_connected());
         if sessions.is_empty() {
             window.push_notification(t!("macros.no_session").to_string(), cx);
             return;
@@ -2420,72 +2444,16 @@ impl RiftApp {
                         .children(issues.into_iter().map(|(m, _)| div().child(m))),
                 )
                 .child(if any_read_only {
-                    Button::new("banner-retry")
-                        .small()
-                        .label(t!("app.banner.retry").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.workspace.update(cx, |ws, cx| {
-                                ws.reload();
-                                cx.notify();
-                            });
-                        }))
+                    Self::banner_retry(cx)
                 } else {
-                    Button::new("banner-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip(t!("app.banner.dismiss").to_string())
-                        .accessibility_label(t!("app.banner.dismiss").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.workspace.update(cx, |ws, cx| {
-                                ws.dismiss_moved();
-                                cx.notify();
-                            });
-                        }))
+                    Self::banner_dismiss(cx)
                 }),
         )
     }
-}
 
-/// Logs the time from process start to the first painted frame.
-fn log_first_frame() {
-    let age = crate::platform::process_age().unwrap_or(Duration::ZERO);
-    eprintln!("first frame after {} ms", age.as_millis());
-}
-
-impl Render for RiftApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(url) = self.pending_link.take() {
-            cx.defer_in(window, move |this, window, cx| {
-                this.handle_link(&url, window, cx)
-            });
-        }
-        let probe = first_frame_probe(self.painted.clone());
-        if let Some(welcome) = self.welcome.clone() {
-            // No window shortcuts while the welcome page is up.
-            return div()
-                .relative()
-                .v_flex()
-                .size_full()
-                .child(super::menu::layer(window, cx))
-                .children(self.render_background(cx))
-                .child(self.render_title_bar(cx))
-                .child(div().flex_1().min_h_0().child(welcome))
-                .child(probe)
-                .into_any_element();
-        }
-        let tabs = self.tabs.clone();
-        self.place_notifications(cx);
-        // No background on the root so the Mica material (or the background
-        // picture, drawn first) shows through.
-        div()
-            .relative()
-            .v_flex()
-            .size_full()
-            .child(super::menu::layer(window, cx))
-            .children(self.render_background(cx))
-            .key_context("Rift")
-            .on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
+    /// Window-wide commands that the app itself handles.
+    fn window_actions(root: Div, cx: &mut Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &cmd::NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
                 cx.listener(|this, _: &cmd::DuplicateTab, window, cx| {
                     this.duplicate_tab(window, cx)
@@ -2554,68 +2522,77 @@ impl Render for RiftApp {
             .on_action(
                 cx.listener(|_, _: &cmd::ToggleFullscreen, window, _| window.toggle_fullscreen()),
             )
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::CloseTab| {
-                t.close_active_tab(cx)
+    }
+
+    /// Reads the files again, for problems the user fixes outside Rift.
+    fn banner_retry(cx: &mut Context<Self>) -> Button {
+        Button::new("banner-retry")
+            .small()
+            .label(t!("app.banner.retry").to_string())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.workspace.update(cx, |ws, cx| {
+                    ws.reload();
+                    cx.notify();
+                });
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::ClosePane| {
-                t.close_focused_pane(cx)
+    }
+
+    fn banner_dismiss(cx: &mut Context<Self>) -> Button {
+        Button::new("banner-dismiss")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .tooltip(t!("app.banner.dismiss").to_string())
+            .accessibility_label(t!("app.banner.dismiss").to_string())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.workspace.update(cx, |ws, cx| {
+                    ws.dismiss_moved();
+                    cx.notify();
+                });
             }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::NextTab| t.cycle(1, cx)))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::PrevTab| t.cycle(-1, cx)))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab1| {
-                t.activate(0, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab2| {
-                t.activate(1, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab3| {
-                t.activate(2, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab4| {
-                t.activate(3, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab5| {
-                t.activate(4, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab6| {
-                t.activate(5, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab7| {
-                t.activate(6, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab8| {
-                t.activate(7, cx)
-            }))
-            .on_action(tab_action(&tabs, |t, cx, _: &cmd::GotoTab9| {
-                t.activate(8, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusLeft| {
-                t.focus_dir(Direction::Left, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusRight| {
-                t.focus_dir(Direction::Right, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusUp| {
-                t.focus_dir(Direction::Up, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::FocusDown| {
-                t.focus_dir(Direction::Down, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneLeft| {
-                t.resize(Direction::Left, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneRight| {
-                t.resize(Direction::Right, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneUp| {
-                t.resize(Direction::Up, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::ResizePaneDown| {
-                t.resize(Direction::Down, cx)
-            }))
-            .on_action(pane_action(&tabs, |t, cx, _: &cmd::TogglePaneZoom| {
-                t.toggle_zoom(cx)
-            }))
+    }
+}
+
+/// Logs the time from process start to the first painted frame.
+fn log_first_frame() {
+    let age = crate::platform::process_age().unwrap_or(Duration::ZERO);
+    eprintln!("first frame after {} ms", age.as_millis());
+}
+
+impl Render for RiftApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(url) = self.pending_link.take() {
+            cx.defer_in(window, move |this, window, cx| {
+                this.handle_link(&url, window, cx)
+            });
+        }
+        let probe = first_frame_probe(self.painted.clone());
+        if let Some(welcome) = self.welcome.clone() {
+            // No window shortcuts while the welcome page is up.
+            return div()
+                .relative()
+                .v_flex()
+                .size_full()
+                .child(super::menu::layer(window, cx))
+                .children(self.render_background(cx))
+                .child(self.render_title_bar(cx))
+                .child(div().flex_1().min_h_0().child(welcome))
+                .child(probe)
+                .into_any_element();
+        }
+        self.place_notifications(cx);
+        // No background on the root so the Mica material (or the background
+        // picture, drawn first) shows through.
+        div()
+            .relative()
+            .v_flex()
+            .size_full()
+            .child(super::menu::layer(window, cx))
+            .children(self.render_background(cx))
+            .key_context("Rift")
+            .map(|root| Self::window_actions(root, cx))
+            .map(|root| tab_actions(root, &self.tabs))
+            .map(|root| pane_actions(root, &self.tabs))
             .child(self.render_title_bar(cx))
             .children(self.render_banners(cx))
             .child(
@@ -2760,6 +2737,76 @@ fn deliver(
         return;
     }
     macros_ui::ask_inputs(window, cx, title, labels, run);
+}
+
+/// Commands for whole tabs: close, cycle, go to tab 1 to 9.
+fn tab_actions(root: Div, tabs: &Entity<TabsView>) -> Div {
+    root.on_action(tab_action(tabs, |t, cx, _: &cmd::CloseTab| {
+        t.close_active_tab(cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::ClosePane| {
+        t.close_focused_pane(cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::NextTab| t.cycle(1, cx)))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::PrevTab| t.cycle(-1, cx)))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab1| {
+        t.activate(0, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab2| {
+        t.activate(1, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab3| {
+        t.activate(2, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab4| {
+        t.activate(3, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab5| {
+        t.activate(4, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab6| {
+        t.activate(5, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab7| {
+        t.activate(6, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab8| {
+        t.activate(7, cx)
+    }))
+    .on_action(tab_action(tabs, |t, cx, _: &cmd::GotoTab9| {
+        t.activate(8, cx)
+    }))
+}
+
+/// Commands for the panes of the active tab: focus, resize, maximize.
+fn pane_actions(root: Div, tabs: &Entity<TabsView>) -> Div {
+    root.on_action(pane_action(tabs, |t, cx, _: &cmd::FocusLeft| {
+        t.focus_dir(Direction::Left, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusRight| {
+        t.focus_dir(Direction::Right, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusUp| {
+        t.focus_dir(Direction::Up, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::FocusDown| {
+        t.focus_dir(Direction::Down, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneLeft| {
+        t.resize(Direction::Left, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneRight| {
+        t.resize(Direction::Right, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneUp| {
+        t.resize(Direction::Up, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::ResizePaneDown| {
+        t.resize(Direction::Down, cx)
+    }))
+    .on_action(pane_action(tabs, |t, cx, _: &cmd::TogglePaneZoom| {
+        t.toggle_zoom(cx)
+    }))
 }
 
 /// Action listener that forwards to the tabs view.
