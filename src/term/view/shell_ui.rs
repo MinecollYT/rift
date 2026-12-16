@@ -17,7 +17,7 @@ use gpui_component::notification::{Notification, NotificationType};
 use gpui_component::{ActiveTheme as _, StyledExt as _, WindowExt as _};
 use rust_i18n::t;
 
-use super::TerminalView;
+use super::{PAD_Y, TerminalView};
 use crate::model::{Settings, ShellIntegration};
 use crate::shell_integration::READY;
 use crate::term::blocks::{Finished, Phase, Span};
@@ -29,11 +29,17 @@ use crate::term::setup::Setup;
 /// How often a running setup is moved on (see `crate::term::setup`). Short,
 /// because held input waits for it.
 const POLL: Duration = Duration::from_millis(50);
+/// Longest command in a notification's title, in characters.
+const TITLE_COMMAND: usize = 60;
+/// Longest command in the sticky header. The header cuts it to its width, this
+/// only keeps a huge one from being laid out.
+const STICKY_COMMAND: usize = 200;
 
 /// Shell integration state of one terminal view.
 pub(super) struct ShellUi {
     /// Effective mode of this tab (connection choice over the global one).
     pub(super) mode: ShellIntegration,
+    /// A command that ran at least this long is worth a notification; 0: never.
     pub(super) notify_secs: u32,
     /// Command text also in Windows notifications.
     pub(super) command_in_system: bool,
@@ -96,12 +102,29 @@ fn fmt_duration_in(d: Duration, comma: bool) -> String {
     }
 }
 
-/// The text a gutter tooltip / badge shows for a block.
+/// The exit code in words; not every shell reports one.
+fn exit_text(exit: Option<i32>) -> String {
+    match exit {
+        Some(code) => t!("shell.exit", code = code).to_string(),
+        None => t!("shell.exit_unknown").to_string(),
+    }
+}
+
+/// Color of a block: green or red when it ended with a known exit code, `muted`
+/// otherwise.
+fn status_color(s: &Span, muted: Hsla, theme: &gpui_component::Theme) -> Hsla {
+    match (s.phase, s.exit) {
+        (Phase::Running, _) | (_, None) => muted,
+        (_, Some(0)) => theme.success,
+        (_, Some(_)) => theme.danger,
+    }
+}
+
+/// State and duration of a block, for the badge and the sticky header.
 fn status_text(s: &Span) -> String {
-    let status = match (s.phase, s.exit) {
-        (Phase::Running, _) => t!("shell.running").to_string(),
-        (_, Some(code)) => t!("shell.exit", code = code).to_string(),
-        _ => t!("shell.exit_unknown").to_string(),
+    let status = match s.phase {
+        Phase::Running => t!("shell.running").to_string(),
+        _ => exit_text(s.exit),
     };
     match s.duration {
         Some(d) => format!("{status} \u{b7} {}", fmt_duration(d)),
@@ -124,7 +147,7 @@ fn short(command: &str, max: usize) -> String {
 /// The command for a notification title: shortened, and left out of a
 /// Windows notification unless `show_in_system`.
 fn title_command(command: &str, system: bool, show_in_system: bool) -> Option<String> {
-    (!system || show_in_system).then(|| short(command, 60))
+    (!system || show_in_system).then(|| short(command, TITLE_COMMAND))
 }
 
 /// A gutter bar: view rows `from..=to` in `color`.
@@ -162,20 +185,15 @@ impl TerminalView {
             }
         };
         let theme = cx.theme();
+        let muted = theme.muted_foreground.opacity(0.6);
         let bottom = top + rows as i32 - 1;
         let bars = spans
             .iter()
             .filter(|s| s.phase != Phase::Prompt && s.end >= top && s.top <= bottom)
             .map(|s| {
-                let color = match (s.phase, s.exit) {
-                    (Phase::Running, _) => theme.muted_foreground.opacity(0.6),
-                    (_, Some(0)) => theme.success,
-                    (_, Some(_)) => theme.danger,
-                    _ => theme.muted_foreground.opacity(0.6),
-                };
                 let from = (s.top.max(top) - top).0 as usize;
                 let to = (s.end.min(bottom) - top).0 as usize;
-                (from, to, color)
+                (from, to, status_color(s, muted, theme))
             })
             .collect();
         self.shell.spans = spans;
@@ -185,19 +203,17 @@ impl TerminalView {
 
     /// Block whose rows hold grid line `line`.
     fn span_at(&self, line: Line) -> Option<&Span> {
-        self.shell
-            .spans
-            .iter()
-            .find(|s| s.phase != Phase::Prompt && s.top <= line && line <= s.end)
+        self.shell.spans.iter().find(|s| s.holds(line))
     }
 
-    /// Grid line under a window position.
+    /// Grid line under a window position, in the view as it was last drawn.
     fn line_at(&self, pos: gpui::Point<gpui::Pixels>) -> Option<Line> {
         let g = self.geometry.get()?;
         let (_, row, _) = g.cell_at(pos);
         Some(self.shell.view_top + row as i32)
     }
 
+    /// The mouse moved: the badge follows the block under it.
     pub(super) fn shell_hover(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let id = self
             .line_at(ev.position)
@@ -249,9 +265,7 @@ impl TerminalView {
             return Some(s.clone());
         }
         if let Some(line) = self.term.ui().selection_start()
-            && let Some(s) = spans
-                .iter()
-                .find(|s| s.phase != Phase::Prompt && s.top <= line && line <= s.end)
+            && let Some(s) = spans.iter().find(|s| s.holds(line))
         {
             return Some(s.clone());
         }
@@ -387,14 +401,9 @@ impl TerminalView {
         if active && self.focus.is_focused(window) {
             return;
         }
-        let ok = f.exit == Some(0);
-        let status = match f.exit {
-            Some(code) => t!("shell.exit", code = code).to_string(),
-            None => t!("shell.exit_unknown").to_string(),
-        };
         let message = t!(
             "shell.notify.body",
-            status = status,
+            status = exit_text(f.exit),
             duration = fmt_duration(d),
             host = self.title.clone()
         )
@@ -410,7 +419,7 @@ impl TerminalView {
             .id1::<Self>(format!("cmd-{}-{}", self.shell.session, f.id))
             .title(title)
             .message(message)
-            .with_type(if ok {
+            .with_type(if f.exit == Some(0) {
                 NotificationType::Success
             } else {
                 NotificationType::Warning
@@ -438,11 +447,7 @@ impl TerminalView {
         })?;
         let theme = cx.theme();
         let id = s.id;
-        let color = match (s.phase, s.exit) {
-            (Phase::Done, Some(0)) => theme.success,
-            (Phase::Done, Some(_)) => theme.danger,
-            _ => theme.muted_foreground,
-        };
+        let color = status_color(s, theme.muted_foreground, theme);
         // Exactly the view's top padding plus one grid row, so it hides
         // the first visible row completely and the next one is whole; opaque
         // so nothing of the hidden row shows through.
@@ -458,7 +463,7 @@ impl TerminalView {
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(6.) + line_h)
+                .h(px(PAD_Y) + line_h)
                 .pt(px(2.))
                 .h_flex()
                 .gap_2()
@@ -483,7 +488,7 @@ impl TerminalView {
                         .min_w_0()
                         .truncate()
                         .text_color(theme.foreground)
-                        .child(short(&s.command, 200)),
+                        .child(short(&s.command, STICKY_COMMAND)),
                 )
                 .child(
                     div()
@@ -513,8 +518,7 @@ impl TerminalView {
             return None;
         }
         let theme = cx.theme();
-        // The grid sits below the view's top padding (`py_1p5`).
-        let y = px(6.) + g.line_h * row as f32;
+        let y = px(PAD_Y) + g.line_h * row as f32;
         Some(
             div()
                 .absolute()
@@ -560,27 +564,31 @@ impl TerminalView {
                     Some(Ok(Ok(out))) => Some(out.lines().next().map(str::to_string)),
                     Some(Ok(Err(_)) | Err(TryRecvError::Closed)) => Some(None),
                 };
-                let running = this.update(cx, |v, cx| {
-                    if let Some(shell) = &answer {
-                        let mut out = v.shell.setup.login_shell(shell.as_deref());
-                        v.session.write(std::mem::take(&mut *out));
-                    }
-                    let hint = v.shell.setup.shows_hint(Instant::now());
-                    v.setup_tick();
-                    // Draw the hint, and remove it at the end.
-                    if hint || v.shell.setup.lost_input() {
-                        cx.notify();
-                    }
-                    v.shell.setup.active()
-                });
                 if answer.is_some() {
                     asked = None;
                 }
+                let running = this.update(cx, |v, cx| v.poll_setup(answer, cx));
                 if !matches!(running, Ok(true)) {
                     return;
                 }
             }
         }));
+    }
+
+    /// One poll of the running setup. `login_shell` is the server's answer when
+    /// it just came in (`Some(None)`: it has none). False once the setup is over.
+    fn poll_setup(&mut self, login_shell: Option<Option<String>>, cx: &mut Context<Self>) -> bool {
+        if let Some(shell) = login_shell {
+            let mut out = self.shell.setup.login_shell(shell.as_deref());
+            self.session.write(std::mem::take(&mut *out));
+        }
+        let hint = self.shell.setup.shows_hint(Instant::now());
+        self.setup_tick();
+        // Draw the hint, and remove it at the end.
+        if hint || self.shell.setup.lost_input() {
+            cx.notify();
+        }
+        self.shell.setup.active()
     }
 
     /// Moves the setup on and writes what it wants written.

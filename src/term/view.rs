@@ -5,6 +5,14 @@
 //! VT parser runs on the SSH runtime, off the UI thread: output is fed into
 //! the shared `TermCore` there and the view only gets a coalesced redraw
 //! request, so a flood of output never blocks the window.
+//!
+//! The way of a key press: [`TerminalView::key_down`] for keys without text,
+//! the platform's input handler for typed text. Both end in
+//! [`TerminalView::send`]. Each frame is drawn by [`TerminalView::grid`], with
+//! prompts and notices on top ([`TerminalView::render_overlay`]).
+//!
+//! Parts of the view in their own files: `shell_ui` (command blocks and shell
+//! integration), `correction` (corrected commands), `search_bar`.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -13,7 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::ui::menu::ContextMenuExt as _;
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, FontStyle, FontWeight,
@@ -45,15 +52,28 @@ use crate::ssh::known_hosts::HostKeyStatus;
 use crate::ssh::{
     ConnectError, ConnectOptions, Hop, SessionEvent, SessionHandle, runtime, session,
 };
+use crate::ui::icons::RiftIcon;
+use crate::ui::menu::{ContextMenuExt as _, Menu};
 use crate::ui::notice::{self, Tone};
 
 mod correction;
 mod search_bar;
 mod shell_ui;
 
+/// Limits for the setting and for zooming.
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 72.0;
+/// Space between the view's edge and the grid (`px_2`, `py_1p5`). What is drawn
+/// on top of the grid adds it to find a cell.
+const PAD_X: f32 = 8.;
+const PAD_Y: f32 = 6.;
+/// Narrowest card of a prompt or failure.
+const CARD_MIN_W: f32 = 320.;
+/// Thickness of the bar and underline cursors.
+const THIN_CURSOR: f32 = 2.;
+/// How long the cursor stays on, and then off.
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// How long the visual bell lights up the grid.
 const BELL_FLASH: Duration = Duration::from_millis(150);
 /// Size until the first layout measured the real one.
 const INITIAL_SIZE: (u16, u16) = (80, 24);
@@ -112,13 +132,19 @@ pub struct SaveQuickConnection {
 enum Msg {
     /// New output was parsed; draw again.
     Redraw,
+    /// Anything from the session that is not output.
     Event(SessionEvent),
 }
 
+/// Where the session is in its life.
 enum Phase {
+    /// Also while a prompt waits for an answer.
     Connecting,
     Connected,
-    Closed { reason: ConnectError },
+    /// Ended, by the user, the server or an error.
+    Closed {
+        reason: ConnectError,
+    },
 }
 
 impl Phase {
@@ -130,8 +156,6 @@ impl Phase {
     }
 }
 
-/// A question the session waits for. Dropping it (tab closed, session
-/// ended) drops the reply sender, which the session reads as "no".
 /// What a text prompt asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
@@ -140,15 +164,20 @@ enum Ask {
     Username,
 }
 
+/// A question the session waits for. Dropping it (tab closed, session
+/// ended) drops the reply sender, which the session reads as "no".
 enum Prompt {
+    /// Unknown host key: trust it?
     HostKey {
         fingerprint: String,
         reply: oneshot::Sender<bool>,
     },
+    /// A text to type. `None` as the reply means cancelled.
     Secret {
         ask: Ask,
         input: Entity<InputState>,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        /// Enter in `input` answers.
         _enter: Subscription,
         /// Why a key login fell back to the password.
         fallback: Option<ConnectError>,
@@ -191,6 +220,7 @@ struct Geometry {
     line_h: Pixels,
     cols: usize,
     rows: usize,
+    /// Column and row of the cursor, if it is in view.
     cursor: Option<(usize, usize)>,
 }
 
@@ -203,16 +233,28 @@ impl Geometry {
         let row = (y as usize).min(self.rows.saturating_sub(1));
         (col, row, x.fract() >= 0.5)
     }
+
+    /// Where `cells` cells from column `col` on are in `row`.
+    fn rect(&self, col: usize, row: usize, cells: usize) -> Bounds<Pixels> {
+        Bounds::new(
+            point(
+                self.origin.x + self.cell_w * col as f32,
+                self.origin.y + self.line_h * row as f32,
+            ),
+            size(self.cell_w * cells as f32, self.line_h),
+        )
+    }
 }
+
+/// Upper bound for `SharedTerm::pump` yielding to the UI thread.
+const PUMP_MAX_YIELDS: u32 = 1000;
 
 /// The terminal state shared by the UI thread and the output pump. The pump
 /// steps back while the UI thread waits, so a flood of output cannot starve
 /// rendering or input (std mutexes are not fair).
-/// Upper bound for `SharedTerm::pump` yielding to the UI thread.
-const PUMP_MAX_YIELDS: u32 = 1000;
-
 struct SharedTerm {
     core: Mutex<TermCore>,
+    /// The UI thread is waiting for `core`, see [`Self::pump`].
     ui_waiting: AtomicBool,
     /// `TermCore::app_cursor` as of the last parsed output, so a key press
     /// does not wait for the lock while output streams in.
@@ -228,6 +270,8 @@ impl SharedTerm {
         })
     }
 
+    /// Plain lock. After a panic elsewhere the screen is still worth showing, so
+    /// poisoning is ignored.
     fn get(&self) -> MutexGuard<'_, TermCore> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -257,6 +301,8 @@ impl SharedTerm {
     }
 }
 
+/// Whether a key press is typed text, which `key_down` leaves alone.
+///
 /// Typed text (also dead keys, AltGr and IME) arrives through the input
 /// handler; handling it in `key_down` as well would send it twice.
 /// `prefer_character_input` alone is not enough: GPUI replays a pending
@@ -269,8 +315,151 @@ fn is_text_input(ev: &KeyDownEvent) -> bool {
     key.key_char.is_some() && (ev.prefer_character_input || (!m.control && !m.alt && !m.platform))
 }
 
+/// A terminal color as GPUI wants it.
 fn hsla(c: Rgb) -> Hsla {
     gpui::rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
+}
+
+/// Width and height of one cell. `m` is as wide as any other character, since
+/// terminal fonts are monospaced.
+fn cell_size(
+    ts: &gpui::WindowTextSystem,
+    font: &Font,
+    font_size: Pixels,
+    line_height: f32,
+) -> (Pixels, Pixels) {
+    let width = ts
+        .advance(ts.resolve_font(font), font_size, 'm')
+        .map(|s| s.width)
+        .unwrap_or(font_size * 0.6);
+    // Whole pixels, so that no gap shows between the backgrounds of two rows.
+    (width, (font_size * line_height).round())
+}
+
+/// Search matches on screen, `true` for the current one. `size` is the grid's.
+fn search_marks(
+    term: &TermCore,
+    highlight: &mut search_bar::Highlight,
+    size: (u16, u16),
+) -> Vec<(search::Span, bool)> {
+    let (offset, rows, cols) = (
+        term.display_offset(),
+        usize::from(size.1),
+        usize::from(size.0),
+    );
+    let current = highlight.current.as_ref().map(|c| *c.start());
+    term.visible_matches(&mut highlight.regex)
+        .iter()
+        .flat_map(|m| {
+            let is_current = current == Some(*m.start());
+            spans(m, offset, rows, cols)
+                .into_iter()
+                .map(move |s| (s, is_current))
+        })
+        .collect()
+}
+
+/// How GPUI has to draw the text of `run`, in a variant of the font `base`.
+fn text_run(run: &super::snapshot::TextRun, base: &Font) -> gpui::TextRun {
+    let color = hsla(run.fg);
+    gpui::TextRun {
+        len: run.text.len(),
+        font: Font {
+            weight: if run.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            style: if run.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            ..base.clone()
+        },
+        color,
+        background_color: None,
+        underline: run.underline.then_some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(color),
+            wavy: false,
+        }),
+        strikethrough: run.strike.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(color),
+        }),
+    }
+}
+
+/// The text of a frame, ready to paint, with the place of each piece. Takes the
+/// text out of `snapshot`, which does not need it after.
+fn shape_text(
+    snapshot: &mut Snapshot,
+    ts: &gpui::WindowTextSystem,
+    base: &Font,
+    font_size: Pixels,
+    g: &Geometry,
+) -> Vec<(Point<Pixels>, gpui::ShapedLine)> {
+    let mut lines = Vec::new();
+    for (r, row) in snapshot.rows.iter_mut().enumerate() {
+        for run in &mut row.runs {
+            let style = text_run(run, base);
+            // The cell width as force_width keeps every glyph on the cell grid.
+            // Each run is shaped on its own (not merged per row): equal pieces
+            // of different rows then share one cached shape.
+            let shaped = ts.shape_line(
+                SharedString::from(std::mem::take(&mut run.text)),
+                font_size,
+                &[style],
+                Some(g.cell_w),
+            );
+            lines.push((g.rect(run.col, r, run.cells).origin, shaped));
+        }
+    }
+    lines
+}
+
+/// Follows a selection drag and its end in the whole window, since both may
+/// leave the terminal's bounds. Lasts for one frame, like all listeners set
+/// while painting.
+fn watch_selection(view: &gpui::WeakEntity<TerminalView>, window: &mut Window) {
+    let drag = view.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+        if phase == gpui::DispatchPhase::Bubble {
+            let _ = drag.update(cx, |v, cx| v.mouse_drag(ev, cx));
+        }
+    });
+    let up = view.clone();
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+        if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
+            let _ = up.update(cx, |v, cx| v.mouse_up(cx));
+        }
+    });
+}
+
+/// Paints the cursor over the cells `full`. Without the focus it is an outline,
+/// whatever its style.
+fn paint_cursor(
+    full: Bounds<Pixels>,
+    style: CursorStyle,
+    focused: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
+    if !focused {
+        window.paint_quad(gpui::outline(full, color, gpui::BorderStyle::Solid));
+        return;
+    }
+    let thin = px(THIN_CURSOR);
+    let part = match style {
+        CursorStyle::Block => return, // drawn inverted by the snapshot
+        CursorStyle::Bar => Bounds::new(full.origin, size(thin, full.size.height)),
+        CursorStyle::Underline => Bounds::new(
+            point(full.origin.x, full.origin.y + full.size.height - thin),
+            size(full.size.width, thin),
+        ),
+    };
+    window.paint_quad(fill(part, color));
 }
 
 /// Feeds session output into the terminal on the SSH runtime and forwards
@@ -353,6 +542,7 @@ fn wake_ui(was_dirty: bool, bell: bool, shell_events: bool) -> bool {
 /// The tab's running session log, shared with the output pump.
 type LogSlot = Arc<Mutex<Option<SessionLog>>>;
 
+/// The log in `slot`. Poisoning is ignored as in `SharedTerm::get`.
 fn lock_log(slot: &LogSlot) -> MutexGuard<'_, Option<SessionLog>> {
     slot.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -386,6 +576,7 @@ fn highlighter(settings: &Settings) -> Option<Rc<Highlighter>> {
 /// follow the active terminal's session).
 pub struct SessionChanged;
 
+/// The terminal of one tab: a session, its screen and everything drawn on it.
 pub struct TerminalView {
     term: Arc<SharedTerm>,
     session: SessionHandle,
@@ -417,14 +608,19 @@ pub struct TerminalView {
     save_offer_closed: bool,
     focus: FocusHandle,
     look: Look,
+    /// The setting's size, or another one while zoomed.
     font_size: f32,
+    /// Set by every frame, `None` before the first one.
     geometry: Rc<Cell<Option<Geometry>>>,
     /// Size last sent to the session.
     sent_size: Rc<Cell<(u16, u16)>>,
+    /// The left button is down after a click into the grid.
     selecting: bool,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: Pixels,
+    /// The cursor is in the visible half of its blinking.
     blink_on: bool,
+    /// The visual bell lights up the grid right now.
     bell_flash: bool,
     /// Runs only while the cursor blinks (see `sync_blink`), so an idle,
     /// unfocused or minimized window has no timer waking it.
@@ -434,6 +630,7 @@ pub struct TerminalView {
     /// Window the view is shown in; session events are handled there. A
     /// tab moved to another window changes it (see `move_to_window`).
     host: Rc<Cell<AnyWindowHandle>>,
+    /// Hands the pump's messages to the view (see `attach`).
     _pump: Task<()>,
     /// Stops the current pump (set on reconnect, under the terminal lock).
     pump_stop: Arc<AtomicBool>,
@@ -443,6 +640,7 @@ pub struct TerminalView {
     highlight: search_bar::SharedHighlight,
     /// Session log of this tab (`None`: not logging).
     log: LogSlot,
+    /// Settings for the next log.
     log_config: LogConfig,
     /// Waits for the writer's error report of the current log.
     log_watch: Option<Task<()>>,
@@ -588,6 +786,7 @@ impl TerminalView {
         self.local.as_ref()
     }
 
+    /// Focus of the terminal itself; its prompts and search bar have their own.
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
@@ -673,6 +872,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Calls `sync_blink` whenever the focus or the active window changes.
     fn blink_watch(
         focus: &FocusHandle,
         window: &mut Window,
@@ -697,22 +897,29 @@ impl TerminalView {
         // Its input belongs to the old window; the query is lost.
         self.search = None;
         *self.highlight.borrow_mut() = None;
-        if let Some(Prompt::Secret {
+        self.move_prompt(window, cx);
+    }
+
+    /// Gives an open text prompt a new input in `window`, with what was typed so
+    /// far. An input cannot change its window.
+    fn move_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Prompt::Secret {
             ask, input, _enter, ..
         }) = &mut self.prompt
-        {
-            let typed = input.read(cx).value().to_string();
-            let masked = *ask != Ask::Username;
-            let new = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).masked(masked);
-                state.set_value(typed, window, cx);
-                state
-            });
-            // Do not keep the typed secret in the old input's buffer.
-            input.update(cx, |state, cx| state.set_value("", window, cx));
-            *_enter = Self::on_prompt_enter(&new, window, cx);
-            *input = new;
-        }
+        else {
+            return;
+        };
+        let typed = input.read(cx).value().to_string();
+        let masked = *ask != Ask::Username;
+        let new = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).masked(masked);
+            state.set_value(typed, window, cx);
+            state
+        });
+        // Do not keep the typed secret in the old input's buffer.
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        *_enter = Self::on_prompt_enter(&new, window, cx);
+        *input = new;
     }
 
     /// Whether this tab writes a session log.
@@ -738,6 +945,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Enter in a text prompt answers it.
     fn on_prompt_enter(
         input: &Entity<InputState>,
         window: &mut Window,
@@ -842,6 +1050,7 @@ impl TerminalView {
         }
     }
 
+    /// Toggles the cursor forever. `sync_blink` drops it when blinking ends.
     fn blink_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -863,6 +1072,7 @@ impl TerminalView {
         })
     }
 
+    /// A message of the pump, in the window the view is in.
     fn on_msg(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             // `dirty` is cleared when the next frame takes its snapshot, so
@@ -882,6 +1092,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Moves the view along with its session: prompts, state changes, errors.
     fn on_event(&mut self, ev: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SessionEvent::HostKey {
@@ -938,6 +1149,8 @@ impl TerminalView {
         }
     }
 
+    /// Shows a text prompt. It takes the keys only if this terminal had them, so
+    /// a login in the background never steals them from another tab.
     fn ask_secret(
         &mut self,
         ask: Ask,
@@ -960,6 +1173,7 @@ impl TerminalView {
         self.details_open = false;
     }
 
+    /// Answers the text prompt: with the typed text, or (`ok` false) cancels.
     fn answer_secret(&mut self, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Prompt::Secret {
             ask, input, reply, ..
@@ -1019,6 +1233,7 @@ impl TerminalView {
         self.prompt.is_some()
     }
 
+    /// Answers the question about an unknown host key.
     fn answer_host_key(&mut self, trust: bool, cx: &mut Context<Self>) {
         if let Some(Prompt::HostKey { reply, .. }) = self.prompt.take() {
             let _ = reply.send(trust);
@@ -1026,6 +1241,8 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Starts a new session in place of the old one (local shell: Restart). The
+    /// screen and scrollback stay.
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.target.is_none() && self.local.is_none() {
             return;
@@ -1077,6 +1294,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The bell rang.
     fn ring(&mut self, cx: &mut Context<Self>) {
         match self.look.bell {
             Bell::None => {}
@@ -1095,6 +1313,7 @@ impl TerminalView {
         }
     }
 
+    /// Whether the session runs, so input has somewhere to go.
     fn connected(&self) -> bool {
         matches!(self.phase, Phase::Connected)
     }
@@ -1103,6 +1322,7 @@ impl TerminalView {
     /// while shell integration is being set up the input is held, and what is
     /// written past the hold could end up in the setup line. Replies of the
     /// terminal itself are no user input and go out directly.
+    ///
     /// It also hides the correction of the last command, which is only meant
     /// for an untouched prompt.
     fn write_input(&mut self, bytes: Vec<u8>) {
@@ -1129,6 +1349,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The selected text.
     fn selection(&self) -> Option<String> {
         self.term.ui().selection_text()
     }
@@ -1137,6 +1358,7 @@ impl TerminalView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    /// Copies the selection and drops it.
     fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selection() {
             self.copy_text(text, cx);
@@ -1145,6 +1367,7 @@ impl TerminalView {
         }
     }
 
+    /// Sends the clipboard's text, see `input::paste_bytes`.
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
@@ -1153,6 +1376,7 @@ impl TerminalView {
         self.send(keys::paste_bytes(&text, bracketed), cx);
     }
 
+    /// Font size of this tab only; `None` goes back to the setting.
     fn zoom(&mut self, size: Option<f32>, cx: &mut Context<Self>) {
         self.font_size = size
             .unwrap_or(self.look.font_size)
@@ -1165,6 +1389,9 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Keys that are no typed text (see `is_text_input`): Ctrl combinations,
+    /// arrows, Enter and so on. Rift's own shortcuts were handled before, as
+    /// actions.
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Keys typed into the search bar or a prompt bubble up to here.
         if !self.connected() || !self.focus.is_focused(window) {
@@ -1177,6 +1404,8 @@ impl TerminalView {
         }
         if m.control && !m.alt && !m.shift && !m.platform {
             match key.key.as_str() {
+                // Ctrl+C copies if the copy mode says so and something is
+                // selected, otherwise it goes to the shell below.
                 "c" => {
                     if let ClipboardAction::Copy(text) =
                         keys::ctrl_c(self.look.copy_mode, self.selection())
@@ -1222,14 +1451,11 @@ impl TerminalView {
         if !back && self.correction_tab(cx) {
             return;
         }
-        let bytes = if back {
-            b"\x1b[Z".to_vec()
-        } else {
-            vec![b'\t']
-        };
-        self.send(bytes, cx);
+        let bytes: &[u8] = if back { keys::BACK_TAB } else { b"\t" };
+        self.send(bytes.to_vec(), cx);
     }
 
+    /// Starts a selection: by cells, words (double click) or lines (triple).
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         if self.gutter_click(ev, cx) {
@@ -1249,6 +1475,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Extends the selection. Called for every mouse move in the window.
     fn mouse_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
             return;
@@ -1260,6 +1487,7 @@ impl TerminalView {
         }
     }
 
+    /// Ends the selection and copies it where the copy mode wants that.
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.selecting) {
             return;
@@ -1275,12 +1503,14 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Pastes in the copy modes without a context menu.
     fn right_click(&mut self, cx: &mut Context<Self>) {
         if keys::right_click(self.look.copy_mode, self.selection()) == ClipboardAction::Paste {
             self.paste(cx);
         }
     }
 
+    /// Scrolls by whole lines and keeps the rest (touchpads send small steps).
     fn scroll_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(g) = self.geometry.get() else {
             return;
@@ -1314,6 +1544,9 @@ impl TerminalView {
 
     /// The grid itself: measures cells, resizes the terminal and session,
     /// takes a snapshot, then paints backgrounds, text and cursor.
+    ///
+    /// Both closures run for every frame. The terminal lock is only held for the
+    /// snapshot, so shaping and painting never hold up the pump.
     fn grid(
         &self,
         focused: bool,
@@ -1340,6 +1573,7 @@ impl TerminalView {
         let font_size = px(self.font_size);
         let line_height = self.look.line_height;
         let style = self.look.cursor;
+        // Only a cursor with the focus blinks.
         let cursor_on = !focused || !self.look.cursor_blink || self.blink_on;
         let show_cursor = cursor_on && self.connected();
         let block = show_cursor && focused && style == CursorStyle::Block;
@@ -1355,43 +1589,22 @@ impl TerminalView {
                 let started = Instant::now();
                 let ts = window.text_system().clone();
                 let base = gpui::font(family);
-                let font_id = ts.resolve_font(&base);
-                let cell_w = ts
-                    .advance(font_id, font_size, 'm')
-                    .map(|s| s.width)
-                    .unwrap_or(font_size * 0.6);
-                let line_h = (font_size * line_height).round();
+                let (cell_w, line_h) = cell_size(&ts, &base, font_size, line_height);
                 let fit = |n: f32, min: u16| (n.floor().max(0.) as u16).max(min);
                 let size = (
                     fit(bounds.size.width / cell_w, 2),
                     fit(bounds.size.height / line_h, 1),
                 );
-                let (mut snapshot, marks): (Snapshot, Vec<(search::Span, bool)>) = {
+                let (mut snapshot, marks) = {
                     let mut t = term.ui();
+                    // From here on new output asks for another frame.
                     dirty.store(false, Ordering::Release);
                     if t.size() != size {
                         t.resize(size.0, size.1);
                     }
                     let marks = highlight
                         .as_ref()
-                        .and_then(|h| {
-                            let mut h = h.borrow_mut();
-                            let h = h.as_mut()?;
-                            let (offset, rows, cols) =
-                                (t.display_offset(), usize::from(size.1), usize::from(size.0));
-                            let current = h.current.as_ref().map(|c| *c.start());
-                            Some(
-                                t.visible_matches(&mut h.regex)
-                                    .iter()
-                                    .flat_map(|m| {
-                                        let cur = current == Some(*m.start());
-                                        spans(m, offset, rows, cols)
-                                            .into_iter()
-                                            .map(move |s| (s, cur))
-                                    })
-                                    .collect(),
-                            )
-                        })
+                        .and_then(|h| Some(search_marks(&t, h.borrow_mut().as_mut()?, size)))
                         .unwrap_or_default();
                     (t.snapshot_with(&pal, block, rules.as_deref()), marks)
                 };
@@ -1399,101 +1612,30 @@ impl TerminalView {
                     sent.set(size);
                     session.resize(size.0, size.1);
                 }
-                geometry.set(Some(Geometry {
+                let g = Geometry {
                     origin: bounds.origin,
                     cell_w,
                     line_h,
                     cols: usize::from(size.0),
                     rows: usize::from(size.1),
                     cursor: snapshot.cursor.map(|c| (c.col, c.row)),
-                }));
-
-                let mut lines = Vec::new();
-                for (r, row) in snapshot.rows.iter_mut().enumerate() {
-                    let y = bounds.origin.y + line_h * r as f32;
-                    for run in &mut row.runs {
-                        let color = hsla(run.fg);
-                        let font = Font {
-                            weight: if run.bold {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            },
-                            style: if run.italic {
-                                FontStyle::Italic
-                            } else {
-                                FontStyle::Normal
-                            },
-                            ..base.clone()
-                        };
-                        let text_run = gpui::TextRun {
-                            len: run.text.len(),
-                            font,
-                            color,
-                            background_color: None,
-                            underline: run.underline.then_some(UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(color),
-                                wavy: false,
-                            }),
-                            strikethrough: run.strike.then_some(StrikethroughStyle {
-                                thickness: px(1.),
-                                color: Some(color),
-                            }),
-                        };
-                        // force_width keeps every glyph on the cell grid. Each
-                        // run is shaped on its own (not merged per row): equal
-                        // pieces of different rows then share one cached shape.
-                        // The text is taken, the snapshot does not need it after.
-                        let shaped = ts.shape_line(
-                            SharedString::from(std::mem::take(&mut run.text)),
-                            font_size,
-                            &[text_run],
-                            Some(cell_w),
-                        );
-                        let x = bounds.origin.x + cell_w * run.col as f32;
-                        lines.push((point(x, y), shaped));
-                    }
-                }
-                (snapshot, marks, lines, cell_w, line_h, started)
+                };
+                geometry.set(Some(g));
+                let lines = shape_text(&mut snapshot, &ts, &base, font_size, &g);
+                (snapshot, marks, lines, g, started)
             },
-            move |bounds, (snapshot, marks, lines, cell_w, line_h, started), window, cx| {
+            move |bounds, (snapshot, marks, lines, g, started), window, cx| {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
-                // Selection drags and releases may leave the terminal's bounds.
-                let drag = weak.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                    if phase == gpui::DispatchPhase::Bubble {
-                        let _ = drag.update(cx, |v, cx| v.mouse_drag(ev, cx));
-                    }
-                });
-                let up = weak.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                    if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                        let _ = up.update(cx, |v, cx| v.mouse_up(cx));
-                    }
-                });
+                watch_selection(&weak, window);
 
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                    let origin = bounds.origin;
-                    let cell = |col: usize, row: usize, cells: usize, h: Pixels| {
-                        Bounds::new(
-                            point(
-                                origin.x + cell_w * col as f32,
-                                origin.y + line_h * row as f32,
-                            ),
-                            size(cell_w * cells as f32, h),
-                        )
-                    };
                     for (r, row) in snapshot.rows.iter().enumerate() {
                         for bg in &row.bgs {
-                            window.paint_quad(fill(
-                                cell(bg.col, r, bg.cells, line_h),
-                                hsla(bg.color),
-                            ));
+                            window.paint_quad(fill(g.rect(bg.col, r, bg.cells), hsla(bg.color)));
                         }
                     }
                     for (s, current) in &marks {
-                        let b = cell(s.col, s.row, s.cells, line_h);
+                        let b = g.rect(s.col, s.row, s.cells);
                         if *current {
                             window.paint_quad(fill(b, current_color));
                             window.paint_quad(gpui::outline(
@@ -1506,34 +1648,11 @@ impl TerminalView {
                         }
                     }
                     for (origin, line) in &lines {
-                        let _ = line.paint(*origin, line_h, TextAlign::Left, None, window, cx);
+                        let _ = line.paint(*origin, g.line_h, TextAlign::Left, None, window, cx);
                     }
                     if show_cursor && let Some(c) = snapshot.cursor {
-                        let cells = if c.wide { 2 } else { 1 };
-                        let full = cell(c.col, c.row, cells, line_h);
-                        let thin = px(2.);
-                        if !focused {
-                            window.paint_quad(gpui::outline(
-                                full,
-                                cursor_color,
-                                gpui::BorderStyle::Solid,
-                            ));
-                        } else {
-                            match style {
-                                CursorStyle::Block => {} // drawn inverted by the snapshot
-                                CursorStyle::Bar => window.paint_quad(fill(
-                                    Bounds::new(full.origin, size(thin, line_h)),
-                                    cursor_color,
-                                )),
-                                CursorStyle::Underline => window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(full.origin.x, full.origin.y + line_h - thin),
-                                        size(full.size.width, thin),
-                                    ),
-                                    cursor_color,
-                                )),
-                            }
-                        }
+                        let full = g.rect(c.col, c.row, if c.wide { 2 } else { 1 });
+                        paint_cursor(full, style, focused, cursor_color, window);
                     }
                     if flash {
                         window.paint_quad(fill(bounds, flash_color));
@@ -1541,8 +1660,8 @@ impl TerminalView {
                 });
                 // Command block marks in the left padding, visible rows only.
                 for (from, to, color) in &bars {
-                    let y = bounds.origin.y + line_h * *from as f32;
-                    let h = line_h * (to + 1 - from) as f32;
+                    let y = bounds.origin.y + g.line_h * *from as f32;
+                    let h = g.line_h * (to + 1 - from) as f32;
                     window.paint_quad(fill(
                         Bounds::new(point(bounds.origin.x - px(6.), y), size(px(3.), h)),
                         *color,
@@ -1561,7 +1680,6 @@ impl TerminalView {
     fn render_log_error(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let reason = self.log_error.clone()?;
         let theme = cx.theme();
-        let dismiss = t!("log.dismiss").to_string();
         Some(
             div()
                 .absolute()
@@ -1596,161 +1714,25 @@ impl TerminalView {
                                 .child(reason),
                         ),
                 )
-                .child(
-                    Button::new("log-error-dismiss")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip(dismiss.clone())
-                        .accessibility_label(dismiss)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.log_error = None;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        })),
-                )
+                .child(Self::dismiss_button(
+                    "log-error-dismiss",
+                    t!("log.dismiss").to_string(),
+                    |this| this.log_error = None,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }
 
+    /// What lies over the grid: a refused host key, a prompt, or a notice about
+    /// the state of the session. One at a time, the most important first.
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let theme = cx.theme();
-        let (popover, border, muted, danger) = (
-            theme.popover,
-            theme.border,
-            theme.muted_foreground,
-            theme.danger,
-        );
-        let centered = |child: gpui::AnyElement| {
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(child)
-                .into_any_element()
-        };
-        let mono = |text: String| {
-            div()
-                .font_family(self.look.font_family.clone())
-                .text_sm()
-                .child(text)
-        };
-
         if let Some((status, presented)) = &self.blocked {
-            let revoked = matches!(status, HostKeyStatus::Revoked { .. });
-            let (title, body) = if revoked {
-                (
-                    t!("terminal.host_key.revoked_title"),
-                    t!("terminal.host_key.revoked_body", host = self.title),
-                )
-            } else {
-                (
-                    t!("terminal.host_key.changed_title"),
-                    t!("terminal.host_key.changed_body", host = self.title),
-                )
-            };
-            let stored = match status {
-                HostKeyStatus::Mismatch { stored } => {
-                    Some(crate::ui::dialogs::stored_key_text(stored))
-                }
-                _ => None,
-            };
-            return Some(centered(
-                notice::card(None, cx)
-                    .border_color(danger)
-                    .child(
-                        div()
-                            .text_color(danger)
-                            .font_semibold()
-                            .child(title.to_string()),
-                    )
-                    .child(div().text_sm().child(body.to_string()))
-                    .when_some(stored, |d, (label, value)| {
-                        d.child(div().text_xs().text_color(muted).child(label))
-                            .child(mono(value))
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("terminal.host_key.presented").to_string()),
-                    )
-                    .child(mono(presented.clone()))
-                    .when_some(
-                        match &self.phase {
-                            Phase::Closed { reason } if !reason.details.is_empty() => Some(reason),
-                            _ => None,
-                        },
-                        |d, reason| {
-                            d.child(notice::details(
-                                "host-key",
-                                reason.details_text(),
-                                reason.report(),
-                                self.details_open,
-                                self.look.font_family.clone(),
-                                self.toggle_details(cx),
-                                cx,
-                            ))
-                        },
-                    )
-                    .child(
-                        div().h_flex().justify_end().child(
-                            Button::new("host-key-close")
-                                .label(t!("terminal.close").to_string())
-                                .on_click(|_: &ClickEvent, window, cx| {
-                                    window.dispatch_action(Box::new(cmd::ClosePane), cx)
-                                }),
-                        ),
-                    )
-                    .into_any_element(),
-            ));
+            return Some(self.render_host_key_blocked(status, presented, cx));
         }
-
         match (&self.prompt, &self.phase) {
             (Some(Prompt::HostKey { fingerprint, .. }), _) => {
-                Some(centered(
-                    notice::card(None, cx)
-                        .child(
-                            div()
-                                .font_semibold()
-                                .child(t!("terminal.host_key.unknown_title").to_string()),
-                        )
-                        .child(div().text_sm().child(
-                            t!("terminal.host_key.unknown_body", host = self.title).to_string(),
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(t!("terminal.host_key.fingerprint").to_string()),
-                        )
-                        .child(mono(fingerprint.clone()))
-                        .child(
-                            div()
-                                .h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("host-key-cancel")
-                                        .label(t!("terminal.cancel").to_string())
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.answer_host_key(false, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("host-key-trust")
-                                        .primary()
-                                        .label(t!("terminal.host_key.trust").to_string())
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.answer_host_key(true, cx)
-                                        })),
-                                ),
-                        )
-                        .into_any_element(),
-                ))
+                Some(self.render_host_key_prompt(fingerprint, cx))
             }
             (
                 Some(Prompt::Secret {
@@ -1760,218 +1742,385 @@ impl TerminalView {
                     ..
                 }),
                 _,
-            ) => {
-                let label = match ask {
-                    Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
-                    Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
-                    Ask::Password => {
-                        let user = match &self.hop_user {
-                            Some(u) => Some(u.as_str()).filter(|u| !u.is_empty()),
-                            None => self
-                                .target
-                                .as_ref()
-                                .map(|t| t.login.login.username.trim())
-                                .filter(|u| !u.is_empty())
-                                .or(self.asked_user.as_deref()),
-                        };
-                        let target = match user {
-                            Some(u) => format!("{u}@{}", self.title),
-                            None => self.title.clone(),
-                        };
-                        t!("terminal.password_prompt", target = target).to_string()
-                    }
-                };
-                Some(centered(
-                    notice::card(None, cx)
-                        .min_w(px(320.))
-                        .when_some(fallback.as_ref(), |d, why| {
-                            d.child(notice::notice(
-                                "fallback",
-                                why,
-                                Tone::Warning,
-                                self.details_open,
-                                self.look.font_family.clone(),
-                                self.toggle_details(cx),
-                                cx,
-                            ))
-                        })
-                        .child(notice::prompt_label(label))
-                        .child(Input::new(input))
-                        .child(
-                            notice::actions()
-                                .child(
-                                    Button::new("secret-cancel")
-                                        .label(t!("terminal.cancel").to_string())
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.answer_secret(false, window, cx)
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    Button::new("secret-ok")
-                                        .primary()
-                                        .label(t!("terminal.continue").to_string())
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.answer_secret(true, window, cx)
-                                            },
-                                        )),
-                                ),
-                        )
-                        .into_any_element(),
-                ))
+            ) => Some(self.render_secret_prompt(*ask, input, fallback.as_ref(), cx)),
+            (None, Phase::Connecting) => Some(self.render_connecting(cx)),
+            (None, Phase::Closed { reason }) => Some(self.render_closed(reason, cx)),
+            (None, Phase::Connected) if !self.forward_errors.is_empty() => {
+                Some(self.render_forward_errors(cx))
             }
-            (None, Phase::Connecting) => Some(centered(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(Spinner::new())
-                    .child(if self.local.is_some() {
-                        t!("local.starting", shell = self.title).to_string()
-                    } else {
-                        t!("terminal.connecting", host = self.title).to_string()
-                    })
-                    .into_any_element(),
-            )),
-            (None, Phase::Closed { reason }) => {
-                let tone = if reason.is_failure() {
-                    Tone::Danger
-                } else {
-                    Tone::Info
-                };
-                let edit = self
-                    .target
-                    .as_ref()
-                    .filter(|t| reason.can_edit() && !t.quick)
-                    .map(|t| t.conn.id);
-                let notice = notice::notice(
-                    "closed",
-                    reason,
-                    tone,
-                    self.details_open,
-                    self.look.font_family.clone(),
-                    self.toggle_details(cx),
-                    cx,
-                );
-                let failure = reason.is_failure();
-                // Buttons in a dialog card have the dialogs' size; a bar
-                // keeps them small.
-                let size = if failure {
-                    gpui_component::Size::Medium
-                } else {
-                    gpui_component::Size::Small
-                };
-                // A failure (login cancelled or refused, connect error, lost
-                // connection) is a centered dialog like the prompts; a normal
-                // end stays a bar so the output below remains readable.
-                let frame = if failure {
-                    notice::card(Some(Tone::Danger), cx)
-                        .min_w(px(320.))
-                        .child(notice.w_full())
-                } else {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h_flex()
-                        .items_start()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .bg(popover)
-                        .border_b_1()
-                        .border_color(border)
-                        .child(notice.flex_1())
-                };
-                let el = frame
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .flex_none()
-                            .when(failure, |d| d.justify_end())
-                            .when(failure, |d| {
-                                d.child(
-                                    crate::ui::notice::close_button("closed-close").with_size(size),
-                                )
-                            })
-                            .when_some(edit, |d, id| {
-                                d.child(
-                                    crate::ui::notice::edit_button("edit-connection", id)
-                                        .with_size(size),
-                                )
-                            })
-                            .when(self.target.is_some() || self.local.is_some(), |d| {
-                                let label = if self.local.is_some() {
-                                    t!("local.restart")
-                                } else {
-                                    t!("terminal.reconnect")
-                                };
-                                d.child(
-                                    Button::new("reconnect")
-                                        .primary()
-                                        .with_size(size)
-                                        .label(label.to_string())
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.reconnect(window, cx)
-                                            },
-                                        )),
-                                )
-                            }),
-                    )
-                    .into_any_element();
-                Some(if failure { centered(el) } else { el })
-            }
-            (None, Phase::Connected) if !self.forward_errors.is_empty() => Some(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h_flex()
-                    .items_start()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .bg(popover)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().v_flex().gap_2().flex_1().min_w_0().children(
-                        self.forward_errors.iter().enumerate().map(|(i, e)| {
-                            notice::notice(
-                                &format!("forward-{i}"),
-                                e,
-                                Tone::Warning,
-                                self.details_open,
-                                self.look.font_family.clone(),
-                                self.toggle_details(cx),
-                                cx,
-                            )
-                        }),
-                    ))
-                    .child(
-                        Button::new("forward-dismiss")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .tooltip(t!("forward.dismiss").to_string())
-                            .accessibility_label(t!("forward.dismiss").to_string())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.forward_errors.clear();
-                                this.details_open = false;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            ),
-            (None, Phase::Connected) => self.render_save_offer(popover, border, muted, cx),
+            (None, Phase::Connected) => self.render_save_offer(cx),
         }
+    }
+
+    /// `child` in the middle of the terminal.
+    fn centered(child: impl IntoElement) -> gpui::AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(child)
+            .into_any_element()
+    }
+
+    /// A bar over the first rows of the terminal, which keeps the output below
+    /// readable.
+    fn top_bar(cx: &Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h_flex()
+            .gap_3()
+            .px_3()
+            .bg(theme.popover)
+            .border_b_1()
+            .border_color(theme.border)
+    }
+
+    /// The x at the end of a bar: runs `f` and gives the keys back to the
+    /// terminal. `label` is its tooltip and its name for screen readers.
+    fn dismiss_button(
+        id: &'static str,
+        label: String,
+        f: impl Fn(&mut Self) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .ghost()
+            .icon(IconName::Close)
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                f(this);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
+    }
+
+    /// A key or fingerprint, in the terminal's font so it can be compared
+    /// character by character.
+    fn mono(&self, text: String) -> gpui::Div {
+        div()
+            .font_family(self.look.font_family.clone())
+            .text_sm()
+            .child(text)
+    }
+
+    /// `err` with its expandable details.
+    fn error_notice(
+        &self,
+        id: &str,
+        err: &ConnectError,
+        tone: Tone,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        notice::notice(
+            id,
+            err,
+            tone,
+            self.details_open,
+            self.look.font_family.clone(),
+            self.toggle_details(cx),
+            cx,
+        )
+    }
+
+    /// The host key is revoked or not the stored one. There is no button to go
+    /// on anyway: the connection stays blocked.
+    fn render_host_key_blocked(
+        &self,
+        status: &HostKeyStatus,
+        presented: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let (title, body) = if matches!(status, HostKeyStatus::Revoked { .. }) {
+            (
+                t!("terminal.host_key.revoked_title"),
+                t!("terminal.host_key.revoked_body", host = self.title),
+            )
+        } else {
+            (
+                t!("terminal.host_key.changed_title"),
+                t!("terminal.host_key.changed_body", host = self.title),
+            )
+        };
+        let stored = match status {
+            HostKeyStatus::Mismatch { stored } => Some(crate::ui::dialogs::stored_key_text(stored)),
+            _ => None,
+        };
+        let reason = match &self.phase {
+            Phase::Closed { reason } if !reason.details.is_empty() => Some(reason),
+            _ => None,
+        };
+        Self::centered(
+            notice::card(None, cx)
+                .border_color(danger)
+                .child(
+                    div()
+                        .text_color(danger)
+                        .font_semibold()
+                        .child(title.to_string()),
+                )
+                .child(div().text_sm().child(body.to_string()))
+                .when_some(stored, |d, (label, value)| {
+                    d.child(div().text_xs().text_color(muted).child(label))
+                        .child(self.mono(value))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("terminal.host_key.presented").to_string()),
+                )
+                .child(self.mono(presented.to_string()))
+                .when_some(reason, |d, reason| {
+                    d.child(notice::details(
+                        "host-key",
+                        reason.details_text(),
+                        reason.report(),
+                        self.details_open,
+                        self.look.font_family.clone(),
+                        self.toggle_details(cx),
+                        cx,
+                    ))
+                })
+                .child(
+                    div()
+                        .h_flex()
+                        .justify_end()
+                        .child(notice::close_button("host-key-close")),
+                ),
+        )
+    }
+
+    /// Asks whether to trust a host that has no stored key yet.
+    fn render_host_key_prompt(
+        &self,
+        fingerprint: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        Self::centered(
+            notice::card(None, cx)
+                .child(
+                    div()
+                        .font_semibold()
+                        .child(t!("terminal.host_key.unknown_title").to_string()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(t!("terminal.host_key.unknown_body", host = self.title).to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("terminal.host_key.fingerprint").to_string()),
+                )
+                .child(self.mono(fingerprint.to_string()))
+                .child(
+                    div()
+                        .h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("host-key-cancel")
+                                .label(t!("terminal.cancel").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.answer_host_key(false, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("host-key-trust")
+                                .primary()
+                                .label(t!("terminal.host_key.trust").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.answer_host_key(true, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    /// `user@host:port` the password is asked for, or without the user if it is
+    /// not known. During a jump host's login that host and its user.
+    fn login_name(&self) -> String {
+        let user = match &self.hop_user {
+            Some(u) => Some(u.as_str()).filter(|u| !u.is_empty()),
+            None => self
+                .target
+                .as_ref()
+                .map(|t| t.login.login.username.trim())
+                .filter(|u| !u.is_empty())
+                .or(self.asked_user.as_deref()),
+        };
+        match user {
+            Some(u) => format!("{u}@{}", self.title),
+            None => self.title.clone(),
+        }
+    }
+
+    /// Asks for a password, passphrase or user name. `fallback` is why a key
+    /// login did not work.
+    fn render_secret_prompt(
+        &self,
+        ask: Ask,
+        input: &Entity<InputState>,
+        fallback: Option<&ConnectError>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let label = match ask {
+            Ask::Passphrase => t!("terminal.passphrase_prompt").to_string(),
+            Ask::Username => t!("terminal.username_prompt", host = self.title).to_string(),
+            Ask::Password => t!("terminal.password_prompt", target = self.login_name()).to_string(),
+        };
+        Self::centered(
+            notice::card(None, cx)
+                .min_w(px(CARD_MIN_W))
+                .when_some(fallback, |d, why| {
+                    d.child(self.error_notice("fallback", why, Tone::Warning, cx))
+                })
+                .child(notice::prompt_label(label))
+                .child(Input::new(input))
+                .child(
+                    notice::actions()
+                        .child(
+                            Button::new("secret-cancel")
+                                .label(t!("terminal.cancel").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.answer_secret(false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("secret-ok")
+                                .primary()
+                                .label(t!("terminal.continue").to_string())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.answer_secret(true, window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    /// "Connecting to ..." with a spinner.
+    fn render_connecting(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let text = if self.local.is_some() {
+            t!("local.starting", shell = self.title).to_string()
+        } else {
+            t!("terminal.connecting", host = self.title).to_string()
+        };
+        Self::centered(
+            div()
+                .h_flex()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(Spinner::new())
+                .child(text),
+        )
+    }
+
+    /// The session ended. A failure (login cancelled or refused, connect error,
+    /// lost connection) is a centered dialog like the prompts; a normal end stays
+    /// a bar so the output below remains readable.
+    fn render_closed(&self, reason: &ConnectError, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let failure = reason.is_failure();
+        let tone = if failure { Tone::Danger } else { Tone::Info };
+        let notice = self.error_notice("closed", reason, tone, cx);
+        let buttons = self.closed_buttons(reason, cx);
+        if failure {
+            Self::centered(
+                notice::card(Some(Tone::Danger), cx)
+                    .min_w(px(CARD_MIN_W))
+                    .child(notice.w_full())
+                    .child(buttons),
+            )
+        } else {
+            Self::top_bar(cx)
+                .items_start()
+                .py_2()
+                .child(notice.flex_1())
+                .child(buttons)
+                .into_any_element()
+        }
+    }
+
+    /// Close, Edit and Reconnect (local shell: Restart), as far as they apply.
+    fn closed_buttons(&self, reason: &ConnectError, cx: &mut Context<Self>) -> gpui::Div {
+        let failure = reason.is_failure();
+        // Buttons in a dialog card have the dialogs' size; a bar keeps them small.
+        let size = if failure {
+            gpui_component::Size::Medium
+        } else {
+            gpui_component::Size::Small
+        };
+        // A quick connect target is not saved, so there is nothing to edit.
+        let edit = self
+            .target
+            .as_ref()
+            .filter(|t| reason.can_edit() && !t.quick)
+            .map(|t| t.conn.id);
+        div()
+            .h_flex()
+            .gap_2()
+            .flex_none()
+            .when(failure, |d| {
+                d.justify_end()
+                    .child(notice::close_button("closed-close").with_size(size))
+            })
+            .when_some(edit, |d, id| {
+                d.child(notice::edit_button("edit-connection", id).with_size(size))
+            })
+            .when(self.target.is_some() || self.local.is_some(), |d| {
+                let label = if self.local.is_some() {
+                    t!("local.restart")
+                } else {
+                    t!("terminal.reconnect")
+                };
+                d.child(
+                    Button::new("reconnect")
+                        .primary()
+                        .with_size(size)
+                        .label(label.to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.reconnect(window, cx)
+                        })),
+                )
+            })
+    }
+
+    /// Port forwards that could not start. The session itself works.
+    fn render_forward_errors(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let errors: Vec<_> = self
+            .forward_errors
+            .iter()
+            .enumerate()
+            .map(|(i, e)| self.error_notice(&format!("forward-{i}"), e, Tone::Warning, cx))
+            .collect();
+        Self::top_bar(cx)
+            .items_start()
+            .py_2()
+            .child(div().v_flex().gap_2().flex_1().min_w_0().children(errors))
+            .child(Self::dismiss_button(
+                "forward-dismiss",
+                t!("forward.dismiss").to_string(),
+                |this| {
+                    this.forward_errors.clear();
+                    this.details_open = false;
+                },
+                cx,
+            ))
+            .into_any_element()
     }
 
     /// The connection a quick connect session would be saved as: its
@@ -1990,38 +2139,22 @@ impl TerminalView {
     }
 
     /// "Not saved" bar of a connected quick connect session.
-    fn render_save_offer(
-        &self,
-        popover: Hsla,
-        border: Hsla,
-        muted: Hsla,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    fn render_save_offer(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.save_offer_closed {
             return None;
         }
         let conn = self.quick_conn()?;
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h_flex()
+            Self::top_bar(cx)
                 .items_center()
-                .gap_3()
-                .px_3()
                 .py_1p5()
-                .bg(popover)
-                .border_b_1()
-                .border_color(border)
                 .text_sm()
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(muted)
+                        .text_color(cx.theme().muted_foreground)
                         .child(t!("quick.not_saved").to_string()),
                 )
                 .child(
@@ -2038,22 +2171,108 @@ impl TerminalView {
                             )
                         })),
                 )
-                .child(
-                    Button::new("quick-save-dismiss")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip(t!("quick.dismiss").to_string())
-                        .accessibility_label(t!("quick.dismiss").to_string())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.save_offer_closed = true;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        })),
-                )
+                .child(Self::dismiss_button(
+                    "quick-save-dismiss",
+                    t!("quick.dismiss").to_string(),
+                    |this| this.save_offer_closed = true,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }
+
+    /// Adds the commands a terminal understands (their keys are in `keymap`).
+    fn with_actions(
+        el: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        el.on_action(
+            cx.listener(|this, _: &cmd::TerminalTab, window, cx| this.tab_key(false, window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &cmd::TerminalBackTab, window, cx| {
+                this.tab_key(true, window, cx)
+            }),
+        )
+        // In the search bar or a prompt, Copy and Paste go to its field.
+        .on_action(cx.listener(|this, _: &cmd::Copy, window, cx| {
+            if this.focus.is_focused(window) {
+                this.copy(cx)
+            } else {
+                window.dispatch_action(Box::new(gpui_component::input::Copy), cx)
+            }
+        }))
+        .on_action(cx.listener(|this, _: &cmd::Paste, window, cx| {
+            if this.focus.is_focused(window) {
+                this.paste(cx)
+            } else {
+                window.dispatch_action(Box::new(gpui_component::input::Paste), cx)
+            }
+        }))
+        .on_action(
+            cx.listener(|this, _: &cmd::ZoomIn, _, cx| this.zoom(Some(this.font_size + 1.0), cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &cmd::ZoomOut, _, cx| this.zoom(Some(this.font_size - 1.0), cx)),
+        )
+        .on_action(cx.listener(|this, _: &cmd::ZoomReset, _, cx| this.zoom(None, cx)))
+        .on_action(cx.listener(|this, _: &cmd::ScrollUpPage, _, cx| this.scroll_page(true, cx)))
+        .on_action(cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)))
+        .on_action(cx.listener(|this, _: &cmd::Find, window, cx| this.open_search(window, cx)))
+        .on_action(cx.listener(|this, _: &cmd::PrevCommand, _, cx| this.jump_command(true, cx)))
+        .on_action(cx.listener(|this, _: &cmd::NextCommand, _, cx| this.jump_command(false, cx)))
+        .on_action(cx.listener(|this, _: &cmd::CopyCommandOutput, _, cx| this.copy_block(true, cx)))
+        .on_action(cx.listener(|this, _: &cmd::CopyCommand, _, cx| this.copy_block(false, cx)))
+        .on_action(
+            cx.listener(|this, _: &cmd::CommandHistory, window, cx| this.open_history(window, cx)),
+        )
+    }
+}
+
+/// Context menu of the terminal. `integrated`: the shell marks its commands, so
+/// there are commands to copy and a history.
+fn terminal_menu(menu: Menu, integrated: bool) -> Menu {
+    let menu = if integrated {
+        menu.action(
+            t!("action.copy_command_output").to_string(),
+            IconName::Copy,
+            Box::new(cmd::CopyCommandOutput),
+        )
+        .action(
+            t!("action.copy_command").to_string(),
+            IconName::Copy,
+            Box::new(cmd::CopyCommand),
+        )
+        .action(
+            t!("action.command_history").to_string(),
+            RiftIcon::ScrollText,
+            Box::new(cmd::CommandHistory),
+        )
+        .separator()
+    } else {
+        menu
+    };
+    menu.action(
+        t!("terminal.copy").to_string(),
+        IconName::Copy,
+        Box::new(cmd::Copy),
+    )
+    .action(
+        t!("terminal.paste").to_string(),
+        RiftIcon::ClipboardPaste,
+        Box::new(cmd::Paste),
+    )
+    .action(
+        t!("terminal.find").to_string(),
+        IconName::Search,
+        Box::new(cmd::Find),
+    )
+    .separator()
+    .action(
+        t!("macros.run").to_string(),
+        RiftIcon::Zap,
+        Box::new(cmd::RunMacro),
+    )
 }
 
 impl Drop for TerminalView {
@@ -2088,8 +2307,7 @@ impl Render for TerminalView {
         let search = self.render_search_bar(cx);
         let overlay = self.render_overlay(cx);
         let log_error = self.render_log_error(cx);
-        let base = div()
-            .id("terminal")
+        let base = Self::with_actions(div().id("terminal"), cx)
             .key_context("Terminal")
             .track_focus(&self.focus)
             .relative()
@@ -2099,54 +2317,6 @@ impl Render for TerminalView {
             .py_1p5()
             .cursor_text()
             .on_key_down(cx.listener(Self::key_down))
-            .on_action(
-                cx.listener(|this, _: &cmd::TerminalTab, window, cx| {
-                    this.tab_key(false, window, cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &cmd::TerminalBackTab, window, cx| {
-                this.tab_key(true, window, cx)
-            }))
-            // In the search bar or a prompt, Copy and Paste go to its field.
-            .on_action(cx.listener(|this, _: &cmd::Copy, window, cx| {
-                if this.focus.is_focused(window) {
-                    this.copy(cx)
-                } else {
-                    window.dispatch_action(Box::new(gpui_component::input::Copy), cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &cmd::Paste, window, cx| {
-                if this.focus.is_focused(window) {
-                    this.paste(cx)
-                } else {
-                    window.dispatch_action(Box::new(gpui_component::input::Paste), cx)
-                }
-            }))
-            .on_action(
-                cx.listener(|this, _: &cmd::ZoomIn, _, cx| {
-                    this.zoom(Some(this.font_size + 1.0), cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &cmd::ZoomOut, _, cx| {
-                this.zoom(Some(this.font_size - 1.0), cx)
-            }))
-            .on_action(cx.listener(|this, _: &cmd::ZoomReset, _, cx| this.zoom(None, cx)))
-            .on_action(cx.listener(|this, _: &cmd::ScrollUpPage, _, cx| this.scroll_page(true, cx)))
-            .on_action(
-                cx.listener(|this, _: &cmd::ScrollDownPage, _, cx| this.scroll_page(false, cx)),
-            )
-            .on_action(cx.listener(|this, _: &cmd::Find, window, cx| this.open_search(window, cx)))
-            .on_action(cx.listener(|this, _: &cmd::PrevCommand, _, cx| this.jump_command(true, cx)))
-            .on_action(
-                cx.listener(|this, _: &cmd::NextCommand, _, cx| this.jump_command(false, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &cmd::CopyCommandOutput, _, cx| this.copy_block(true, cx)),
-            )
-            .on_action(cx.listener(|this, _: &cmd::CopyCommand, _, cx| this.copy_block(false, cx)))
-            .on_action(cx.listener(|this, _: &cmd::CommandHistory, window, cx| {
-                this.open_history(window, cx)
-            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -2168,48 +2338,7 @@ impl Render for TerminalView {
         if self.look.copy_mode == CopyMode::WindowsTerminal {
             let focus = self.focus.clone();
             base.context_menu(move |menu, _, _| {
-                let menu = menu.action_context(focus.clone());
-                let menu = if integrated {
-                    menu.action(
-                        t!("action.copy_command_output").to_string(),
-                        gpui_component::IconName::Copy,
-                        Box::new(cmd::CopyCommandOutput),
-                    )
-                    .action(
-                        t!("action.copy_command").to_string(),
-                        gpui_component::IconName::Copy,
-                        Box::new(cmd::CopyCommand),
-                    )
-                    .action(
-                        t!("action.command_history").to_string(),
-                        crate::ui::icons::RiftIcon::ScrollText,
-                        Box::new(cmd::CommandHistory),
-                    )
-                    .separator()
-                } else {
-                    menu
-                };
-                menu.action(
-                    t!("terminal.copy").to_string(),
-                    gpui_component::IconName::Copy,
-                    Box::new(cmd::Copy),
-                )
-                .action(
-                    t!("terminal.paste").to_string(),
-                    crate::ui::icons::RiftIcon::ClipboardPaste,
-                    Box::new(cmd::Paste),
-                )
-                .action(
-                    t!("terminal.find").to_string(),
-                    gpui_component::IconName::Search,
-                    Box::new(cmd::Find),
-                )
-                .separator()
-                .action(
-                    t!("macros.run").to_string(),
-                    crate::ui::icons::RiftIcon::Zap,
-                    Box::new(cmd::RunMacro),
-                )
+                terminal_menu(menu.action_context(focus.clone()), integrated)
             })
             .into_any_element()
         } else {
@@ -2219,7 +2348,9 @@ impl Render for TerminalView {
 }
 
 /// Typed text from the platform (including IME commits and dead keys).
-/// Rift does not show IME composition inline; the IME window shows it.
+/// Rift does not show IME composition inline; the IME window shows it. So there
+/// is no marked text, and the terminal has no text the platform could read or
+/// edit: most of these answer "none".
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
@@ -2276,13 +2407,7 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<Bounds<Pixels>> {
         let g = self.geometry.get()?;
         let (col, row) = g.cursor?;
-        Some(Bounds::new(
-            point(
-                g.origin.x + g.cell_w * col as f32,
-                g.origin.y + g.line_h * row as f32,
-            ),
-            size(g.cell_w, g.line_h),
-        ))
+        Some(g.rect(col, row, 1))
     }
 
     fn character_index_for_point(

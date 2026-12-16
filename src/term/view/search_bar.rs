@@ -26,7 +26,7 @@ use gpui_component::{
 };
 use rust_i18n::t;
 
-use super::TerminalView;
+use super::{SharedTerm, TerminalView};
 use crate::term::search::{
     MAX_MATCHES, Match, Query, RegexSearch, Scan, enter_older, first_index, nearest_index,
     step_index,
@@ -38,6 +38,8 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 const STEP_TIME: Duration = Duration::from_millis(30);
 /// Shortest wait before matches are scanned again after output.
 const RESCAN_MIN: Duration = Duration::from_millis(500);
+/// The wait is also this many times as long as the last scan took.
+const RESCAN_REST: u32 = 4;
 /// Longest selection taken over as the query when the bar opens.
 const MAX_PREFILL: usize = 200;
 
@@ -47,16 +49,25 @@ pub(super) struct Highlight {
     pub current: Option<Match>,
 }
 
+/// Shared with the grid's paint closures; `None` while nothing is searched.
 pub(super) type SharedHighlight = Rc<RefCell<Option<Highlight>>>;
 
+/// What the bar says about the search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    /// No query.
     Empty,
+    /// The query is no valid regular expression.
     Invalid,
     Scanning,
-    Done { capped: bool },
+    /// `capped`: stopped at [`MAX_MATCHES`], there may be more.
+    Done {
+        capped: bool,
+    },
 }
 
+/// State of the search bar. It stays when the bar closes, so the query and the
+/// options are there the next time.
 pub(super) struct SearchBar {
     open: bool,
     input: Entity<InputState>,
@@ -64,6 +75,7 @@ pub(super) struct SearchBar {
     regex: bool,
     /// Matches, newest first.
     matches: Vec<Match>,
+    /// Index in `matches` of the one the arrows step from.
     current: Option<usize>,
     status: Status,
     /// `TermCore::generation` the matches were found at.
@@ -100,6 +112,7 @@ impl SearchBar {
         }
     }
 
+    /// What is in the bar now.
     fn query(&self, cx: &gpui::App) -> Query {
         Query {
             text: self.input.read(cx).value().to_string(),
@@ -124,10 +137,22 @@ impl SearchBar {
     }
 }
 
+/// The two options of the bar.
 #[derive(Debug, Clone, Copy)]
 enum Toggle {
     Case,
     Regex,
+}
+
+/// Scans for [`STEP_TIME`] or until `limit` matches are found, which are the most
+/// it returns.
+fn scan_step(mut scan: Scan, term: &SharedTerm, limit: usize) -> (Scan, Vec<Match>) {
+    let until = Instant::now() + STEP_TIME;
+    let mut found = Vec::new();
+    // One chunk per lock: the pump gets in between.
+    while !scan.step(&term.pump(), &mut found) && found.len() < limit && Instant::now() < until {}
+    found.truncate(limit);
+    (scan, found)
 }
 
 impl TerminalView {
@@ -171,6 +196,7 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Whether the bar is shown.
     pub(super) fn search_open(&self) -> bool {
         self.search.as_ref().is_some_and(|s| s.open)
     }
@@ -201,6 +227,7 @@ impl TerminalView {
             return;
         }
         let term = self.term.clone();
+        // Dropping the task (`s.task`) ends it at its next await.
         let task = cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
@@ -237,21 +264,9 @@ impl TerminalView {
             loop {
                 let term = term.clone();
                 let limit = MAX_MATCHES - count;
-                let (back, mut found) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let until = Instant::now() + STEP_TIME;
-                        let mut found = Vec::new();
-                        // One chunk per lock: the pump gets in between.
-                        while !scan.step(&term.pump(), &mut found)
-                            && found.len() < limit
-                            && Instant::now() < until
-                        {}
-                        (scan, found)
-                    })
-                    .await;
+                let step = async move { scan_step(scan, &term, limit) };
+                let (back, found) = cx.background_executor().spawn(step).await;
                 scan = back;
-                found.truncate(limit);
                 count += found.len();
                 let capped = count >= MAX_MATCHES;
                 let finished = scan.done() || capped;
@@ -283,6 +298,7 @@ impl TerminalView {
         }
     }
 
+    /// The query does not compile.
     fn search_invalid(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.search.as_mut() {
             s.status = Status::Invalid;
@@ -320,6 +336,8 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The scan is complete. After a rescan the matches are replaced here, and
+    /// the current one is the nearest to where it was.
     fn search_done(&mut self, done: Done, cx: &mut Context<Self>) {
         let view = self.view_lines();
         let dir = self.look.search_direction;
@@ -361,11 +379,13 @@ impl TerminalView {
         }
     }
 
+    /// Scans again after a wait that grows with the length of a scan, so that
+    /// constant output never keeps a core busy.
     fn schedule_rescan(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_ref() else {
             return;
         };
-        let delay = RESCAN_MIN.max(s.took * 4);
+        let delay = RESCAN_MIN.max(s.took * RESCAN_REST);
         self.run_search(true, delay, cx);
     }
 
@@ -388,6 +408,7 @@ impl TerminalView {
         }
     }
 
+    /// Flips an option and searches again; the keys stay in the query field.
     fn toggle_search(&mut self, which: Toggle, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_mut() else {
             return;
@@ -408,6 +429,7 @@ impl TerminalView {
         (Line(top), Line(top + i32::from(t.size().1) - 1))
     }
 
+    /// Scrolls the current match into view.
     fn reveal_current(&mut self) {
         let Some(m) = self.search.as_ref().and_then(|s| s.matches.get(s.current?)) else {
             return;
@@ -415,6 +437,7 @@ impl TerminalView {
         self.term.ui().reveal(m);
     }
 
+    /// Tells the grid which match is the current one.
     fn sync_highlight(&self) {
         let current = self
             .search
@@ -426,6 +449,7 @@ impl TerminalView {
         }
     }
 
+    /// Button of an option.
     fn toggle_button(
         id: &'static str,
         text: &'static str,
@@ -445,6 +469,7 @@ impl TerminalView {
             }))
     }
 
+    /// Arrow button to the next older or newer match.
     fn nav_button(
         id: &'static str,
         icon: IconName,
@@ -463,6 +488,7 @@ impl TerminalView {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.search_step(older, cx)))
     }
 
+    /// The bar, while it is open.
     pub(super) fn render_search_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.search.as_ref().filter(|s| s.open)?;
         let theme = cx.theme();
