@@ -230,13 +230,51 @@ struct Opening {
     own: Option<String>,
 }
 
+/// Enter and the other common keys that end a line (Ctrl+C, J, O). Not all: what
+/// must not miss one has to ask [`only_edits`] as well.
+fn ends_line(b: u8) -> bool {
+    matches!(b, b'\r' | b'\n' | 0x03 | 0x0f)
+}
+
+/// Whether `bytes` are text, Enter and keys that are known to only edit a line or
+/// recall one. Every other key may run the line, depending on the shell.
+fn only_edits(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some((&b, after)) = rest.split_first() {
+        rest = match (b, after) {
+            // Arrows, Home, End, Delete, paste markers: `ESC [ 1 ; 5 D`.
+            (0x1b, [b'[', keys @ ..]) => {
+                let end = keys
+                    .iter()
+                    .position(|b| !b.is_ascii_digit() && *b != b';')
+                    .filter(|&at| matches!(keys[at], b'A'..=b'D' | b'F' | b'H' | b'Z' | b'~'));
+                match end {
+                    Some(at) => &keys[at + 1..],
+                    None => return false,
+                }
+            }
+            (0x1b, [b'O', b'A'..=b'D' | b'F' | b'H', keys @ ..]) => keys,
+            // Ctrl+A to F, H, Tab, K, L, N, P, R, U, W, Y.
+            (
+                0x01..=0x06 | 0x08 | 0x09 | 0x0b | 0x0c | 0x0e | 0x10 | 0x12 | 0x15 | 0x17 | 0x19,
+                _,
+            )
+            | (b'\r' | b'\n' | 0x20.., _) => after,
+            _ => return false,
+        };
+    }
+    true
+}
+
 impl Opening {
     /// Takes note of input, which may be a password: only of its kind.
     fn typed(&mut self, bytes: &[u8]) {
         for b in bytes {
-            let enter = matches!(b, b'\r' | b'\n' | 0x03);
+            let enter = ends_line(*b);
+            // Not only Enter: every key may run a line in some line editor.
+            self.proven &= self.password;
             if enter {
-                self.proven &= std::mem::take(&mut self.password);
+                self.password = false;
             }
             if !self.question {
                 if !self.ran && !self.unsent {
@@ -260,6 +298,8 @@ struct Sent {
     lines: usize,
     /// It did not end with a line.
     rest: bool,
+    /// It has keys that may have run a line unnoticed, see [`only_edits`].
+    odd: bool,
 }
 
 /// What was sent since the prompt. Decides whether a command that begins is the
@@ -276,17 +316,17 @@ struct Log {
 
 impl Log {
     fn add(&mut self, bytes: &[u8], at: Instant) {
-        // Enter, and the keys that also end a line (Ctrl+C, J, O).
-        let ends = |b: &&u8| matches!(b, b'\r' | b'\n' | 0x03 | 0x0f);
         let mut sent = Sent {
             at,
-            lines: bytes.iter().filter(ends).count(),
-            rest: bytes.last().is_some_and(|b| !ends(&b)),
+            lines: bytes.iter().filter(|b| ends_line(**b)).count(),
+            rest: bytes.last().is_some_and(|b| !ends_line(*b)),
+            odd: !only_edits(bytes),
         };
         if self.sent.len() >= MAX_SENT
             && let Some(last) = self.sent.pop()
         {
             sent.lines += last.lines;
+            sent.odd |= last.odd;
         }
         self.sent.push(sent);
     }
@@ -304,6 +344,7 @@ impl Log {
         };
         (self.clean || first.at >= shown + REST)
             && Self::one_line(sent)
+            && sent.iter().all(|s| !s.odd)
             && ran.is_none_or(|ran| ran >= last.at)
     }
 
@@ -1676,6 +1717,62 @@ mod tests {
         s.shows_for("\r\n", 50);
         s.output(ROOT.as_bytes());
         assert_ne!(s.records(ROOT), Some(true));
+    }
+
+    /// Line editors have more keys than Enter that run a line. So whatever is
+    /// typed while no password is asked for counts, not only known keys.
+    #[test]
+    fn any_key_at_the_new_prompt_ends_the_proof() {
+        for keys in [
+            "su bob\x0f",
+            "su bob\x1ba",
+            "su bob\x1bOM",
+            "\x1b[A\x0f",
+            "x",
+        ] {
+            let (mut s, _) = Sim::integrated();
+            s.enter("sudo -i");
+            s.shows_for(ROOT, 100);
+            s.key(keys.as_bytes());
+            s.shows_for("\r\nPassword: ", 100);
+            s.key(b"pw\r");
+            s.shows_for("\r\n", 50);
+            s.output(ROOT.as_bytes());
+            assert_ne!(s.records(ROOT), Some(true), "{keys:?}");
+        }
+        // What the terminal answers by itself is not typed.
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.output(b"\x1b[6n\x1b[c");
+        assert!(!s.term.take_replies().is_empty());
+        s.output(ROOT.as_bytes());
+        assert_eq!(s.records(ROOT), Some(true));
+    }
+
+    /// The same before the switch: a key that may run a line leaves it unproven,
+    /// the usual ones for editing do not.
+    #[test]
+    fn unknown_keys_before_the_switch_leave_it_unproven() {
+        let start = b"sudo -i\r\n\x1b]133;C\x07";
+        for (keys, record) in [
+            ("sudo -i\x1basu bob\r", false),
+            ("sudo -i\x1bOMsu bob\r", false),
+            ("sudo -i\x1b[13;5usu bob\r", false),
+            ("sudo -i\x18su bob\r", false),
+            ("sudo -i\x1b", false),
+            ("\x1b[A\x1bOB\x1b[1;5D\x1b[3~\x12sudo\t\x7f\x05\r", true),
+            ("\x1b[200~sudo -i\x1b[201~\r", true),
+        ] {
+            let (mut s, _) = Sim::integrated();
+            s.key(keys.as_bytes());
+            if !keys.ends_with('\r') {
+                s.key(b"\r");
+            }
+            s.sent();
+            s.output(start);
+            s.output(ROOT.as_bytes());
+            assert_eq!(s.records(ROOT), Some(record), "{keys:?}");
+        }
     }
 
     /// Whatever else was sent since the prompt, in whichever pieces, may be read
