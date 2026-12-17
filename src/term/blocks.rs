@@ -52,6 +52,8 @@ const SHIFT_ROWS: i32 = 1000;
 const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 /// Shells inside shells that can have a nonce at the same time.
 const MAX_SHELLS: usize = 8;
+/// Prompts kept until they are taken.
+const MAX_ASKED: usize = 64;
 /// Property the integration snippets send before each prompt and command end.
 pub const NONCE_KEY: &str = "RiftNonce";
 
@@ -103,8 +105,6 @@ struct Block {
     /// Command line the shell reported (`633;E`), preferred over the grid.
     reported: Option<String>,
     exit: Option<i32>,
-    /// When its prompt came.
-    shown: Instant,
     started: Option<Instant>,
     ended: Option<Instant>,
     phase: Phase,
@@ -200,6 +200,22 @@ impl Span {
     }
 }
 
+/// A prompt of a shell with a nonce, also after an empty line.
+#[derive(Debug, Clone, Copy)]
+pub struct Asked {
+    pub at: Instant,
+    /// When the command before it began, `None` after an empty line.
+    pub ran: Option<Instant>,
+}
+
+/// A command that began to open another user's shell.
+#[derive(Debug, Clone, Copy)]
+pub struct Opened {
+    /// Id of its block.
+    pub id: u64,
+    pub at: Instant,
+}
+
 /// A shell that runs Rift's snippet.
 #[derive(Debug)]
 struct Shell {
@@ -242,7 +258,14 @@ pub struct Blocks {
     announced: Option<u64>,
     /// The block that just began to open another user's shell, waiting for
     /// [`Self::take_switch`].
-    switched: Option<u64>,
+    switched: Option<Opened>,
+    /// Waiting for [`TermCore::take_asked`], the oldest are dropped first.
+    asked: VecDeque<Asked>,
+    /// When the last command with a nonce began, until the next prompt.
+    ran: Option<Instant>,
+    /// How far the clock of a test is ahead.
+    #[cfg(test)]
+    pub(super) ahead: Duration,
     /// A prompt arrived while a command ran: a shell inside the shell.
     // ponytail: sticky until reconnect; a nested shell's end has no mark of
     // its own. Only matters without a nonce.
@@ -334,6 +357,8 @@ impl Blocks {
         self.shells.clear();
         self.announced = None;
         self.switched = None;
+        self.asked.clear();
+        self.ran = None;
         self.nested = false;
         // More than one with a shell inside the shell.
         for b in &mut self.list {
@@ -422,6 +447,22 @@ impl Blocks {
         self.rescan = true;
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.ahead;
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// `C` was sent, so the prompt is used up. If its block did not begin to run
+    /// (alternate screen, nothing to be seen of the command), what comes next is
+    /// output and must not go on with the prompt in the name of the shell.
+    fn use_up_prompt(&mut self) {
+        if let Some(b) = self.list.back_mut().filter(|b| b.phase == Phase::Prompt) {
+            b.shell = None;
+        }
+    }
+
     /// Handles one mark; the parser has processed everything before it.
     pub fn on_mark<T: EventListener>(&mut self, mark: Mark, term: &mut Term<T>) {
         if let Mark::Property(k, v) = mark {
@@ -439,6 +480,9 @@ impl Blocks {
             // a command comes before that prompt.
             if !matches!(mark, Mark::CommandEnd(_)) {
                 self.announced = None;
+            }
+            if mark == Mark::OutputStart {
+                self.use_up_prompt();
             }
             return;
         }
@@ -465,6 +509,7 @@ impl Blocks {
                 // What the command prints must not pass for the shell.
                 self.announced = None;
                 self.output_start(term);
+                self.use_up_prompt();
             }
             Mark::CommandEnd(code) => self.command_end(code, term),
             Mark::Property(..) => {}
@@ -476,6 +521,16 @@ impl Blocks {
     /// without a nonce.
     fn prompt_block(&mut self) -> &mut Block {
         let shell = self.announced.take();
+        if shell.is_some() {
+            if self.asked.len() >= MAX_ASKED {
+                self.asked.pop_front();
+            }
+            let ran = self.ran.take();
+            self.asked.push_back(Asked {
+                at: self.now(),
+                ran,
+            });
+        }
         let same = |b: &Block| b.phase == Phase::Prompt && (shell.is_none() || b.shell == shell);
         if !self.list.back().is_some_and(same) {
             self.next_id += 1;
@@ -484,7 +539,6 @@ impl Blocks {
                 command: String::new(),
                 reported: None,
                 exit: None,
-                shown: Instant::now(),
                 started: None,
                 ended: None,
                 phase: Phase::Prompt,
@@ -537,11 +591,7 @@ impl Blocks {
         let Some(end) = last_written(term, COMMAND_ROWS, p) else {
             // Nothing typed after the prompt: an empty line.
             if b.reported.as_deref().is_none_or(|r| r.trim().is_empty()) {
-                // Or a command that is not to be seen (echo off). Its output must
-                // not go on with this prompt in the name of the shell.
-                if let Some(b) = self.list.back_mut() {
-                    b.shell = None;
-                }
+                // Or a command that is not to be seen (echo off).
                 return;
             }
             self.start_running(id, String::new());
@@ -555,15 +605,19 @@ impl Blocks {
     /// Block `id` runs now. `text` is its command as read from the grid, used
     /// when the shell did not report one.
     fn start_running(&mut self, id: u64, text: String) {
+        let now = self.now();
         if let Some(b) = self.list.iter_mut().rev().find(|b| b.id == id) {
             b.command = b.reported.take().unwrap_or(text).trim().to_string();
             b.phase = Phase::Running;
-            b.started = Some(Instant::now());
+            b.started = Some(now);
+            if b.shell.is_some() {
+                self.ran = Some(now);
+            }
             // Only the innermost shell, and only with Rift's own marks.
             let inner = self.shells.last().is_some_and(|s| b.shell == Some(s.id));
             if inner && self.shells.len() < MAX_SHELLS {
                 b.switch = switch::parse(&b.command);
-                self.switched = b.switch.map(|_| id);
+                self.switched = b.switch.map(|_| Opened { id, at: now });
             }
         }
     }
@@ -913,23 +967,30 @@ impl TermCore {
     }
 
     /// The block that began to open another user's shell since the last call
-    /// (see `super::switch`), and when the prompt it was entered at came.
-    pub fn take_switch(&mut self) -> Option<(u64, Instant)> {
-        let id = self.blocks.switched.take()?;
-        Some((id, self.blocks.running(id)?.shown))
+    /// (see `super::switch`), if it still runs.
+    pub fn take_switch(&mut self) -> Option<Opened> {
+        let opened = self.blocks.switched.take()?;
+        self.blocks.running(opened.id).map(|_| opened)
+    }
+
+    /// The prompts of shells with a nonce since the last call, in order.
+    pub fn take_asked(&mut self) -> VecDeque<Asked> {
+        std::mem::take(&mut self.blocks.asked)
     }
 
     /// What is in front of the cursor while the switch of block `id` runs: empty
     /// as long as that is still the line it was entered on. `None` once the
-    /// command is over or the new shell shows marks of its own.
-    pub fn switch_line(&mut self, id: u64) -> Option<String> {
+    /// command is over or the new shell shows marks of its own. With it, how many
+    /// rows below the command that is, if its place is known.
+    pub fn switch_line(&mut self, id: u64) -> Option<(String, Option<i32>)> {
         self.blocks.running(id)?;
         self.blocks.sync(&self.term);
         let entered = self.blocks.find(id, Kind::Command);
-        if entered.is_some_and(|p| cursor_point(&self.term).line <= p.line) {
-            return Some(String::new());
+        let below = entered.map(|p| (cursor_point(&self.term).line - p.line).0);
+        if below.is_some_and(|rows| rows <= 0) {
+            return Some((String::new(), below));
         }
-        Some(self.before_cursor())
+        Some((self.before_cursor(), below))
     }
 
     /// Nonce of the snippet Rift sends into the shell that the switch of block
@@ -1205,7 +1266,7 @@ mod tests {
         let mut t = TermCore::new(40, 20, 1000);
         t.set_shell_nonce("outer".into());
         t.feed(format!("{}{A}$ {B}su - bob\r\n{C}", p("outer")).as_bytes());
-        let (id, _) = t.take_switch().unwrap();
+        let id = t.take_switch().unwrap().id;
         assert!(t.enter_shell(id, "inner".into(), true));
         t.feed(format!("{0}{1}{A}bob$ {B}", p("inner"), d(0)).as_bytes());
         t
@@ -1314,6 +1375,26 @@ mod tests {
         );
     }
 
+    /// The prompt was drawn before the alternate screen came on, the command
+    /// starts there: the prompt is used up all the same.
+    #[test]
+    fn a_command_on_the_alternate_screen_uses_the_prompt_up() {
+        let n = p("outer");
+        for reported in ["", "\x1b]633;E;cat evil;outer\x07"] {
+            for again in [format!("{A}$ {B}"), B.into(), String::new()] {
+                let mut t = TermCore::new(40, 20, 1000);
+                t.set_shell_nonce("outer".into());
+                t.feed(format!("{n}{A}$ {B}\x1b[?1049h{reported}{C}\x1b[?1049l").as_bytes());
+                t.feed(format!("{again}evil\r\n{C}{n}{}", d(0)).as_bytes());
+                let done = t.take_finished();
+                assert!(done.iter().all(|f| !f.trusted && !f.record), "{done:?}");
+                t.feed(format!("{n}{A}$ {B}ls\r\n{C}{n}{}", d(0)).as_bytes());
+                let done = t.take_finished();
+                assert!(done.iter().any(|f| f.command == "ls" && f.record));
+            }
+        }
+    }
+
     /// A correction belongs to the prompt with the next id. After the inner shell
     /// is gone there is none, or it would offer its text to the outer one.
     #[test]
@@ -1331,7 +1412,7 @@ mod tests {
         t.set_shell_nonce("n0".into());
         for i in 0..20 {
             t.feed(format!("{}{A}$ {B}sudo -i\r\n{C}", p(&format!("n{i}"))).as_bytes());
-            let Some((id, _)) = t.take_switch() else {
+            let Some(Opened { id, .. }) = t.take_switch() else {
                 assert_eq!(i + 1, MAX_SHELLS);
                 return;
             };

@@ -512,8 +512,10 @@ async fn docker_shell_switch_user_without_a_setup() {
     s.rest(1000).await;
     assert!(!s.setup.active());
     s.untouched_screen("wrong password");
-    // Wrong once, then right.
+    // Wrong once, then right. The password before counts as a line that may
+    // still be unread, until nobody typed for a moment.
     s.until("the prompt", Shell::asks_command).await;
+    s.rest(1200).await;
     s.key(b"sudo -i\r");
     s.until("sudo", asks_password).await;
     s.key(b"wrong\r");
@@ -523,7 +525,7 @@ async fn docker_shell_switch_user_without_a_setup() {
     .await;
     s.key(b"test\r");
     s.set_up("sudo -i").await;
-    s.reports("root", "false", 1).await;
+    assert!(s.reports("root", "false", 1).await.record);
     let before = s.finished.len();
     s.key(b"exit\r");
     s.until("exit", |s| s.finished.len() > before).await;
