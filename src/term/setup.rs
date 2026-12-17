@@ -119,6 +119,13 @@ fn asks_something(line: &str) -> bool {
         || YES_NO.iter().any(|w| line.contains(w))
 }
 
+/// Whether a question surely is for a password and no prompt that looks like one.
+/// sudo begins its own with its name in every language.
+fn asks_password(line: &str) -> bool {
+    let line = line.trim().to_lowercase();
+    line.starts_with("[sudo") || SECRET_WORDS.iter().any(|w| line.contains(w))
+}
+
 /// Whether the cursor's line looks like a shell prompt. The default theme of
 /// oh-my-zsh has its arrow at the start and the folder behind it.
 fn is_prompt(line: &str) -> bool {
@@ -172,6 +179,11 @@ struct Opening {
     prompt: Option<String>,
     /// Something asks. The next Enter is the answer.
     question: bool,
+    /// It asks for a password in words that leave no doubt.
+    password: bool,
+    /// A line was entered that may have been a command, so another shell than
+    /// the one that was opened may have the terminal. Prompts look alike.
+    doubt: bool,
     /// Characters were typed since the last Enter.
     unsent: bool,
     /// Enter was pressed although nothing asked, so a command may run. From now
@@ -191,8 +203,10 @@ impl Opening {
                     self.own = self.prompt.take();
                 }
                 self.ran |= enter;
+                self.doubt |= enter;
             } else if enter {
                 self.question = false;
+                self.doubt |= !self.password;
             }
             self.unsent = !enter;
         }
@@ -204,6 +218,8 @@ pub struct Setup {
     stage: Stage,
     /// The block that opened the shell this is for, `None` for the login shell.
     switch: Option<u64>,
+    /// It surely is the shell that block opened, see [`Opening::doubt`].
+    sure: bool,
     /// When the current stage began.
     since: Instant,
     /// Output generation before the session's first output.
@@ -243,6 +259,7 @@ impl Setup {
         Self {
             stage,
             switch: None,
+            sure: false,
             since: now,
             before: 0,
             generation: 0,
@@ -382,7 +399,7 @@ impl Setup {
             None => term.set_shell_nonce(nonce),
             Some(_) if unknown => {}
             // The shell is gone, and the one outside has the snippet already.
-            Some(id) if !term.enter_shell(id, nonce) => {
+            Some(id) if !term.enter_shell(id, nonce, self.sure) => {
                 unknown = true;
                 reply = "\n".into();
             }
@@ -502,6 +519,7 @@ impl Setup {
                 opening.question = false;
             } else if asks_something(line) {
                 opening.question = true;
+                opening.password = asks_password(line);
             }
         }
         let ready = opening.prompt.is_some()
@@ -510,6 +528,7 @@ impl Setup {
         if !ready || now - self.changed < QUIET {
             return nothing();
         }
+        self.sure = !opening.doubt;
         self.type_probe(None, term, now)
     }
 
@@ -1411,6 +1430,42 @@ mod tests {
         let done = s.term.take_finished();
         assert_eq!(done[0].command, "su - dash");
         assert!(done[0].record);
+    }
+
+    /// Something was entered at the new prompt before the probe, so it may have
+    /// been another switch, to a user who copies the prompt of root. The setup
+    /// goes on, but whose shell it is stays open: nothing for the history.
+    #[test]
+    fn a_shell_behind_a_typed_line_is_not_taken_for_root() {
+        let root = "root@host:~# ";
+        for (first, typed, prompt, record) in [
+            (root, "", root, true),
+            (root, "su bob\r", root, false),
+            // A prompt of root that looks like a question.
+            ("root@host:", "su bob\r", "bob$ ", false),
+            // A password, also asked twice.
+            ("Password: ", "pw\r", root, true),
+            ("[sudo] Mot de passe de me : ", "pw\r", root, true),
+        ] {
+            let (mut s, _) = Sim::integrated();
+            s.enter("sudo -i");
+            s.output(first.as_bytes());
+            s.pass(100);
+            if !typed.is_empty() {
+                s.key(typed.as_bytes());
+                assert_eq!(s.sent(), typed);
+                s.output(format!("\r\n{prompt}").as_bytes());
+            }
+            s.pass(1000);
+            let inner = s.answer_probe("5.2,,");
+            s.output(&marked(&inner, 0, prompt));
+            s.pass(50);
+            s.enter("id");
+            s.output(&marked(&inner, 0, prompt));
+            let done = s.term.take_finished();
+            assert!(done[0].trusted);
+            assert_eq!(done[0].record, record, "{first}{typed:?}");
+        }
     }
 
     /// The new shell ended between the probe and its report.

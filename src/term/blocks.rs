@@ -380,12 +380,13 @@ impl Blocks {
     }
 
     /// The shell that block `id` opened gets a nonce of its own. The one around
-    /// it keeps its nonce for later. False when the command is over.
-    fn enter_shell(&mut self, id: u64, nonce: String) -> bool {
+    /// it keeps its nonce for later. Without `sure` it may be the shell of
+    /// somebody else than the command says. False when the command is over.
+    fn enter_shell(&mut self, id: u64, nonce: String, sure: bool) -> bool {
         let Some(switch) = self.running(id).and_then(|b| b.switch) else {
             return false;
         };
-        let record = switch.root && self.shells.last().is_some_and(|s| s.record);
+        let record = sure && switch.root && self.shells.last().is_some_and(|s| s.record);
         self.add_shell(nonce, record);
         true
     }
@@ -434,6 +435,11 @@ impl Blocks {
         self.seen = true;
         // Full-screen apps draw on the alternate screen; nothing to mark there.
         if term.mode().contains(TermMode::ALT_SCREEN) {
+            // A nonce still counts for one prompt only, seen or not. The end of
+            // a command comes before that prompt.
+            if !matches!(mark, Mark::CommandEnd(_)) {
+                self.announced = None;
+            }
             return;
         }
         self.sync(term);
@@ -531,6 +537,11 @@ impl Blocks {
         let Some(end) = last_written(term, COMMAND_ROWS, p) else {
             // Nothing typed after the prompt: an empty line.
             if b.reported.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                // Or a command that is not to be seen (echo off). Its output must
+                // not go on with this prompt in the name of the shell.
+                if let Some(b) = self.list.back_mut() {
+                    b.shell = None;
+                }
                 return;
             }
             self.start_running(id, String::new());
@@ -922,9 +933,10 @@ impl TermCore {
     }
 
     /// Nonce of the snippet Rift sends into the shell that the switch of block
-    /// `id` opened. False when that shell is gone.
-    pub fn enter_shell(&mut self, id: u64, nonce: String) -> bool {
-        self.blocks.enter_shell(id, nonce)
+    /// `id` opened. `sure`: it is that shell and not one opened in there since.
+    /// False when that shell is gone.
+    pub fn enter_shell(&mut self, id: u64, nonce: String, sure: bool) -> bool {
+        self.blocks.enter_shell(id, nonce, sure)
     }
 
     /// Commands that finished since the last call.
@@ -1194,7 +1206,7 @@ mod tests {
         t.set_shell_nonce("outer".into());
         t.feed(format!("{}{A}$ {B}su - bob\r\n{C}", p("outer")).as_bytes());
         let (id, _) = t.take_switch().unwrap();
-        assert!(t.enter_shell(id, "inner".into()));
+        assert!(t.enter_shell(id, "inner".into(), true));
         t.feed(format!("{0}{1}{A}bob$ {B}", p("inner"), d(0)).as_bytes());
         t
     }
@@ -1255,6 +1267,53 @@ mod tests {
         assert!(done[0].record);
     }
 
+    /// The shell may prompt while a program that died left the alternate screen
+    /// on. Nothing is marked there, but the nonce must not vouch for what the next
+    /// command prints.
+    #[test]
+    fn a_nonce_does_not_outlive_its_prompt() {
+        let n = p("outer");
+        for shell_marks in [
+            format!("{n}{A}$ {B}cat evil\r\n{C}"),
+            format!("{n}{}{A}$ {B}cat evil\r\n{C}", d(0)),
+            // A prompt without one of its marks.
+            format!("{n}{A}$ "),
+            format!("{n}$ {B}"),
+            format!("{n}$ {C}"),
+        ] {
+            let mut t = TermCore::new(40, 20, 1000);
+            t.set_shell_nonce("outer".into());
+            t.feed(format!("\x1b[?1049h{shell_marks}\x1b[?1049l").as_bytes());
+            t.feed(format!("{A}$ {B}evil\r\n{C}{n}{}", d(0)).as_bytes());
+            let done = t.take_finished();
+            assert!(done.iter().all(|f| !f.trusted && !f.record), "{done:?}");
+        }
+        // Shells inside are gone all the same.
+        let mut t = with_bob();
+        t.feed(format!("\x1b[?1049h{n}{A}$ {B}{C}\x1b[?1049l").as_bytes());
+        t.feed(format!("{0}{A}$ {B}evil\r\n{C}{0}{1}", p("inner"), d(0)).as_bytes());
+        assert!(t.take_finished().iter().all(|f| !f.trusted));
+    }
+
+    /// Entered, but not to be seen on screen (echo off): the prompt is used up.
+    #[test]
+    fn output_of_an_unseen_command_does_not_pass_for_one() {
+        let n = p("outer");
+        let mut t = TermCore::new(40, 20, 1000);
+        t.set_shell_nonce("outer".into());
+        t.feed(format!("{n}{A}$ {B}\r\n{C}").as_bytes());
+        t.feed(format!("{A}$ {B}evil\r\n{C}{n}{}", d(0)).as_bytes());
+        let done = t.take_finished();
+        assert!(done.iter().all(|f| !f.trusted && !f.record), "{done:?}");
+        // The next command counts again.
+        t.feed(format!("{n}{A}$ {B}ls\r\n{C}{n}{}", d(0)).as_bytes());
+        assert!(
+            t.take_finished()
+                .iter()
+                .any(|f| f.command == "ls" && f.record)
+        );
+    }
+
     /// A correction belongs to the prompt with the next id. After the inner shell
     /// is gone there is none, or it would offer its text to the outer one.
     #[test]
@@ -1276,7 +1335,7 @@ mod tests {
                 assert_eq!(i + 1, MAX_SHELLS);
                 return;
             };
-            assert!(t.enter_shell(id, format!("n{}", i + 1)));
+            assert!(t.enter_shell(id, format!("n{}", i + 1), true));
         }
         panic!("no limit");
     }
