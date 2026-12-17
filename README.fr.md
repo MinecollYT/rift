@@ -197,6 +197,8 @@ la sortie en blocs de commande :
   avec un commutateur propre ; cmd n’est pas pris en charge.
   Automatique couvre aussi le shell d’un autre utilisateur que vous y ouvrez avec `sudo su -`,
   `sudo -i` ou `su - utilisateur`.
+  Bash avant 4.4 ne signale pas le début d’une commande : dans un tel shell, il n’y a donc ni
+  historique des commandes, ni corrections, ni configuration après un changement d’utilisateur.
 
 </details>
 
@@ -472,7 +474,9 @@ Ctrl+Alt+Origine rend le clavier à Rift.
   dans les paramètres et par connexion. Les lignes de commande vues par ce biais sont conservées
   en mémoire pour le sélecteur d’historique et jamais journalisées. Le fragment porte un nonce aléatoire par session ;
   les lignes de commande et entrées d’historique signalées en ont besoin, donc la sortie du serveur ou un shell imbriqué ne peut pas
-  glisser des commandes dans l’historique. Les entrées d’historique tiennent sur une seule ligne, sans caractères de contrôle ni caractères
+  glisser des commandes dans l’historique.
+  (C’est pourquoi Bash avant 4.4 n’a pas d’historique.)
+  Les entrées d’historique tiennent sur une seule ligne, sans caractères de contrôle ni caractères
   bidi invisibles, et sont insérées par collage entre crochets (bracketed paste). Les notifications Windows omettent la commande
   sauf si vous l’activez.
 - La clé de signature des versions reste sur le PC du mainteneur, jamais dans le dépôt ni la CI.

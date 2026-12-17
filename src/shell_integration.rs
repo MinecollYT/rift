@@ -209,6 +209,31 @@ pub fn reply_to_ready(pending: &mut Option<Probe>, payload: &str, nonce: &str) -
     Some(answer(report, nonce))
 }
 
+/// Whether the shell of a `RiftReady` report says when a command starts. bash can
+/// since 4.4 (`PS0`). Without that, output of a command looks like its prompt and
+/// the next command. A bash whose version cannot be read counts as too old.
+pub fn reports_start(payload: &str) -> bool {
+    let Some((_, report)) = payload.split_once(',') else {
+        return false;
+    };
+    match Shell::from_ready(report) {
+        None => false,
+        Some(Shell::Zsh | Shell::Fish) => true,
+        Some(Shell::Bash) => {
+            let number = |s: Option<&str>| -> Option<u32> {
+                s.filter(|s| s.bytes().all(|b| b.is_ascii_digit()))?
+                    .parse()
+                    .ok()
+            };
+            let mut parts = report.split(',').next().unwrap_or_default().split('.');
+            match (number(parts.next()), number(parts.next())) {
+                (Some(major), Some(minor)) => (major, minor) >= (4, 4),
+                _ => false,
+            }
+        }
+    }
+}
+
 /// The probe's deadline passed: one empty line, only while it is still
 /// pending, so its `head` returns; the probe is forgotten.
 pub fn reply_to_timeout(pending: &mut Option<Probe>) -> Option<&'static str> {
@@ -496,6 +521,29 @@ mod tests {
         assert_eq!(reply_to_timeout(&mut pending), None);
         // Tokens differ per probe.
         assert_ne!(Probe::fresh().token, token);
+    }
+
+    #[test]
+    fn only_a_bash_since_4_4_reports_the_start() {
+        for (report, start) in [
+            ("t,4.3.48(1)-release,,", false),
+            ("t,4.4.0(1)-release,,", true),
+            ("t,5.2.15(1)-release,,", true),
+            ("t,5.0,,", true),
+            ("t,,5.9,", true),
+            ("t,,,3.7.1", true),
+            ("t,,,", false),
+            ("t,bash,,", false),
+            ("t,4.,,", false),
+            ("t,.5,,", false),
+            ("t, 5.2.1,,", false),
+            ("t,5.-2,,", false),
+            ("t,\u{665}.2,,", false),
+            ("5.2.15", false),
+            ("", false),
+        ] {
+            assert_eq!(reports_start(report), start, "{report:?}");
+        }
     }
 
     #[test]

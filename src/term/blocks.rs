@@ -165,8 +165,9 @@ pub struct Finished {
     /// When it started, `None` if the shell does not say.
     pub started: Option<Instant>,
     pub duration: Option<Duration>,
-    /// From a shell whose marks count: with Rift's own snippet (nonce) or,
-    /// without one, not a nested shell.
+    /// From a shell whose marks count: with Rift's own snippet (nonce) and one
+    /// that reports the start of commands, or, without a nonce, not a nested
+    /// shell.
     pub trusted: bool,
     /// Belongs in this connection's command history: trusted, and not run as
     /// another user than the one who logged in or root. Such a user could
@@ -226,6 +227,9 @@ struct Shell {
     nonce: String,
     /// Its commands belong in the history, see [`Finished::record`].
     record: bool,
+    /// It says when a command starts (`C`), so output cannot pass for a command
+    /// (see `shell_integration::reports_start`).
+    start: bool,
 }
 
 /// Blocks of one terminal.
@@ -382,18 +386,19 @@ impl Blocks {
     }
 
     /// Nonce Rift's own snippet sends in the login shell; `633;E` and trust
-    /// need it.
-    pub fn set_nonce(&mut self, nonce: String) {
+    /// need it. `start`: it reports the start of commands.
+    pub fn set_nonce(&mut self, nonce: String, start: bool) {
         self.shells.clear();
-        self.add_shell(nonce, true);
+        self.add_shell(nonce, start, start);
     }
 
-    fn add_shell(&mut self, nonce: String, record: bool) {
+    fn add_shell(&mut self, nonce: String, record: bool, start: bool) {
         self.next_shell += 1;
         self.shells.push(Shell {
             id: self.next_shell,
             nonce,
             record,
+            start,
         });
     }
 
@@ -407,12 +412,12 @@ impl Blocks {
     /// The shell that block `id` opened gets a nonce of its own. The one around
     /// it keeps its nonce for later. Without `sure` it may be the shell of
     /// somebody else than the command says. False when the command is over.
-    fn enter_shell(&mut self, id: u64, nonce: String, sure: bool) -> bool {
+    fn enter_shell(&mut self, id: u64, nonce: String, sure: bool, start: bool) -> bool {
         let Some(switch) = self.running(id).and_then(|b| b.switch) else {
             return false;
         };
-        let record = sure && switch.root && self.shells.last().is_some_and(|s| s.record);
-        self.add_shell(nonce, record);
+        let record = sure && start && switch.root && self.shells.last().is_some_and(|s| s.record);
+        self.add_shell(nonce, record, start);
         true
     }
 
@@ -613,8 +618,12 @@ impl Blocks {
             if b.shell.is_some() {
                 self.ran = Some(now);
             }
-            // Only the innermost shell, and only with Rift's own marks.
-            let inner = self.shells.last().is_some_and(|s| b.shell == Some(s.id));
+            // Only the innermost shell, and only with Rift's own marks. One that
+            // does not report the start did not send this `C`.
+            let inner = self
+                .shells
+                .last()
+                .is_some_and(|s| s.start && b.shell == Some(s.id));
             if inner && self.shells.len() < MAX_SHELLS {
                 b.switch = switch::parse(&b.command);
                 self.switched = b.switch.map(|_| Opened { id, at: now });
@@ -670,7 +679,10 @@ impl Blocks {
             (!b.nested, !b.nested)
         } else {
             let shell = self.shells.iter().find(|s| b.shell == Some(s.id));
-            (shell.is_some(), shell.is_some_and(|s| s.record))
+            (
+                shell.is_some_and(|s| s.start),
+                shell.is_some_and(|s| s.record),
+            )
         };
         self.finished.push(Finished {
             id: b.id,
@@ -962,8 +974,9 @@ impl TermCore {
     }
 
     /// Nonce of the snippet Rift just sent into this session.
-    pub fn set_shell_nonce(&mut self, nonce: String) {
-        self.blocks.set_nonce(nonce);
+    /// `start`: the shell reports the start of commands.
+    pub fn set_shell_nonce(&mut self, nonce: String, start: bool) {
+        self.blocks.set_nonce(nonce, start);
     }
 
     /// The block that began to open another user's shell since the last call
@@ -996,8 +1009,9 @@ impl TermCore {
     /// Nonce of the snippet Rift sends into the shell that the switch of block
     /// `id` opened. `sure`: it is that shell and not one opened in there since.
     /// False when that shell is gone.
-    pub fn enter_shell(&mut self, id: u64, nonce: String, sure: bool) -> bool {
-        self.blocks.enter_shell(id, nonce, sure)
+    /// `start` as in [`Self::set_shell_nonce`].
+    pub fn enter_shell(&mut self, id: u64, nonce: String, sure: bool, start: bool) -> bool {
+        self.blocks.enter_shell(id, nonce, sure, start)
     }
 
     /// Commands that finished since the last call.
@@ -1224,7 +1238,7 @@ mod tests {
         assert_eq!(t.take_finished()[0].command, "ls");
         // With one, only the matching nonce is taken.
         let mut t = TermCore::new(40, 10, 1000);
-        t.blocks.set_nonce("n0nce".into());
+        t.blocks.set_nonce("n0nce".into(), true);
         t.feed(
             format!(
                 "{A}$ {B}ls    10:32\r\n\x1b]633;E;evil;wrong\x07{C}{}",
@@ -1242,7 +1256,7 @@ mod tests {
         let p = |n: &str| format!("\x1b]633;P;{NONCE_KEY}={n}\x07");
         // With a nonce: only prompts announced with it.
         let mut t = TermCore::new(40, 10, 1000);
-        t.blocks.set_nonce("abc".into());
+        t.blocks.set_nonce("abc".into(), true);
         t.feed(format!("{0}{A}$ {B}ls\r\n{C}{0}{1}", p("abc"), d(0)).as_bytes());
         t.feed(format!("{0}{A}$ {B}id\r\n{C}{0}{1}", p("xyz"), d(0)).as_bytes());
         t.feed(format!("{A}$ {B}pwd\r\n{C}{}", d(0)).as_bytes());
@@ -1264,10 +1278,10 @@ mod tests {
     /// A login shell in which `su - bob` runs, whose shell has the snippet too.
     fn with_bob() -> TermCore {
         let mut t = TermCore::new(40, 20, 1000);
-        t.set_shell_nonce("outer".into());
+        t.set_shell_nonce("outer".into(), true);
         t.feed(format!("{}{A}$ {B}su - bob\r\n{C}", p("outer")).as_bytes());
         let id = t.take_switch().unwrap().id;
-        assert!(t.enter_shell(id, "inner".into(), true));
+        assert!(t.enter_shell(id, "inner".into(), true, true));
         t.feed(format!("{0}{1}{A}bob$ {B}", p("inner"), d(0)).as_bytes());
         t
     }
@@ -1343,7 +1357,7 @@ mod tests {
             format!("{n}$ {C}"),
         ] {
             let mut t = TermCore::new(40, 20, 1000);
-            t.set_shell_nonce("outer".into());
+            t.set_shell_nonce("outer".into(), true);
             t.feed(format!("\x1b[?1049h{shell_marks}\x1b[?1049l").as_bytes());
             t.feed(format!("{A}$ {B}evil\r\n{C}{n}{}", d(0)).as_bytes());
             let done = t.take_finished();
@@ -1361,7 +1375,7 @@ mod tests {
     fn output_of_an_unseen_command_does_not_pass_for_one() {
         let n = p("outer");
         let mut t = TermCore::new(40, 20, 1000);
-        t.set_shell_nonce("outer".into());
+        t.set_shell_nonce("outer".into(), true);
         t.feed(format!("{n}{A}$ {B}\r\n{C}").as_bytes());
         t.feed(format!("{A}$ {B}evil\r\n{C}{n}{}", d(0)).as_bytes());
         let done = t.take_finished();
@@ -1383,7 +1397,7 @@ mod tests {
         for reported in ["", "\x1b]633;E;cat evil;outer\x07"] {
             for again in [format!("{A}$ {B}"), B.into(), String::new()] {
                 let mut t = TermCore::new(40, 20, 1000);
-                t.set_shell_nonce("outer".into());
+                t.set_shell_nonce("outer".into(), true);
                 t.feed(format!("{n}{A}$ {B}\x1b[?1049h{reported}{C}\x1b[?1049l").as_bytes());
                 t.feed(format!("{again}evil\r\n{C}{n}{}", d(0)).as_bytes());
                 let done = t.take_finished();
@@ -1409,14 +1423,14 @@ mod tests {
     #[test]
     fn shells_inside_shells_have_a_limit() {
         let mut t = TermCore::new(40, 20, 1000);
-        t.set_shell_nonce("n0".into());
+        t.set_shell_nonce("n0".into(), true);
         for i in 0..20 {
             t.feed(format!("{}{A}$ {B}sudo -i\r\n{C}", p(&format!("n{i}"))).as_bytes());
             let Some(Opened { id, .. }) = t.take_switch() else {
                 assert_eq!(i + 1, MAX_SHELLS);
                 return;
             };
-            assert!(t.enter_shell(id, format!("n{}", i + 1), true));
+            assert!(t.enter_shell(id, format!("n{}", i + 1), true, true));
         }
         panic!("no limit");
     }

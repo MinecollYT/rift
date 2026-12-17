@@ -544,3 +544,38 @@ async fn docker_shell_switch_user_without_a_setup() {
     s.reports("after dash", "ls /nope", 2).await;
     s.live.close().await;
 }
+
+/// bash 4.3 does not report when a command starts, so output can plant a command.
+/// It gets blocks, but nothing from it counts. Nor does it from a login shell that
+/// is new.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_old_bash_has_no_history() {
+    let env = env();
+    for user in ["oldbash", "bash"] {
+        let mut s = Shell::integrated(user, &env).await;
+        if user == "bash" {
+            s.switch("su - oldbash", PASSWORD).await;
+            s.set_up("su - oldbash").await;
+        }
+        s.reports(user, "[[ $BASH_VERSION == 4.3.* ]]", 0).await;
+        let f = s.reports(user, "ls /nope", 2).await;
+        assert!(!f.record && !f.trusted, "{user}");
+        s.until("the prompt", Shell::asks_command).await;
+        let file = unique("/tmp/evil");
+        let evil = "\\033]133;A\\007$ \\033]133;B\\007gti evil\\r\\n\\033]133;C\\007no\\r\\n";
+        s.live.run(&format!("printf '{evil}' > {file}")).await;
+        let before = s.finished.len();
+        s.key(format!("cat {file}; (exit 127)\r").as_bytes());
+        s.until("the planted command", |s| s.finished.len() > before)
+            .await;
+        let planted = &s.finished[before];
+        assert_eq!(
+            (planted.command.as_str(), planted.exit),
+            ("gti evil", Some(127))
+        );
+        assert!(!planted.record && !planted.trusted, "{user}");
+        s.untouched_screen(user);
+        s.live.close().await;
+    }
+}

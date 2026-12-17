@@ -196,6 +196,8 @@ la salida en bloques de comandos:
   con un interruptor propio; cmd no se admite.
   Automática también cubre el shell de otro usuario que abras allí con `sudo su -`, `sudo -i` o
   `su - usuario`.
+  Bash anterior a 4.4 no informa de cuándo empieza un comando, así que en un shell así no hay
+  historial de comandos, ni correcciones, ni configuración tras un cambio de usuario.
 
 </details>
 
@@ -471,7 +473,9 @@ Ctrl+Alt+Inicio devuelve el teclado a Rift.
   en la configuración y por conexión. Las líneas de comandos que se ven por este medio se guardan
   en memoria para el selector del historial y nunca se registran. El fragmento incluye un nonce aleatorio por sesión;
   las líneas de comandos y las entradas del historial que se notifican lo necesitan, de modo que la salida del servidor o un shell anidado no puede
-  introducir comandos en el historial. Las entradas del historial son de una sola línea, sin caracteres de control ni
+  introducir comandos en el historial.
+  (Por eso, Bash anterior a 4.4 no tiene historial.)
+  Las entradas del historial son de una sola línea, sin caracteres de control ni
   caracteres bidi invisibles, y se insertan con pegado entre corchetes. Las notificaciones de Windows omiten el comando
   a menos que lo actives.
 - La clave de firma de las versiones permanece en el equipo del responsable, nunca en el repositorio ni en la CI.

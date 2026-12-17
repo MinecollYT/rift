@@ -491,7 +491,7 @@ mod tests {
         assert!(!s.look());
         // Marks without the nonce of Rift's snippet.
         let mut s = Sim::new();
-        s.term.set_shell_nonce("n".into());
+        s.term.set_shell_nonce("n".into(), true);
         s.run(127);
         s.out(PROMPT);
         assert!(!s.look());

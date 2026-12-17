@@ -213,6 +213,8 @@ und macht aus der Ausgabe Befehlsblöcke:
   cmd wird nicht unterstützt.
   Automatisch gilt auch für die Shell eines anderen Benutzers, die du dort mit `sudo su -`,
   `sudo -i` oder `su - benutzer` öffnest.
+  Bash vor 4.4 meldet nicht, wann ein Befehl beginnt; in einer solchen Shell gibt es deshalb keinen
+  Befehlsverlauf, keine Korrekturen und keine Einrichtung nach einem Benutzerwechsel.
 
 </details>
 
@@ -520,7 +522,9 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
   Verbindung. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
   Arbeitsspeicher und werden nie protokolliert. Das Snippet trägt eine zufällige Nonce pro Sitzung;
   gemeldete Befehlszeilen und Verlaufseinträge brauchen sie, also können Serverausgaben oder eine
-  verschachtelte Shell keine Befehle in den Verlauf schmuggeln. Verlaufseinträge sind einzeilig, ohne
+  verschachtelte Shell keine Befehle in den Verlauf schmuggeln.
+  (Bash vor 4.4 bekommt deshalb keinen Verlauf.)
+  Verlaufseinträge sind einzeilig, ohne
   Steuerzeichen oder unsichtbare Bidi-Zeichen, und werden per Bracketed Paste eingefügt.
   Windows-Benachrichtigungen lassen den Befehl weg, außer du schaltest das ein.
 - Der Signaturschlüssel für Releases bleibt auf dem PC des Entwicklers, nie im Repo oder in der CI.

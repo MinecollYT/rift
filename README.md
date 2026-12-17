@@ -197,6 +197,8 @@ the output into command blocks:
   with a switch of their own; cmd is not supported.
   Automatic also covers the shell of another user that you open there with `sudo su -`, `sudo -i` or
   `su - user`.
+  Bash before 4.4 does not report when a command starts, so in such a shell there is no command
+  history, no corrections and no setup after a user switch.
 
 </details>
 
@@ -472,7 +474,9 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   in the settings and per connection. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;
   reported command lines and history entries need it, so server output or a nested shell cannot
-  plant commands in the history. History entries are single-line, without control or invisible
+  plant commands in the history.
+  (Bash before 4.4 gets no history for that reason.)
+  History entries are single-line, without control or invisible
   bidi characters, and are inserted with bracketed paste. Windows notifications leave the command
   out unless you turn that on.
 - The release signing key stays on the maintainer's PC, never in the repo or CI.

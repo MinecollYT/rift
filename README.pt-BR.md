@@ -197,6 +197,8 @@ a saída em blocos de comando:
   com uma chave seletora própria; o cmd não tem suporte.
   Automática também cobre o shell de outro usuário que você abre ali com `sudo su -`, `sudo -i` ou
   `su - usuário`.
+  O bash anterior ao 4.4 não informa quando um comando começa; por isso, nesse shell não há
+  histórico de comandos, correções nem configuração após uma troca de usuário.
 
 </details>
 
@@ -470,7 +472,9 @@ Ctrl+Alt+Home devolve o teclado ao Rift.
   nas configurações e por conexão. As linhas de comando vistas por ela são mantidas
   na memória para o seletor de histórico e nunca registradas. O trecho carrega um nonce aleatório por sessão;
   as linhas de comando e entradas de histórico informadas precisam dele, então a saída do servidor ou um shell aninhado não pode
-  plantar comandos no histórico. As entradas de histórico têm uma única linha, sem caracteres de controle ou bidi
+  plantar comandos no histórico.
+  (Por isso, o bash anterior ao 4.4 não tem histórico.)
+  As entradas de histórico têm uma única linha, sem caracteres de controle ou bidi
   invisíveis, e são inseridas com colagem entre colchetes. As notificações do Windows omitem o comando
   a menos que você ative isso.
 - A chave de assinatura das versões fica no PC do mantenedor, nunca no repositório nem no CI.
