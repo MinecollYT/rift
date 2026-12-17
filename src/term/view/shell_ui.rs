@@ -21,6 +21,7 @@ use rust_i18n::t;
 use super::{PAD_Y, TerminalView};
 use crate::model::{Settings, ShellIntegration};
 use crate::shell_integration::READY;
+use crate::ssh::session::ExecError;
 use crate::term::blocks::{Finished, Phase, Span};
 use crate::term::correction::Correction;
 use crate::term::history;
@@ -386,7 +387,13 @@ impl TerminalView {
         }
         // The prompt may be back already: do not make held input wait for the
         // next poll.
+        let ran = self.shell.setup.active();
         self.setup_tick();
+        // A command began to open the shell of another user: the setup goes on
+        // there and needs its polls again.
+        if !ran && self.shell.setup.active() {
+            self.poll_shell_setup(None, cx);
+        }
     }
 
     /// Notification for a long command that finished out of sight.
@@ -554,8 +561,18 @@ impl TerminalView {
             return;
         }
         // The login shell, on its own exec channel; nothing is typed for it.
-        let mut asked = Some(self.session.exec("echo $SHELL".to_string()));
+        let asked = self.session.exec("echo $SHELL".to_string());
         self.shell.setup = Setup::start(Instant::now(), self.shell.generation);
+        self.poll_shell_setup(Some(asked), cx);
+    }
+
+    /// Moves the setup on until it is over. `asked` is the question for the login
+    /// shell, when there is one.
+    fn poll_shell_setup(
+        &mut self,
+        mut asked: Option<tokio::sync::oneshot::Receiver<Result<String, ExecError>>>,
+        cx: &mut Context<Self>,
+    ) {
         self.shell.setup_task = Some(cx.spawn(async move |this, cx| {
             use tokio::sync::oneshot::error::TryRecvError;
             loop {
@@ -593,10 +610,11 @@ impl TerminalView {
         self.shell.setup.active()
     }
 
-    /// Moves the setup on and writes what it wants written.
+    /// Moves the setup on and writes what it wants written. Without a running
+    /// one this looks whether the last command needs one.
     fn setup_tick(&mut self) {
-        if !self.shell.setup.active() {
-            return;
+        if self.shell.mode != ShellIntegration::Automatic {
+            self.shell.setup.skip_switch(&mut self.term.ui());
         }
         let mut out = self.shell.setup.tick(&mut self.term.ui(), Instant::now());
         if !out.is_empty() {

@@ -13,9 +13,10 @@
 //!   only when the connection has no startup command and the shell did not
 //!   send marks of its own (starship, VS Code, fish 4). What the user types
 //!   meanwhile waits, so neither side gets into the other's line; timing and
-//!   waiting are in `crate::term::setup`.
+//!   waiting are in `crate::term::setup`. The same goes for the shell of another
+//!   user opened there (`sudo su -`), which gets a nonce of its own.
 //! - Handshake: a short first line (leading space: kept out of the history
-//!   where `HISTCONTROL`/`HIST_IGNORE_SPACE` allow) turns echo off, reports
+//!   where `HIST_IGNORE_SPACE` is set, in bash always) turns echo off, reports
 //!   the running shell through `OSC 633;P;RiftReady=<token>,<bash>,<zsh>,<fish>`
 //!   and reads one more line; Rift answers with the snippet for that shell
 //!   (not echoed) or an empty line. The token is fresh per probe and counts
@@ -112,16 +113,23 @@ impl Shell {
     /// a bracketed paste (readline would wait for a real Enter). The answer
     /// ([`answer`]) ends in LF instead: `head` reads it from the cooked tty,
     /// where LF ends a line whatever `icrnl` says. The POSIX probe also works
-    /// when bash or zsh start another shell. `token` comes back first in the
-    /// report; only an alphanumeric one is put into the line.
+    /// when bash or zsh start another shell.
     fn probe_line(self, token: &str) -> String {
-        assert!(is_plain(token), "probe token must be alphanumeric");
-        let (head, tail) = match self {
-            Shell::Bash | Shell::Zsh => PROBE_POSIX,
-            Shell::Fish => PROBE_FISH,
-        };
-        format!("{head}{token}{tail}")
+        probe_line(
+            match self {
+                Shell::Bash | Shell::Zsh => PROBE_POSIX,
+                Shell::Fish => PROBE_FISH,
+            },
+            token,
+        )
     }
+}
+
+/// A probe with its token, which comes back first in the report. Only an
+/// alphanumeric one is put into the line.
+fn probe_line((head, tail): (&str, &str), token: &str) -> String {
+    assert!(is_plain(token), "probe token must be alphanumeric");
+    format!("{head}{token}{tail}")
 }
 
 /// Whether `value` may go into a line Rift types: alphanumeric, so every shell
@@ -143,6 +151,15 @@ const PROBE_FISH: (&str, &str) = (
     ",,,%s\\a' $FISH_VERSION; head -n1 | source; stty echo\r",
 );
 
+/// Probe for a shell nobody named yet (the one behind `sudo su -`), split like
+/// [`PROBE_POSIX`]. Every shell reads a whole line before it runs any of it, and
+/// each rejects the syntax of the other, so both ways to read the answer are in
+/// quotes and only the right one is looked at.
+const PROBE_ANY: (&str, &str) = (
+    " stty -echo; printf '\\033]633;P;RiftReady=",
+    ",%s,%s,%s\\007' \"$BASH_VERSION\" \"$ZSH_VERSION\" \"$FISH_VERSION\"; test -z \"$FISH_VERSION\" || eval 'head -n1 | source'; test -n \"$FISH_VERSION\" || eval 'eval \"$(head -n1)\"'; stty echo\r",
+);
+
 /// A probe line Rift typed whose report is due. Its token is never logged
 /// and counts for one report only.
 pub struct Probe {
@@ -155,9 +172,12 @@ impl Probe {
         Self { token: new_nonce() }
     }
 
-    /// The line to type for `shell`.
-    pub fn line(&self, shell: Shell) -> String {
-        shell.probe_line(&self.token)
+    /// The line to type for `shell`, `None`: whichever runs.
+    pub fn line(&self, shell: Option<Shell>) -> String {
+        match shell {
+            Some(shell) => shell.probe_line(&self.token),
+            None => probe_line(PROBE_ANY, &self.token),
+        }
     }
 
     /// The token its report must carry (for the terminal's echo wipe).
@@ -210,10 +230,18 @@ pub fn answer(payload: &str, nonce: &str) -> String {
     }
     let set = match shell {
         Shell::Fish => format!("set -g __rift_nonce {nonce}; "),
-        Shell::Bash | Shell::Zsh => format!("__rift_nonce={nonce}; "),
+        Shell::Zsh => format!("__rift_nonce={nonce}; "),
+        Shell::Bash => format!("__rift_nonce={nonce}; {BASH_FORGET}"),
     };
     set + &shell.inject_line()
 }
+
+/// Takes the probe out of bash's history again. Without `ignorespace`, as for
+/// root on Debian, bash keeps it in spite of its leading space and would write
+/// it to the history file at the end.
+// ponytail: zsh without HIST_IGNORE_SPACE keeps it, it has no way to delete one
+// entry.
+const BASH_FORGET: &str = r#"if [[ "$(HISTTIMEFORMAT= history 1)" =~ ^\ *([0-9]+)[^0-9].*RiftReady= ]]; then history -d "${BASH_REMATCH[1]}"; fi; "#;
 
 /// A fresh nonce for [`answer`].
 pub fn new_nonce() -> String {
@@ -224,7 +252,7 @@ pub fn new_nonce() -> String {
 //
 // - A and B go around the prompt, C is sent when a command was entered and D
 //   with the exit code when it ended. OSC 7 reports the folder, and
-//   `633;P;RiftNonce` shows that the next prompt comes from this snippet.
+//   `633;P;RiftNonce` in front of D and A shows that they come from this snippet.
 // - The folder goes into a URI, so its `%` is sent as `%25`. ESC, BEL, CAN and
 //   SUB are encoded too: in a folder name they would end the sequence early and
 //   the rest of the name would act on the terminal. bash and zsh replace just
@@ -240,7 +268,7 @@ pub fn new_nonce() -> String {
 /// it anew. The command line is not reported, Rift reads it from the screen.
 const BASH: &str = r#"if [ -z "${__rift_si-}" ]; then
 __rift_si=1;
-__rift_prompt() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\033]133;D;%s\007\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$s" "${HOSTNAME-}" "$d" "${__rift_nonce-}"; return $s; };
+__rift_prompt() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\033]633;P;RiftNonce=%s\007\033]133;D;%s\007\033]7;file://%s%s\033\\' "${__rift_nonce-}" "$s" "${HOSTNAME-}" "$d"; return $s; };
 __rift_ps1() { local s=$?; case "$PS1" in *'133;B'*) ;; *) PS1='\[\033]133;A\007\]'"$PS1"'\[\033]133;B\007\]';; esac; return $s; };
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND=(__rift_prompt "${PROMPT_COMMAND[@]}" __rift_ps1); else PROMPT_COMMAND=$'__rift_prompt\n'"${PROMPT_COMMAND-}"$'\n__rift_ps1'; fi;
 PS0="${PS0-}"'\033]133;C\007';
@@ -252,7 +280,7 @@ fi"#;
 const ZSH: &str = r#"if [[ -z "${__rift_si-}" ]]; then
 __rift_si=1;
 __rift_esc() { local s="${1//\\/\\\\}"; s="${s//;/\\x3b}"; s="${s//$'\n'/\\x0a}"; s="${s//$'\e'/\\x1b}"; s="${s//$'\a'/\\x07}"; print -rn -- "$s"; };
-__rift_precmd() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\\033]633;P;RiftNonce=%s\007' "$HOST" "$d" "${__rift_nonce-}"; return $s; };
+__rift_precmd() { local s=$? d; d=${PWD//\%/%25}; d=${d//$'\e'/%1B}; d=${d//$'\a'/%07}; d=${d//$'\030'/%18}; d=${d//$'\032'/%1A}; printf '\033]633;P;RiftNonce=%s\007' "${__rift_nonce-}"; if [[ -n "${__rift_run-}" ]]; then printf '\033]133;D;%s\007' "$s"; unset __rift_run; fi; printf '\033]7;file://%s%s\033\\' "$HOST" "$d"; return $s; };
 __rift_ps1() { [[ "$PS1" == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"$PS1"$'%{\e]133;B\a%}'; };
 __rift_preexec() { __rift_run=1; printf '\033]633;E;%s;%s\007\033]133;C\007' "$(__rift_esc "$1")" "${__rift_nonce-}"; };
 precmd_functions=(__rift_precmd ${precmd_functions[@]} __rift_ps1);
@@ -264,7 +292,7 @@ fi"#;
 const FISH: &str = r#"if not set -q __rift_si
 set -g __rift_si 1
 function __rift_st; return $argv[1]; end
-function __rift_postexec --on-event fish_postexec; printf '\e]133;D;%s\a' $status; end
+function __rift_postexec --on-event fish_postexec; printf '\e]633;P;RiftNonce=%s\a\e]133;D;%s\a' "$__rift_nonce" $status; end
 function __rift_preexec --on-event fish_preexec; set -l c (string replace -a -- '\\' '\\\\' $argv[1] | string replace -a -- ';' '\\x3b' | string replace -a -- \e '\\x1b' | string replace -a -- \a '\\x07'); printf '\e]633;E;%s;%s\a\e]133;C\a' (string join '\\x0a' $c) "$__rift_nonce"; end
 functions -q fish_prompt; and functions -c fish_prompt __rift_orig_prompt
 function fish_prompt; set -l s $status; printf '\e]7;file://%s%s\a\e]633;P;RiftNonce=%s\a\e]133;A\a' $hostname (string escape --style=url -- $PWD) "$__rift_nonce"; __rift_st $s; __rift_orig_prompt; printf '\e]133;B\a'; end
@@ -358,7 +386,10 @@ mod tests {
         assert!(n.len() >= 32 && n.chars().all(|c| c.is_ascii_alphanumeric()));
         assert_eq!(
             answer("5.2,,", "ab12"),
-            format!("__rift_nonce=ab12; {}", Shell::Bash.inject_line())
+            format!(
+                "__rift_nonce=ab12; {BASH_FORGET}{}",
+                Shell::Bash.inject_line()
+            )
         );
         assert!(answer(",,3.7", "ab12").starts_with("set -g __rift_nonce ab12; "));
         // Anything else is never typed.
@@ -411,7 +442,11 @@ mod tests {
             assert_eq!(line.matches('\n').count(), 1, "{shell:?}");
             assert!(line.ends_with('\n'));
             // Canonical tty lines hold 4095 bytes.
-            assert!(line.len() < 4000, "{shell:?}: {}", line.len());
+            assert!(
+                BASH_FORGET.len() + line.len() < 4000,
+                "{shell:?}: {}",
+                line.len()
+            );
             assert!(!line.contains('\r'));
             let probe = shell.probe_line("ab12");
             assert!(probe.starts_with(' '), "kept out of the history");
@@ -421,6 +456,9 @@ mod tests {
             assert!(probe.contains("stty -echo") && probe.contains("stty echo"));
             assert!(probe.contains("RiftReady=ab12,"));
         }
+        let any = probe_line(PROBE_ANY, "ab12");
+        assert!(any.starts_with(" stty -echo; ") && any.ends_with("; stty echo\r"));
+        assert!(any.contains("RiftReady=ab12,") && !any.contains(['\n', '\x1b']));
         assert!(Shell::Fish.inject_line().contains("__rift_si 1; function"));
         assert!(Shell::Bash.inject_line().contains("then __rift_si=1;"));
     }
@@ -431,12 +469,12 @@ mod tests {
         let token = probe.token.clone();
         assert!(
             probe
-                .line(Shell::Bash)
+                .line(Some(Shell::Bash))
                 .contains(&format!("RiftReady={token},%s,%s,%s"))
         );
         assert!(
             probe
-                .line(Shell::Fish)
+                .line(Some(Shell::Fish))
                 .contains(&format!("RiftReady={token},,,%s"))
         );
         let mut pending = Some(probe);

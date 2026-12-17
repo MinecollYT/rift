@@ -81,9 +81,9 @@ impl Correction {
         // Typed since the command started, so the next prompt is not empty.
         let typed_ahead =
             self.unsent || matches!((self.last_input, f.started), (Some(i), Some(s)) if i > s);
-        // `record` is false for a shell inside the shell and for marks that do
-        // not come from Rift's snippet.
-        if !self.enabled || !f.record || !fix::failed(f.exit) || typed_ahead {
+        // Not trusted: a shell inside the shell without Rift's snippet, and marks
+        // that do not come from the snippet.
+        if !self.enabled || !f.trusted || !fix::failed(f.exit) || typed_ahead {
             return false;
         }
         self.stage = Stage::Looking(f.id);

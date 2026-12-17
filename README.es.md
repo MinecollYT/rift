@@ -194,6 +194,8 @@ la salida en bloques de comandos:
   seguimiento de carpeta), Desactivada o Manual (líneas para copiar en `.bashrc`, `.zshrc`, `config.fish`). Los shells que
   ya envían las marcas (starship, configuración de VS Code) no necesitan nada. Las pestañas locales de PowerShell también la tienen,
   con un interruptor propio; cmd no se admite.
+  Automática también cubre el shell de otro usuario que abras allí con `sudo su -`, `sudo -i` o
+  `su - usuario`.
 
 </details>
 
@@ -460,6 +462,11 @@ Ctrl+Alt+Inicio devuelve el teclado a Rift.
   segundos sin configuración; Ctrl+C omite la espera. Un inicio de sesión que pide una contraseña o cualquier otra cosa
   no recibe ningún script. Si la pantalla no muestra ningún prompt tras una configuración fallida, solo se envía la primera línea de tu
   entrada, sin Entrar, y Rift lo indica.
+  El shell de otro usuario (`sudo su -`, `sudo -i`, `su - usuario`) también recibe el script, pero
+  solo en una línea vacía que parezca el prompt de un shell, nunca en la pregunta de la contraseña.
+  Lo que escribes hasta entonces, incluida la contraseña, va directamente al servidor y no se
+  retiene ni se registra. Ese shell recibe su propio nonce, que deja de valer cuando sales de él, y
+  de esos comandos solo los de root entran en el historial.
   No se escribe nada en el servidor. Automática es el valor predeterminado; puedes desactivarla en la página de bienvenida,
   en la configuración y por conexión. Las líneas de comandos que se ven por este medio se guardan
   en memoria para el selector del historial y nunca se registran. El fragmento incluye un nonce aleatorio por sesión;

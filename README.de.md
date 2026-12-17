@@ -211,6 +211,8 @@ und macht aus der Ausgabe Befehlsblöcke:
   `.zshrc`, `config.fish`). Shells, die die Markierungen schon senden (starship,
   VS-Code-Einrichtung), brauchen nichts. Lokale PowerShell-Tabs haben sie auch, mit eigenem Schalter;
   cmd wird nicht unterstützt.
+  Automatisch gilt auch für die Shell eines anderen Benutzers, die du dort mit `sudo su -`,
+  `sudo -i` oder `su - benutzer` öffnest.
 
 </details>
 
@@ -507,7 +509,13 @@ Alt+Pfeil hoch/runter verschiebt. In einem RDP-Tab gibt Strg+Alt+Pos1 die Tastat
   sich nicht mit dem Skript vermischen. Klappt die Einrichtung nicht, geht deine Eingabe nach wenigen
   Sekunden ohne sie raus; Strg+C überspringt das Warten. Fragt der Login nach einem Passwort oder
   etwas anderem, schickt Rift kein Skript. Ist nach einer gescheiterten Einrichtung kein Prompt zu
-  sehen, geht nur die erste Zeile deiner Eingabe raus, ohne Enter, und Rift sagt es dir. Auf dem Server wird nichts gespeichert. Automatisch
+  sehen, geht nur die erste Zeile deiner Eingabe raus, ohne Enter, und Rift sagt es dir.
+  Auch die Shell eines anderen Benutzers (`sudo su -`, `sudo -i`, `su - benutzer`) bekommt das
+  Skript, aber nur an einer leeren Zeile, die nach einem Shell-Prompt aussieht, nie bei der Frage
+  nach dem Passwort. Was du bis dahin tippst, auch das Passwort, geht direkt an den Server und wird
+  weder zurückgehalten noch protokolliert. Diese Shell bekommt eine eigene Nonce, die mit dem
+  Verlassen ungültig wird, und von solchen Befehlen kommen nur die von root in den Verlauf.
+  Auf dem Server wird nichts gespeichert. Automatisch
   ist der Standard; abschalten kannst du das auf der Willkommensseite, in den Einstellungen und pro
   Verbindung. Befehlszeilen, die darüber sichtbar werden, liegen für den Befehlsverlauf im
   Arbeitsspeicher und werden nie protokolliert. Das Snippet trägt eine zufällige Nonce pro Sitzung;

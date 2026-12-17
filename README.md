@@ -195,6 +195,8 @@ the output into command blocks:
   follow-folder), Off, or Manual (lines to copy into `.bashrc`, `.zshrc`, `config.fish`). Shells that
   already send the marks (starship, VS Code setup) need nothing. Local PowerShell tabs have it too,
   with a switch of their own; cmd is not supported.
+  Automatic also covers the shell of another user that you open there with `sudo su -`, `sudo -i` or
+  `su - user`.
 
 </details>
 
@@ -461,6 +463,11 @@ Ctrl+Alt+Home gives the keyboard back to Rift.
   few seconds without a setup; Ctrl+C skips the wait. A login that asks for a password or anything
   else gets no script. If the screen shows no prompt after a failed setup, only the first line of your
   input is sent, without Enter, and Rift says so.
+  The shell of another user (`sudo su -`, `sudo -i`, `su - user`) gets the script too, but only at
+  an empty line that looks like a shell prompt, never at the question for the password. What you
+  type until then, the password included, goes straight to the server and is neither held nor
+  logged. That shell gets a nonce of its own that is void once you leave it, and of such commands
+  only root's go into the history.
   Nothing is written on the server. Automatic is the default; you can turn it off on the welcome page,
   in the settings and per connection. Command lines seen through it are kept in
   memory for the history picker and never logged. The snippet carries a random per-session nonce;

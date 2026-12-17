@@ -32,6 +32,7 @@ use alacritty_terminal::term::cell::{Cell, Hyperlink};
 
 use super::core::{TermCore, is_spacer, logical_end, logical_start};
 use super::osc133::Mark;
+use super::switch::{self, Switch};
 
 /// Hyperlink id of Rift's markers; never a real link.
 const LINK_ID: &str = "rift-shell-integration";
@@ -49,7 +50,9 @@ const SHIFT_ROWS: i32 = 1000;
 /// At most one full grid scan per this interval (server output must not be
 /// able to force one per chunk).
 const SCAN_INTERVAL: Duration = Duration::from_millis(250);
-/// Property the integration snippets send before each prompt.
+/// Shells inside shells that can have a nonce at the same time.
+const MAX_SHELLS: usize = 8;
+/// Property the integration snippets send before each prompt and command end.
 pub const NONCE_KEY: &str = "RiftNonce";
 
 /// Which cell of a block a marker is on.
@@ -100,13 +103,18 @@ struct Block {
     /// Command line the shell reported (`633;E`), preferred over the grid.
     reported: Option<String>,
     exit: Option<i32>,
+    /// When its prompt came.
+    shown: Instant,
     started: Option<Instant>,
     ended: Option<Instant>,
     phase: Phase,
     /// Logical lines from the prompt start down to the P marker's.
     prompt_lines: u32,
-    /// The prompt came with the session nonce (Rift's own snippet).
-    trusted: bool,
+    /// The shell whose nonce the prompt came with (Rift's own snippet), `None`
+    /// for marks from anything else.
+    shell: Option<u64>,
+    /// The command opens a shell of another user.
+    switch: Option<Switch>,
     /// Started while another command still ran (a shell inside a shell).
     nested: bool,
     /// Where `A` was seen and the history size then.
@@ -124,6 +132,14 @@ impl Block {
             (Some(start), Some(end)) => Some(end.saturating_duration_since(start)),
             (Some(start), None) if self.phase == Phase::Running => Some(start.elapsed()),
             _ => None,
+        }
+    }
+
+    /// Its shell is gone: a command that still ran is over, how is not known.
+    fn abandon(&mut self) {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Done;
+            self.ended = Some(Instant::now());
         }
     }
 }
@@ -149,8 +165,12 @@ pub struct Finished {
     /// When it started, `None` if the shell does not say.
     pub started: Option<Instant>,
     pub duration: Option<Duration>,
-    /// Belongs in this connection's command history: from Rift's own
-    /// snippet (nonce) or, without one, not from a nested shell.
+    /// From a shell whose marks count: with Rift's own snippet (nonce) or,
+    /// without one, not a nested shell.
+    pub trusted: bool,
+    /// Belongs in this connection's command history: trusted, and not run as
+    /// another user than the one who logged in or root. Such a user could
+    /// invent entries for a history that is offered to the login user.
     pub record: bool,
 }
 
@@ -180,6 +200,18 @@ impl Span {
     }
 }
 
+/// A shell that runs Rift's snippet.
+#[derive(Debug)]
+struct Shell {
+    /// Never used again for another shell.
+    id: u64,
+    /// What its marks come with. Each shell has its own, so a user it was
+    /// handed over to cannot speak for the shell outside.
+    nonce: String,
+    /// Its commands belong in the history, see [`Finished::record`].
+    record: bool,
+}
+
 /// Blocks of one terminal.
 #[derive(Debug, Default)]
 pub struct Blocks {
@@ -201,10 +233,16 @@ pub struct Blocks {
     last_scan: Option<Instant>,
     /// Full scans so far (tests).
     scans: u32,
-    /// Nonce of Rift's own snippet in this session.
-    nonce: Option<String>,
-    /// The last `RiftNonce` property matched; the next prompt is trusted.
-    pending_trust: bool,
+    /// The shells with Rift's snippet in this session: the login shell, then
+    /// each one inside the one before.
+    shells: Vec<Shell>,
+    /// Id of the newest of them.
+    next_shell: u64,
+    /// The shell whose nonce came last: the next prompt or command end is its.
+    announced: Option<u64>,
+    /// The block that just began to open another user's shell, waiting for
+    /// [`Self::take_switch`].
+    switched: Option<u64>,
     /// A prompt arrived while a command ran: a shell inside the shell.
     // ponytail: sticky until reconnect; a nested shell's end has no mark of
     // its own. Only matters without a nonce.
@@ -293,12 +331,13 @@ impl Blocks {
     /// running will never report its end. The blocks on screen stay.
     fn new_session(&mut self) {
         self.seen = false;
-        self.nonce = None;
-        self.pending_trust = false;
+        self.shells.clear();
+        self.announced = None;
+        self.switched = None;
         self.nested = false;
-        if let Some(b) = self.list.back_mut().filter(|b| b.phase == Phase::Running) {
-            b.phase = Phase::Done;
-            b.ended = Some(Instant::now());
+        // More than one with a shell inside the shell.
+        for b in &mut self.list {
+            b.abandon();
         }
     }
 
@@ -312,14 +351,66 @@ impl Blocks {
         std::mem::take(&mut self.properties)
     }
 
-    /// Finished commands or properties are waiting to be taken.
+    /// Finished commands, properties or a switch are waiting to be taken.
     pub fn has_events(&self) -> bool {
-        !self.finished.is_empty() || !self.properties.is_empty()
+        !self.finished.is_empty() || !self.properties.is_empty() || self.switched.is_some()
     }
 
-    /// Nonce Rift's own snippet sends; `633;E` and trust need it.
+    /// Nonce Rift's own snippet sends in the login shell; `633;E` and trust
+    /// need it.
     pub fn set_nonce(&mut self, nonce: String) {
-        self.nonce = Some(nonce);
+        self.shells.clear();
+        self.add_shell(nonce, true);
+    }
+
+    fn add_shell(&mut self, nonce: String, record: bool) {
+        self.next_shell += 1;
+        self.shells.push(Shell {
+            id: self.next_shell,
+            nonce,
+            record,
+        });
+    }
+
+    /// The running command with this id, if nothing came after it.
+    fn running(&self, id: u64) -> Option<&Block> {
+        self.list
+            .back()
+            .filter(|b| b.id == id && b.phase == Phase::Running)
+    }
+
+    /// The shell that block `id` opened gets a nonce of its own. The one around
+    /// it keeps its nonce for later. False when the command is over.
+    fn enter_shell(&mut self, id: u64, nonce: String) -> bool {
+        let Some(switch) = self.running(id).and_then(|b| b.switch) else {
+            return false;
+        };
+        let record = switch.root && self.shells.last().is_some_and(|s| s.record);
+        self.add_shell(nonce, record);
+        true
+    }
+
+    /// `nonce` arrived. A shell that speaks again has the terminal back, so every
+    /// shell inside it is gone: their nonces count no more, and what they
+    /// left running gets no end of its own (its exit code is unknown).
+    fn announce(&mut self, nonce: &str) {
+        let Some(at) = self.shells.iter().position(|s| s.nonce == nonce) else {
+            self.announced = None;
+            return;
+        };
+        self.announced = Some(self.shells[at].id);
+        if at + 1 < self.shells.len() {
+            self.shells.truncate(at + 1);
+            // The next prompt does not follow the last block, which ran in
+            // another shell: no correction from there may show up here.
+            self.next_id += 1;
+        }
+        for b in self.list.iter_mut().rev() {
+            if self.shells.iter().any(|s| b.shell == Some(s.id)) {
+                break;
+            }
+            b.abandon();
+        }
     }
 
     /// The grid was resized (and maybe reflowed).
@@ -334,7 +425,7 @@ impl Blocks {
     pub fn on_mark<T: EventListener>(&mut self, mark: Mark, term: &mut Term<T>) {
         if let Mark::Property(k, v) = mark {
             if k == NONCE_KEY {
-                self.pending_trust = self.nonce.as_deref().is_some_and(|n| n == v);
+                self.announce(&v);
             } else {
                 self.properties.push((k, v));
             }
@@ -359,32 +450,41 @@ impl Blocks {
             Mark::CommandLine(text, nonce) => {
                 // Only from Rift's own snippet: anything else could put any
                 // text into the history.
-                let ok = self.nonce.is_some() && nonce == self.nonce;
+                let ok = nonce.is_some_and(|n| self.shells.last().is_some_and(|s| s.nonce == n));
                 if ok && let Some(b) = self.list.back_mut().filter(|b| b.phase != Phase::Done) {
                     b.reported = Some(text);
                 }
             }
-            Mark::OutputStart => self.output_start(term),
+            Mark::OutputStart => {
+                // What the command prints must not pass for the shell.
+                self.announced = None;
+                self.output_start(term);
+            }
             Mark::CommandEnd(code) => self.command_end(code, term),
             Mark::Property(..) => {}
         }
     }
 
-    /// The block of the prompt being shown, new if the last one ran already.
+    /// The block of the prompt being shown, new if the last one ran already or
+    /// belongs to a shell that is gone. A prompt that is only drawn again comes
+    /// without a nonce.
     fn prompt_block(&mut self) -> &mut Block {
-        if self.list.back().is_none_or(|b| b.phase != Phase::Prompt) {
+        let shell = self.announced.take();
+        let same = |b: &Block| b.phase == Phase::Prompt && (shell.is_none() || b.shell == shell);
+        if !self.list.back().is_some_and(same) {
             self.next_id += 1;
-            let trusted = std::mem::take(&mut self.pending_trust);
             self.list.push_back(Block {
                 id: self.next_id,
                 command: String::new(),
                 reported: None,
                 exit: None,
+                shown: Instant::now(),
                 started: None,
                 ended: None,
                 phase: Phase::Prompt,
                 prompt_lines: 0,
-                trusted,
+                shell,
+                switch: None,
                 nested: self.nested,
                 prompt_start: None,
                 input_at: None,
@@ -444,18 +544,33 @@ impl Blocks {
     /// Block `id` runs now. `text` is its command as read from the grid, used
     /// when the shell did not report one.
     fn start_running(&mut self, id: u64, text: String) {
-        if let Some(b) = self.list.iter_mut().find(|b| b.id == id) {
+        if let Some(b) = self.list.iter_mut().rev().find(|b| b.id == id) {
             b.command = b.reported.take().unwrap_or(text).trim().to_string();
             b.phase = Phase::Running;
             b.started = Some(Instant::now());
+            // Only the innermost shell, and only with Rift's own marks.
+            let inner = self.shells.last().is_some_and(|s| b.shell == Some(s.id));
+            if inner && self.shells.len() < MAX_SHELLS {
+                b.switch = switch::parse(&b.command);
+                self.switched = b.switch.map(|_| id);
+            }
         }
     }
 
-    /// `D`: the command ended with exit code `code`, if the shell says so.
+    /// `D`: the command ended with exit code `code`, if the shell says so. With a
+    /// nonce it is the last command of that shell, whatever shells inside it
+    /// left behind. Without one it cannot end a command of Rift's snippet.
     fn command_end<T: EventListener>(&mut self, code: Option<i32>, term: &mut Term<T>) {
-        let Some(b) = self.list.back() else {
+        let at = match self.announced {
+            Some(shell) => self.list.iter().rposition(|b| b.shell == Some(shell)),
+            None => self.list.len().checked_sub(1),
+        };
+        let Some((at, b)) = at.and_then(|at| Some((at, self.list.get(at)?))) else {
             return;
         };
+        if self.announced != b.shell {
+            return;
+        }
         let id = b.id;
         match b.phase {
             Phase::Running => {}
@@ -472,13 +587,13 @@ impl Blocks {
                 self.mark(term, id, Kind::Command, end);
                 let text = command_text(term, p, end);
                 self.start_running(id, text);
-                if let Some(b) = self.list.back_mut() {
+                if let Some(b) = self.list.get_mut(at) {
                     // Unknown start: no duration.
                     b.started = None;
                 }
             }
         }
-        let Some(b) = self.list.back_mut() else {
+        let Some(b) = self.list.get_mut(at) else {
             return;
         };
         b.phase = Phase::Done;
@@ -486,10 +601,11 @@ impl Blocks {
         b.ended = Some(Instant::now());
         // With a nonce only Rift's own snippet counts. Without one (a shell with
         // marks of its own) at least a shell inside the shell is left out.
-        let record = if self.nonce.is_some() {
-            b.trusted
+        let (trusted, record) = if self.shells.is_empty() {
+            (!b.nested, !b.nested)
         } else {
-            !b.nested
+            let shell = self.shells.iter().find(|s| b.shell == Some(s.id));
+            (shell.is_some(), shell.is_some_and(|s| s.record))
         };
         self.finished.push(Finished {
             id: b.id,
@@ -497,6 +613,7 @@ impl Blocks {
             exit: code,
             started: b.started,
             duration: b.started.map(|s| s.elapsed()),
+            trusted,
             record,
         });
     }
@@ -773,9 +890,41 @@ impl TermCore {
         self.blocks.open_prompt(&self.term)
     }
 
+    /// State of the newest block, without its place on screen (tests).
+    #[cfg(test)]
+    pub fn last_phase(&self) -> Option<Phase> {
+        self.blocks.list.back().map(|b| b.phase)
+    }
+
     /// Nonce of the snippet Rift just sent into this session.
     pub fn set_shell_nonce(&mut self, nonce: String) {
         self.blocks.set_nonce(nonce);
+    }
+
+    /// The block that began to open another user's shell since the last call
+    /// (see `super::switch`), and when the prompt it was entered at came.
+    pub fn take_switch(&mut self) -> Option<(u64, Instant)> {
+        let id = self.blocks.switched.take()?;
+        Some((id, self.blocks.running(id)?.shown))
+    }
+
+    /// What is in front of the cursor while the switch of block `id` runs: empty
+    /// as long as that is still the line it was entered on. `None` once the
+    /// command is over or the new shell shows marks of its own.
+    pub fn switch_line(&mut self, id: u64) -> Option<String> {
+        self.blocks.running(id)?;
+        self.blocks.sync(&self.term);
+        let entered = self.blocks.find(id, Kind::Command);
+        if entered.is_some_and(|p| cursor_point(&self.term).line <= p.line) {
+            return Some(String::new());
+        }
+        Some(self.before_cursor())
+    }
+
+    /// Nonce of the snippet Rift sends into the shell that the switch of block
+    /// `id` opened. False when that shell is gone.
+    pub fn enter_shell(&mut self, id: u64, nonce: String) -> bool {
+        self.blocks.enter_shell(id, nonce)
     }
 
     /// Commands that finished since the last call.
@@ -1021,8 +1170,8 @@ mod tests {
         // With a nonce: only prompts announced with it.
         let mut t = TermCore::new(40, 10, 1000);
         t.blocks.set_nonce("abc".into());
-        t.feed(format!("{}{A}$ {B}ls\r\n{C}{}", p("abc"), d(0)).as_bytes());
-        t.feed(format!("{}{A}$ {B}id\r\n{C}{}", p("xyz"), d(0)).as_bytes());
+        t.feed(format!("{0}{A}$ {B}ls\r\n{C}{0}{1}", p("abc"), d(0)).as_bytes());
+        t.feed(format!("{0}{A}$ {B}id\r\n{C}{0}{1}", p("xyz"), d(0)).as_bytes());
         t.feed(format!("{A}$ {B}pwd\r\n{C}{}", d(0)).as_bytes());
         let rec: Vec<bool> = t.take_finished().iter().map(|f| f.record).collect();
         assert_eq!(rec, [true, false, false]);
@@ -1033,6 +1182,103 @@ mod tests {
         let f = t.take_finished();
         assert_eq!(f[0].command, "whoami");
         assert!(!f[0].record);
+    }
+
+    fn p(nonce: &str) -> String {
+        format!("\x1b]633;P;{NONCE_KEY}={nonce}\x07")
+    }
+
+    /// A login shell in which `su - bob` runs, whose shell has the snippet too.
+    fn with_bob() -> TermCore {
+        let mut t = TermCore::new(40, 20, 1000);
+        t.set_shell_nonce("outer".into());
+        t.feed(format!("{}{A}$ {B}su - bob\r\n{C}", p("outer")).as_bytes());
+        let (id, _) = t.take_switch().unwrap();
+        assert!(t.enter_shell(id, "inner".into()));
+        t.feed(format!("{0}{1}{A}bob$ {B}", p("inner"), d(0)).as_bytes());
+        t
+    }
+
+    #[test]
+    fn a_shell_inside_the_shell_keeps_the_blocks_apart() {
+        for exit in [
+            // `exit` is a command of the inner shell that never reports its end.
+            format!("exit\r\n{C}logout\r\n"),
+            // Ctrl+D: the inner prompt stays empty.
+            "\r\nlogout\r\n".to_string(),
+        ] {
+            let mut t = with_bob();
+            t.feed(format!("false\r\n{C}{}{}{A}bob$ {B}", p("inner"), d(1)).as_bytes());
+            assert_eq!(t.take_finished().len(), 1);
+            t.feed(format!("{exit}{}{}{A}$ {B}", p("outer"), d(3)).as_bytes());
+            let done = t.take_finished();
+            assert_eq!(done.len(), 1, "{done:?}");
+            assert_eq!(
+                (done[0].command.as_str(), done[0].exit),
+                ("su - bob", Some(3))
+            );
+            assert!(done[0].record);
+            let spans = t.spans();
+            assert!(spans.iter().all(|s| s.phase != Phase::Running), "{spans:?}");
+            assert_eq!(spans[0].exit, Some(3));
+            assert_eq!(spans[1].exit, Some(1));
+            assert!(spans.iter().all(|s| s.command != "logout"));
+            // The login shell goes on as before.
+            t.feed(format!("ls\r\n{C}{}{}", p("outer"), d(0)).as_bytes());
+            let done = t.take_finished();
+            assert_eq!(done[0].command, "ls");
+            assert!(done[0].record);
+        }
+    }
+
+    /// What the inner user knows is worth nothing once the shell outside is back,
+    /// and cannot end its command before.
+    #[test]
+    fn the_inner_nonce_does_not_speak_for_the_outer_shell() {
+        let mut t = with_bob();
+        // No end for `su - bob` from inside, with or without the nonce.
+        t.feed(format!("{}{}", d(0), p("inner")).as_bytes());
+        t.feed(format!("{}{}", d(0), p("guess")).as_bytes());
+        t.feed(d(0).as_bytes());
+        assert!(t.take_finished().is_empty());
+        t.feed(format!("exit\r\n{C}{}{}{A}$ {B}", p("outer"), d(0)).as_bytes());
+        t.take_finished();
+        // Something bob left running goes on with his nonce.
+        t.feed(format!("make\r\n{C}").as_bytes());
+        t.feed(format!("{}{}", p("inner"), d(0)).as_bytes());
+        t.feed(format!("{}{A}$ {B}evil\r\n{C}{0}{1}", p("inner"), d(0)).as_bytes());
+        let done = t.take_finished();
+        assert!(done.iter().all(|f| !f.trusted && !f.record), "{done:?}");
+        t.feed(format!("{}{}", p("outer"), d(2)).as_bytes());
+        let done = t.take_finished();
+        assert_eq!((done[0].command.as_str(), done[0].exit), ("make", Some(2)));
+        assert!(done[0].record);
+    }
+
+    /// A correction belongs to the prompt with the next id. After the inner shell
+    /// is gone there is none, or it would offer its text to the outer one.
+    #[test]
+    fn the_outer_prompt_does_not_follow_an_inner_block() {
+        let mut t = with_bob();
+        t.feed(format!("gti\r\n{C}{}{}", p("inner"), d(127)).as_bytes());
+        let failed = t.take_finished()[0].id;
+        t.feed(format!("{}{}{A}$ {B}", p("outer"), d(127)).as_bytes());
+        assert!(t.open_prompt().unwrap().id > failed + 1);
+    }
+
+    #[test]
+    fn shells_inside_shells_have_a_limit() {
+        let mut t = TermCore::new(40, 20, 1000);
+        t.set_shell_nonce("n0".into());
+        for i in 0..20 {
+            t.feed(format!("{}{A}$ {B}sudo -i\r\n{C}", p(&format!("n{i}"))).as_bytes());
+            let Some((id, _)) = t.take_switch() else {
+                assert_eq!(i + 1, MAX_SHELLS);
+                return;
+            };
+            assert!(t.enter_shell(id, format!("n{}", i + 1)));
+        }
+        panic!("no limit");
     }
 
     #[test]

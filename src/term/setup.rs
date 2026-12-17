@@ -25,6 +25,13 @@
 //! Should the probe get no report all the same, the held lines are only written
 //! at a recognisable prompt, see [`Setup::flush_checked`].
 //!
+//! A command that only opens a shell of another user (`sudo su -`, see
+//! `super::switch`) starts over with a fresh shell without hooks, so the setup
+//! runs there as well ([`Opening`]). What differs: a password is usually asked
+//! first. Until the probe is typed, input therefore goes straight through, and
+//! the probe needs a line that looks like a prompt at which nobody typed. A
+//! question only means to wait longer.
+//!
 //! Held input may be a password. It is never logged, wiped from memory when it
 //! was written or dropped, and never carried over to another session.
 
@@ -44,6 +51,10 @@ const SETUP_DEADLINE: Duration = Duration::from_secs(20);
 /// through in about a second. A server that asks something instead (a new
 /// password, a menu) must get its answer soon, so the setup is skipped then.
 const HOLD_LIMIT: Duration = Duration::from_secs(3);
+/// Give up on the shell of another user if its prompt did not come by then. Long,
+/// because the question for the password may stand there for a while (sudo
+/// itself gives up after five minutes).
+const SWITCH_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// How long the probe may take to report when nobody is waiting.
 const READY_DEADLINE: Duration = Duration::from_secs(8);
 /// The same while input is held. The report needs one round trip to a shell
@@ -98,7 +109,8 @@ fn asks_something(line: &str) -> bool {
     let line = line.trim().to_lowercase();
     // `>` also ends the prompts of menus and other programs.
     let shell = line.ends_with(PROMPT_ENDS) && !line.ends_with('>');
-    line.ends_with([':', '?'])
+    // The last two are the wide forms of Chinese and Japanese.
+    line.ends_with([':', '?', '\u{FF1A}', '\u{FF1F}'])
         || SECRET_WORDS.iter().any(|w| line.contains(w))
         || (!shell
             && line
@@ -112,6 +124,14 @@ fn asks_something(line: &str) -> bool {
 fn is_prompt(line: &str) -> bool {
     let line = line.trim();
     !asks_something(line) && (line.ends_with(PROMPT_ENDS) || line.starts_with('\u{279C}'))
+}
+
+/// [`is_prompt`] without doubt, for a moment in which `sudo` may ask for a
+/// password in words Rift does not know. Either a line editor is at work, which
+/// is what turns on `bracketed` paste, or the line ends like the prompt of a
+/// plain shell. Questions end in neither way.
+fn is_surely_prompt(line: &str, bracketed: bool) -> bool {
+    is_prompt(line) && (bracketed || line.trim_end().ends_with(['$', '#', '%']))
 }
 
 /// Where `part` occurs last in `bytes`.
@@ -130,6 +150,8 @@ enum Stage {
     Off,
     /// Waiting for the login shell's name and for the output to pause.
     Login { shell: Option<Shell> },
+    /// A command opens the shell of another user. Input goes straight through.
+    Opening(Opening),
     /// The probe is typed, its report is due.
     Probed(Option<Probe>),
     /// The snippet is sent, the prompt with marks is due.
@@ -139,9 +161,49 @@ enum Stage {
     Releasing { reported: bool },
 }
 
+/// Waiting for the prompt behind a switch, and what was typed meanwhile. The
+/// shell must be ready for the probe: at its prompt, with an empty line, and not
+/// in a program that was started there and has a prompt too (`psql`).
+#[derive(Default)]
+struct Opening {
+    /// Output generation `prompt` and `question` are from.
+    seen: Option<u64>,
+    /// The cursor's line, if it looks like a prompt.
+    prompt: Option<String>,
+    /// Something asks. The next Enter is the answer.
+    question: bool,
+    /// Characters were typed since the last Enter.
+    unsent: bool,
+    /// Enter was pressed although nothing asked, so a command may run. From now
+    /// on only the prompt it was entered at (`own`) will do, and if that was not
+    /// on screen yet, none.
+    ran: bool,
+    own: Option<String>,
+}
+
+impl Opening {
+    /// Takes note of input, which may be a password: only of its kind.
+    fn typed(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            let enter = matches!(b, b'\r' | b'\n' | 0x03);
+            if !self.question {
+                if !self.ran && !self.unsent {
+                    self.own = self.prompt.take();
+                }
+                self.ran |= enter;
+            } else if enter {
+                self.question = false;
+            }
+            self.unsent = !enter;
+        }
+    }
+}
+
 /// The setup of one session. See the module text.
 pub struct Setup {
     stage: Stage,
+    /// The block that opened the shell this is for, `None` for the login shell.
+    switch: Option<u64>,
     /// When the current stage began.
     since: Instant,
     /// Output generation before the session's first output.
@@ -152,6 +214,10 @@ pub struct Setup {
     /// Input to write once the setup is over, and when its first byte came.
     held: Write,
     first_key: Option<Instant>,
+    /// When input was last written without a running setup, and whether it was
+    /// more than one line or only part of one.
+    last_input: Option<Instant>,
+    ahead: bool,
     /// Part of the held input was dropped, see [`Self::lost_input`].
     lost: bool,
 }
@@ -176,17 +242,21 @@ impl Setup {
     fn new(stage: Stage, now: Instant) -> Self {
         Self {
             stage,
+            switch: None,
             since: now,
             before: 0,
             generation: 0,
             changed: now,
             held: nothing(),
             first_key: None,
+            last_input: None,
+            ahead: false,
             lost: false,
         }
     }
 
-    /// Whether the setup still runs (and input is held).
+    /// Whether the setup still runs. Input is held then, except while the shell
+    /// of another user opens.
     pub fn active(&self) -> bool {
         !matches!(self.stage, Stage::Off)
     }
@@ -214,8 +284,16 @@ impl Setup {
     pub fn input(&mut self, bytes: Vec<u8>, now: Instant) -> Write {
         let bytes = Zeroizing::new(bytes);
         self.lost = false;
-        if !self.active() {
-            return bytes;
+        match &mut self.stage {
+            Stage::Off => {
+                self.passed(&bytes, now);
+                return bytes;
+            }
+            Stage::Opening(opening) => {
+                opening.typed(&bytes);
+                return bytes;
+            }
+            _ => {}
         }
         self.first_key.get_or_insert(now);
         self.hold(&bytes);
@@ -224,6 +302,13 @@ impl Setup {
             return self.give_up(now);
         }
         nothing()
+    }
+
+    /// Takes note of input that went to the shell without a running setup.
+    fn passed(&mut self, bytes: &[u8], now: Instant) {
+        self.last_input = Some(now);
+        let enter = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+        self.ahead = enter != bytes.len().checked_sub(1);
     }
 
     /// Appends to the held input. A `Vec` that grows leaves its old memory
@@ -243,7 +328,7 @@ impl Setup {
     /// would read the user's input; `tick` writes the rest when it is through.
     fn give_up(&mut self, now: Instant) -> Write {
         match &mut self.stage {
-            Stage::Login { .. } => self.finish(),
+            Stage::Login { .. } | Stage::Opening(_) => self.finish(),
             Stage::Probed(probe) => {
                 let line = shell_integration::reply_to_timeout(probe).unwrap_or_default();
                 self.go(Stage::Releasing { reported: false }, now);
@@ -258,6 +343,15 @@ impl Setup {
     pub fn cancel(&mut self) {
         self.lost = false;
         self.finish().zeroize();
+    }
+
+    /// Shell integration was switched off: no setup in the shell of another user,
+    /// as long as nothing was typed for it yet.
+    pub fn skip_switch(&mut self, term: &mut TermCore) {
+        term.take_switch();
+        if matches!(self.stage, Stage::Opening(_)) {
+            self.finish();
+        }
     }
 
     /// The login shell's path, or `None` if the server did not tell.
@@ -279,12 +373,21 @@ impl Setup {
             return nothing();
         };
         let nonce = shell_integration::new_nonce();
-        let Some(reply) = shell_integration::reply_to_ready(probe, value, &nonce) else {
+        let Some(mut reply) = shell_integration::reply_to_ready(probe, value, &nonce) else {
             return nothing();
         };
-        term.set_shell_nonce(nonce);
         // An empty line means that the running shell is not one Rift knows.
-        let unknown = reply.trim().is_empty();
+        let mut unknown = reply.trim().is_empty();
+        match self.switch {
+            None => term.set_shell_nonce(nonce),
+            Some(_) if unknown => {}
+            // The shell is gone, and the one outside has the snippet already.
+            Some(id) if !term.enter_shell(id, nonce) => {
+                unknown = true;
+                reply = "\n".into();
+            }
+            Some(_) => {}
+        }
         let next = if unknown {
             Stage::Releasing { reported: true }
         } else {
@@ -295,14 +398,37 @@ impl Setup {
     }
 
     /// Moves on with time and output. Call it every few dozen milliseconds
-    /// while [`active`](Self::active), and after new output.
+    /// while [`active`](Self::active), and after new output, which can also begin
+    /// a setup (see [`Opening`]).
     pub fn tick(&mut self, term: &mut TermCore, now: Instant) -> Write {
         if self.generation != term.generation() {
             self.generation = term.generation();
             self.changed = now;
         }
+        if !self.active()
+            && let Some((id, shown)) = term.take_switch()
+            // Lines typed ahead are read by the new shell, and what runs there at
+            // its first prompt is not known.
+            && !self.ahead
+            && self.last_input.is_some_and(|t| t >= shown)
+        {
+            self.go(Stage::Opening(Opening::default()), now);
+            self.switch = Some(id);
+            self.changed = now;
+        }
+        let ran = self.active();
+        let out = self.step(term, now);
+        if ran && !self.active() && !out.is_empty() {
+            self.passed(&out, now);
+        }
+        out
+    }
+
+    /// [`Self::tick`] for the current stage.
+    fn step(&mut self, term: &mut TermCore, now: Instant) -> Write {
         match &self.stage {
             Stage::Off => nothing(),
+            Stage::Opening(_) => self.wait_for_switch(term, now),
             Stage::Login { shell } => {
                 let shell = *shell;
                 self.wait_for_prompt(shell, term, now)
@@ -351,6 +477,44 @@ impl Setup {
         let Some(shell) = shell else {
             return nothing();
         };
+        self.type_probe(Some(shell), term, now)
+    }
+
+    /// [`Stage::Opening`]: types the probe once the new shell is at its prompt.
+    fn wait_for_switch(&mut self, term: &mut TermCore, now: Instant) -> Write {
+        let Stage::Opening(opening) = &mut self.stage else {
+            return nothing();
+        };
+        // Over: a wrong password, or the new shell has marks of its own.
+        let Some(line) = self.switch.and_then(|id| term.switch_line(id)) else {
+            return self.finish();
+        };
+        let blind = opening.ran && opening.own.is_none();
+        if blind || term.alt_screen() || now - self.since > SWITCH_DEADLINE {
+            return self.finish();
+        }
+        if opening.seen != Some(self.generation) {
+            opening.seen = Some(self.generation);
+            let line = line.trim();
+            opening.prompt =
+                is_surely_prompt(line, term.bracketed_paste()).then(|| line.to_string());
+            if opening.prompt.is_some() {
+                opening.question = false;
+            } else if asks_something(line) {
+                opening.question = true;
+            }
+        }
+        let ready = opening.prompt.is_some()
+            && !opening.unsent
+            && (!opening.ran || opening.prompt == opening.own);
+        if !ready || now - self.changed < QUIET {
+            return nothing();
+        }
+        self.type_probe(None, term, now)
+    }
+
+    /// Types the probe for `shell` (`None`: not known) at the prompt.
+    fn type_probe(&mut self, shell: Option<Shell>, term: &mut TermCore, now: Instant) -> Write {
         let probe = Probe::fresh();
         let line = probe.line(shell);
         // The terminal removes the echo of this line again.
@@ -371,7 +535,8 @@ impl Setup {
             .first_key
             .is_some_and(|t| now - t.max(self.since) > READY_DEADLINE_HELD);
         let late = now - self.since > READY_DEADLINE;
-        if held_long || late || term.alt_screen() {
+        let gone = self.switch.is_some_and(|id| term.switch_line(id).is_none());
+        if held_long || late || gone || term.alt_screen() {
             // Whatever ran instead of the probe keeps its echo.
             term.arm_erase(None);
             return self.give_up(now);
@@ -435,6 +600,7 @@ impl Setup {
     /// Ends the setup and returns the held input.
     fn finish(&mut self) -> Write {
         self.stage = Stage::Off;
+        self.switch = None;
         self.first_key = None;
         std::mem::take(&mut self.held)
     }
@@ -496,6 +662,8 @@ mod tests {
 
         fn output(&mut self, bytes: &[u8]) {
             self.term.feed(bytes);
+            // The terminal stamps prompts with the real clock.
+            self.now = self.now.max(Instant::now());
         }
 
         fn sent(&mut self) -> String {
@@ -921,5 +1089,351 @@ mod tests {
         s.output(b"\r\nPassphrase: ");
         s.pass(1500);
         assert_eq!(s.sent(), "\nls\x03");
+    }
+
+    /// The nonce in an answer to the probe.
+    fn nonce(reply: &str) -> String {
+        let (_, rest) = reply.split_once("__rift_nonce=").expect("a nonce");
+        rest.split(';').next().unwrap().to_string()
+    }
+
+    /// What a shell with the snippet prints once a command is over.
+    fn marked(nonce: &str, exit: i32, prompt: &str) -> Vec<u8> {
+        format!(
+            "\x1b]633;P;RiftNonce={nonce}\x07\x1b]133;D;{exit}\x07\
+             \x1b]133;A\x07{prompt}\x1b]133;B\x07"
+        )
+        .into_bytes()
+    }
+
+    impl Sim {
+        /// A login shell with the integration, at its prompt, and its nonce.
+        fn integrated() -> (Self, String) {
+            let mut s = Self::new();
+            s.output(PROMPT);
+            s.shell(Some("/bin/bash"));
+            s.pass(600);
+            let nonce = s.answer_probe("5.2,,");
+            s.output(&marked(&nonce, 0, "me@host:~$ "));
+            s.pass(50);
+            assert!(!s.setup.active());
+            (s, nonce)
+        }
+
+        /// Takes the typed probe, reports `versions`, returns the new nonce.
+        fn answer_probe(&mut self, versions: &str) -> String {
+            let token = self.probe().expect("the probe");
+            nonce(&self.report(&format!("{token},{versions}")))
+        }
+
+        /// The token if just the probe was typed, `None` if nothing was.
+        fn probe(&mut self) -> Option<String> {
+            let sent = self.sent();
+            if sent.is_empty() {
+                return None;
+            }
+            assert!(sent.starts_with(" stty -echo;") && sent.ends_with("stty echo\r"));
+            let token = sent.split("RiftReady=").nth(1).expect("the probe");
+            Some(token.split(',').next().unwrap().to_string())
+        }
+
+        /// Enters a command at a marked prompt.
+        fn enter(&mut self, command: &str) {
+            self.key(command.as_bytes());
+            self.key(b"\r");
+            assert_eq!(self.sent(), format!("{command}\r"));
+            self.output(format!("{command}\r\n\x1b]133;C\x07").as_bytes());
+            self.pass(50);
+        }
+
+        /// Output, then long enough for the probe.
+        fn shows(&mut self, text: &str) {
+            self.output(text.as_bytes());
+            self.pass(1000);
+        }
+    }
+
+    /// The reported bug: the integration is gone after `sudo su -`.
+    #[test]
+    fn another_users_shell_is_set_up_too() {
+        let (mut s, outer) = Sim::integrated();
+        s.enter("sudo su -");
+        s.shows("[sudo] password for me: ");
+        // The password goes straight through, key by key.
+        for key in [&b"s"[..], b"3", b"\r"] {
+            s.key(key);
+            assert_eq!(s.sent().as_bytes(), key);
+        }
+        s.pass(3000);
+        assert_eq!(s.sent(), "");
+        s.output(b"\r\nroot@host:~# ");
+        s.pass(300);
+        assert_eq!(s.sent(), "", "not before the output paused");
+        s.pass(200);
+        let token = s.probe().expect("the probe");
+        // From now on input is held, as after the login.
+        s.key(b"id\r");
+        assert_eq!(s.sent(), "");
+        let inner = nonce(&s.report(&format!("{token},5.2,,")));
+        assert_ne!(inner, outer);
+        s.output(&marked(&inner, 0, "root@host:~# "));
+        s.pass(50);
+        assert_eq!(s.sent(), "id\r");
+        assert!(!s.setup.active());
+        s.output(b"id\r\n\x1b]133;C\x07uid=0\r\n");
+        s.output(&marked(&inner, 0, "root@host:~# "));
+        s.enter("exit");
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        let done: Vec<_> = s.term.take_finished().into_iter().collect();
+        let names: Vec<_> = done.iter().map(|f| f.command.as_str()).collect();
+        assert_eq!(names, ["id", "sudo su -"]);
+        assert!(done.iter().all(|f| f.record && f.trusted));
+        // Nothing more is typed, and the next switch works again.
+        s.pass(2000);
+        assert_eq!(s.sent(), "");
+        s.enter("sudo -i");
+        s.shows("root@host:~# ");
+        assert!(s.probe().is_some());
+    }
+
+    #[test]
+    fn switches_inside_a_switched_shell_work() {
+        let (mut s, outer) = Sim::integrated();
+        s.enter("sudo -i");
+        s.shows("root@host:~# ");
+        let root = s.answer_probe("5.2,,");
+        s.output(&marked(&root, 0, "root@host:~# "));
+        s.pass(50);
+        s.enter("su - bob");
+        s.shows("bob@host:~$ ");
+        let bob = s.answer_probe("5.2,,");
+        s.output(&marked(&bob, 0, "bob@host:~$ "));
+        s.pass(50);
+        s.enter("ls");
+        s.output(&marked(&bob, 0, "bob@host:~$ "));
+        // Both shells end at once.
+        s.output(&marked(&outer, 1, "me@host:~$ "));
+        let done = s.term.take_finished();
+        assert_eq!(done[0].command, "ls");
+        assert!(done[0].trusted && !done[0].record, "bob's own history");
+        assert_eq!(
+            (done[1].command.as_str(), done[1].exit),
+            ("sudo -i", Some(1))
+        );
+        assert_eq!(done.len(), 2);
+    }
+
+    /// Questions before the new shell, in any language, are never typed into.
+    #[test]
+    fn a_password_prompt_waits_for_the_user() {
+        let others = [
+            "[sudo] Passwort f\u{fc}r me: ",
+            "[sudo] Mot de passe de me : ",
+            "[sudo] me \u{7684}\u{5bc6}\u{7801}\u{ff1a}",
+            "Password: ****",
+            "Mot de passe : ***",
+            "secret> ",
+            "Geben Sie es ein",
+        ];
+        for question in QUESTIONS.into_iter().chain(others) {
+            let (mut s, outer) = Sim::integrated();
+            s.enter("sudo -i");
+            s.shows(question);
+            s.pass(60_000);
+            assert_eq!(s.sent(), "", "{question}");
+            // Wrong twice, then given up.
+            s.key(b"wrong\r");
+            assert_eq!(s.sent(), "wrong\r");
+            s.shows(&format!("\r\nSorry, try again.\r\n{question}"));
+            s.key(b"\x03");
+            assert_eq!(s.sent(), "\x03");
+            s.output(b"\r\n");
+            s.output(&marked(&outer, 1, "me@host:~$ "));
+            s.pass(5000);
+            assert_eq!(s.sent(), "", "{question}");
+            assert!(!s.setup.active(), "{question}");
+        }
+    }
+
+    #[test]
+    fn a_second_attempt_at_the_password_still_gets_the_setup() {
+        let (mut s, _) = Sim::integrated();
+        s.enter("su -");
+        for _ in 0..2 {
+            s.shows("Password: ");
+            s.key(b"pw");
+            s.key(b"\r");
+            s.output(b"\r\n");
+            s.pass(2000);
+            assert_eq!(s.sent(), "pw\r");
+        }
+        s.shows("root@host:~# ");
+        assert!(s.probe().is_some());
+    }
+
+    /// Until there is output below the command nothing may be typed: the old
+    /// prompt is no prompt of the new shell.
+    #[test]
+    fn the_old_prompt_and_an_empty_line_do_not_count() {
+        let (mut s, _) = Sim::integrated();
+        s.key(b"su\r");
+        s.output(b"su\x1b]133;C\x07");
+        s.pass(3000);
+        s.shows("\r\n");
+        s.shows("Welcome\r\n");
+        assert_eq!(s.sent(), "su\r");
+        s.shows("# ");
+        assert!(s.probe().is_some());
+    }
+
+    #[test]
+    fn a_line_the_user_began_is_left_alone() {
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.output(b"root@host:~# ");
+        s.pass(100);
+        s.key(b"echo $");
+        s.shows("echo $");
+        assert_eq!(s.sent(), "echo $");
+        s.key(b"\r");
+        assert_eq!(s.sent(), "\r");
+        // A program with a prompt of its own, then the shell again.
+        s.shows("\r\npostgres=# ");
+        s.shows("\r\npostgres=# \x1b[?2004h");
+        assert_eq!(s.sent(), "");
+        s.shows("\r\nroot@host:~# ");
+        assert!(s.probe().is_some());
+    }
+
+    /// Typed before the new prompt was there: what runs then is not known.
+    #[test]
+    fn lines_typed_ahead_end_the_wait() {
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -iu postgres");
+        s.key(b"psql\r");
+        assert_eq!(s.sent(), "psql\r");
+        s.shows("postgres=# ");
+        assert!(!s.setup.active());
+        // Both lines at once, and while another command ran.
+        let (mut s, _) = Sim::integrated();
+        s.key(b"sudo -iu postgres\rpsql\r");
+        s.output(b"sudo -iu postgres\r\n\x1b]133;C\x07");
+        s.shows("postgres=# ");
+        assert_eq!(s.sent(), "sudo -iu postgres\rpsql\r");
+        let (mut s, outer) = Sim::integrated();
+        s.enter("sleep 5");
+        s.key(b"sudo -iu postgres\r");
+        s.key(b"psql\r");
+        s.sent();
+        // The fake clock is ahead of the one that stamps the prompt.
+        s.setup.last_input = Some(Instant::now());
+        std::thread::sleep(ms(5));
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        s.output(b"sudo -iu postgres\r\n\x1b]133;C\x07");
+        s.shows("postgres=# ");
+        assert_eq!(s.sent(), "");
+        assert!(!s.setup.active());
+    }
+
+    #[test]
+    fn a_switch_that_comes_to_nothing_types_nothing() {
+        // Marks of its own, the alternate screen, too late, a new session.
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.shows("\x1b]133;D;0\x07\x1b]133;A\x07root@host:~# \x1b]133;B\x07");
+        assert!(!s.setup.active());
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.shows("\x1b[?1049h# ");
+        assert!(!s.setup.active());
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.output(b"Password: ");
+        s.pass(599_000);
+        assert!(s.setup.active());
+        s.pass(2000);
+        assert!(!s.setup.active());
+        s.shows("\r\n# ");
+        assert_eq!(s.sent(), "");
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.setup.cancel();
+        s.term.new_session();
+        s.shows("# ");
+        assert_eq!(s.sent(), "");
+        // Switched off in the settings meanwhile.
+        let (mut s, _) = Sim::integrated();
+        s.enter("sudo -i");
+        s.setup.skip_switch(&mut s.term);
+        s.shows("# ");
+        assert_eq!(s.sent(), "");
+    }
+
+    /// Only a command entered at a prompt with Rift's marks counts.
+    #[test]
+    fn foreign_marks_start_nothing() {
+        let (mut s, outer) = Sim::integrated();
+        let fake = "\x1b]133;A\x07$ \x1b]133;B\x07sudo -i\r\n\x1b]133;C\x07";
+        s.enter("cat file");
+        s.shows(&format!("{fake}root@host:~# "));
+        assert!(!s.setup.active());
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        for command in ["sudo -i id", "bash", "su -c id"] {
+            s.enter(command);
+            s.shows("root@host:~# ");
+            assert!(!s.setup.active(), "{command}");
+            s.output(&marked(&outer, 0, "me@host:~$ "));
+        }
+        // No marks from Rift at all: the same commands start nothing.
+        let mut s = Sim::new();
+        s.setup = Setup::off();
+        s.key(b"sudo -i\r");
+        s.shows(&format!("{fake}root@host:~# "));
+        assert_eq!(s.sent(), "sudo -i\r");
+    }
+
+    #[test]
+    fn an_unknown_new_shell_is_released() {
+        let (mut s, outer) = Sim::integrated();
+        s.enter("su - dash");
+        s.shows("$ ");
+        let token = s.probe().unwrap();
+        s.key(b"ls\r");
+        assert_eq!(s.report(&format!("{token},,,")), "\n");
+        s.output(b"\r\n$ ");
+        s.pass(250);
+        assert_eq!(s.sent(), "ls\r");
+        s.output(b"ls\r\nfile\r\n$ ");
+        s.pass(5000);
+        assert!(s.sent().is_empty() && !s.setup.active());
+        // The login shell's marks still count.
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        let done = s.term.take_finished();
+        assert_eq!(done[0].command, "su - dash");
+        assert!(done[0].record);
+    }
+
+    /// The new shell ended between the probe and its report.
+    #[test]
+    fn a_shell_that_is_gone_gets_no_snippet() {
+        let (mut s, outer) = Sim::integrated();
+        s.enter("sudo -i");
+        s.shows("# ");
+        let token = s.probe().unwrap();
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        assert_eq!(s.report(&format!("{token},5.2,,")), "\n");
+        let (mut s, outer) = Sim::integrated();
+        s.enter("sudo -i");
+        s.shows("# ");
+        s.sent();
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        s.pass(50);
+        assert_eq!(s.sent(), "\n");
+        s.pass(2000);
+        assert!(!s.setup.active());
+        // The nonce of the login shell is still the one that counts.
+        s.enter("true");
+        s.output(&marked(&outer, 0, "me@host:~$ "));
+        assert!(s.term.take_finished().pop().is_some_and(|f| f.record));
     }
 }

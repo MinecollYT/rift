@@ -350,3 +350,195 @@ async fn docker_shell_correction_lands_at_the_prompt() {
         s.live.close().await;
     }
 }
+
+/// A question for a password, by sudo or su.
+fn asks_password(s: &Shell) -> bool {
+    let screen = s.screen();
+    let line = screen.lines().last().unwrap_or_default();
+    line.to_lowercase().contains("password") && line.ends_with(':')
+}
+
+impl Shell {
+    /// Logs in as `user` and waits until the integration is there.
+    async fn integrated(user: &str, env: &Env) -> Self {
+        let mut s = Self::login(user, env).await;
+        s.until("the setup", |s| !s.setup.active()).await;
+        assert!(s.term.integrated(), "{user}");
+        s
+    }
+
+    /// Runs a command and checks that the shell in front reports it.
+    async fn reports(&mut self, what: &str, command: &str, exit: i32) -> Finished {
+        let before = self.finished.len();
+        self.key(format!("{command}\r").as_bytes());
+        self.until(&format!("{what}: {command}"), |s| s.finished.len() > before)
+            .await;
+        let f = self.finished[before].clone();
+        assert_eq!(
+            (f.command.as_str(), f.exit),
+            (command, Some(exit)),
+            "{what}"
+        );
+        f
+    }
+
+    /// Waits until the shell had time to print everything.
+    async fn rest(&mut self, ms: u64) {
+        let end = Clock::now() + Duration::from_millis(ms);
+        self.until("a moment", |_| Clock::now() >= end).await;
+    }
+
+    /// Enters a switch, answers its question for a password.
+    async fn switch(&mut self, command: &str, password: &str) {
+        // Lines typed before the prompt is there get no setup.
+        self.until("the prompt", Self::asks_command).await;
+        self.key(format!("{command}\r").as_bytes());
+        self.until(command, asks_password).await;
+        // Nothing may be typed into it, however long it stands there.
+        self.rest(1500).await;
+        assert!(asks_password(self), "{command}:\n{}", self.screen());
+        self.key(format!("{password}\r").as_bytes());
+    }
+
+    /// Waits until the integration is there in the new shell.
+    async fn set_up(&mut self, command: &str) {
+        self.until(command, |s| !s.setup.active() && s.asks_command())
+            .await;
+    }
+
+    /// Whether the last block is a prompt with marks.
+    fn asks_command(&self) -> bool {
+        self.term
+            .last_phase()
+            .is_some_and(|p| p == crate::term::blocks::Phase::Prompt)
+    }
+
+    fn untouched_screen(&self, what: &str) {
+        let screen = self.screen();
+        for trace in ["stty", "RiftReady", "__rift", "head -n1"] {
+            assert!(!screen.contains(trace), "{what}:\n{screen}");
+        }
+    }
+}
+
+/// The integration goes along into the shell of another user, and is still
+/// there in the login shell after `exit`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_switch_user_is_set_up() {
+    let env = env();
+    for (user, command, root) in [
+        ("bash", "sudo su -", true),
+        ("bash", "sudo -i", true),
+        ("bash", "sudo -s", true),
+        ("bash", "su - zsh", false),
+        ("bash", "su - fish", false),
+        ("bash", "sudo -iu fish", false),
+        ("zsh", "sudo su -", true),
+        ("zsh", "su - bash", false),
+        ("fish", "sudo su -", true),
+        ("fish", "su zsh", false),
+    ] {
+        let what = format!("{user}: {command}");
+        let mut s = Shell::integrated(user, &env).await;
+        s.reports(&what, "true", 0).await;
+        s.switch(command, PASSWORD).await;
+        s.set_up(&what).await;
+        for (inner, exit) in [("false", 1), ("ls /nope", 2)] {
+            let f = s.reports(&what, inner, exit).await;
+            assert!(f.trusted, "{what}");
+            assert_eq!(f.record, root, "{what}");
+        }
+        s.untouched_screen(&what);
+        // Only fish and a bash with `ignorespace` leave the probe out on their own.
+        if !command.contains("zsh") {
+            s.until("the prompt", Shell::asks_command).await;
+            s.reports(&what, "history | grep 'Rift[R]eady'", 1).await;
+        }
+        let before = s.finished.len();
+        s.key(b"exit\r");
+        // fish also reports the end of `exit` itself.
+        s.until(&format!("{what}: the end"), |s| {
+            s.finished[before..].iter().any(|f| f.command == command)
+        })
+        .await;
+        s.finished.retain(|f| f.command != "exit");
+        // bash and zsh hand on the code of the last command, fish does not.
+        assert_eq!(s.finished[before].command, command, "{what}");
+        assert!(s.finished[before].record, "{what}");
+        assert_eq!(s.finished.len(), before + 1, "{what}");
+        assert!(s.reports(&what, "ls /nope", 2).await.record, "{what}");
+        s.untouched_screen(&what);
+        s.live.close().await;
+    }
+}
+
+/// One switch inside the other, and Ctrl+D instead of `exit`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_switch_user_twice() {
+    let env = env();
+    let mut s = Shell::integrated("bash", &env).await;
+    s.switch("sudo su -", PASSWORD).await;
+    s.set_up("root").await;
+    // root is not asked.
+    s.until("the prompt", Shell::asks_command).await;
+    s.key(b"su - zsh\r");
+    s.until("zsh opens", |s| s.setup.active()).await;
+    s.set_up("zsh").await;
+    assert!(!s.reports("zsh", "false", 1).await.record);
+    s.until("the prompt", Shell::asks_command).await;
+    for command in ["su - zsh", "sudo su -"] {
+        s.rest(300).await;
+        let before = s.finished.len();
+        s.key(b"\x04");
+        s.until(command, |s| s.finished.len() > before).await;
+        assert_eq!(s.finished[before].command, command);
+        assert!(s.reports(command, "true", 0).await.record);
+    }
+    s.live.close().await;
+}
+
+/// No shell behind the switch, or one without a snippet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker: scripts/docker-tests.ps1"]
+async fn docker_shell_switch_user_without_a_setup() {
+    let env = env();
+    let mut s = Shell::integrated("bash", &env).await;
+    // Wrong passwords only.
+    s.switch("su - zsh", "wrong").await;
+    s.until("su to fail", |s| !s.finished.is_empty()).await;
+    assert_eq!(s.finished[0].exit, Some(1));
+    s.rest(1000).await;
+    assert!(!s.setup.active());
+    s.untouched_screen("wrong password");
+    // Wrong once, then right.
+    s.until("the prompt", Shell::asks_command).await;
+    s.key(b"sudo -i\r");
+    s.until("sudo", asks_password).await;
+    s.key(b"wrong\r");
+    s.until("the second question", |s| {
+        s.screen().contains("try again") && asks_password(s)
+    })
+    .await;
+    s.key(b"test\r");
+    s.set_up("sudo -i").await;
+    s.reports("root", "false", 1).await;
+    let before = s.finished.len();
+    s.key(b"exit\r");
+    s.until("exit", |s| s.finished.len() > before).await;
+    // dash: the probe is released, echo is on again, nothing waits for a line.
+    s.switch("su - dash", PASSWORD).await;
+    s.until("dash", |s| !s.setup.active()).await;
+    s.untouched_screen("dash");
+    s.key(b"echo dash-$((6*7)); stty -a | grep -ow -- -*echo\r");
+    s.until("the output", |s| s.screen().contains("dash-42\necho\n"))
+        .await;
+    assert!(s.screen().contains("$ echo dash-$"), "{}", s.screen());
+    let before = s.finished.len();
+    s.key(b"exit\r");
+    s.until("exit", |s| s.finished.len() > before).await;
+    assert_eq!(s.finished[before].command, "su - dash");
+    s.reports("after dash", "ls /nope", 2).await;
+    s.live.close().await;
+}

@@ -5,8 +5,9 @@
 //!   the colors of the highlighting rules, `search` finds text in it.
 //! - `osc7`, `osc133`: read the shell's reports from the output (current folder,
 //!   command marks). `blocks` builds command blocks from the marks.
-//! - `setup`: installs the shell integration after login. `history`, `fix` and
-//!   `correction` use the commands that were seen that way.
+//! - `setup`: installs the shell integration after login, and in the shell of
+//!   another user that `switch` recognises. `history`, `fix` and `correction` use
+//!   the commands that were seen that way.
 //! - `input`: keys and clipboard to bytes. `log`: the session log file.
 //! - `view`: the GPUI view that connects all of this with a session.
 
@@ -23,6 +24,7 @@ pub mod osc7;
 pub mod search;
 pub mod setup;
 pub mod snapshot;
+pub mod switch;
 pub mod view;
 
 // Control characters that begin, end or abort an escape sequence, for the two

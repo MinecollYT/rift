@@ -195,6 +195,8 @@ la sortie en blocs de commande :
   le suivi du dossier), Désactivée, ou Manuelle (lignes à copier dans `.bashrc`, `.zshrc`, `config.fish`). Les shells qui
   envoient déjà les repères (starship, configuration de VS Code) n’ont besoin de rien. Les onglets PowerShell locaux l’ont aussi,
   avec un commutateur propre ; cmd n’est pas pris en charge.
+  Automatique couvre aussi le shell d’un autre utilisateur que vous y ouvrez avec `sudo su -`,
+  `sudo -i` ou `su - utilisateur`.
 
 </details>
 
@@ -461,6 +463,11 @@ Ctrl+Alt+Origine rend le clavier à Rift.
   secondes sans configuration ; Ctrl+C saute l’attente. Une connexion qui demande un mot de passe ou autre chose
   ne reçoit aucun script. Si l’écran n’affiche aucune invite après une configuration échouée, seule la première ligne de votre
   saisie est envoyée, sans Entrée, et Rift le signale.
+  Le shell d’un autre utilisateur (`sudo su -`, `sudo -i`, `su - utilisateur`) reçoit aussi le
+  script, mais seulement sur une ligne vide qui ressemble à l’invite d’un shell, jamais à la demande
+  du mot de passe. Ce que vous saisissez jusque-là, mot de passe compris, va directement au serveur
+  et n’est ni retenu ni journalisé. Ce shell reçoit son propre nonce, qui n’est plus valable dès que
+  vous le quittez, et parmi ces commandes seules celles de root entrent dans l’historique.
   Rien n’est écrit sur le serveur. Automatique est la valeur par défaut ; vous pouvez le désactiver sur la page d’accueil,
   dans les paramètres et par connexion. Les lignes de commande vues par ce biais sont conservées
   en mémoire pour le sélecteur d’historique et jamais journalisées. Le fragment porte un nonce aléatoire par session ;
